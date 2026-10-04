@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
@@ -179,20 +180,39 @@ public class TaskbarAccessibilityTests
 
     // ── Every component slot is reachable by name (bevel-aqr7) ───────────
 
-    // bevel-aqr7: every component slot must be reachable by name, surfaces and inert placeholders
-    // included — a failed component that is invisible to a screen reader is worse than a visible gap.
+    /// <summary>
+    /// bevel-aqr7: every component slot must be reachable by name, surfaces and inert placeholders
+    /// included — a failed component that is invisible to a screen reader is worse than a visible gap.
+    ///
+    /// <para>Whole-branch review fix wave, Findings 4 and 6: this used to read
+    /// <c>AutomationProperties.GetName(inert.Content)</c>, i.e. the attached property the previous
+    /// line had just set — so ANY placeholder shape passed it, including the bare <c>Border</c> whose
+    /// <c>NoneAutomationPeer</c> reported <c>ctrl=None isControl=False isContent=False</c> and was
+    /// therefore filtered straight out of UIA's control and content views. It now asserts what a
+    /// screen reader actually sees: the real peer's role, name, and membership of both views.</para>
+    /// </summary>
     [AvaloniaFact]
-    public void Every_component_slot_exposes_an_automation_name()
+    public void Every_component_slot_exposes_an_automation_name_and_role_through_its_peer()
     {
         var inert = ComponentSlot.Inert(
             new ComponentInstance("x", "com.example.absent", new Dictionary<string, string>(), true),
             "not installed");
-        Assert.False(string.IsNullOrWhiteSpace(AutomationProperties.GetName(inert.Content)));
+
+        var inertPeer = ControlAutomationPeer.CreatePeerForElement(inert.Content);
+        Assert.NotNull(inertPeer);
+        Assert.False(string.IsNullOrWhiteSpace(inertPeer!.GetName()));
+        // The three that were wrong: a placeholder nobody can discover defeats its own purpose.
+        Assert.NotEqual(AutomationControlType.None, inertPeer.GetAutomationControlType());
+        Assert.True(inertPeer.IsControlElement(), "filtered out of UIA's control view");
+        Assert.True(inertPeer.IsContentElement(), "filtered out of UIA's content view");
 
         var host = new SurfaceHost(new SurfaceOwnership());
         var surface = host.CreateView(
             new SurfacePrimitive("face", 16, 16, "Clock face", "Image"), "inst-a");
-        Assert.Equal("Clock face", AutomationProperties.GetName(surface));
+        var surfacePeer = ControlAutomationPeer.CreatePeerForElement(surface);
+        Assert.NotNull(surfacePeer);
+        Assert.Equal("Clock face", surfacePeer!.GetName());
+        Assert.Equal(AutomationControlType.Image, surfacePeer.GetAutomationControlType());
     }
 
     /// <summary>

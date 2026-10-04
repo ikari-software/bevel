@@ -1,4 +1,5 @@
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
@@ -100,6 +101,29 @@ public sealed class ComponentSlot
             Focusable = true,
         };
         AutomationProperties.SetName(c, $"Component unavailable: {type?.DisplayName ?? inst.TypeId}");
+
+        // Whole-branch review fix wave, Finding 4: the name above was being SET and then filtered
+        // out. A bare Border's Avalonia peer is NoneAutomationPeer, which reports
+        // ControlType=None with IsControlElement=False and IsContentElement=False — probe:
+        //   INERT: peer=NoneAutomationPeer ctrl=None isControl=False isContent=False
+        // — and standard UIA control/content views drop such an element, so a screen reader walking
+        // the tree never saw this placeholder at all. That defeats the entire purpose stated in this
+        // method's own doc: a failure a sighted user cannot see and a keyboard user cannot reach is
+        // worse than a visible gap, because nobody discovers it. Spec §7 ("every instance, surfaces
+        // included, exposes name and role") and §6's discoverable "component failed" affordance both
+        // require it to be IN the tree.
+        //
+        // Two attached properties, not a Border subclass: NoneAutomationPeer already consults both
+        // overrides (ControlTypeOverride for the role, AccessibilityView for the control/content
+        // views), verified by probe —
+        //   OVERRIDE: ctrl=Text isControl=True isContent=True
+        // — so the peer Avalonia already creates becomes exposed, with no new control type to keep
+        // in sync. Text is the honest role: the placeholder carries a name and a tooltip and is
+        // tab-reachable so the failure is discoverable, but it activates nothing, so Button would
+        // promise an invoke pattern that does not exist.
+        AutomationProperties.SetControlTypeOverride(c, AutomationControlType.Text);
+        AutomationProperties.SetAccessibilityView(c, AccessibilityView.Content);
+
         TaskbarComponentsPanel.SetSizing(c, ComponentSizing.Content);
         return new ComponentSlot(inst.InstanceId, inst.TypeId, inert: true, c);
     }

@@ -1,4 +1,5 @@
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Core.Components;
@@ -24,6 +25,71 @@ public class SurfaceHostTests
         var host = new SurfaceHost(new SurfaceOwnership());
         var view = host.CreateView(Face(), "inst-a");
         Assert.Equal("Clock face", AutomationProperties.GetName(view));
+    }
+
+    /// <summary>
+    /// Whole-branch review fix wave, Finding 3. Spec §3.3 makes "must declare accessible NAME AND
+    /// ROLE" mandatory and validation-enforced on every surface; the renderer collapsed every role
+    /// that was not the literal string <c>"Image"</c> to <c>Custom</c>, so the one manifest that
+    /// ships — <c>StackComponentManifest</c>, whose surface declares <c>"List"</c> — lost its role.
+    /// No test anywhere asserted a surface's role before this one: <c>SurfaceHostTests</c>,
+    /// <c>SurfaceFrameTests</c> and <c>TaskbarAccessibilityTests</c> all asserted only the NAME.
+    ///
+    /// <para>Asserted through the real automation peer, not the attached property, so a mapping that
+    /// set the property but could not be read back by UIA would still fail.</para>
+    /// </summary>
+    [AvaloniaTheory]
+    [InlineData("Image", AutomationControlType.Image)]
+    [InlineData("List", AutomationControlType.List)]          // the shipped manifest's role
+    [InlineData("list", AutomationControlType.List)]          // manifests are hand-authored text
+    [InlineData("Group", AutomationControlType.Group)]
+    [InlineData("Text", AutomationControlType.Text)]
+    [InlineData("DataGrid", AutomationControlType.DataGrid)]
+    // Unrecognised, and the three shapes Enum.TryParse would otherwise wave through. Custom is the
+    // deliberate fallback (see SurfaceHost.RoleOf): the validator already rejects an EMPTY role, so
+    // anything here is a typo or a newer contract version, and Custom is UIA's own "type this client
+    // does not model" while keeping the surface in the control view.
+    [InlineData("Nonsense", AutomationControlType.Custom)]
+    [InlineData("11", AutomationControlType.Custom)]
+    // Enum.TryParse combines a comma list BITWISE even on a non-flags enum, and Enum.IsDefined then
+    // accepts the result: this one really did resolve to ListItem (Image | Button == 9) before the
+    // letters-only narrowing. A manifest typo must not silently land on an unrelated role.
+    [InlineData("Image,Button", AutomationControlType.Custom)]
+    [InlineData(" List", AutomationControlType.Custom)]
+    // "None" is refused EXPLICITLY: ControlType=None is what makes UIA filter an element out of the
+    // control and content views entirely (that is Finding 4's whole failure), so a component must
+    // not be able to erase its own surface from the automation tree by declaring it.
+    [InlineData("None", AutomationControlType.Custom)]
+    public void A_surfaces_declared_role_reaches_its_automation_peer(string declared, AutomationControlType expected)
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var view = host.CreateView(
+            new SurfacePrimitive("previews", 8, 8, "Recent items", declared), "inst-role-" + declared);
+
+        var peer = ControlAutomationPeer.CreatePeerForElement(view);
+        Assert.NotNull(peer);
+        Assert.Equal(expected, peer!.GetAutomationControlType());
+    }
+
+    /// <summary>
+    /// Finding 3, through the SHIPPED manifest rather than a literal — the regression that actually
+    /// happened. <c>StackComponentManifest</c> declares <c>SurfacePrimitive("previews", 320, 98,
+    /// "Recent items", "List")</c>; a mapping that handles only "Image" renders this as Custom.
+    /// </summary>
+    [AvaloniaFact]
+    public void The_shipped_stack_manifests_surface_keeps_its_declared_List_role()
+    {
+        var surface = StackComponentManifest.Create().View
+            .OfType<FlyoutPrimitive>().Single()
+            .Children.OfType<SurfacePrimitive>().Single();
+        Assert.Equal("List", surface.AccessibleRole);   // the manifest really does declare it
+
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var peer = ControlAutomationPeer.CreatePeerForElement(host.CreateView(surface, "inst-stack"));
+        Assert.NotNull(peer);
+        Assert.Equal(AutomationControlType.List, peer!.GetAutomationControlType());
+        Assert.Equal("Recent items", peer.GetName());
+        Assert.True(peer.IsControlElement());   // and still in UIA's control view
     }
 
     [AvaloniaFact]

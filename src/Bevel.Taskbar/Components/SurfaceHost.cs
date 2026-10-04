@@ -91,8 +91,7 @@ public sealed class SurfaceHost
         };
         AutomationProperties.SetName(image, primitive.AccessibleName);
         AutomationProperties.SetAutomationId(image, $"{instanceId}:{primitive.Key}");
-        AutomationProperties.SetControlTypeOverride(image,
-            primitive.AccessibleRole == "Image" ? AutomationControlType.Image : AutomationControlType.Custom);
+        AutomationProperties.SetControlTypeOverride(image, RoleOf(primitive.AccessibleRole));
 
         lock (_gate)
         {
@@ -104,6 +103,49 @@ public sealed class SurfaceHost
 
         return image;
     }
+
+    /// <summary>
+    /// The <see cref="AutomationControlType"/> a surface's declared <c>AccessibleRole</c> string
+    /// means. Spec §3.3 makes "must declare accessible NAME AND ROLE" a mandatory, validation-
+    /// enforced rule on every surface — and this used to be
+    /// <c>role == "Image" ? Image : Custom</c>, which discarded every other declared role. The one
+    /// manifest that ships (<c>StackComponentManifest</c>) declares <c>"List"</c>, so the contract's
+    /// own flagship surface lost its role to <c>Custom</c> (whole-branch review fix wave, Finding 3).
+    ///
+    /// <para>The role vocabulary IS <see cref="AutomationControlType"/>, so the names are parsed
+    /// rather than re-listed in a table that could drift from the enum. Case-insensitively, because a
+    /// manifest is hand-authored text and "list" must not silently mean something different from
+    /// "List". Two deliberate narrowings on top of <c>Enum.TryParse</c>, which is far too permissive
+    /// for a third-party-authored string:</para>
+    /// <list type="bullet">
+    /// <item>ASCII LETTERS ONLY. Every member name is pure letters, while TryParse also accepts
+    /// numeric forms ("11") and — the genuinely dangerous one, measured while writing this — a
+    /// COMMA-SEPARATED list, which it combines bitwise even on a non-flags enum: <c>"Image,Button"</c>
+    /// parses as <c>Image | Button == 9 == ListItem</c>, and <c>Enum.IsDefined</c> says yes. A
+    /// manifest typo must never be able to silently land on an unrelated role that way.</item>
+    /// <item><c>None</c> is refused explicitly, because a component must not be able to erase its own
+    /// surface from the automation tree — that is the exact hole §3.3 rule 1 exists to close, and
+    /// Finding 4 showed what it costs (ControlType=None means UIA's control and content views filter
+    /// the element out entirely).</item>
+    /// </list>
+    ///
+    /// <para>An UNRECOGNISED role falls back to <see cref="AutomationControlType.Custom"/> rather
+    /// than failing the manifest. Deliberate: <c>ManifestValidator</c> already rejects an EMPTY role,
+    /// so anything reaching here is a typo or a role from a newer contract version — and
+    /// <c>Custom</c> is precisely UIA's own "a control whose type this client does not model", which
+    /// is a true statement in both cases. It also keeps <c>IsControlElement</c> true, so the surface
+    /// stays discoverable; rejecting the component instead would cost a whole slot over a cosmetic
+    /// mismatch, which spec §6's "validation rejects the component, never the bar" is about avoiding
+    /// at the level of real faults, not role spellings.</para>
+    /// </summary>
+    internal static AutomationControlType RoleOf(string? declaredRole)
+        => declaredRole is { Length: > 0 } role
+           && role.All(char.IsAsciiLetter)
+           && Enum.TryParse<AutomationControlType>(role, ignoreCase: true, out var parsed)
+           && Enum.IsDefined(parsed)
+           && parsed != AutomationControlType.None
+            ? parsed
+            : AutomationControlType.Custom;
 
     /// <summary>The bitmap a slot's Image shows, which a <see cref="SurfaceFrameReader"/> blits
     /// into. Null if unknown.</summary>
