@@ -560,7 +560,7 @@ git commit -m "feat(components): render FlyoutPrimitive as a themed flyout over 
 
 ---
 
-### Task 3: Stream `surface` pixels through `MmfBgraPool`
+### Task 3: The surface path — frame seam, ownership gate, and the blit (transport corrected in Task 3b)
 
 **Files:**
 - Create: `src/Bevel.Taskbar/Components/SurfaceFrameReader.cs`
@@ -779,6 +779,95 @@ git commit -m "feat(components): stream surface pixels through MmfBgraPool, noti
 
 ---
 
+### Task 3b: A surface transport that can actually stream
+
+**Files:**
+- Create: `src/Bevel.UI/SurfaceFrameBuffer.cs`
+- Modify: `src/Bevel.Taskbar/Components/SurfaceFrameReader.cs`, `src/Bevel.Taskbar/Components/ComponentBarHost.cs`
+- Test: `tests/Bevel.UI.Tests/SurfaceFrameBufferTests.cs`, `tests/Bevel.Taskbar.Tests/SurfaceFrameTests.cs`
+
+**Why this task exists.** Task 3 was written against `MmfBgraPool` and that was my error. The pool is **append-only**: `TryAdd` with an existing key is a no-op returning `true` (`MmfBgraPool.cs:263`, `// already there — idempotent`), and `SurfaceFrameReader.KeyFor` is per-surface rather than per-frame, so **a surface displays exactly one frame for the life of the pool**. Verified empirically and at source.
+
+The failure mode is the dangerous kind: `_lastFrame` advances, `TryAcceptFrame` returns `true`, and a blit is posted for every frame, so the bus, the ordering gate and the component all behave as if streaming works while the screen is frozen.
+
+**Do not fix this by changing `MmfBgraPool`.** Its correctness argument is that published entries are immutable, so a reader that observes slot N observes a *whole* blob. In-place overwrite breaks that, and the pool is shared across processes and load-bearing for every icon in the shell. Per-frame keys are also a dead end: each frame burns a slot, there is no eviction, and `TryAdd` returns `false` permanently once `slotCapacity` is reached. Surfaces need their own transport; the icon pool keeps its simple immutability.
+
+**Architecture: one double-buffered, seqlock-versioned region per surface.**
+
+A surface's region holds a small header plus **two** pixel buffers, each `maxBgraBytes`. The writer always writes the buffer the readers are *not* reading, then flips an index. A sequence counter makes a torn read detectable rather than merely unlikely.
+
+```
+header (one per surface region):
+  uint32 magic            // identifies the layout; reject anything else
+  uint32 layoutVersion    // bump on any header change
+  uint64 seq              // EVEN = stable, ODD = a flip is in progress
+  uint32 front            // 0 or 1: the buffer readers should read
+  uint64 frame            // frame number of the front buffer
+  int32  width[2], height[2], bgraLen[2]
+pixels: 2 x maxBgraBytes
+```
+
+**Writer protocol** (single writer per surface — the component; document that concurrent writers are unsupported, as `MmfBgraPool` already does):
+1. Write pixels into the back buffer, `1 - front`, and its `width`/`height`/`bgraLen`.
+2. `seq++` to odd, with a **release** barrier.
+3. Set `front = 1 - front` and `frame = n`.
+4. `seq++` to even, with a **release** barrier.
+
+**Reader protocol:**
+1. `s1 = seq` with an **acquire** barrier. If odd, a flip is in progress — retry.
+2. Read `front`, `frame`, dimensions; copy the pixels out of the front buffer. **Readers never alias the shared pages** — copy, exactly as `MmfBgraPool.TryGet` does.
+3. `s2 = seq` with an **acquire** barrier. If `s2 != s1`, the frame was flipped mid-read: discard and retry.
+4. Retry a **bounded** number of times. On exhaustion return false and keep the last good image on screen — a brief stale frame under a fast writer is correct behaviour; a torn one never is.
+
+Two buffers plus a seqlock means a slow reader racing a fast writer *detects* the loss rather than rendering garbage. That is the property that matters; dropping a frame is fine.
+
+**Also fix Finding 12 here, because coalescing is a property of the transport.** Task 3 posts one dispatcher job per accepted frame, each doing a full-surface `Marshal.Copy` on the UI thread. A component publishing faster than the UI thread drains will flood the queue and starve the bar. Keep **at most one pending blit per surface**: if a frame arrives while a blit is already queued for that surface, mark it dirty rather than queueing a second job, and let the queued job pick up the newest frame when it runs. The transport is designed for exactly this — the reader always takes the current front buffer, so a coalesced job naturally renders the latest frame rather than a backlog.
+
+**Deferred deliberately, with the answer recorded so it is not re-litigated.** How a *remote* component learns which region to write is not settled in this task, because nothing in production sets `FrameReader` yet. The intended answer, which needs no new proto message: derive the region's name deterministically on both sides from the session secret the bus handshake already establishes, plus `instanceId` and `primitiveKey`. The component knows all three. Including the session secret is what stops an unrelated process from guessing a region name — the same discipline as the HMAC nonce and the 0700 socket directory. Record this in the new file's doc comment; implement only the explicit-name constructor the bar uses.
+
+- [ ] **Step 1: Write the failing transport tests**
+
+Create `tests/Bevel.UI.Tests/SurfaceFrameBufferTests.cs`. These are plain unit tests with no Avalonia dependency — the transport is pixels and memory, so test it without a UI. Cover:
+
+1. **The defect that produced this task:** write frame 1, read it, write frame 2 with *different* pixels, read again, and assert the second read returns frame 2's pixels. This is the test whose absence let the pool's append-only semantics go unnoticed; it must fail against any transport that cannot overwrite.
+2. Monotonic `frame` numbers are visible to the reader, and the reader reports which frame it got.
+3. A reader opened on a region nothing has written yet returns false rather than throwing or returning garbage.
+4. A frame exceeding `maxBgraBytes` is refused by the writer, leaving the **previous** frame intact and readable — a rejected oversized frame must not destroy a good one.
+5. Dimensions that do not match the reader's expectation are refused rather than copied.
+6. **A real concurrency test**, which Task 3's suite lacked entirely: a writer thread publishing continuously while a reader thread reads continuously, for a bounded number of iterations. Assert every successful read returns a *self-consistent* frame — a single solid colour written per frame makes this checkable, since a torn read shows two colours in one buffer. Assert no exception, and assert at least one read succeeded (a test where every read fails proves nothing).
+7. Reject a region whose `magic` or `layoutVersion` does not match, rather than interpreting foreign bytes as pixels.
+
+- [ ] **Step 2: Run to verify they fail**
+
+Run: `dotnet test tests/Bevel.UI.Tests/Bevel.UI.Tests.csproj --filter SurfaceFrameBufferTests`
+Expected: FAIL — `SurfaceFrameBuffer` not defined.
+
+- [ ] **Step 3: Implement `SurfaceFrameBuffer`**
+
+Write it in `src/Bevel.UI/SurfaceFrameBuffer.cs`, following `MmfBgraPool`'s existing conventions for memory-mapped layout, acquire/release accessors, and writer/reader role separation — read that file first and match its idiom rather than inventing a second style. Use `Volatile`/`Interlocked` for the sequence and index; a plain field read is not a barrier.
+
+Validate every value read out of shared memory before trusting it: a negative or oversized `bgraLen`, a `front` outside {0,1}, or dimensions inconsistent with `bgraLen` all mean a corrupt or hostile writer, and must be refused rather than used to index into memory. **This is a parsing boundary for untrusted input, even though the writer is nominally cooperative.**
+
+- [ ] **Step 4: Point `SurfaceFrameReader` at the new transport**
+
+Replace its `MmfBgraPool` dependency with `SurfaceFrameBuffer`. Keep `TryReadInto(key, target)`'s shape so `ComponentBarHost`'s call site changes as little as possible, and keep the dimension-match refusal. `KeyFor` stays as the surface's identity — it now names a region rather than a pool entry.
+
+- [ ] **Step 5: Add blit coalescing in `ComponentBarHost`**
+
+At most one pending dispatcher job per surface, as described above. Add a test that posts many frames before draining the dispatcher and asserts the number of blits performed is far smaller than the number of frames accepted, and that the pixels finally on screen are the **last** frame's rather than an earlier one.
+
+- [ ] **Step 6: Run everything**
+
+Run: `dotnet build Bevel.sln -clp:ErrorsOnly && dotnet test Bevel.sln`
+Expected: only the two documented pre-existing failures.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add src/Bevel.UI/SurfaceFrameBuffer.cs src/Bevel.Taskbar/Components tests/Bevel.UI.Tests tests/Bevel.Taskbar.Tests
+git commit -m "feat(components): a double-buffered seqlock surface transport that can stream more than one frame"
+```
+
 ### Task 4: Push theme on switch, and prove a surface repaints
 
 **Files:**
@@ -926,7 +1015,18 @@ Add to `ComponentBarHost`:
 
 This matters because spec §7 requires the push on **every theme AND colourway change**, and the two runtime recolour engines *override* static theme tokens — so a colourway re-hue produces the same token keys with different values and is as much a repaint trigger as a theme swap. Subscribing to a theme-variant event alone would miss both colourway engines, which is precisely the `bevel-voqo` staleness class.
 
-`GlyphIcon.cs:52-62` is the existing worked example of this exact subscription, including unsubscribing on detach. **Follow its lifecycle discipline:** `ThemeCacheInvalidated` is a `static` event, so a `ComponentBarHost` that subscribes and never unsubscribes leaks itself for the process lifetime and will keep pushing themes to disposed channels. Unsubscribe in `ComponentBarHost`'s existing disposal path, and add a test proving a disposed host stops receiving pushes.
+`GlyphIcon.cs:52-62` is the existing worked example of this exact subscription, including unsubscribing on detach. **Follow its lifecycle discipline** — and note the complication, verified against source:
+
+**`ComponentBarHost` has NO disposal member today.** It disposes its *channels* inside `ApplyCoreAsync` (so a re-apply tears down the old ones), but the host itself implements neither `IDisposable` nor `IAsyncDisposable`. An earlier draft of this task said "unsubscribe in the existing disposal path"; there is no such path, and that instruction was wrong.
+
+This is not a tidiness point. `ThemeCacheInvalidated` is a **static** event, so a host that subscribes and never unsubscribes is rooted for the process lifetime and keeps pushing themes to channels it has already disposed. It is worse in tests: every `ComponentBarHost` any test ever constructs stays subscribed, so one theme mutation fans out to every leaked host from every prior test in the `[Collection("TaskbarTheme")]` suite. That is a cross-test interference bug waiting to be blamed on something else.
+
+So this task must **add** disposal:
+
+- Make `ComponentBarHost` implement `IAsyncDisposable` — it already `await`s channel disposal inside `ApplyCoreAsync`, so the async shape is the honest one and the teardown logic can be shared rather than duplicated.
+- Unsubscribe from `Glyphs.ThemeCacheInvalidated` there, and dispose live channels.
+- **Wire the one production call site.** `TaskbarView.axaml.cs` constructs the host in `InitComponentRegion`; it must dispose it when the view is torn down. Find how that view already releases other resources and follow it. A disposal method nothing calls leaves the production leak exactly where it was while making the tests pass — which would be a worse outcome than not adding it, because it reads as fixed.
+- Add a test proving a disposed host stops receiving theme pushes, and one proving disposal does not throw when no channels are live.
 
 The event is documented as raised on the UI thread, so `OnThemeChanged` may touch `_channels` directly — but it must not *await* anything, which is why the pushes are fire-and-forget with their faults observed.
 
