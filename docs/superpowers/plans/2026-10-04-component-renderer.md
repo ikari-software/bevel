@@ -56,7 +56,7 @@ Five conditions the spec implies that no happy path exercises. Each gets a test 
 | **Modify** `src/Bevel.Taskbar/Components/LocalComponentChannel.cs`, `RemoteComponentChannel.cs` | Implement those members; remote dispatches `FrameReady`/`ThemePush`/`Heartbeat` |
 | **Modify** `src/Bevel.Taskbar/Components/ComponentBarHost.cs` | Routes frames to `SurfaceHost`, pushes theme on switch, forwards input |
 | **Modify** `src/Bevel.Taskbar/Components/SurfaceHost.cs` | Hands out the `WriteableBitmap` a slot paints into |
-| **Modify** `src/Bevel.Taskbar/TaskbarView.axaml.cs` | Widens `ApplyComponentRegion`'s filter to `Stack` so the production path composes a stack slot; the legacy block stays |
+| **Modify** `src/Bevel.Taskbar/TaskbarView.axaml.cs` | Comment only. The filter deliberately stays empty until `bevel-5nx3`: a stock install already yields one Stack instance, so widening it while the legacy block remains would render the stack twice |
 
 ---
 
@@ -1044,58 +1044,65 @@ git commit -m "feat(components): push theme tokens and a rising revision on ever
 
 ---
 
-### Task 5: Prove the stack's declared tree renders through the production entry point
+### Task 5: Prove the renderer end-to-end through the production host entry point
 
 **Files:**
-- Modify: `src/Bevel.Taskbar/TaskbarView.axaml` (comment only), `src/Bevel.Taskbar/TaskbarView.axaml.cs`
-- Test: `tests/Bevel.Taskbar.Tests/ComponentRegionFilterTests.cs`, `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`
+- Modify: `src/Bevel.Taskbar/TaskbarView.axaml` (comment only), `src/Bevel.Taskbar/TaskbarView.axaml.cs` (comment only)
+- Test: `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`, `tests/Bevel.Taskbar.Tests/ComponentRegionFilterTests.cs`
 
-**Scope ruling — read this before anything else.** An earlier draft of this task said "widen the filter to `Stack` and delete the legacy stacks `ItemsControl`". **Do not do that.** Diffing what the legacy block renders (`TaskbarView.axaml:343-374`) against what `StackComponentManifest` declares shows the manifest cannot yet reach parity: there is no new-item attention cue, no way for a component to publish a per-instance accessible name or tooltip (so every stack would announce as "Folder stack"), nothing painting the preview surface, and no declared "Open folder" affordance. Switching over now would re-ship the regression `bevel-k3pr` exists to close. The switchover needs contract additions and is tracked as `bevel-5nx3`, which enumerates all four gaps.
+**Scope ruling — read this first; it has been corrected twice and the second correction is load-bearing.**
 
-**What this task does instead:** prove the renderer is real by rendering the stack's *declared* tree through the production call path, with the legacy block left exactly where it is. Zero user-visible change.
+The first draft said "widen `ApplyComponentRegion`'s filter to `Stack` and delete the legacy stacks `ItemsControl`". That would re-ship the regression `bevel-k3pr` exists to close, because the manifest cannot yet express the new-item cue, a per-instance accessible name, painted previews, or the "Open folder" row. The switchover is `bevel-5nx3`, which enumerates all four gaps.
+
+The second draft said "widen the filter but keep the legacy block". **That is also wrong, and here is the fact that settles it:** `BevelSettings.DefaultStacks` is `[~/Downloads]` (`SettingsService.cs:866-869`), and `TaskbarComponentsMigration` emits one `ComponentInstance` of `TaskbarComponentTypes.Stack` per entry (`TaskbarComponentsMigration.cs:81-85`). So on a **stock install** the persisted component list contains exactly one Stack instance. Widening the filter with the legacy block still present renders the Downloads stack **twice** — once properly by the legacy block, once as a bare vector glyph beside an empty placeholder flyout. A visible duplicate on every default install is a worse regression than the one we are avoiding.
+
+**So: do not widen the filter, and do not touch the legacy block.** `ApplyComponentRegion` keeps returning `Array.Empty<ComponentInstance>()` until `bevel-5nx3`.
+
+**What this task delivers instead.** The filter is a one-line predicate whose widening is meaningless until the switchover. The *risky* production path is `ComponentBarHost.ApplyAsync` — it runs off-thread via `Task.Run` and must build every control inside a single `Dispatcher.UIThread.InvokeAsync` hop, and an off-thread control construction already shipped once in this project as a crash-on-first-launch. That is what must be proven, with the real manifest and the real registry wiring from production code rather than test fixtures.
 
 - [ ] **Step 1: Write the failing render test**
 
-Create `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`. Model it on the existing `RenderStackGridTest.cs` for harness shape (`TestAppBuilder` already configures `UseSkia()` + `UseHeadlessDrawing=false`, so `CaptureRenderedFrame()` yields real pixels).
+Create `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`. Model it on `RenderStackGridTest.cs` for harness shape — `TestAppBuilder` already configures `UseSkia()` with `UseHeadlessDrawing=false`, so `CaptureRenderedFrame()` yields real pixels.
 
-It must go through **`ComponentBarHost.ApplyAsync`** — not `ComponentSlot.Live`, and not a hand-built slot list. Four defects in the previous sub-project escaped because tests called helpers directly instead of the production entry point, and `ApplyAsync` is where the off-thread `Task.Run` and the single `Dispatcher.UIThread.InvokeAsync` hop live. Assert:
+Drive **`ComponentBarHost.ApplyAsync`**, not `ComponentSlot.Live` and not a hand-built slot list. Build the registry the way `TaskbarView.axaml.cs`'s `InitComponentRegion` builds it, registering `StackComponentManifest.Create()` — if you construct a bespoke manifest inline, the test stops proving anything about the real component. Then assert:
 
-1. Applying one `ComponentInstance` of `TaskbarComponentTypes.Stack` to a host whose registry has `StackComponentManifest.Create()` registered yields exactly one non-inert slot.
-2. That slot's visual tree contains a `Button` whose `Content` is the glyph's visual shape (a `Viewbox` over a non-empty `Canvas`) and whose `Flyout` is null.
-3. It also contains a `Button` with a non-null `Flyout`, and that flyout's content contains the surface's `Image`, sized to the manifest's declared 320×98.
-4. Rendering the host's `View` to a bitmap produces **non-background pixels in the glyph's bounds** — count them rather than eyeballing. A glyph that renders blank passes every structural assertion above, which is the failure mode this step exists to catch.
+1. Applying one `ComponentInstance` of `TaskbarComponentTypes.Stack` yields exactly one non-inert slot.
+2. Its visual tree contains a `Button` whose `Content` is the glyph's visual shape (a `Viewbox` over a non-empty `Canvas`) and whose `Flyout` is null.
+3. It also contains a `Button` with a non-null `Flyout`, and that flyout's content contains the surface's `Image` at the manifest's declared 320×98.
+4. Rendering the host's `View` produces **non-background pixels within the glyph's bounds** — count them. A glyph that renders blank satisfies every structural assertion above, which is exactly why this step exists.
+5. `ApplyAsync` is awaited from a non-UI-thread context, the way production reaches it, and does not throw. If the harness makes that awkward, say precisely what you tried rather than quietly dropping it — the off-thread path is the whole reason this test is worth writing.
 
 - [ ] **Step 2: Run to verify it fails**
 
 Run: `dotnet test tests/Bevel.Taskbar.Tests/Bevel.Taskbar.Tests.csproj --filter RenderComposedStackTest`
-Expected: FAIL — `ApplyComponentRegion` returns `Array.Empty<ComponentInstance>()`, so nothing composes. The test must fail for *that* reason; if it fails on harness setup instead, fix the harness before continuing.
+Expected: FAIL. Note *why* it fails and say so in your report — if it fails on harness setup rather than on the behaviour under test, fix the harness first, because a test that has never failed for the right reason proves nothing.
 
-- [ ] **Step 3: Widen the production filter to `Stack`**
+- [ ] **Step 3: Make it pass**
 
-In `TaskbarView.axaml.cs`'s `ApplyComponentRegion`, filter the persisted component list to `TaskbarComponentTypes.Stack` instead of returning empty. **Leave `TaskbarView.axaml`'s legacy `ItemsControl` in place** — the component region and the legacy block both render, which is acceptable only because the component region is not yet given any instances in a shipped configuration. Verify that claim before you rely on it: read how `ApplyComponentRegion` is seeded and state in your report whether a stock install now shows two stack affordances. **If it does, that is a regression — stop and report it rather than shipping it.**
+If Tasks 1-3b did their job, this may need no production change at all — in which case **say so plainly and do not invent one**. A passing test over unchanged code is a legitimate and valuable outcome here: it converts "we believe the renderer works" into "the renderer is proven through the path production uses". If it does *not* pass, the gap it exposes is a real defect in the renderer and fixing it is this task's actual work.
 
-- [ ] **Step 4: Update the stale comment**
+- [ ] **Step 4: Pin the filter's deliberate state**
 
-`TaskbarView.axaml:340-342` says "the component substrate has no renderer yet". That is no longer true. Reword it to say the renderer exists, the legacy block remains because the manifest cannot yet express the new-item cue, per-instance accessible name, or painted previews, and name `bevel-5nx3` as the follow-up. CLAUDE.md requires comments stay honest; a comment that is now false is a defect.
+In `ComponentRegionFilterTests`, assert `ApplyComponentRegion` composes **no** slots for the full migrated list — including the Stack instance a stock install produces — and name `bevel-5nx3` in the test's own comment as the work that changes this. Right now nothing distinguishes "deliberately not wired yet" from "accidentally broken", and the next person to read it deserves to know which it is.
 
-- [ ] **Step 5: Update the filter test**
+- [ ] **Step 5: Correct the two stale comments**
 
-In `ComponentRegionFilterTests`, the filter now admits `Stack`. Update it to assert the full migrated list produces exactly the Stack slots and still excludes every unmigrated type, naming them.
+`TaskbarView.axaml:340-342` says "the component substrate has no renderer yet". That is now false — the renderer exists and is tested. Reword it to say the renderer works, the legacy block remains because the manifest cannot yet express the new-item cue, per-instance accessible name, painted previews or the "Open folder" row, and that widening the filter before those land would render the stack twice on a stock install. Name `bevel-5nx3`. Check `TaskbarView.axaml.cs`'s `ApplyComponentRegion` for the same staleness and fix it too. CLAUDE.md requires comments stay honest; a comment that is now false is a defect.
 
 - [ ] **Step 6: Verify by eye as well as by test**
 
-Harvest the composed region's render to a PNG and look at it. A pixel count can pass on a glyph drawn in the wrong place. Attach the file path to your report.
+Harvest the composed region's render to a PNG and look at it. A pixel count passes on a glyph drawn in the wrong place. Attach the path to your report.
 
 - [ ] **Step 7: Run everything**
 
 Run: `dotnet build Bevel.sln -clp:ErrorsOnly && dotnet test Bevel.sln`
-Expected: only the documented pre-existing `SymlinkCopyTest` failure.
+Expected: only the documented pre-existing failures.
 
 - [ ] **Step 8: Commit**
 
 ```bash
-git add src/Bevel.Taskbar tests/Bevel.Taskbar.Tests
-git commit -m "feat(components): compose the stacks region through the production path, legacy block retained"
+git add src/Bevel.Taskbar/TaskbarView.axaml src/Bevel.Taskbar/TaskbarView.axaml.cs tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs tests/Bevel.Taskbar.Tests/ComponentRegionFilterTests.cs
+git commit -m "test(components): prove the composed stack renders through ComponentBarHost.ApplyAsync"
 ```
 
 ## Deferred, with reasons
