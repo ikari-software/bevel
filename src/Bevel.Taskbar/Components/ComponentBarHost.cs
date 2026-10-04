@@ -1,7 +1,10 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Bevel.Core.Components;
 using Bevel.Taskbar;
+using Bevel.UI;
 
 namespace Bevel.Taskbar.Components;
 
@@ -10,7 +13,7 @@ namespace Bevel.Taskbar.Components;
 /// normalizer, layout panel, health budget and bar geometry stop being islands and become the bar
 /// (spec §9). A component failing anywhere in here costs its own slot and nothing else.
 /// </summary>
-public sealed class ComponentBarHost
+public sealed class ComponentBarHost : IAsyncDisposable
 {
     private readonly ComponentRegistry _registry;
     private readonly ComponentHealth _health;
@@ -60,6 +63,37 @@ public sealed class ComponentBarHost
         _registry = registry;
         _health = health;
         _geometry = geometry;
+
+        // This host has no Avalonia attach/detach lifecycle of its own (unlike GlyphIcon.cs, which
+        // subscribes on OnAttachedToVisualTree) — it is constructed once by its call site and torn
+        // down once via DisposeAsync, so constructor/dispose is the correct analogous pair.
+        // Glyphs.ThemeCacheInvalidated is a STATIC event; leaving this subscribed forever would root
+        // the host for the process lifetime and keep pushing themes to channels DisposeAsync already
+        // tore down (worse in tests: every host any test ever constructs would stay subscribed, so
+        // one theme mutation fans out to every leaked host from every earlier test in this suite).
+        Glyphs.ThemeCacheInvalidated += OnThemeChanged;
+    }
+
+    private bool _disposed;
+
+    /// <summary>
+    /// Unsubscribes from <see cref="Glyphs.ThemeCacheInvalidated"/> and disposes every live channel.
+    /// Mirrors the channel-teardown loop <see cref="ApplyCoreAsync"/> already runs on re-apply — the
+    /// async shape is the honest one here too, since channel disposal may do real I/O. Safe to call
+    /// more than once, and safe to call with no live channels.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Glyphs.ThemeCacheInvalidated -= OnThemeChanged;
+
+        foreach (var ch in _channels)
+        {
+            try { await ch.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception ex) { TaskbarLog.Swallowed("component bar host dispose", ex); }
+        }
+        _channels.Clear();
     }
 
     /// <summary>The control to place on the bar. Stable across <see cref="ApplyAsync"/> calls.</summary>
@@ -232,6 +266,64 @@ public sealed class ComponentBarHost
             _panel.Children.Clear();
             foreach (var slot in _slots) _panel.Children.Add(slot.Content);
         });
+    }
+
+    /// <summary>
+    /// Call on every theme AND colourway change. Bumps the surface revision and pushes the active
+    /// palette to each live component, so a component painting its own pixels repaints in the new
+    /// skin instead of going stale (the bevel-voqo failure class). Wired to <see
+    /// cref="Glyphs.ThemeCacheInvalidated"/> in the constructor, which is documented as raised on
+    /// the UI thread for exactly this reason: this method touches <see cref="_channels"/> directly
+    /// but must never await, or it would block a theme switch for the whole bar on one component.
+    /// </summary>
+    public void OnThemeChanged()
+    {
+        _surfaces.PushTheme(CurrentTokens());
+        var revision = _surfaces.Revision;
+        foreach (var ch in _channels.ToArray())
+        {
+            // Fire-and-forget, fault observed: a component that refuses a theme push must not stall
+            // a theme switch for the whole bar. TaskbarLog.Swallowed, not Debug — Debug is gated on
+            // BEVEL_DEBUG_TASKBAR=1, which would make a real failure invisible on a user's machine.
+            _ = ch.PushThemeAsync(CurrentTokens(), revision, CancellationToken.None)
+                  .ContinueWith(t => TaskbarLog.Swallowed("component theme push", t.Exception!),
+                                TaskContinuationOptions.OnlyOnFaulted);
+        }
+    }
+
+    /// <summary>
+    /// The handful of <c>Bevel.Brush.*</c> tokens a surface plausibly needs to paint itself in-skin,
+    /// as ARGB hex. Deliberately small: a surface does not need the whole theme, only enough to
+    /// match the chrome immediately around it in the bar — the same tokens the bar's OWN primitives
+    /// already bind via <c>DynamicResource</c> (<see cref="ComponentSlot"/>, <see
+    /// cref="PrimitiveRenderer"/>): the bar's face colour, its text colour, and the light/shadow
+    /// pair every bevelled edge in this region already borders with.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> CurrentTokens()
+    {
+        string[] keys =
+        {
+            "Bevel.Brush.ButtonFace",
+            "Bevel.Brush.TrayText",
+            "Bevel.Brush.ButtonHighlight",
+            "Bevel.Brush.ButtonShadow",
+        };
+
+        var tokens = new Dictionary<string, string>(keys.Length, StringComparer.Ordinal);
+        if (Application.Current is not { } app) return tokens;
+
+        foreach (var key in keys)
+        {
+            if (!app.TryFindResource(key, null, out var val)) continue;
+            var color = val switch
+            {
+                ISolidColorBrush b => b.Color,
+                Color c => c,
+                _ => (Color?)null,
+            };
+            if (color is { } resolved) tokens[key] = resolved.ToString();
+        }
+        return tokens;
     }
 
     /// <summary>

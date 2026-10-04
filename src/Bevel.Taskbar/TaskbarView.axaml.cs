@@ -704,6 +704,22 @@ public partial class TaskbarView : UserControl
             TaskbarNative.RemoveMonitor(_startHotkeyMonitor);
             _startHotkeyMonitor = IntPtr.Zero;
         }
+
+        // ComponentBarHost subscribes to the STATIC Glyphs.ThemeCacheInvalidated event in its own
+        // constructor; leaving it live past this view's teardown would root the host for the
+        // process and keep pushing theme tokens to channels it can no longer paint anywhere.
+        // Fire-and-forget like every other disposal in this class — OnUnloaded cannot await, and a
+        // component misbehaving on teardown is its own problem, not this view's (same reasoning as
+        // ApplyCoreAsync's channel-teardown loop).
+        var host = _componentHost;
+        _componentHost = null;
+        if (host is not null)
+        {
+            _ = host.DisposeAsync().AsTask()
+                .ContinueWith(t => TaskbarLog.Swallowed("component bar host dispose", t.Exception!),
+                              TaskContinuationOptions.OnlyOnFaulted);
+        }
+
         base.OnUnloaded(e);
     }
 
