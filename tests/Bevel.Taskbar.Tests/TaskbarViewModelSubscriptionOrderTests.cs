@@ -70,8 +70,11 @@ public class TaskbarViewModelSubscriptionOrderTests
 
         // The FIRST read is StacksViewModel's one-shot folder seed (settings?.Current.TaskbarStacks) —
         // whole-branch review Fix 1 restored the stacks region to its pre-component-list hand-built
-        // ItemsControl (TaskbarView.axaml bound to Stacks.Stacks), since no component type has a
-        // renderer yet and ComponentBarHost's generic Button regressed the shipped feature. That read
+        // ItemsControl (TaskbarView.axaml bound to Stacks.Stacks), because ComponentBarHost's
+        // then-generic Button regressed the shipped feature. (Whole-branch review fix wave, Finding
+        // 5: this used to add "since no component type has a renderer yet" — false since Task 1; the
+        // renderer works and is proven by RenderComposedStackTest. The ItemsControl stays only until
+        // bevel-5nx3 retires it, so the stack is not rendered twice.) That read
         // is a one-shot startup seed, not a live subscription, so there is nothing to race: Stacks
         // never changes again from this value.
         //

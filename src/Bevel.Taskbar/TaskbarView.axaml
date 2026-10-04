@@ -383,9 +383,15 @@
             <!-- Component-list-composed region (bevel-aqr7 Task 14): the substrate (registry/normalizer/
                  health/ComponentBarHost, spec §9) stays mounted and exercised end-to-end from
                  BevelSettings.TaskbarComponents, but ApplyComponentRegion currently composes NO slots —
-                 see its filter comment. No component type has a renderer yet (ComponentSlot.Live just
-                 stringifies settings), so rendering one here would regress the stacks feature restored
-                 above. The filter widens per type as each renderer lands. -->
+                 see its filter comment for the real reason. It is NOT that no renderer exists: the
+                 component renderer works and is proven end-to-end (bevel-g7wa Task 5,
+                 RenderComposedStackTest), as the comment 35 lines above already says. The filter is
+                 empty because DefaultStacks is [~/Downloads] and the migration emits one Stack
+                 instance, so widening it would render the stack TWICE — once here and once in the
+                 hand-built ItemsControl above. It widens when bevel-5nx3 retires that ItemsControl. -->
+                 <!-- (Whole-branch review fix wave, Finding 5: this comment used to claim "no component
+                 type has a renderer yet (ComponentSlot.Live just stringifies settings)", contradicting
+                 both of the comments commit c698df5 corrected and false since Task 1.) -->
             <ContentControl x:Name="ComponentRegionHost" VerticalAlignment="Center" Margin="0,0,4,0" />
 
             <classic:ClassicBorderDecorator BorderStyle="Sunken"
