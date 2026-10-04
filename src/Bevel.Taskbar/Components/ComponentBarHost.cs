@@ -151,10 +151,9 @@ public sealed class ComponentBarHost
                     // demotion, letting two greedy components both lay out greedy.
                     var sizing = normalized.EffectiveSizing.TryGetValue(inst.InstanceId, out var s)
                         ? s : type.Sizing;
-                    var channelForInput = channel;   // capture per iteration, not the loop variable
                     plans.Add(() => ComponentSlot.Live(inst, type, state, sizing,
                         _geometry().TaskIconSize,
-                        input => _ = SendInputAsync(channelForInput, input)));
+                        input => _ = SendInputAsync(channel, input)));
                 }
             }
             catch (Exception)

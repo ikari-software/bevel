@@ -52,7 +52,10 @@ public sealed class ComponentSlot
             Child = content,
             Padding = new Avalonia.Thickness(3, 1),
             VerticalAlignment = VerticalAlignment.Center,
-            Focusable = true,
+            // NOT Focusable (fix round 1, Finding 1): each interactive primitive is now its own
+            // Button inside `content`, so making the host focusable too would give a one-primitive
+            // component two tab stops — one that does nothing (the host had no KeyDown/Tapped handler
+            // of its own) and one that works. The host is a layout/automation-name container only.
         };
         AutomationProperties.SetName(host, type.DisplayName);
         TaskbarComponentsPanel.SetSizing(host, effectiveSizing);

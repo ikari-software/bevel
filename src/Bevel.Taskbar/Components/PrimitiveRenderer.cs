@@ -3,7 +3,6 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Bevel.Core.Components;
@@ -27,9 +26,43 @@ public static class PrimitiveRenderer
     public static Control Render(
         ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput)
     {
-        var control = Build(primitive, state, glyphSize, onInput);
-        Attach(control, primitive.Key, onInput);
-        return control;
+        var visual = Build(primitive, state, glyphSize, onInput);
+
+        // Fix round 1, Finding 1: a separator is never interactive — no sink, no wrapper, no focus,
+        // no tab stop. A divider that can be tabbed to and activated is wrong regardless of what the
+        // contract permits.
+        if (primitive is SeparatorPrimitive) return visual;
+
+        if (visual is Button ownButton)
+        {
+            // Flyout (and any future primitive that needs one) already returns its OWN themed
+            // Button — see the FlyoutPrimitive arm below. Wrapping it in a second Button would
+            // double the focus/hit-test chrome for nothing.
+            Attach(ownButton, primitive.Key, onInput);
+            return ownButton;
+        }
+
+        // Every other primitive's visual becomes the CONTENT of a borderless themed Button. That
+        // inherits hover, pressed, the focus adorner, and Space/Enter activation from whichever
+        // skin is active — the bar renders with the bar's OWN themed controls, same as everywhere
+        // else, instead of hand-authoring a :focus/:pointerover ControlTheme per primitive type.
+        //
+        // Before this wrapper existed, the sink lived on the bare leaf control (TextBlock, the
+        // glyph Viewbox, ...), none of which is Focusable, while the slot's host Border was the
+        // only focusable element in the tree. KeyDown bubbles UP from the focused element — it
+        // never descends into children — so Tab-then-Enter/Space reached no sink at all; only
+        // pointer taps worked (fix round 1, Finding 1).
+        var wrapper = new Button
+        {
+            Content = visual,
+            Background = null,
+            BorderThickness = default,
+            Padding = new Avalonia.Thickness(0),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsVisible = visual.IsVisible,
+        };
+        Attach(wrapper, primitive.Key, onInput);
+        return wrapper;
     }
 
     /// <summary>Renders a whole tree in declared order into a horizontal strip.</summary>
@@ -90,11 +123,29 @@ public static class PrimitiveRenderer
                 return Placeholder(surface.IntrinsicWidth, surface.IntrinsicHeight, surface.AccessibleName);
 
             case FlyoutPrimitive:
-                return Placeholder(glyphSize, glyphSize, "Flyout");
+                // Already its OWN borderless themed Button, not a bare Border — a flyout opens on
+                // click, so it needs to be the interactive element itself (Render() recognises the
+                // Button and attaches input directly to it, rather than wrapping a second one around
+                // it). Task 2 fills in what it opens; the shape here is what it swaps the content of.
+                return new Button
+                {
+                    Content = Placeholder(glyphSize, glyphSize, "Flyout"),
+                    Background = null,
+                    BorderThickness = default,
+                    Padding = new Avalonia.Thickness(0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
 
             default:
-                // An unrecognised primitive — a third party deriving from the open hierarchy — renders
-                // a placeholder rather than nothing, so the gap is visible instead of silent.
+                // Verified against ManifestValidator.ValidateView (Bevel.Core.Components): it has no
+                // default arm either, so it does not specifically reject an unrecognised primitive
+                // type — and today nothing CAN produce one anyway, since ComponentPrimitive is a
+                // closed six-variant hierarchy and no manifest is deserialized from external data yet
+                // (every manifest is built in C#, e.g. StackComponentManifest). This arm is therefore
+                // unreachable in production today. It stays as defence-in-depth: if a future
+                // contract version adds a seventh primitive, or an older build reads a manifest from
+                // a newer one, nothing between the validator and this switch would stop it reaching
+                // here — so it renders a visible placeholder instead of silently vanishing.
                 return Placeholder(glyphSize, glyphSize, "Unsupported component element");
         }
     }
@@ -120,15 +171,22 @@ public static class PrimitiveRenderer
     private static readonly AttachedProperty<Action<string>?> InputSinkProperty =
         AvaloniaProperty.RegisterAttached<Control, Action<string>?>("InputSink", typeof(PrimitiveRenderer));
 
-    private static void Attach(Control control, string key, Action<string, string> onInput)
+    /// <summary>
+    /// Wires one interactive primitive's wrapper <see cref="Button"/> to <paramref name="onInput"/>.
+    /// Hooks <see cref="Button.Click"/> rather than reconstructing Tapped+KeyDown by hand (fix round
+    /// 1 follow-up, found while writing the keyboard regression test): Button's OWN internal key
+    /// handling marks a Key.Enter/Key.Space KeyEventArgs Handled before a plain
+    /// <c>control.KeyDown += ...</c> instance handler ever sees it, so that shape would have
+    /// silently reintroduced the exact bug this fix exists to close — just one layer deeper, and
+    /// invisible to a test that only checked pointer taps. Click already fires uniformly for a
+    /// pointer click AND for Enter/Space while focused, which is the whole point of wrapping in a
+    /// themed Button in the first place: it inherits the skin's own activation, not a hand-rolled one.
+    /// </summary>
+    private static void Attach(Button control, string key, Action<string, string> onInput)
     {
         Action<string> sink = kind => onInput(key, kind);
         control.SetValue(InputSinkProperty, sink);
-        control.Tapped += (_, _) => sink("tapped");
-        control.KeyDown += (_, e) =>
-        {
-            if (e.Key is Key.Enter or Key.Space) { sink("tapped"); e.Handled = true; }
-        };
+        control.Click += (_, _) => sink("tapped");
     }
 
     /// <summary>
