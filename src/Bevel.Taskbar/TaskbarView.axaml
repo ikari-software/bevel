@@ -337,9 +337,15 @@
             <!-- Folder stacks (bevel-12g): tray-adjacent buttons LEFT of the notification well (not
                  inside it) — a folder whose flyout shows recent contents as a preview grid (bevel-9elh).
                  A blue dot cues new items. Click refreshes + opens the flyout; each cell opens its file.
-                 Restored to the pre-component-list hardcoded binding (whole-branch review Fix 1): the
-                 component substrate has no renderer yet, so ComponentRegionHost below stays mounted but
-                 composes nothing rather than regressing this shipped feature. -->
+                 Restored to the pre-component-list hardcoded binding (whole-branch review Fix 1). The
+                 component renderer now WORKS and is proven end-to-end (bevel-g7wa Task 5,
+                 RenderComposedStackTest) — this block stays only because the Stack manifest cannot yet
+                 express this feature's new-item cue, its per-instance accessible name, painted previews,
+                 or the "Open folder" row (bevel-5nx3 tracks adding all four). Widening
+                 ApplyComponentRegion's filter to Stack before bevel-5nx3 lands would render the
+                 Downloads stack TWICE on a stock install — once here, once as a bare placeholder glyph
+                 via ComponentRegionHost below — since BevelSettings.DefaultStacks always migrates to one
+                 Stack ComponentInstance. So ComponentRegionHost stays mounted but composes nothing. -->
             <ItemsControl ItemsSource="{Binding Stacks.Stacks}" VerticalAlignment="Center" Margin="0,0,4,0">
                         <ItemsControl.ItemsPanel>
                             <ItemsPanelTemplate>

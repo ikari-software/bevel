@@ -17,13 +17,21 @@ namespace Bevel.Taskbar.Tests;
 /// other type. The review found that the "chosen remedy" for the ghost-placeholder/generic-button
 /// regression is NOT a renderer: the stacks region was restored to its pre-component-list
 /// hand-built <c>ItemsControl</c> (bound to <c>Stacks.Stacks</c>, in <c>TaskbarView.axaml</c>), and
-/// <c>ApplyComponentRegion</c>'s filter now composes NOTHING — no component type has a renderer yet,
-/// so handing over even a single resolved type would render a generic captioned button in a region
-/// a shipped feature already owns. This test now asserts that empty result, still driven through
-/// the real method via the <c>InternalsVisibleTo</c> seam <c>Bevel.Taskbar.csproj</c> already grants
-/// this assembly (the same one <c>WorkAreaMitigator</c> and <c>RemoteComponentChannel.OnBusMessage</c>
-/// rely on) — not a direct <see cref="ComponentBarHost.ApplyAsync"/> call, which would pass even if
-/// the production filter were deleted entirely.
+/// <c>ApplyComponentRegion</c>'s filter now composes NOTHING — not because no renderer exists
+/// (Task 5, bevel-g7wa, proved one end-to-end through <see cref="ComponentBarHost.ApplyAsync"/> —
+/// see <c>RenderComposedStackTest</c>), but because the manifest cannot yet express the Downloads
+/// stack's new-item cue, its per-instance accessible name, painted previews, or the "Open folder"
+/// row. Handing the resolved Stack type over today would render it a SECOND time — once correctly
+/// by the legacy block, once as a bare glyph beside an empty placeholder flyout — on every stock
+/// install, since <c>BevelSettings.DefaultStacks</c> is <c>[~/Downloads]</c> and this migration
+/// always emits one Stack instance for it. This test asserts that deliberate empty result — NOT
+/// an accidental one — still driven through the real method via the <c>InternalsVisibleTo</c> seam
+/// <c>Bevel.Taskbar.csproj</c> already grants this assembly (the same one <c>WorkAreaMitigator</c>
+/// and <c>RemoteComponentChannel.OnBusMessage</c> rely on) — not a direct <see
+/// cref="ComponentBarHost.ApplyAsync"/> call, which would pass even if the production filter were
+/// deleted entirely. <b>bevel-5nx3</b> tracks the switchover (manifest support for all four gaps,
+/// then widening this filter to <c>Stack</c> and deleting the legacy block together) — once that
+/// lands, this test's expected result flips from empty to one Stack slot.
 /// </summary>
 [Collection("TaskbarTheme")]
 public class ComponentRegionFilterTests

@@ -271,16 +271,19 @@ public partial class TaskbarView : UserControl
         var host = _componentHost;
         if (host is null) return;
 
-        // FILTER to the types this region's registry actually serves. Whole-branch review Fix 1:
-        // no component type has a renderer yet — ComponentSlot.Live only stringifies raw settings
-        // into a labelled Button, which regressed the shipped stacks feature (folder icon, new-item
-        // dot, per-folder tooltip/name, preview flyout) into a button captioned with a literal
-        // filesystem path. The stacks region is restored to its pre-component-list hand-built
-        // ItemsControl (TaskbarView.axaml) until a real renderer lands, so this filter composes
-        // NOTHING for now — the substrate (registry/normalizer/health/ComponentBarHost) still runs
-        // end-to-end against TaskbarComponents, it just never hands the host anything to render.
-        // Widen this filter to a given TypeId only once that type has an actual renderer; delete it
-        // when every migrated type does.
+        // FILTER to the types this region's registry actually serves. The renderer now WORKS and is
+        // proven end-to-end through this exact host (bevel-g7wa Task 5, RenderComposedStackTest) — it
+        // is no longer true that no component type has a renderer. This still composes NOTHING,
+        // because the Stack manifest cannot yet express the shipped stacks feature's new-item cue,
+        // per-instance accessible name, painted previews, or the "Open folder" row (bevel-5nx3 tracks
+        // adding all four). Widening this filter to Stack before bevel-5nx3 lands would render the
+        // Downloads stack TWICE on a stock install — once properly via TaskbarView.axaml's hand-built
+        // ItemsControl, once as a bare placeholder glyph here — because BevelSettings.DefaultStacks
+        // always migrates to one Stack ComponentInstance (TaskbarComponentsMigration.BuildDefaultList).
+        // So the substrate (registry/normalizer/health/ComponentBarHost) still runs end-to-end against
+        // TaskbarComponents, it just never hands the host anything to render. Widen this filter to a
+        // given TypeId only once that type's manifest covers everything the hand-built region does;
+        // delete it when every migrated type does.
         var list = Array.Empty<Bevel.Core.Components.ComponentInstance>();
         // Off the UI thread: ConnectAsync may touch IPC. Only the panel mutation marshals back,
         // which ApplyAsync already does for itself.
