@@ -22,24 +22,32 @@ namespace Bevel.Taskbar.Components;
 /// </summary>
 public static class PrimitiveRenderer
 {
-    /// <summary>Renders one primitive. <paramref name="onInput"/> receives (primitiveKey, kind).</summary>
+    /// <summary>
+    /// Renders one primitive. <paramref name="onInput"/> receives (primitiveKey, kind).
+    /// <paramref name="surfaces"/> is where a <see cref="SurfacePrimitive"/>'s real pixel region
+    /// comes from; null renders the Task 3 placeholder instead (every existing caller that does not
+    /// yet have a <see cref="SurfaceHost"/> to pass, kept compiling on purpose).
+    /// </summary>
     public static Control Render(
-        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput)
+        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
+        SurfaceHost? surfaces = null)
     {
-        var visual = Build(primitive, state, glyphSize, onInput);
+        var visual = Build(primitive, state, glyphSize, onInput, surfaces);
 
         // Fix round 1, Finding 1: a separator is never interactive — no sink, no wrapper, no focus,
         // no tab stop. A divider that can be tabbed to and activated is wrong regardless of what the
         // contract permits.
         if (primitive is SeparatorPrimitive) return visual;
 
-        if (visual is Button ownButton)
+        if (GetNotWrapped(visual))
         {
-            // Flyout (and any future primitive that needs one) already returns its OWN themed
-            // Button — see the FlyoutPrimitive arm below. Wrapping it in a second Button would
-            // double the focus/hit-test chrome for nothing.
-            Attach(ownButton, primitive.Key, onInput);
-            return ownButton;
+            // Build() declared this visual already handles (or deliberately forgoes) interaction —
+            // see NotWrappedProperty's own doc for why that is now an explicit marker rather than a
+            // `visual is Button` type test. A Button that made the declaration (FlyoutPrimitive
+            // today) still needs its OWN Attach so input forwarding keeps working; a non-Button that
+            // made it (SurfacePrimitive) does not get one, which IS the point — it has no sink.
+            if (visual is Button ownButton) Attach(ownButton, primitive.Key, onInput);
+            return visual;
         }
 
         // Every other primitive's visual becomes the CONTENT of a borderless themed Button. That
@@ -68,17 +76,18 @@ public static class PrimitiveRenderer
     /// <summary>Renders a whole tree in declared order into a horizontal strip.</summary>
     public static Control RenderAll(
         IReadOnlyList<ComponentPrimitive> primitives, ComponentState state, int glyphSize,
-        Action<string, string> onInput)
+        Action<string, string> onInput, SurfaceHost? surfaces = null)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3,
                                      VerticalAlignment = VerticalAlignment.Center };
         foreach (var p in primitives ?? Array.Empty<ComponentPrimitive>())
-            panel.Children.Add(Render(p, state, glyphSize, onInput));
+            panel.Children.Add(Render(p, state, glyphSize, onInput, surfaces));
         return panel;
     }
 
     private static Control Build(
-        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput)
+        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
+        SurfaceHost? surfaces)
     {
         switch (primitive)
         {
@@ -117,10 +126,28 @@ public static class PrimitiveRenderer
                 return d;
             }
 
-            // Surface is Task 3. Until then a declared one renders a themed placeholder at its
-            // intrinsic size rather than vanishing, so layout stays honest.
             case SurfacePrimitive surface:
-                return Placeholder(surface.IntrinsicWidth, surface.IntrinsicHeight, surface.AccessibleName);
+            {
+                // surfaces is null for every caller that has no SurfaceHost yet (existing tests, and
+                // any future primitive tree rendered outside a real bar) — the Task 3 placeholder at
+                // the declared intrinsic size keeps layout honest for them. A real SurfaceHost hands
+                // back the live Image+WriteableBitmap pair SurfaceFrameReader blits into.
+                var view = surfaces?.CreateView(surface, state.InstanceId)
+                    ?? Placeholder(surface.IntrinsicWidth, surface.IntrinsicHeight, surface.AccessibleName);
+
+                // DECISION (Task 3): a surface does NOT get the interactive wrapper. A 320x98 region
+                // of painted pixels has internal structure — individual thumbnails in the Downloads
+                // stack's case — and ComponentInput(InstanceId, PrimitiveKey, Kind) carries no
+                // coordinates (filed separately as bevel-me9b; not this task's to fix, and
+                // ComponentInput must not be widened to work around it here). A single wrapper Click
+                // could only ever report "the surface as a whole was tapped", which is not a click
+                // ANY component could interpret — a region that looks clickable but reports an
+                // uninterpretable gesture is worse than one that is plainly not interactive yet. So
+                // it is marked NotWrapped the same as Flyout, but — unlike Flyout — it is not a
+                // Button, so Render() attaches no input sink to it at all.
+                SetNotWrapped(view, true);
+                return view;
+            }
 
             case FlyoutPrimitive flyout:
             {
@@ -130,7 +157,7 @@ public static class PrimitiveRenderer
                 // Button, so a Button rendered among those children (a nested interactive primitive)
                 // is not the nested-button problem the wrapper rule below guards against.
                 var content = RenderAll(
-                    flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput);
+                    flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput, surfaces);
 
                 // An anchor with nothing published to it and no visible chrome would be a zero-width,
                 // invisible click target — a usability bug on a taskbar, not a cosmetic one. MinWidth/
@@ -140,7 +167,7 @@ public static class PrimitiveRenderer
                 // manifest pairs this primitive with a GlyphPrimitive sibling that supplies the
                 // visible affordance, so staying content-empty there is a deliberate choice, not an
                 // oversight: the fallback is "stay a real hit target", never conjured text or colour.
-                return new Button
+                var button = new Button
                 {
                     Content = Value(state, flyout.Key),
                     MinWidth = glyphSize,
@@ -151,6 +178,11 @@ public static class PrimitiveRenderer
                     VerticalAlignment = VerticalAlignment.Center,
                     Flyout = new Flyout { Content = content, Placement = PlacementMode.Top },
                 };
+                // Already interactive on its own (its OWN Click opens the Flyout) — see
+                // NotWrappedProperty's doc. Behaviour identical to before this task: Render() still
+                // calls Attach() on this exact Button because it IS one.
+                SetNotWrapped(button, true);
+                return button;
             }
 
             default:
@@ -179,6 +211,25 @@ public static class PrimitiveRenderer
 
     private static string? Value(ComponentState state, string key)
         => state.Values is not null && state.Values.TryGetValue(key, out var v) ? v : null;
+
+    /// <summary>
+    /// Declares that a primitive's Build() visual must NOT be wrapped in the bar's interactive
+    /// Button — stamped by Build() itself, on the visual it is about to return, rather than
+    /// inferred afterwards from what TYPE that visual happens to be.
+    ///
+    /// This replaces a `visual is Button` check (fix round 1's flyout work): that test happened to
+    /// work only because the one primitive that needs to opt out (FlyoutPrimitive) also happens to
+    /// render as a Button, which conflates "renders as a Button" with "is already interactive" — an
+    /// accident of shape, not a declared fact. SurfacePrimitive (Task 3) breaks the coincidence: its
+    /// visual is an Image, which is JUST AS "not a Button" as any ordinary wrap-me primitive, yet it
+    /// must answer the opt-out question the opposite way. A type test cannot express that; this
+    /// property lets Build() say it directly, for whichever reason applies to that primitive.
+    /// </summary>
+    private static readonly AttachedProperty<bool> NotWrappedProperty =
+        AvaloniaProperty.RegisterAttached<Control, bool>("NotWrapped", typeof(PrimitiveRenderer));
+
+    private static void SetNotWrapped(Control control, bool value) => control.SetValue(NotWrappedProperty, value);
+    private static bool GetNotWrapped(Control control) => control.GetValue(NotWrappedProperty);
 
     /// <summary>
     /// The input binding for one primitive, stored ON the control so the gesture handlers and the

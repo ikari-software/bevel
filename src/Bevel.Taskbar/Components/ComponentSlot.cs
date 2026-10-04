@@ -39,13 +39,21 @@ public sealed class ComponentSlot
     /// </param>
     /// <param name="glyphSize">The bar's current task-icon size, from <c>BarGeometry.TaskIconSize</c>,
     /// so a glyph tracks the configured button size instead of a hardcoded 16.</param>
+    /// <param name="surfaces">Where a declared <c>SurfacePrimitive</c> gets its real pixel region
+    /// from (Task 3). Optional — and defaulted to null rather than threaded through every existing
+    /// caller — because the ONE production caller that has a bar-wide <see cref="SurfaceHost"/> is
+    /// <see cref="ComponentBarHost"/>; every test that builds a slot without one still gets the
+    /// honest Task 3 placeholder for any surface in the tree instead of a missing argument error.
+    /// </param>
     public static ComponentSlot Live(
         ComponentInstance inst, ComponentManifest type, ComponentState state,
-        ComponentSizing effectiveSizing, int glyphSize, Action<ComponentInput> onInput)
+        ComponentSizing effectiveSizing, int glyphSize, Action<ComponentInput> onInput,
+        SurfaceHost? surfaces = null)
     {
         var content = PrimitiveRenderer.RenderAll(
             type.View, state, glyphSize,
-            (primitiveKey, kind) => onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind)));
+            (primitiveKey, kind) => onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind)),
+            surfaces);
 
         var host = new Border
         {

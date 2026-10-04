@@ -85,12 +85,19 @@ public class ComponentRegistryTests
     private sealed class FakeChannel : IComponentChannel
     {
         public event Action<ComponentState>? StateChanged;
+        // Task 3 contract change: never raised by this double (nothing in these tests publishes a
+        // frame), which is exactly what CS0067 is suppressed to say rather than hide by accident.
+#pragma warning disable CS0067
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
         {
             StateChanged?.Invoke(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
             return Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
         }
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

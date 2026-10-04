@@ -1,8 +1,12 @@
+using System.Runtime.InteropServices;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Core.Components;
+using Bevel.Pal.Abstractions;
 using Bevel.Taskbar.Components;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -228,9 +232,14 @@ public class ComponentBarHostTests
     private sealed class HungChannel : IComponentChannel
     {
         public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double — nothing here ever publishes a frame
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), Inert: true));
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -323,9 +332,14 @@ public class ComponentBarHostTests
     private sealed class ThrowingChannel : IComponentChannel
     {
         public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double — it throws before anything could
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => throw new InvalidOperationException("component blew up on start");
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -337,12 +351,102 @@ public class ComponentBarHostTests
         private readonly TimeSpan _delay;
         public DelayedChannel(TimeSpan delay) => _delay = delay;
         public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double — nothing here publishes a frame
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
         public async Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
         {
             await Task.Delay(_delay, ct);
             return new ComponentState(i.InstanceId, new Dictionary<string, string>(), false);
         }
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// A channel this task fully controls: ConnectAsync reports live state immediately, and <see
+    /// cref="Raise"/> lets a test fire FrameReady on demand, exactly the shape a remote channel's bus
+    /// poller thread would — proving ComponentBarHost's routing from the PRODUCTION entry point
+    /// (ApplyAsync), not by calling SurfaceHost directly. The bead that opened this task (bevel-g7wa)
+    /// names that distinction explicitly: "a conformance assertion that only drives the host
+    /// directly is not evidence."
+    /// </summary>
+    private sealed class FrameChannel : IComponentChannel
+    {
+        public event Action<ComponentState>? StateChanged;
+        public event Action<SurfaceFrame>? FrameReady;
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+            => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Raise(SurfaceFrame frame) => FrameReady?.Invoke(frame);
+    }
+
+    /// <summary>
+    /// End-to-end: a real MmfBgraPool, a real ComponentBarHost.FrameReader, driven through the
+    /// PRODUCTION entry point (ApplyAsync + a FrameReady event), asserting the slot's actual
+    /// displayed bitmap now shows the published pixels. This is the test the parent bead
+    /// (bevel-g7wa) asked for explicitly: "A FrameReady from a real component reaches SurfaceHost
+    /// and updates the rendered surface" — driven the way production drives it, not by calling
+    /// SurfaceHost.TryAcceptFrame/CreateView directly.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_components_published_frame_paints_the_slots_bitmap_through_ApplyAsync()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-surf-{Guid.NewGuid():n}");
+        var writerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: true);
+        var readerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: false);
+        try
+        {
+            var manifest = new ComponentManifest(
+                Id: "test.surface", ContractVersion: 1, DisplayName: "Surface widget", Description: "",
+                MultiInstance: false, Sizing: ComponentSizing.Content, RequiresCapability: null,
+                SettingsSchema: Array.Empty<ComponentSettingsField>(),
+                View: new ComponentPrimitive[] { new SurfacePrimitive("previews", 8, 8, "Previews", "Image") });
+
+            var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+            FrameChannel? captured = null;
+            r.Register(manifest, _ => captured = new FrameChannel());
+            var geometry = new BarGeometry(1);
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
+            {
+                FrameReader = new SurfaceFrameReader(readerPool),
+            };
+
+            var inst = new ComponentInstance(
+                ComponentInstance.NewId(), "test.surface", new Dictionary<string, string>(), true);
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+            Assert.NotNull(captured);
+            Assert.False(host.Slots.Single().IsInert);
+
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+            var px = new byte[8 * 8 * 4];
+            for (var i = 0; i < px.Length; i += 4) { px[i] = 9; px[i + 1] = 8; px[i + 2] = 7; px[i + 3] = 255; }
+            Assert.True(writerPool.TryAdd(key, new PalImage(8, 8, px)));
+
+            var slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
+            captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, Frame: 1, Width: 8, Height: 8));
+
+            Dispatcher.UIThread.RunJobs();   // flush OnFrameReady's Post
+
+            var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+            using var buf = bitmap.Lock();
+            var row = new byte[buf.RowBytes];
+            Marshal.Copy(buf.Address, row, 0, row.Length);
+            Assert.Equal(9, row[0]);
+            Assert.Equal(8, row[1]);
+            Assert.Equal(7, row[2]);
+            Assert.Equal(255, row[3]);
+        }
+        finally
+        {
+            writerPool.Dispose();
+            readerPool.Dispose();
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
     }
 }

@@ -61,6 +61,28 @@ public sealed class ComponentBarHost
     /// </summary>
     public SurfaceHost Surfaces => _surfaces;
 
+    // CROSS-THREAD: read from OnFrameReady, which for a remote channel fires on the bus poller
+    // thread; written once from wherever constructs this host (the UI thread in production). A
+    // plain auto-property has no memory barrier on either side, so Volatile.Read/Write — the same
+    // idiom SurfaceHost.Revision already uses for the identical cross-thread shape — makes the write
+    // visible to the poller thread rather than relying on incidental ordering.
+    private SurfaceFrameReader? _frameReader;
+
+    /// <summary>
+    /// Where this bar reads published surface pixels from. Settable rather than threaded through the
+    /// constructor, for the same reason <see cref="Surfaces"/> is a property: existing call sites
+    /// (TaskbarView.axaml.cs, the conformance tests) already construct this host with three
+    /// arguments, and this task must not change that. FrameReady still runs ownership and frame-
+    /// ordering through <see cref="Surfaces"/> even with no reader attached — only the actual pixel
+    /// blit needs one, so a bar that never sets this simply never paints a surface, which is honest:
+    /// without a pool there are no pixels published for it to show.
+    /// </summary>
+    public SurfaceFrameReader? FrameReader
+    {
+        get => Volatile.Read(ref _frameReader);
+        set => Volatile.Write(ref _frameReader, value);
+    }
+
     /// <summary>
     /// Rebuilds the region from <paramref name="instances"/>. Safe to call on a settings change —
     /// re-applying replaces slots rather than accumulating them, and a hidden instance releases its
@@ -131,6 +153,11 @@ public sealed class ComponentBarHost
                 }
 
                 _channels.Add(channel);
+                // FrameReady routing: ownership/ordering (TryAcceptFrame) runs immediately on
+                // whichever thread raises the event — for a remote channel, the bus poller thread —
+                // and the actual pixel blit marshals to the UI thread without blocking that poller.
+                // See OnFrameReady's own doc for the full thread-safety accounting.
+                channel.FrameReady += OnFrameReady;
                 var state = await channel.ConnectAsync(inst, ct).ConfigureAwait(false);
                 if (state.Inert)
                 {
@@ -153,7 +180,8 @@ public sealed class ComponentBarHost
                         ? s : type.Sizing;
                     plans.Add(() => ComponentSlot.Live(inst, type, state, sizing,
                         _geometry().TaskIconSize,
-                        input => _ = SendInputAsync(channel, input)));
+                        input => _ = SendInputAsync(channel, input),
+                        _surfaces));
                 }
             }
             catch (Exception)
@@ -199,5 +227,32 @@ public sealed class ComponentBarHost
     {
         try { await channel.SendAsync(input, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception ex) { TaskbarLog.Swallowed($"component input {input.PrimitiveKey}", ex); }
+    }
+
+    /// <summary>
+    /// Routes one FrameReady notification into the slot's pixels. CROSS-THREAD: for a remote
+    /// channel this runs on the bus poller thread (see IComponentChannel.FrameReady's doc), so this
+    /// method itself touches only <see cref="SurfaceHost"/> (internally locked) and MUST NOT block
+    /// waiting for the UI thread — the actual bitmap blit and InvalidateVisual are POSTED, not
+    /// InvokeAsync'd, for exactly that reason.
+    /// </summary>
+    private void OnFrameReady(SurfaceFrame frame)
+    {
+        // Ownership and frame-ordering are enforced here, off the UI thread, same as every other
+        // caller of TryAcceptFrame — it is safe from any thread (see SurfaceHost's own locking).
+        if (!_surfaces.TryAcceptFrame(frame.InstanceId, frame.Slot, frame.Frame)) return;
+
+        var reader = FrameReader;
+        if (reader is null) return;   // nothing published a pool for this bar to read from yet
+
+        Dispatcher.UIThread.Post(() =>
+        {
+            var bitmap = _surfaces.BitmapFor(frame.InstanceId, frame.PrimitiveKey);
+            if (bitmap is null) return;   // the slot was torn down between the notification and now
+
+            var key = SurfaceFrameReader.KeyFor(frame.InstanceId, frame.PrimitiveKey);
+            if (reader.TryReadInto(key, bitmap))
+                _surfaces.ImageFor(frame.InstanceId, frame.PrimitiveKey)?.InvalidateVisual();
+        });
     }
 }

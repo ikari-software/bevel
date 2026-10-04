@@ -123,6 +123,30 @@ public class ComponentConformanceTests
             return new ComponentInput(env.Input.InstanceId, env.Input.PrimitiveKey, env.Input.Kind);
         }
 
+        /// <summary>Publishes a FrameReady envelope as the real component process would — pixels
+        /// never travel here, only the slot/frame-number notification.</summary>
+        public void PublishFrame(string instanceId, string primitiveKey, uint slot, ulong frame, uint width, uint height)
+        {
+            var env = new ComponentEnvelope
+            {
+                FrameReady = new FrameReady
+                {
+                    InstanceId = instanceId, PrimitiveKey = primitiveKey, Slot = slot, Frame = frame,
+                    Width = width, Height = height,
+                },
+            };
+            _peer.SendFrame(env.ToByteArray());
+        }
+
+        /// <summary>Reads one envelope the BAR sent DOWN to this peer (a ThemePush), or null if none
+        /// arrives in time — the downstream counterpart of <see cref="TryReceiveInput"/>.</summary>
+        public ComponentEnvelope? TryReceiveDownstream(TimeSpan timeout)
+        {
+            if (!_peer.TryReceiveFrameBytes(timeout, out var payload)) return null;
+            try { return ComponentEnvelope.Parser.ParseFrom(payload); }
+            catch (InvalidProtocolBufferException) { return null; }
+        }
+
         public void Dispose()
         {
             _peer.Dispose();
@@ -231,6 +255,76 @@ public class ComponentConformanceTests
                 Assert.Equal("grid", delivered.PrimitiveKey);
                 Assert.Equal("tapped", delivered.Kind);
             }
+        }
+    }
+
+    // Task 3 (bevel-g7wa): the surface pixel path. Pixels never traverse the bus — only this
+    // notification does — so what the conformance suite can assert is the NOTIFICATION reaching
+    // FrameReady, exactly the shape ComponentBarHost.OnFrameReady consumes.
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_published_frame_surfaces_through_FrameReady_only_for_a_real_publish(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+
+            var tcs = new TaskCompletionSource<SurfaceFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+            ch.FrameReady += f => tcs.TrySetResult(f);
+
+            if (scope is RemoteScope remote)
+            {
+                remote.PublishFrame(inst.InstanceId, "previews", slot: 4, frame: 1, width: 320, height: 98);
+                var frame = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal(inst.InstanceId, frame.InstanceId);
+                Assert.Equal("previews", frame.PrimitiveKey);
+                Assert.Equal(4u, frame.Slot);
+                Assert.Equal(1ul, frame.Frame);
+                Assert.Equal(320u, frame.Width);
+                Assert.Equal(98u, frame.Height);
+            }
+            else
+            {
+                // Local built-ins have no bus peer to publish FOR them — FrameReady on this leg is a
+                // documented no-op seam a future built-in surface would raise itself (see
+                // IComponentChannel's doc), not something LocalComponentChannel manufactures on its
+                // own. The honest assertion for this leg is the negative: nothing fires without an
+                // actual publish, so a built-in never spontaneously claims to have painted a frame.
+                await Task.Delay(TimeSpan.FromMilliseconds(200));
+                Assert.False(tcs.Task.IsCompleted);
+            }
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task Pushing_a_theme_reaches_a_remote_peer_as_a_ThemePush_envelope(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+
+            var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
+            await ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
+
+            if (scope is RemoteScope remote)
+            {
+                var env = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
+                Assert.NotNull(env);
+                Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
+                Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
+                Assert.Equal(5u, env.Theme.Revision);
+            }
+            // Local: PushThemeAsync is a documented no-op — a built-in runs in-process and shares the
+            // bar's own theme resources directly, so there is no component-process boundary to push
+            // tokens across. Completing without throwing is the whole contract for that leg (same
+            // honesty call as Input_reaches_a_remote_peer_and_is_accepted_locally above).
         }
     }
 

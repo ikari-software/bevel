@@ -37,6 +37,30 @@ public class RemoteComponentChannelTests
             env.State.Values.Add("folder", folder);
             _sock.SendFrame(env.ToByteArray());
         }
+
+        /// <summary>Publishes a FrameReady envelope, as the real component process would after
+        /// writing BGRA into the shared pool. No pixels here — only the notification.</summary>
+        public void PublishFrame(string instanceId, string primitiveKey, uint slot, ulong frame, uint width, uint height)
+        {
+            var env = new ComponentEnvelope
+            {
+                FrameReady = new FrameReady
+                {
+                    InstanceId = instanceId, PrimitiveKey = primitiveKey, Slot = slot, Frame = frame,
+                    Width = width, Height = height,
+                },
+            };
+            _sock.SendFrame(env.ToByteArray());
+        }
+
+        /// <summary>Reads one envelope the BAR sent DOWN to this peer (e.g. a ThemePush), or null.</summary>
+        public ComponentEnvelope? TryReceive(TimeSpan timeout)
+        {
+            if (!_sock.TryReceiveFrameBytes(timeout, out var payload)) return null;
+            try { return ComponentEnvelope.Parser.ParseFrom(payload); }
+            catch (InvalidProtocolBufferException) { return null; }
+        }
+
         public void Dispose() => _sock.Dispose();
     }
 
@@ -151,5 +175,103 @@ public class RemoteComponentChannelTests
         var state = await connect.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(state.Inert);
         Assert.DoesNotContain("folder", state.Values);
+    }
+
+    /// <summary>
+    /// Task 3 (bevel-g7wa): the wire path, end to end — a real peer publishes a FrameReady envelope
+    /// over a real socket, and it surfaces through <see cref="RemoteComponentChannel.FrameReady"/>
+    /// with every field intact. Pixels never travel here, only this notification.
+    /// </summary>
+    [Fact]
+    public async Task A_real_peer_publishing_a_frame_surfaces_through_FrameReady()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        var port = bus.BindLoopback();
+        var inst = new ComponentInstance("inst-5", TaskbarComponentTypes.Stack,
+            new Dictionary<string, string>(), true);
+
+        using var peer = new FakePeer(port, "peer-5", inst.InstanceId);
+        Assert.True(bus.WaitForPeer("peer-5", TimeSpan.FromSeconds(5)));
+
+        await using var channel = new RemoteComponentChannel(bus, "peer-5");
+        var connect = channel.ConnectAsync(inst, CancellationToken.None);
+        peer.PublishFolder(inst.InstanceId, "/Downloads");
+        await connect.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var tcs = new TaskCompletionSource<SurfaceFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.FrameReady += f => tcs.TrySetResult(f);
+
+        peer.PublishFrame(inst.InstanceId, "previews", slot: 3, frame: 7, width: 320, height: 98);
+
+        var frame = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(inst.InstanceId, frame.InstanceId);
+        Assert.Equal("previews", frame.PrimitiveKey);
+        Assert.Equal(3u, frame.Slot);
+        Assert.Equal(7ul, frame.Frame);
+        Assert.Equal(320u, frame.Width);
+        Assert.Equal(98u, frame.Height);
+    }
+
+    /// <summary>
+    /// The FrameReady counterpart of <see
+    /// cref="OnBusMessage_ignores_state_for_a_different_instance_even_bypassing_the_bus"/>: the wire
+    /// path can never exercise this (the bus binds identity to the claimed instance first), so this
+    /// isolates the channel's OWN re-check by driving <c>OnBusMessage</c> directly.
+    /// </summary>
+    [Fact]
+    public async Task OnBusMessage_ignores_a_frame_for_a_different_instance_even_bypassing_the_bus()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        bus.BindLoopback();
+        var mine = new ComponentInstance("inst-direct-2", TaskbarComponentTypes.Stack,
+            new Dictionary<string, string>(), true);
+
+        await using var channel = new RemoteComponentChannel(bus, "peer-direct-2", connectTimeoutMs: 600);
+        var connect = channel.ConnectAsync(mine, CancellationToken.None);
+
+        var received = new List<SurfaceFrame>();
+        channel.FrameReady += received.Add;
+
+        var wrongInstance = new ComponentEnvelope
+        {
+            FrameReady = new FrameReady
+            {
+                InstanceId = "someone-else", PrimitiveKey = "previews", Slot = 1, Frame = 1, Width = 10, Height = 10,
+            },
+        };
+        channel.OnBusMessage("peer-direct-2", wrongInstance);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Empty(received);
+
+        await connect.WaitAsync(TimeSpan.FromSeconds(5));   // let the never-answered connect resolve (inert)
+    }
+
+    /// <summary>
+    /// Task 3 (bevel-g7wa): the outbound half of the theme seam — <see
+    /// cref="RemoteComponentChannel.PushThemeAsync"/> must actually reach the peer as a ThemePush
+    /// envelope, with the tokens and revision intact, not merely complete without throwing.
+    /// </summary>
+    [Fact]
+    public async Task PushThemeAsync_sends_a_ThemePush_envelope_the_peer_can_read()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        var port = bus.BindLoopback();
+        var inst = new ComponentInstance("inst-6", TaskbarComponentTypes.Stack,
+            new Dictionary<string, string>(), true);
+
+        using var peer = new FakePeer(port, "peer-6", inst.InstanceId);
+        Assert.True(bus.WaitForPeer("peer-6", TimeSpan.FromSeconds(5)));
+
+        await using var channel = new RemoteComponentChannel(bus, "peer-6");
+
+        var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
+        await channel.PushThemeAsync(argb, revision: 9, CancellationToken.None);
+
+        var env = peer.TryReceive(TimeSpan.FromSeconds(5));
+        Assert.NotNull(env);
+        Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
+        Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
+        Assert.Equal(9u, env.Theme.Revision);
     }
 }

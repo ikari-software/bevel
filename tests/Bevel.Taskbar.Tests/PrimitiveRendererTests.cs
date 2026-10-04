@@ -123,6 +123,44 @@ public class PrimitiveRendererTests
         window.Close();
     }
 
+    // Task 3 DECISION: a surface does NOT get the bar's interactive Button wrapper.
+    // ComponentInput(InstanceId, PrimitiveKey, Kind) carries no coordinates (bevel-me9b), so a
+    // single Click on a wrapper around a painted region could never say WHICH part of it was
+    // tapped — a region that looks clickable but reports an uninterpretable gesture is worse than
+    // one that is plainly not interactive. Render() must therefore hand back the placeholder BARE,
+    // not wrapped in a Button, with no Tapped sink attached at all.
+    [AvaloniaFact]
+    public void A_surface_with_no_SurfaceHost_renders_the_bare_placeholder_not_wrapped_in_a_button()
+    {
+        var c = Render(new SurfacePrimitive("previews", 32, 16, "Recent items", "List"));
+        var border = Assert.IsType<Border>(c);   // NOT Assert.IsType<Button>(c).Content
+        Assert.Equal(32, border.Width);
+        Assert.Equal(16, border.Height);
+        Assert.Equal("Recent items", AutomationProperties.GetName(border));
+    }
+
+    [AvaloniaFact]
+    public void A_surface_carries_no_input_sink_even_though_it_is_rendered()
+    {
+        var c = Render(new SurfacePrimitive("previews", 32, 16, "Recent items", "List"));
+        Assert.False(PrimitiveRenderer.TryInvokeInput(c, "tapped"));
+    }
+
+    // With a real SurfaceHost, Render() hands back the live Image+WriteableBitmap pair a
+    // SurfaceFrameReader blits into — still not wrapped, still with no input sink.
+    [AvaloniaFact]
+    public void A_surface_with_a_SurfaceHost_renders_its_real_view_also_unwrapped()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var c = PrimitiveRenderer.Render(
+            new SurfacePrimitive("previews", 8, 8, "Recent items", "List"), State(), 16,
+            (_, _) => { }, host);
+
+        var image = Assert.IsType<Image>(c);
+        Assert.Same(host.BitmapFor("inst-1", "previews"), image.Source);
+        Assert.False(PrimitiveRenderer.TryInvokeInput(image, "tapped"));
+    }
+
     // Fix round 1, Finding 3: strengthened from only counting children to asserting the actual order.
     [AvaloniaFact]
     public void RenderAll_lays_the_tree_out_in_declared_order()

@@ -2,6 +2,8 @@ using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Layout;
+using Avalonia.Media.Imaging;
+using Avalonia.Threading;
 using Bevel.Core.Components;
 
 namespace Bevel.Taskbar.Components;
@@ -28,6 +30,13 @@ public sealed class SurfaceHost
     private readonly Dictionary<(string Instance, string Key), uint> _slots = new();
     private readonly Dictionary<uint, ulong> _lastFrame = new();
     private readonly HashSet<string> _inert = new(StringComparer.Ordinal);
+    // Also under _gate, for the identical reason: CreateView writes these from the UI-thread hop
+    // ComponentBarHost.ApplyCoreAsync builds controls in, while MarkInert can read/clear them from
+    // the bus poller thread (quarantine) and BitmapFor/ImageFor are read from wherever a FrameReady
+    // handler marshals to. A bitmap or Image reference torn between those is the same corruption
+    // class as an unlocked _slots, just one step further down the pipe.
+    private readonly Dictionary<(string Instance, string Key), WriteableBitmap> _bitmaps = new();
+    private readonly Dictionary<(string Instance, string Key), Image> _images = new();
     private int _revision;
 
     public SurfaceHost(SurfaceOwnership ownership) => _ownership = ownership;
@@ -46,16 +55,19 @@ public sealed class SurfaceHost
 
     /// <summary>
     /// Builds the control that displays a surface. The accessible name and role come from the
-    /// MANIFEST and are mandatory there, so this never has to invent them.
+    /// MANIFEST and are mandatory there, so this never has to invent them. A <see
+    /// cref="WriteableBitmap"/> at the primitive's declared intrinsic size becomes the Image's
+    /// Source immediately — before any frame ever arrives — so <see cref="BitmapFor"/> and <see
+    /// cref="ImageFor"/> have something real to hand a <see cref="SurfaceFrameReader"/> the moment
+    /// the first FrameReady lands, and Review Focus 2 (no frame yet) holds because the Image's own
+    /// Width/Height are set from the SAME primitive, never from the bitmap.
     /// </summary>
     public Control CreateView(SurfacePrimitive primitive, string instanceId)
     {
         uint slot;
-        lock (_gate)
-        {
-            slot = _ownership.Assign(instanceId, primitive.Key);
-            _slots[(instanceId, primitive.Key)] = slot;
-        }
+        var bitmap = new WriteableBitmap(
+            new Avalonia.PixelSize(primitive.IntrinsicWidth, primitive.IntrinsicHeight),
+            new Avalonia.Vector(96, 96));
 
         var image = new Image
         {
@@ -63,12 +75,38 @@ public sealed class SurfaceHost
             Height = primitive.IntrinsicHeight,
             VerticalAlignment = VerticalAlignment.Center,
             Stretch = Avalonia.Media.Stretch.None,
+            Source = bitmap,
         };
         AutomationProperties.SetName(image, primitive.AccessibleName);
         AutomationProperties.SetAutomationId(image, $"{instanceId}:{primitive.Key}");
         AutomationProperties.SetControlTypeOverride(image,
             primitive.AccessibleRole == "Image" ? AutomationControlType.Image : AutomationControlType.Custom);
+
+        lock (_gate)
+        {
+            slot = _ownership.Assign(instanceId, primitive.Key);
+            _slots[(instanceId, primitive.Key)] = slot;
+            _bitmaps[(instanceId, primitive.Key)] = bitmap;
+            _images[(instanceId, primitive.Key)] = image;
+        }
+
         return image;
+    }
+
+    /// <summary>The bitmap a slot's Image shows, which a <see cref="SurfaceFrameReader"/> blits
+    /// into. Null if unknown.</summary>
+    public WriteableBitmap? BitmapFor(string instanceId, string primitiveKey)
+    {
+        lock (_gate)
+            return _bitmaps.TryGetValue((instanceId, primitiveKey), out var b) ? b : null;
+    }
+
+    /// <summary>The Image control itself, so a caller that just repainted its bitmap can invalidate
+    /// the right visual. Null if unknown.</summary>
+    public Image? ImageFor(string instanceId, string primitiveKey)
+    {
+        lock (_gate)
+            return _images.TryGetValue((instanceId, primitiveKey), out var i) ? i : null;
     }
 
     /// <summary>
@@ -89,15 +127,53 @@ public sealed class SurfaceHost
 
     /// <summary>
     /// Marks an instance's surfaces dead. Its last frame must NOT keep showing: a stale image is
-    /// indistinguishable from a working component (spec §6).
+    /// indistinguishable from a working component (spec §6) — so every bitmap this instance ever
+    /// painted is blanked, not merely left alone for future frames to be refused against.
+    ///
+    /// CROSS-THREAD: this is called from the bus poller thread (a quarantine verdict reached while
+    /// processing a message) as well as from the bar/UI thread (an explicit user re-enable or
+    /// teardown), and blanking a WriteableBitmap's pixels and invalidating its Image both require
+    /// the UI thread. The snapshot of which bitmaps/images belong to this instance is taken under
+    /// <see cref="_gate"/> and the actual pixel-clear is POSTED (never <c>InvokeAsync</c>+await) so
+    /// this method never blocks whichever thread called it — the identical non-blocking-marshal
+    /// requirement <see cref="ComponentBarHost"/>'s own FrameReady handler has to honour.
     /// </summary>
     public void MarkInert(string instanceId)
     {
+        List<(WriteableBitmap Bitmap, Image? Image)>? owned = null;
         lock (_gate)
         {
             _inert.Add(instanceId);
             _ownership.Release(instanceId);
+
+            foreach (var kv in _bitmaps)
+            {
+                if (kv.Key.Instance != instanceId) continue;
+                owned ??= new();
+                owned.Add((kv.Value, _images.TryGetValue(kv.Key, out var img) ? img : null));
+            }
         }
+
+        if (owned is null) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            foreach (var (bitmap, image) in owned)
+            {
+                ClearToTransparent(bitmap);
+                image?.InvalidateVisual();
+            }
+        });
+    }
+
+    /// <summary>Zeroes every pixel (BGRA 0,0,0,0 — fully transparent) so a cleared surface shows
+    /// whatever is behind it rather than a stale frame. Row-by-row via Marshal.Copy, matching <see
+    /// cref="SurfaceFrameReader"/>'s own style, rather than an unsafe pointer span.</summary>
+    private static void ClearToTransparent(WriteableBitmap bitmap)
+    {
+        using var buf = bitmap.Lock();
+        var zeroRow = new byte[buf.RowBytes];
+        for (var y = 0; y < bitmap.PixelSize.Height; y++)
+            System.Runtime.InteropServices.Marshal.Copy(zeroRow, 0, buf.Address + y * buf.RowBytes, zeroRow.Length);
     }
 
     /// <summary>

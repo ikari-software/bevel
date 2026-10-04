@@ -32,6 +32,11 @@ public sealed class RemoteComponentChannel : IComponentChannel
 
     public event Action<ComponentState>? StateChanged;
 
+    /// <summary>Fires on the bus poller thread — see the interface doc. Raised from <see
+    /// cref="OnBusMessage"/>'s FrameReady case, after the SAME per-instance binding re-check <see
+    /// cref="StateChanged"/>'s case already applies.</summary>
+    public event Action<SurfaceFrame>? FrameReady;
+
     public async Task<ComponentState> ConnectAsync(ComponentInstance instance, CancellationToken ct)
     {
         lock (_gate) _instanceId = instance.InstanceId;
@@ -97,6 +102,29 @@ public sealed class RemoteComponentChannel : IComponentChannel
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Pushes the active theme down to the component as a <c>ThemePush</c> envelope. Bar→component
+    /// only (see the interface doc and <c>ComponentBusServer</c>'s own doc on <c>ThemePush</c>) — the
+    /// bus's <c>SendTo</c> is the SAME outbound queue <see cref="SendAsync"/> already uses, so the
+    /// identical "bus torn down mid-send costs this one push, not an exception" handling applies.
+    /// </summary>
+    public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+    {
+        var env = new ComponentEnvelope { Theme = new ThemePush { Revision = (uint)revision } };
+        foreach (var (key, value) in argb) env.Theme.Argb[key] = value;
+        try
+        {
+            _bus.SendTo(_peerIdentity, env.ToByteArray());
+        }
+        catch (ObjectDisposedException)
+        {
+            // Same race as SendAsync above: SendTo enqueues onto the bus's NetMQQueue, which
+            // ComponentBusServer.Dispose() disposes, and that teardown is not guaranteed to run
+            // after this channel's own.
+        }
+        return Task.CompletedTask;
+    }
+
     // internal (not private): Bevel.Taskbar.csproj already declares
     // <InternalsVisibleTo Include="Bevel.Taskbar.Tests" /> for WorkAreaMitigator. The bus itself
     // binds an authenticated identity to its claimed instance, so a wrong-instance envelope never
@@ -105,22 +133,81 @@ public sealed class RemoteComponentChannel : IComponentChannel
     internal void OnBusMessage(string identity, ComponentEnvelope env)
     {
         if (identity != _peerIdentity) return;
-        if (env.PayloadCase != ComponentEnvelope.PayloadOneofCase.State) return;
 
+        switch (env.PayloadCase)
+        {
+            case ComponentEnvelope.PayloadOneofCase.State:
+                HandleState(env.State);
+                break;
+
+            case ComponentEnvelope.PayloadOneofCase.FrameReady:
+                HandleFrameReady(env.FrameReady);
+                break;
+
+            case ComponentEnvelope.PayloadOneofCase.Heartbeat:
+                HandleHeartbeat(env.Heartbeat);
+                break;
+
+            case ComponentEnvelope.PayloadOneofCase.Theme:
+                // ThemePush is bar→component ONLY (see PushThemeAsync above and the .proto comment).
+                // ComponentBusServer already drops an inbound Theme before MessageReceived ever
+                // fires (OnReceiveReady), so this arm is unreachable over the real wire — it is kept
+                // explicit, rather than falling into `default`, so an inbound Theme is refused HERE
+                // too, for the identical reason, instead of silently relying on the bus never being
+                // wrong about it.
+                break;
+
+            default:
+                // Hello is intercepted by the bus before MessageReceived ever fires (repeat or
+                // initial); anything else is a payload this channel does not understand yet.
+                break;
+        }
+    }
+
+    /// <summary>A peer may only speak for the instance this channel was created for. Before
+    /// ConnectAsync has run there is no instance yet, so cache it and let the connect validate.</summary>
+    private void HandleState(StatePublish statePublish)
+    {
         var state = new ComponentState(
-            env.State.InstanceId,
-            new Dictionary<string, string>(env.State.Values),
-            env.State.Inert);
+            statePublish.InstanceId,
+            new Dictionary<string, string>(statePublish.Values),
+            statePublish.Inert);
 
         lock (_gate)
         {
-            // A peer may only speak for the instance this channel was created for. Before ConnectAsync
-            // has run there is no instance yet, so cache it and let the connect validate.
             if (_instanceId is not null && state.InstanceId != _instanceId) return;
             _last = state;
         }
 
         StateChanged?.Invoke(state);
+    }
+
+    /// <summary>
+    /// Re-checks the SAME per-instance binding <see cref="HandleState"/> does — the bus already
+    /// validated it once (<c>ComponentBusServer.InstanceOf</c> covers FrameReady), but the two run
+    /// in different processes in some configurations, so the channel re-validates on purpose (see
+    /// the security context this task was written against). <see cref="FrameReady"/> carries no
+    /// pixels, only the slot/frame-number pair <see cref="SurfaceHost.TryAcceptFrame"/> validates —
+    /// pixels never traverse the bus.
+    /// </summary>
+    private void HandleFrameReady(Bevel.Components.V1.FrameReady fr)
+    {
+        lock (_gate)
+            if (_instanceId is not null && fr.InstanceId != _instanceId) return;
+
+        FrameReady?.Invoke(new SurfaceFrame(fr.InstanceId, fr.PrimitiveKey, fr.Slot, fr.Frame, fr.Width, fr.Height));
+    }
+
+    /// <summary>
+    /// Re-checks the same binding as <see cref="HandleFrameReady"/>. Recording this against
+    /// <c>ComponentHealth</c>'s watchdog budget is separate wiring (bevel-g7wa's notes track it) —
+    /// this channel only re-validates who may speak for the instance today, which is the seam that
+    /// watchdog wiring will hang off later without having to touch this method's shape again.
+    /// </summary>
+    private void HandleHeartbeat(Heartbeat heartbeat)
+    {
+        lock (_gate)
+            if (_instanceId is not null && heartbeat.InstanceId != _instanceId) return;
     }
 
     public ValueTask DisposeAsync()
