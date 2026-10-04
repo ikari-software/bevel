@@ -6,7 +6,6 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Bevel.Core.Components;
-using Bevel.Core.Vfs;
 using Bevel.UI;
 
 namespace Bevel.Taskbar.Components;
@@ -105,7 +104,29 @@ public static class PrimitiveRenderer
                 // Glyphs.Icon returns a non-nullable Control, and BuildGlyph's final fall-through is
                 // already DocGlyph, so an unknown id renders the generic document glyph rather than
                 // an empty hole. A `??` here would be dead code.
-                return Glyphs.Icon(glyphSize, new IconKey(SemanticId: glyph.GlyphId, Size: glyphSize));
+                //
+                // GlyphIcon, not a bare Glyphs.Icon(...) (whole-branch review fix wave, Finding 2 —
+                // the branch's headline claim was FALSE for glyphs). Glyphs.Icon returns an
+                // already-BUILT Viewbox/Canvas whose shapes hold concrete brush instances, and
+                // Glyphs' own doc says so: "a built icon holds the brushes it was built with, and
+                // nothing else tells it they went stale". Label, badge and separator honour §3.3's
+                // premise — "A themable shell cannot let components ship their own pixels wholesale,
+                // or 'fidelity = colours + feel + function' stops holding the moment a user switches
+                // theme or re-hues a colourway" — by binding DynamicResource; the glyph could not,
+                // because its colours live inside already-constructed geometry. The probe: render a
+                // folder glyph, repoint Bevel.Color.IconFolderEdge, invalidate the cache —
+                // sameBrushInstanceAfterInvalidate=True while a fresh build differed. GlyphIcon is
+                // the control that exists precisely to close that: it subscribes
+                // Glyphs.ThemeCacheInvalidated on attach, unsubscribes on detach, and rebuilds. It is
+                // reused here rather than teaching the bar a second refresh mechanism (an
+                // OnThemeChanged slot sweep), because that would duplicate attach/detach-scoped
+                // lifetime management the rest of the shell already gets right in one place.
+                return new GlyphIcon
+                {
+                    Glyph = glyph.GlyphId,
+                    Size = glyphSize,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
 
             case BadgePrimitive badge:
             {

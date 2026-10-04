@@ -10,6 +10,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -76,7 +77,8 @@ public class RenderComposedStackTest
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
         Assert.Null(glyphButton.Flyout);
-        var viewbox = Assert.IsType<Viewbox>(glyphButton.Content);
+        // GlyphIcon host (whole-branch review fix wave, Finding 2) around the same Viewbox/Canvas.
+        var viewbox = Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
         var canvas = Assert.IsType<Canvas>(viewbox.Child);
         Assert.NotEmpty(canvas.Children);   // a glyph that renders an empty Canvas is blank, not drawn
 

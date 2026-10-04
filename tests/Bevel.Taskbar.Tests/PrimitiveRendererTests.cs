@@ -7,6 +7,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -60,11 +61,16 @@ public class PrimitiveRendererTests
 
     // Fix round 1, Finding 2: strengthened from Assert.NotNull (which a non-nullable return type
     // can never fail on) to actually assert the rendered shape.
+    //
+    // Whole-branch review fix wave, Finding 2: the glyph is now a GlyphIcon host around the same
+    // Viewbox/Canvas, so that it REBUILDS on Glyphs.ThemeCacheInvalidated instead of holding the
+    // brushes it was first built with. The inner shape assertions are unchanged.
     [AvaloniaFact]
     public void A_glyph_renders_a_control_for_a_known_semantic_id()
     {
         var c = Render(new GlyphPrimitive("icon", "folder"));
-        var box = Assert.IsType<Viewbox>(Assert.IsType<Button>(c).Content);
+        var icon = Assert.IsType<GlyphIcon>(Assert.IsType<Button>(c).Content);
+        var box = Assert.IsType<Viewbox>(icon.Child);
         Assert.Equal(16, box.Width);
         var canvas = Assert.IsType<Canvas>(box.Child);
         Assert.NotEmpty(canvas.Children);
@@ -79,11 +85,76 @@ public class PrimitiveRendererTests
     public void An_unknown_glyph_id_falls_back_to_a_visible_icon_rather_than_an_empty_hole()
     {
         var c = Render(new GlyphPrimitive("icon", "not.a.real.glyph"));
-        var box = Assert.IsType<Viewbox>(Assert.IsType<Button>(c).Content);
+        var box = Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(Assert.IsType<Button>(c).Content).Child);
         Assert.Equal(16, box.Width);                      // sized, not collapsed
         var canvas = Assert.IsType<Canvas>(box.Child);
         Assert.NotEmpty(canvas.Children);                 // real geometry, not an empty hole
     }
+
+    /// <summary>
+    /// Whole-branch review fix wave, Finding 2 — the branch's headline claim, for glyphs. Spec §3.3:
+    /// "A themable shell cannot let components ship their own pixels wholesale, or 'fidelity =
+    /// colours + feel + function' stops holding the moment a user switches theme or re-hues a
+    /// colourway. A foreign-rendered component is stale on the next switch." PrimitiveRenderer's own
+    /// header repeats it: this is "what lets a theme or colourway switch recolour a third-party
+    /// component for free".
+    ///
+    /// <para>It was FALSE for the glyph. <c>Glyphs.Icon</c> returns an already-BUILT Viewbox/Canvas
+    /// whose shapes hold concrete brush instances (<c>Glyphs.cs</c>: "a built icon holds the brushes
+    /// it was built with, and nothing else tells it they went stale"), and
+    /// <c>ComponentBarHost.OnThemeChanged</c> pushes to channels without refreshing anything
+    /// bar-side. Pre-fix measurement from this exact scenario: the rendered stroke stayed
+    /// <c>#ff9c6b15</c> (same brush INSTANCE) after the token was repointed and the cache
+    /// invalidated, while a fresh build returned Fuchsia.</para>
+    ///
+    /// <para>So the assertion is on the COLOUR actually rendered, not on a control still existing:
+    /// repoint the folder-edge token, invalidate, and the glyph's stroke must become the new colour.
+    /// In production the staleness was masked by an incidental full re-apply with no ordering
+    /// guarantee against the theme engines; this test does not re-apply at all, which is why it
+    /// isolates the refresh mechanism rather than the accident.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_rendered_glyph_recolours_when_the_theme_cache_is_invalidated()
+    {
+        var c = Render(new GlyphPrimitive("icon", "folder"));
+
+        // GlyphIcon subscribes Glyphs.ThemeCacheInvalidated on ATTACH (and unsubscribes on detach),
+        // so the glyph has to be in a live visual tree for this to be a real test of the shell's
+        // behaviour rather than of a detached control.
+        var window = new Window { SystemDecorations = SystemDecorations.None, Content = c };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var app = Avalonia.Application.Current!;
+        var hadToken = app.Resources.TryGetResource(ThemeTokens.ColorIconFolderEdge, null, out var original);
+        try
+        {
+            var before = Assert.IsAssignableFrom<ISolidColorBrush>(FirstPath(c).Stroke).Color;
+
+            // Exactly what the three recolour engines do: rewrite the token, then invalidate the
+            // brush cache (ThemeService.cs, LunaVariant.cs and ColorSchemeService.cs all raise
+            // ThemeCacheInvalidated this way), with no settings re-apply anywhere in sight.
+            app.Resources[ThemeTokens.ColorIconFolderEdge] = Colors.Fuchsia;
+            Glyphs.InvalidateThemeCache();
+            Dispatcher.UIThread.RunJobs();
+
+            var after = Assert.IsAssignableFrom<ISolidColorBrush>(FirstPath(c).Stroke).Color;
+            Assert.NotEqual(before, after);
+            Assert.Equal(Colors.Fuchsia, after);
+        }
+        finally
+        {
+            if (hadToken) app.Resources[ThemeTokens.ColorIconFolderEdge] = original;
+            else app.Resources.Remove(ThemeTokens.ColorIconFolderEdge);
+            Glyphs.InvalidateThemeCache();
+            window.Close();
+        }
+    }
+
+    /// <summary>The first vector shape inside a rendered glyph — read through the live visual tree,
+    /// so a rebuild that replaced the Viewbox is followed rather than a stale reference held.</summary>
+    private static Avalonia.Controls.Shapes.Path FirstPath(Control rendered)
+        => rendered.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Path>().First();
 
     [AvaloniaFact]
     public void A_badge_reads_its_count_from_state_and_hides_at_zero()
@@ -169,7 +240,7 @@ public class PrimitiveRendererTests
             new ComponentPrimitive[] { new GlyphPrimitive("i", "folder"), new LabelPrimitive("l", "L") },
             State(), 16, (_, _) => { }));
         Assert.Equal(2, panel.Children.Count);
-        Assert.IsType<Viewbox>(Assert.IsType<Button>(panel.Children[0]).Content);
+        Assert.IsType<GlyphIcon>(Assert.IsType<Button>(panel.Children[0]).Content);
         Assert.IsType<TextBlock>(Assert.IsType<Button>(panel.Children[1]).Content);
     }
 

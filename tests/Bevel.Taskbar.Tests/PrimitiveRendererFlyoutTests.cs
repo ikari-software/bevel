@@ -3,6 +3,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -47,9 +48,18 @@ public class PrimitiveRendererFlyoutTests
         Assert.Equal(2, panel.Children.Count);
     }
 
+    // Whole-branch review fix wave, Finding 6: this was Assert.NotNull(Render(...)) on a
+    // non-nullable Control return, which cannot fail. The test's value is "does not throw" — which
+    // its name states — plus the actual shape a null child list must produce: a real anchor Button
+    // with a real, EMPTY flyout panel, not a collapsed or null-content flyout.
     [AvaloniaFact]
-    public void A_flyout_with_null_children_renders_without_throwing()
-        => Assert.NotNull(Render(new FlyoutPrimitive("grid", null!)));
+    public void A_flyout_with_null_children_renders_an_empty_flyout_rather_than_throwing()
+    {
+        var button = Assert.IsType<Button>(Render(new FlyoutPrimitive("grid", null!)));
+        var flyout = Assert.IsType<Flyout>(button.Flyout);
+        Assert.Empty(Assert.IsType<StackPanel>(flyout.Content).Children);
+        Assert.Equal(16, button.MinWidth);   // still a real hit target, not zero-width
+    }
 
     [AvaloniaFact]
     public void A_flyout_nested_in_a_flyout_still_renders_its_depth()
@@ -76,7 +86,7 @@ public class PrimitiveRendererFlyoutTests
         Assert.Equal(2, strip.Children.Count);
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
-        Assert.IsType<Viewbox>(glyphButton.Content);
+        Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
         Assert.Null(glyphButton.Flyout);
 
         var flyoutButton = Assert.IsType<Button>(strip.Children[1]);
