@@ -210,6 +210,131 @@ public class ComponentBusAuthTests
         Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Input);
     }
 
+    /// <summary>
+    /// Waits until <paramref name="expected"/> has been observed, then returns everything received.
+    /// A positive control is ALWAYS part of these tests: "nothing arrived" is indistinguishable from
+    /// "the bus dropped everything", and a guard that drops indiscriminately is not a guard. So each
+    /// test below sends a legitimate message of a comparable shape and waits for THAT, which also
+    /// pins the moment by which the refused messages would have arrived had they been accepted.
+    /// </summary>
+    private static void WaitFor(
+        ConcurrentBag<ComponentEnvelope> received, Func<ComponentEnvelope, bool> expected)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline && !received.Any(expected)) Thread.Sleep(20);
+        Assert.Contains(received, e => expected(e));
+    }
+
+    // Whole-branch review fix wave, Finding 7. ComponentBusServer drops an inbound ThemePush by
+    // PayloadCase BEFORE the per-instance binding check, because ThemePush carries no instance_id at
+    // all (it is bar→component only) — so the generic binding check structurally CANNOT cover it, and
+    // InstanceOf would return null for it, letting it through completely unbound. That reasoning was
+    // written down and verified by reading; nothing tested it.
+    [Fact]
+    public void An_inbound_ThemePush_from_a_peer_is_refused_while_its_other_payloads_still_pass()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        // A component trying to push a theme UPSTREAM — the direction the contract forbids.
+        var theme = new ComponentEnvelope { Theme = new ThemePush { Revision = 7 } };
+        theme.Theme.Argb["Bevel.Brush.TaskbarBackground"] = "#FFBADA55";
+        client.SendFrame(theme.ToByteArray());
+
+        // Positive control: the SAME authenticated peer's legitimate State still reaches the handler.
+        client.SendFrame(ComponentBusServer.BuildState("inst-1"));
+
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.State);
+        Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Theme);
+    }
+
+    // Finding 7. A repeat Hello is dropped before the binding check: InstanceOf has no Hello arm, so
+    // without that early return a repeat Hello reaches the binding check with a NULL claimed
+    // instance, passes it trivially, and lands on every MessageReceived subscriber as an
+    // instance-claiming envelope bound to nothing — which is the rebind attempt succeeding as far as
+    // anything downstream can tell. Observed with the guard removed: the Hello for inst-2 arrives at
+    // the handler. Asserted from both directions — the stored binding never moves, and the unbound
+    // Hello never reaches a subscriber — with inst-1's own traffic as the positive control.
+    [Fact]
+    public void A_repeat_Hello_cannot_rebind_an_authenticated_identity_to_another_instance()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        // The attempted rebind: same identity, correct HMAC, different instance.
+        client.SendFrame(ComponentBusServer.BuildHello("inst-2", Nonce, Cap, 1));
+
+        // Then speak for the instance the rebind tried to claim, and for the one actually bound.
+        client.SendFrame(ComponentBusServer.BuildState("inst-2"));
+        client.SendFrame(new ComponentEnvelope
+        {
+            Heartbeat = new Heartbeat { InstanceId = "inst-1" },
+        }.ToByteArray());
+
+        // Positive control: inst-1 — the original binding — still gets through.
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Heartbeat);
+
+        Assert.True(server.TryGetInstance("peer-1", out var bound));
+        Assert.Equal("inst-1", bound);                       // the binding never moved
+        Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Hello);
+        Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.State);
+    }
+
+    // Finding 7, and the arm this branch newly made load-bearing: FrameReady is how a component
+    // claims it has painted pixels into a surface slot, so a peer naming an instance it did not
+    // claim must be dropped at the bus. ComponentBusAuthTests covered State and Input only — and the
+    // InputEvent omission that once shipped silently is the precedent for wanting one test per
+    // InstanceOf arm.
+    [Fact]
+    public void A_FrameReady_for_an_unclaimed_instance_is_dropped_but_the_peers_own_frames_pass()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        Frame("inst-2", frame: 1);   // another instance's surface — must never reach the handler
+        Frame("inst-1", frame: 2);   // positive control: its OWN surface must
+
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.FrameReady);
+
+        var frames = received
+            .Where(e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.FrameReady)
+            .Select(e => e.FrameReady)
+            .ToList();
+        Assert.Single(frames);
+        Assert.Equal("inst-1", frames[0].InstanceId);
+        Assert.Equal(2ul, frames[0].Frame);
+
+        void Frame(string instanceId, ulong frame) => client.SendFrame(new ComponentEnvelope
+        {
+            FrameReady = new FrameReady
+            {
+                InstanceId = instanceId, PrimitiveKey = "previews", Slot = 4, Frame = frame,
+                Width = 320, Height = 98,
+            },
+        }.ToByteArray());
+    }
+
     // Fix round 1, Finding 3: nothing previously subscribed a throwing handler, so the catch in
     // OnReceiveReady that is supposed to keep the poller alive was unverified.
     [Fact]
