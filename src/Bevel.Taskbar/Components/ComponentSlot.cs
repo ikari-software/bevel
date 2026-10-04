@@ -27,7 +27,9 @@ public sealed class ComponentSlot
     }
 
     /// <summary>
-    /// A live slot rendering the component's label primitive value.
+    /// A live slot rendering the component's DECLARED view (spec §3.3) — not a stringified state
+    /// value, which is what this did before the renderer existed. Input is forwarded to the
+    /// component as a semantic <see cref="ComponentInput"/>; the bar has already handled the gesture.
     /// </summary>
     /// <param name="effectiveSizing">The sizing to lay this slot out with — from <see
     /// cref="Bevel.Core.Components.NormalizedList.EffectiveSizing"/>, NOT <paramref name="type"/>'s
@@ -35,21 +37,26 @@ public sealed class ComponentSlot
     /// component to content sizing (spec §4.2's one-greedy rule); reading <c>type.Sizing</c> here
     /// instead silently discarded that demotion and let two greedy components both lay out greedy.
     /// </param>
+    /// <param name="glyphSize">The bar's current task-icon size, from <c>BarGeometry.TaskIconSize</c>,
+    /// so a glyph tracks the configured button size instead of a hardcoded 16.</param>
     public static ComponentSlot Live(
-        ComponentInstance inst, ComponentManifest type, ComponentState state, ComponentSizing effectiveSizing)
+        ComponentInstance inst, ComponentManifest type, ComponentState state,
+        ComponentSizing effectiveSizing, int glyphSize, Action<ComponentInput> onInput)
     {
-        var text = state.Values.Count > 0 ? state.Values.First().Value : type.DisplayName;
-        var c = new Button
+        var content = PrimitiveRenderer.RenderAll(
+            type.View, state, glyphSize,
+            (primitiveKey, kind) => onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind)));
+
+        var host = new Border
         {
-            Content = text,
-            Background = null,
-            BorderThickness = default,
+            Child = content,
             Padding = new Avalonia.Thickness(3, 1),
             VerticalAlignment = VerticalAlignment.Center,
+            Focusable = true,
         };
-        AutomationProperties.SetName(c, type.DisplayName);
-        TaskbarComponentsPanel.SetSizing(c, effectiveSizing);
-        return new ComponentSlot(inst.InstanceId, inst.TypeId, inert: false, c);
+        AutomationProperties.SetName(host, type.DisplayName);
+        TaskbarComponentsPanel.SetSizing(host, effectiveSizing);
+        return new ComponentSlot(inst.InstanceId, inst.TypeId, inert: false, host);
     }
 
     /// <summary>

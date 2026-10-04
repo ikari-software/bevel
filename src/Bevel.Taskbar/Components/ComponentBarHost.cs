@@ -151,7 +151,10 @@ public sealed class ComponentBarHost
                     // demotion, letting two greedy components both lay out greedy.
                     var sizing = normalized.EffectiveSizing.TryGetValue(inst.InstanceId, out var s)
                         ? s : type.Sizing;
-                    plans.Add(() => ComponentSlot.Live(inst, type, state, sizing));
+                    var channelForInput = channel;   // capture per iteration, not the loop variable
+                    plans.Add(() => ComponentSlot.Live(inst, type, state, sizing,
+                        _geometry().TaskIconSize,
+                        input => _ = SendInputAsync(channelForInput, input)));
                 }
             }
             catch (Exception)
@@ -186,5 +189,16 @@ public sealed class ComponentBarHost
             _panel.Children.Clear();
             foreach (var slot in _slots) _panel.Children.Add(slot.Content);
         });
+    }
+
+    /// <summary>
+    /// Forwards one primitive's input to its component's channel. Exists so a component that faults
+    /// on input costs its own input event rather than an unobserved task exception — the plan
+    /// delegate invokes this fire-and-forget from a UI-thread event handler, which must never await.
+    /// </summary>
+    private static async Task SendInputAsync(IComponentChannel channel, ComponentInput input)
+    {
+        try { await channel.SendAsync(input, CancellationToken.None).ConfigureAwait(false); }
+        catch (Exception ex) { TaskbarLog.Swallowed($"component input {input.PrimitiveKey}", ex); }
     }
 }
