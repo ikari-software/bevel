@@ -28,7 +28,7 @@ public class SurfaceHostTests
     }
 
     /// <summary>
-    /// Whole-branch review fix wave, Finding 3. Spec §3.3 makes "must declare accessible NAME AND
+    /// fix-wave item 3 (whole-branch review Finding 3). Spec §3.3 makes "must declare accessible NAME AND
     /// ROLE" mandatory and validation-enforced on every surface; the renderer collapsed every role
     /// that was not the literal string <c>"Image"</c> to <c>Custom</c>, so the one manifest that
     /// ships — <c>StackComponentManifest</c>, whose surface declares <c>"List"</c> — lost its role.
@@ -53,12 +53,15 @@ public class SurfaceHostTests
     [InlineData("11", AutomationControlType.Custom)]
     // Enum.TryParse combines a comma list BITWISE even on a non-flags enum, and Enum.IsDefined then
     // accepts the result: this one really did resolve to ListItem (Image | Button == 9) before the
-    // letters-only narrowing. A manifest typo must not silently land on an unrelated role.
+    // letters-only narrowing. Not a privilege escalation — "ListItem" is a declarable role anyway —
+    // but a typo must not silently land on an UNRELATED role, and the comma form would otherwise
+    // route around the "None" refusal below.
     [InlineData("Image,Button", AutomationControlType.Custom)]
     [InlineData(" List", AutomationControlType.Custom)]
-    // "None" is refused EXPLICITLY: ControlType=None is what makes UIA filter an element out of the
-    // control and content views entirely (that is Finding 4's whole failure), so a component must
-    // not be able to erase its own surface from the automation tree by declaring it.
+    // "None" is the refusal with real teeth. ControlType=None is what makes UIA filter an element out
+    // of the control AND content views entirely (fix-wave item 4 measured that for the inert
+    // placeholder), so declaring it would let a surface make itself invisible to assistive technology
+    // while still painting pixels — precisely the §3.3-rule-1 hole.
     [InlineData("None", AutomationControlType.Custom)]
     public void A_surfaces_declared_role_reaches_its_automation_peer(string declared, AutomationControlType expected)
     {

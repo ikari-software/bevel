@@ -48,7 +48,7 @@ public class PrimitiveRendererFlyoutTests
         Assert.Equal(2, panel.Children.Count);
     }
 
-    // Whole-branch review fix wave, Finding 6: this was Assert.NotNull(Render(...)) on a
+    // fix-wave item 6 (whole-branch review Finding 9): this was Assert.NotNull(Render(...)) on a
     // non-nullable Control return, which cannot fail. The test's value is "does not throw" — which
     // its name states — plus the actual shape a null child list must produce: a real anchor Button
     // with a real, EMPTY flyout panel, not a collapsed or null-content flyout.

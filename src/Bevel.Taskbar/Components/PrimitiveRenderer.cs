@@ -105,7 +105,7 @@ public static class PrimitiveRenderer
                 // already DocGlyph, so an unknown id renders the generic document glyph rather than
                 // an empty hole. A `??` here would be dead code.
                 //
-                // GlyphIcon, not a bare Glyphs.Icon(...) (whole-branch review fix wave, Finding 2 —
+                // GlyphIcon, not a bare Glyphs.Icon(...) (fix-wave item 2 (whole-branch review Finding 2) —
                 // the branch's headline claim was FALSE for glyphs). Glyphs.Icon returns an
                 // already-BUILT Viewbox/Canvas whose shapes hold concrete brush instances, and
                 // Glyphs' own doc says so: "a built icon holds the brushes it was built with, and

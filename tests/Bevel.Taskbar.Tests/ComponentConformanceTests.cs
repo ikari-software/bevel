@@ -300,7 +300,7 @@ public class ComponentConformanceTests
     }
 
     /// <summary>
-    /// Whole-branch review fix wave, Finding 6. Fix round 1 asked for an assertion on both legs and
+    /// fix-wave item 6 (whole-branch review Finding 9). Fix round 1 asked for an assertion on both legs and
     /// got <c>Assert.True(task.IsCompletedSuccessfully)</c>, which discriminates on the remote leg
     /// (<c>SendTo</c> only enqueues) but is TAUTOLOGICAL on the local one, where
     /// <c>PushThemeAsync</c> is <c>=&gt; Task.CompletedTask</c> by construction — an assertion that

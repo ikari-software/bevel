@@ -389,7 +389,7 @@
                  empty because DefaultStacks is [~/Downloads] and the migration emits one Stack
                  instance, so widening it would render the stack TWICE — once here and once in the
                  hand-built ItemsControl above. It widens when bevel-5nx3 retires that ItemsControl. -->
-                 <!-- (Whole-branch review fix wave, Finding 5: this comment used to claim "no component
+                 <!-- (fix-wave item 5 (whole-branch review Finding 8): this comment used to claim "no component
                  type has a renderer yet (ComponentSlot.Live just stringifies settings)", contradicting
                  both of the comments commit c698df5 corrected and false since Task 1.) -->
             <ContentControl x:Name="ComponentRegionHost" VerticalAlignment="Center" Margin="0,0,4,0" />

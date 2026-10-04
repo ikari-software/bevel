@@ -110,7 +110,7 @@ public sealed class SurfaceHost
     /// enforced rule on every surface — and this used to be
     /// <c>role == "Image" ? Image : Custom</c>, which discarded every other declared role. The one
     /// manifest that ships (<c>StackComponentManifest</c>) declares <c>"List"</c>, so the contract's
-    /// own flagship surface lost its role to <c>Custom</c> (whole-branch review fix wave, Finding 3).
+    /// own flagship surface lost its role to <c>Custom</c> (fix-wave item 3 (whole-branch review Finding 3)).
     ///
     /// <para>The role vocabulary IS <see cref="AutomationControlType"/>, so the names are parsed
     /// rather than re-listed in a table that could drift from the enum. Case-insensitively, because a
@@ -118,15 +118,24 @@ public sealed class SurfaceHost
     /// "List". Two deliberate narrowings on top of <c>Enum.TryParse</c>, which is far too permissive
     /// for a third-party-authored string:</para>
     /// <list type="bullet">
+    /// <item><b><c>None</c> is refused explicitly — this is the narrowing with real teeth.</b> A
+    /// component must not be able to erase its own surface from the automation tree: ControlType=None
+    /// makes UIA's control and content views filter the element out entirely, so a surface could
+    /// declare itself invisible to assistive technology while still painting pixels. That is exactly
+    /// the §3.3-rule-1 hole, and fix-wave item 4 measured what it costs for the inert
+    /// placeholder.</item>
     /// <item>ASCII LETTERS ONLY. Every member name is pure letters, while TryParse also accepts
-    /// numeric forms ("11") and — the genuinely dangerous one, measured while writing this — a
-    /// COMMA-SEPARATED list, which it combines bitwise even on a non-flags enum: <c>"Image,Button"</c>
-    /// parses as <c>Image | Button == 9 == ListItem</c>, and <c>Enum.IsDefined</c> says yes. A
-    /// manifest typo must never be able to silently land on an unrelated role that way.</item>
-    /// <item><c>None</c> is refused explicitly, because a component must not be able to erase its own
-    /// surface from the automation tree — that is the exact hole §3.3 rule 1 exists to close, and
-    /// Finding 4 showed what it costs (ControlType=None means UIA's control and content views filter
-    /// the element out entirely).</item>
+    /// numeric forms (<c>"11"</c> → <c>Menu</c>) and — found by running the theory case, not by
+    /// reading it — a COMMA-SEPARATED list, which it combines bitwise even on a NON-flags enum:
+    /// <c>"Image,Button"</c> parses as <c>Image | Button == 9 == ListItem</c>, and
+    /// <c>Enum.IsDefined</c> says yes. Calibration, because the first write-up of this overstated
+    /// it: a manifest may legitimately declare ANY <c>AutomationControlType</c> name by design, so
+    /// <c>"ListItem"</c> was always obtainable directly and this is not a privilege-escalation. What
+    /// it buys is that a typo cannot silently land on an UNRELATED role, plus the <c>None</c> refusal
+    /// above, which the comma form would otherwise have routed around. It also rejects Unicode
+    /// homoglyphs (Cyrillic "Imagе" → <c>Custom</c>). Note the hole was never SHIPPED: pre-fix this
+    /// method honoured only the literal <c>"Image"</c>, so the comma form was introduced by the naive
+    /// parse and narrowed before landing — an implementation-time catch, not a live defect.</item>
     /// </list>
     ///
     /// <para>An UNRECOGNISED role falls back to <see cref="AutomationControlType.Custom"/> rather

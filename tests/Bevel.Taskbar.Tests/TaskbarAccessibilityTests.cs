@@ -184,7 +184,7 @@ public class TaskbarAccessibilityTests
     /// bevel-aqr7: every component slot must be reachable by name, surfaces and inert placeholders
     /// included — a failed component that is invisible to a screen reader is worse than a visible gap.
     ///
-    /// <para>Whole-branch review fix wave, Findings 4 and 6: this used to read
+    /// <para>fix-wave items 4 and 6 (whole-branch review Findings 4 and 9): this used to read
     /// <c>AutomationProperties.GetName(inert.Content)</c>, i.e. the attached property the previous
     /// line had just set — so ANY placeholder shape passed it, including the bare <c>Border</c> whose
     /// <c>NoneAutomationPeer</c> reported <c>ctrl=None isControl=False isContent=False</c> and was

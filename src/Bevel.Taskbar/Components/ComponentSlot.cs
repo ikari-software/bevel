@@ -102,7 +102,7 @@ public sealed class ComponentSlot
         };
         AutomationProperties.SetName(c, $"Component unavailable: {type?.DisplayName ?? inst.TypeId}");
 
-        // Whole-branch review fix wave, Finding 4: the name above was being SET and then filtered
+        // fix-wave item 4 (whole-branch review Finding 4): the name above was being SET and then filtered
         // out. A bare Border's Avalonia peer is NoneAutomationPeer, which reports
         // ControlType=None with IsControlElement=False and IsContentElement=False — probe:
         //   INERT: peer=NoneAutomationPeer ctrl=None isControl=False isContent=False

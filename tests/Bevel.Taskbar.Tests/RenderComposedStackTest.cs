@@ -77,7 +77,7 @@ public class RenderComposedStackTest
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
         Assert.Null(glyphButton.Flyout);
-        // GlyphIcon host (whole-branch review fix wave, Finding 2) around the same Viewbox/Canvas.
+        // GlyphIcon host (fix-wave item 2 (whole-branch review Finding 2)) around the same Viewbox/Canvas.
         var viewbox = Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
         var canvas = Assert.IsType<Canvas>(viewbox.Child);
         Assert.NotEmpty(canvas.Children);   // a glyph that renders an empty Canvas is blank, not drawn

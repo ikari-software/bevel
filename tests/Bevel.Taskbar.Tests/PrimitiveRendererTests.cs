@@ -62,7 +62,7 @@ public class PrimitiveRendererTests
     // Fix round 1, Finding 2: strengthened from Assert.NotNull (which a non-nullable return type
     // can never fail on) to actually assert the rendered shape.
     //
-    // Whole-branch review fix wave, Finding 2: the glyph is now a GlyphIcon host around the same
+    // fix-wave item 2 (whole-branch review Finding 2): the glyph is now a GlyphIcon host around the same
     // Viewbox/Canvas, so that it REBUILDS on Glyphs.ThemeCacheInvalidated instead of holding the
     // brushes it was first built with. The inner shape assertions are unchanged.
     [AvaloniaFact]
@@ -92,7 +92,7 @@ public class PrimitiveRendererTests
     }
 
     /// <summary>
-    /// Whole-branch review fix wave, Finding 2 — the branch's headline claim, for glyphs. Spec §3.3:
+    /// fix-wave item 2 (whole-branch review Finding 2) — the branch's headline claim, for glyphs. Spec §3.3:
     /// "A themable shell cannot let components ship their own pixels wholesale, or 'fidelity =
     /// colours + feel + function' stops holding the moment a user switches theme or re-hues a
     /// colourway. A foreign-rendered component is stale on the next switch." PrimitiveRenderer's own

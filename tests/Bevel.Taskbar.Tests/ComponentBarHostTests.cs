@@ -50,7 +50,7 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
-    /// Whole-branch review fix wave, Finding 6: the old second assertion was
+    /// fix-wave item 6 (whole-branch review Finding 9): the old second assertion was
     /// <c>Assert.Equal("/kept", hidden.Settings["folder"])</c> — a read of the test's OWN record,
     /// which the host never receives a mutable reference to, so no host behaviour could ever fail it.
     /// "Keeps its settings" is only observable by SHOWING the instance again and watching the
@@ -102,7 +102,7 @@ public class ComponentBarHostTests
         var host = Host();
         await host.ApplyAsync(Array.Empty<ComponentInstance>(), CancellationToken.None);
 
-        // Whole-branch review fix wave, Finding 6: this used to be Assert.NotNull(host.View), which
+        // fix-wave item 6 (whole-branch review Finding 9): this used to be Assert.NotNull(host.View), which
         // cannot fail — View => _panel, a non-nullable readonly field initialised inline. Spec §6's
         // criterion ("zero resolvable components still renders a bar") is about the PANEL being a
         // real, empty, mounted bar region, so assert that instead.
@@ -361,7 +361,7 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
-    /// Whole-branch review fix wave, Finding 1 (BLOCKING). <c>ApplyAsync</c> serialises only against
+    /// fix-wave item 1 (whole-branch review Finding 1) (BLOCKING). <c>ApplyAsync</c> serialises only against
     /// ITSELF (<c>_applyGate</c>); <c>DisposeAsync</c> used to take nothing at all. So a window close
     /// landing while a settings push was mid-<c>ConnectAsync</c> — an ordinary shutdown interleaving,
     /// not an exotic one — left the apply free to finish: it added its channel to <c>_channels</c>
@@ -440,15 +440,25 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
-    /// <c>DisposeAsync</c> now disposes <c>_applyGate</c> (the review noted it never was). Disposing a
-    /// <see cref="SemaphoreSlim"/> while a queued <c>ApplyAsync</c> sits inside <c>WaitAsync</c> makes
-    /// that wait throw <see cref="ObjectDisposedException"/> — and the production caller is
-    /// fire-and-forget (<c>_ = Task.Run(() =&gt; host.ApplyAsync(...))</c>), where a fault is an
-    /// unobserved task exception nothing can handle. So an apply racing the gate's disposal must
-    /// return quietly. Two applies and a dispose, all overlapping, asserted by the absence of a fault.
+    /// Re-review N1, rewritten. The previous version of this test claimed to exercise an apply
+    /// racing <c>_applyGate</c>'s DISPOSAL, on the theory that disposing a
+    /// <see cref="SemaphoreSlim"/> faults a queued <c>WaitAsync</c> with
+    /// <see cref="ObjectDisposedException"/>. Both halves were wrong. Disposal faults only a NEW
+    /// <c>WaitAsync</c> and the synchronous <c>Wait</c>; an already-queued async waiter is abandoned
+    /// at <c>WaitingForActivation</c> forever. And with the real ten-second wait the test never
+    /// reached that case at all — the queue drains FIFO before dispose acquires — so it passed while
+    /// documenting behaviour it never touched.
+    ///
+    /// <para>So: the gate is no longer disposed at all, and this now asserts what GENUINELY happens.
+    /// Three overlapping calls, each outcome named rather than implied: every apply completes (not
+    /// abandoned, not faulted), the applies that ran after the disposed flag was set built nothing,
+    /// and a later apply against the dead host is still a quiet no-op. The bounded
+    /// <see cref="Task.WhenAny(Task[])"/> is the load-bearing part — the failure mode this guards is
+    /// a task that never completes, which an unbounded <c>WhenAll</c> would turn into a wedged test
+    /// host rather than a red test.</para>
     /// </summary>
     [AvaloniaFact]
-    public async Task Applies_racing_the_gates_disposal_return_quietly_rather_than_faulting()
+    public async Task Applies_overlapping_a_dispose_all_complete_as_no_ops()
     {
         var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
         r.Register(StackComponentManifest.Create(), _ => new DelayedChannel(TimeSpan.FromMilliseconds(30)));
@@ -459,13 +469,83 @@ public class ComponentBarHostTests
         var second = host.ApplyAsync(new[] { Stack("/two") }, CancellationToken.None);
         var dispose = host.DisposeAsync().AsTask();
 
-        await Task.WhenAll(first, second, dispose);   // a fault on any of these fails the test
+        var all = Task.WhenAll(first, second, dispose);
+        Assert.Same(all, await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(30))));
+        await all;   // surfaces a fault on any of the three
+
         Assert.Empty(host.Slots);
 
         // And a further apply against the disposed host is still a quiet no-op, not a throw.
         await host.ApplyAsync(new[] { Stack("/three") }, CancellationToken.None);
         Assert.Empty(host.Slots);
     }
+
+    /// <summary>
+    /// Re-review N1, the case nothing covered: <c>DisposeAsync</c> actually TAKING its timeout
+    /// branch. With the production ten-second wait that branch is unreachable in a test — the queued
+    /// apply is granted the gate first and the wait never expires — which is exactly why the branch's
+    /// written safety argument survived two rounds while being false. Forced here with a zero wait.
+    ///
+    /// <para>Before the N1 fix this hung indefinitely: dispose gave up, called
+    /// <c>_applyGate.Dispose()</c>, and the queued <c>ApplyAsync</c> sitting inside <c>WaitAsync</c>
+    /// was abandoned at <c>WaitingForActivation</c> — measured past 120 s with the test host needing
+    /// to be killed. Now the gate is never disposed, so the queued apply is granted it when the
+    /// in-flight one releases, runs its <c>IsDisposed</c> early-return, and completes.</para>
+    ///
+    /// <para>Asserted with a bounded wait so the hang fails LOUDLY instead of wedging the run, and
+    /// with the properties the timeout branch must still deliver: the channel the abandoned apply
+    /// created is disposed and unsubscribed (that is the BLOCKING property — a leaked
+    /// <c>RemoteComponentChannel</c> keeps its peer identity authenticated), and nothing reaches the
+    /// panel.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_dispose_that_times_out_waiting_for_an_apply_still_lets_that_apply_finish()
+    {
+        using var connectEntered = new ManualResetEventSlim(false);
+        using var releaseConnect = new ManualResetEventSlim(false);
+
+        var channel = new GatedChannel(connectEntered, releaseConnect);
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), _ => channel);
+        var geometry = new BarGeometry(1);
+        // Zero wait: DisposeAsync cannot acquire the gate the in-flight apply holds, so it takes the
+        // timeout branch deterministically rather than on a ten-second wall clock.
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry, TimeSpan.Zero);
+
+        var inFlight = Task.Run(() => host.ApplyAsync(new[] { Stack("/parked") }, CancellationToken.None));
+        Assert.True(connectEntered.Wait(TimeSpan.FromSeconds(10)), "the apply never reached ConnectAsync");
+
+        // A second apply queues BEHIND the gate the parked apply holds — this is the task N1 showed
+        // being abandoned at WaitingForActivation forever once dispose disposed the semaphore under
+        // it. Started before the dispose, so it is genuinely a queued waiter rather than a later
+        // caller.
+        var queued = Task.Run(() => host.ApplyAsync(new[] { Stack("/queued") }, CancellationToken.None));
+
+        await host.DisposeAsync();   // times out immediately and tears down without the gate
+
+        releaseConnect.Set();
+
+        var both = Task.WhenAll(inFlight, queued);
+        Assert.Same(both, await Task.WhenAny(both, Task.Delay(TimeSpan.FromSeconds(30))));
+        await both;
+
+        Assert.Equal(1, channel.Disposals);
+        Assert.False(channel.HasFrameSubscribers, "FrameReady is still wired to a torn-down host");
+        Assert.Empty(host.Slots);
+        Assert.Empty(Assert.IsType<TaskbarComponentsPanel>(host.View).Children);
+    }
+
+    // Re-review N3 (dispose racing a dispose) was ATTEMPTED here and deliberately NOT kept. A test
+    // was written — two concurrent DisposeAsync calls against a host with one live channel, asserting
+    // the channel is disposed exactly once — and then mutation-tested against both ways the guard can
+    // break: replacing Interlocked.Exchange with a non-atomic check-then-set (5 runs), and deleting
+    // the idempotence guard outright. It passed every time. The reason is worth more than the test:
+    // teardown is idempotent by a SECOND, independent mechanism — DisposeChannelsAsync
+    // snapshot-and-clears _channels under _channelsGate, so whichever call gets there first leaves an
+    // empty list and the other disposes nothing, flag or no flag. The flag's atomicity is therefore
+    // unobservable from outside the class, which is exactly why the re-review could only
+    // read-verify it. Shipping a green test for a property no mutation can falsify would read as
+    // coverage while proving nothing, which is the failure this whole plan has been correcting.
 
     /// <summary>A channel whose <c>ConnectAsync</c> parks until the test releases it, so a dispose can
     /// be interleaved at exactly the point Finding 1 names — inside the one genuinely long await the

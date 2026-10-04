@@ -225,7 +225,7 @@ public class ComponentBusAuthTests
         Assert.Contains(received, e => expected(e));
     }
 
-    // Whole-branch review fix wave, Finding 7. ComponentBusServer drops an inbound ThemePush by
+    // fix-wave item 7 (whole-branch review Finding 12). ComponentBusServer drops an inbound ThemePush by
     // PayloadCase BEFORE the per-instance binding check, because ThemePush carries no instance_id at
     // all (it is bar→component only) — so the generic binding check structurally CANNOT cover it, and
     // InstanceOf would return null for it, letting it through completely unbound. That reasoning was
