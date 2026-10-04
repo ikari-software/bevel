@@ -1,0 +1,85 @@
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Headless.XUnit;
+using Bevel.Core.Components;
+using Bevel.Taskbar.Components;
+using Xunit;
+
+namespace Bevel.Taskbar.Tests;
+
+/// <summary>
+/// A flyout's CHROME is Bevel's, so a theme switch recolours it; its CONTENT is whatever the
+/// component declared, which may include a surface. Spec §3.3 calls that combination the useful case,
+/// and it is exactly what the Downloads stack declares.
+/// </summary>
+[Collection("TaskbarTheme")]
+public class PrimitiveRendererFlyoutTests
+{
+    private static ComponentState Empty() => new("inst-1", new Dictionary<string, string>(), false);
+
+    private static Control Render(ComponentPrimitive p)
+        => PrimitiveRenderer.Render(p, Empty(), 16, (_, _) => { });
+
+    [AvaloniaFact]
+    public void A_flyout_primitive_renders_a_button_carrying_a_flyout()
+    {
+        var c = Render(new FlyoutPrimitive("grid", new ComponentPrimitive[] { new LabelPrimitive("l", "L") }));
+        var button = Assert.IsType<Button>(c);
+        Assert.NotNull(button.Flyout);
+
+        // This direct cast is only correct because the flyout arm opts out of the interactive
+        // wrapper (Render() recognises the Button it already returns and does not wrap it a
+        // second time). If that rule regressed, `c` would be a wrapper Button whose Content is
+        // ANOTHER Button — so asserting the content is not itself a Button is what actually pins
+        // the no-double-wrap rule; the IsType<Button> cast above would still pass either way.
+        Assert.IsNotType<Button>(button.Content);
+    }
+
+    [AvaloniaFact]
+    public void The_flyout_content_is_the_declared_children_rendered_in_order()
+    {
+        var c = Render(new FlyoutPrimitive("grid", new ComponentPrimitive[]
+        {
+            new LabelPrimitive("a", "A"), new LabelPrimitive("b", "B"),
+        }));
+        var flyout = Assert.IsType<Flyout>(Assert.IsType<Button>(c).Flyout);
+        var panel = Assert.IsType<StackPanel>(flyout.Content);
+        Assert.Equal(2, panel.Children.Count);
+    }
+
+    [AvaloniaFact]
+    public void A_flyout_with_null_children_renders_without_throwing()
+        => Assert.NotNull(Render(new FlyoutPrimitive("grid", null!)));
+
+    [AvaloniaFact]
+    public void A_flyout_nested_in_a_flyout_still_renders_its_depth()
+    {
+        var inner = new FlyoutPrimitive("inner", new ComponentPrimitive[] { new LabelPrimitive("l", "L") });
+        var c = Render(new FlyoutPrimitive("outer", new ComponentPrimitive[] { inner }));
+        var panel = Assert.IsType<StackPanel>(Assert.IsType<Flyout>(Assert.IsType<Button>(c).Flyout).Content);
+        Assert.IsType<Button>(panel.Children[0]);
+    }
+
+    // The stack's real declared shape: a glyph beside a flyout containing a surface. Strengthened
+    // from the brief's version (which only checked Children[1] is a Button): now that every
+    // interactive primitive is wrapped in a Button, the glyph at Children[0] is ALSO a Button, so
+    // "Children[1] is a Button" alone no longer distinguishes a glyph from a flyout — it would pass
+    // even if the two arms were swapped. Pinning the glyph's wrapper to have a null Flyout and a
+    // Viewbox Content (the shape Task 1's glyph tests assert), and the flyout's own Button to have
+    // a non-null Flyout, is what actually proves each arm renders the primitive it was given.
+    [AvaloniaFact]
+    public void The_stack_manifests_declared_tree_renders_a_glyph_and_a_flyout()
+    {
+        var manifest = StackComponentManifest.Create();
+        var strip = Assert.IsType<StackPanel>(
+            PrimitiveRenderer.RenderAll(manifest.View, Empty(), 16, (_, _) => { }));
+        Assert.Equal(2, strip.Children.Count);
+
+        var glyphButton = Assert.IsType<Button>(strip.Children[0]);
+        Assert.IsType<Viewbox>(glyphButton.Content);
+        Assert.Null(glyphButton.Flyout);
+
+        var flyoutButton = Assert.IsType<Button>(strip.Children[1]);
+        Assert.NotNull(flyoutButton.Flyout);
+    }
+}

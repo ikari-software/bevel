@@ -117,24 +117,41 @@ public static class PrimitiveRenderer
                 return d;
             }
 
-            // Flyout and surface are Task 2 and Task 3. Until then a declared one renders a themed
-            // placeholder at its intrinsic size rather than vanishing, so layout stays honest.
+            // Surface is Task 3. Until then a declared one renders a themed placeholder at its
+            // intrinsic size rather than vanishing, so layout stays honest.
             case SurfacePrimitive surface:
                 return Placeholder(surface.IntrinsicWidth, surface.IntrinsicHeight, surface.AccessibleName);
 
-            case FlyoutPrimitive:
-                // Already its OWN borderless themed Button, not a bare Border — a flyout opens on
-                // click, so it needs to be the interactive element itself (Render() recognises the
-                // Button and attaches input directly to it, rather than wrapping a second one around
-                // it). Task 2 fills in what it opens; the shape here is what it swaps the content of.
+            case FlyoutPrimitive flyout:
+            {
+                // Chrome is Bevel's (so a theme switch recolours it); content is the component's
+                // declared children, which may themselves include a surface — spec §3.3's "useful
+                // case". The content lives in the Flyout's own popup visual tree, not inside this
+                // Button, so a Button rendered among those children (a nested interactive primitive)
+                // is not the nested-button problem the wrapper rule below guards against.
+                var content = RenderAll(
+                    flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput);
+
+                // An anchor with nothing published to it and no visible chrome would be a zero-width,
+                // invisible click target — a usability bug on a taskbar, not a cosmetic one. MinWidth/
+                // MinHeight pinned to glyphSize (the same size every sibling primitive in this tree
+                // renders at — not a literal) keep the anchor a real, always-present hit target even
+                // when Value() is null, rather than collapsing to nothing. The Downloads stack's own
+                // manifest pairs this primitive with a GlyphPrimitive sibling that supplies the
+                // visible affordance, so staying content-empty there is a deliberate choice, not an
+                // oversight: the fallback is "stay a real hit target", never conjured text or colour.
                 return new Button
                 {
-                    Content = Placeholder(glyphSize, glyphSize, "Flyout"),
-                    Background = null,
+                    Content = Value(state, flyout.Key),
+                    MinWidth = glyphSize,
+                    MinHeight = glyphSize,
+                    Padding = new Avalonia.Thickness(1),
                     BorderThickness = default,
-                    Padding = new Avalonia.Thickness(0),
+                    Background = null,
                     VerticalAlignment = VerticalAlignment.Center,
+                    Flyout = new Flyout { Content = content, Placement = PlacementMode.Top },
                 };
+            }
 
             default:
                 // Verified against ManifestValidator.ValidateView (Bevel.Core.Components): it has no
