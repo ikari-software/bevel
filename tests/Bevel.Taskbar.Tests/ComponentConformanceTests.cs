@@ -299,6 +299,24 @@ public class ComponentConformanceTests
         }
     }
 
+    /// <summary>
+    /// Whole-branch review fix wave, Finding 6. Fix round 1 asked for an assertion on both legs and
+    /// got <c>Assert.True(task.IsCompletedSuccessfully)</c>, which discriminates on the remote leg
+    /// (<c>SendTo</c> only enqueues) but is TAUTOLOGICAL on the local one, where
+    /// <c>PushThemeAsync</c> is <c>=&gt; Task.CompletedTask</c> by construction — an assertion that
+    /// reads as coverage on a leg where no implementation of that body could fail it.
+    ///
+    /// <para>The shared property that DOES discriminate on both legs is the one the bar's own
+    /// lifecycle actually depends on: <c>a theme push may arrive at any point in a channel's life,
+    /// including BEFORE ConnectAsync has returned, and must neither throw nor disturb the channel</c>.
+    /// That window is real and narrow — <c>ComponentBarHost.ApplyCoreAsync</c> adds a channel to
+    /// <c>_channels</c> (making it visible to <c>OnThemeChanged</c>, which runs on the UI thread)
+    /// several lines BEFORE it awaits <c>ConnectAsync</c>, so a theme switch landing inside a connect
+    /// pushes into a channel that has no instance bound yet. An implementation on either leg that
+    /// assumed connect-state — dereferencing a cached instance id, or resetting the state cache on a
+    /// push — fails here, and fails identically on both. Spec §7's "identical assertions" is then met
+    /// by something with teeth rather than by a shared tautology.</para>
+    /// </summary>
     [Theory]
     [MemberData(nameof(Channels))]
     public async Task Pushing_a_theme_reaches_a_remote_peer_as_a_ThemePush_envelope(string kind)
@@ -308,20 +326,23 @@ public class ComponentConformanceTests
         using (scope)
         await using (ch)
         {
-            await ch.ConnectAsync(inst, CancellationToken.None);
-
             var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
-            var task = ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
 
-            // Fix round 1, Finding 5: an IDENTICAL assertion on BOTH legs, not just the remote one
-            // — spec §7 requires identical assertions across local and remote, and a branch with
-            // nothing asserted on one leg reads as coverage while proving nothing (the previous
-            // version of this test had no Assert at all on `kind == "local"`). PushThemeAsync is
-            // fire-and-forget by construction on BOTH paths — local because it is a true no-op,
-            // remote because SendTo only enqueues onto the bus's NetMQQueue and never awaits the
-            // actual send — so the returned task is ALREADY complete the instant it comes back,
-            // for either implementation. That is a real, shared, observable property of the
-            // contract, not a restated "did not throw".
+            // (1) BEFORE connect — the bar's real interleaving. Must not throw, on either leg.
+            var early = ch.PushThemeAsync(argb, revision: 4, CancellationToken.None);
+            Assert.True(early.IsCompletedSuccessfully);   // never blocks a theme switch on a component
+            await early;
+
+            // (2) And the channel is undisturbed by it: connect still returns THIS instance's own
+            // state, with its own settings. Discriminating on both legs — a push that cleared or
+            // rebound the channel's state fails here whichever implementation did it.
+            var state = await ch.ConnectAsync(inst, CancellationToken.None);
+            Assert.Equal(inst.InstanceId, state.InstanceId);
+            Assert.Equal("/Downloads", state.Values["folder"]);
+            Assert.False(state.Inert);
+
+            // (3) A second push, now connected, behaves the same way.
+            var task = ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
             Assert.True(task.IsCompletedSuccessfully);
             await task;
 
@@ -330,15 +351,19 @@ public class ComponentConformanceTests
                 // Additional, STRONGER evidence for the remote leg only: the envelope actually
                 // reaches the peer over a real socket, with every field intact. More assertions on
                 // one leg is fine; the point Finding 5 raised is a leg with none at all.
+                // The FIRST downstream envelope is the pre-connect push at revision 4 — proving (1)
+                // was really delivered, not merely swallowed without throwing.
                 var env = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
                 Assert.NotNull(env);
                 Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
                 Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
-                Assert.Equal(5u, env.Theme.Revision);
+                Assert.Equal(4u, env.Theme.Revision);
+
+                var second = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
+                Assert.NotNull(second);
+                Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, second!.PayloadCase);
+                Assert.Equal(5u, second.Theme.Revision);
             }
-            // Local: nothing further to assert beyond the shared IsCompletedSuccessfully check
-            // above — PushThemeAsync is a documented no-op (LocalComponentChannel.cs), because a
-            // built-in has no process boundary to push tokens across.
         }
     }
 

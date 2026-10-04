@@ -76,7 +76,10 @@ public class ComponentThemePushTests
         host.OnThemeChanged();   // must not throw
 
         Assert.True(host.Surfaces.Revision > revisionBefore);   // pushes to nobody, but still bumps
-        Assert.NotNull(host.View);
+        // Whole-branch review fix wave, Finding 6: Assert.NotNull(host.View) cannot fail (View =>
+        // _panel, a non-nullable readonly field). "Neither blanks the region" is about the panel's
+        // CONTENTS being untouched by a push with nothing to push to.
+        Assert.Empty(Assert.IsType<TaskbarComponentsPanel>(host.View).Children);
         Assert.Empty(host.Slots);
 
         await host.DisposeAsync();
