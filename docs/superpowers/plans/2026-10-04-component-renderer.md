@@ -2,7 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Render the primitive vocabulary the component contract already specifies — including arbitrary bitmap streaming via `surface` — so a manifest-declared component actually appears on the bar, and the stacks region composes from the component list for real.
+**Goal:** Render the primitive vocabulary the component contract already specifies — including arbitrary bitmap streaming via `surface` — so a manifest-declared component actually appears on the bar, proven end-to-end through the production entry point.
+
+**Explicitly NOT in scope:** replacing the legacy stacks UI with the component path. That needs contract additions the renderer does not supply (a per-instance accessible name, a boolean attention cue, a declared "Open folder" affordance) plus something that actually paints the preview surface. Attempting it here would re-ship the regression `bevel-k3pr` exists to close. See Task 5's scope ruling; the switchover is `bevel-5nx3`.
 
 **Architecture:** `ComponentSlot` walks `ComponentManifest.View` and builds one themed Avalonia control per primitive, binding values from `ComponentState.Values` by primitive key. `surface` regions are `Image`s whose pixels arrive through the existing `MmfBgraPool` shared-memory transport, notified by a `FrameReady` envelope. Theme and colourway changes push tokens to the component and bump a revision it repaints against. Input is forwarded back as a semantic `ComponentInput`.
 
@@ -54,7 +56,7 @@ Five conditions the spec implies that no happy path exercises. Each gets a test 
 | **Modify** `src/Bevel.Taskbar/Components/LocalComponentChannel.cs`, `RemoteComponentChannel.cs` | Implement those members; remote dispatches `FrameReady`/`ThemePush`/`Heartbeat` |
 | **Modify** `src/Bevel.Taskbar/Components/ComponentBarHost.cs` | Routes frames to `SurfaceHost`, pushes theme on switch, forwards input |
 | **Modify** `src/Bevel.Taskbar/Components/SurfaceHost.cs` | Hands out the `WriteableBitmap` a slot paints into |
-| **Modify** `src/Bevel.Taskbar/TaskbarView.axaml.cs` | Widens `ApplyComponentRegion`'s filter to `Stack` once the renderer can draw it |
+| **Modify** `src/Bevel.Taskbar/TaskbarView.axaml.cs` | Widens `ApplyComponentRegion`'s filter to `Stack` so the production path composes a stack slot; the legacy block stays |
 
 ---
 
@@ -435,6 +437,11 @@ git commit -m "feat(components): render glyph, label, badge and separator from t
 
 The flyout chrome is Bevel's (so it is themed, and a colourway switch recolours it); the *content* is whatever the component declared, which may itself include a `surface`. That combination is what spec §3.3 calls "the useful case".
 
+**Carried ruling from Task 1's fix round — read before writing the arm.** Task 1 originally attached gesture handlers directly to each primitive's bare control. That left keyboard activation dead, because `KeyDown` bubbles *upward* from the focused element and a bare `TextBlock` is not focusable. The fix: an interactive primitive's visual becomes the `Content` of a borderless themed `Button`, which inherits hover, pressed, focus adorner, Space/Enter activation and `ControlType=Button` from the active skin. Two consequences for this task:
+
+- The `FlyoutPrimitive` arm returns **its own** `Button` already. It must **not** be wrapped a second time — one `Button` per interactive primitive, never nested. Check how the interactive wrapper is applied in `PrimitiveRenderer` as it now stands and make sure the flyout arm opts out of it.
+- Nested interactive primitives *inside* a flyout's content are fine and get their own wrappers. A `Button` inside a `Flyout`'s content is not a nested-button problem, because the flyout's content is in a separate popup visual tree, not inside the anchor button.
+
 - [ ] **Step 1: Write the failing tests**
 
 Create `tests/Bevel.Taskbar.Tests/PrimitiveRendererFlyoutTests.cs`:
@@ -565,6 +572,13 @@ git commit -m "feat(components): render FlyoutPrimitive as a themed flyout over 
 - Produces: `SurfaceFrameReader(MmfBgraPool pool)` with `bool TryReadInto(string key, WriteableBitmap target)`; `SurfaceHost.BitmapFor(string instanceId, string primitiveKey) → WriteableBitmap`; `IComponentChannel.FrameReady` event carrying `(string instanceId, string primitiveKey, uint slot, ulong frame, uint width, uint height)`.
 
 **The frame path, end to end.** The component writes BGRA into the shared pool under a key derived from its instance and primitive, then sends a `FrameReady` envelope naming the slot and frame number. The bar validates ownership and ordering through `SurfaceHost.TryAcceptFrame`, reads the pixels with `SurfaceFrameReader`, and blits them into the `WriteableBitmap` the slot's `Image` already shows. **Pixels never traverse the bus** — only the notification does.
+
+**Security context, verified against source before this task was written — do not re-derive it, and do not weaken it.**
+
+- `ComponentBusServer.InstanceOf` **already** covers `PayloadOneofCase.FrameReady` and `Heartbeat`, so the bus-level peer→instance binding check is in force for frames the moment you dispatch them. You do not need to add a case there. Read its doc comment before touching that file: the invariant is that *every* non-Hello payload carrying an `instance_id` must appear in that switch, because an omission returns null and **silently** disables binding rather than failing loudly. That exact omission shipped once for `Input` and let an authenticated peer claim any instance.
+- `RemoteComponentChannel.OnBusMessage` currently reads `if (identity != _peerIdentity) return;` then `if (env.PayloadCase != State) return;`. You will restructure the second check into a switch to admit `FrameReady`, `Theme` and `Heartbeat`. **Keep the `identity` check first and unchanged**, and keep the channel's own per-instance binding check that follows the `State` decode — the channel re-checks what the bus already checked on purpose, because the two run in different processes in some configurations.
+- `FrameReady` carries `instance_id`, `primitive_key`, `slot`, `frame`, `width`, `height`. A frame naming a `(instance, primitive)` pair this channel does not own must be dropped, not merely ignored by `SurfaceHost` — `TryAcceptFrame` is the ownership gate, so route every frame through it and paint only on a `true` return.
+- `ThemePush` is **bar→component only** and carries no `instance_id`. `ComponentBusServer` drops it by `PayloadCase` before `InstanceOf` is consulted, precisely because the generic binding check structurally cannot validate it. Your outbound `PushThemeAsync` sends it downward via the server's `SendTo`; nothing may accept one travelling upward.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -902,7 +916,19 @@ Add to `ComponentBarHost`:
 
 `CurrentTokens()` reads the handful of `Bevel.Brush.*` tokens a surface plausibly needs from `Application.Current.Resources` as ARGB hex. Keep the set small and documented; a component does not need the whole theme.
 
-Subscribe `OnThemeChanged` where the view already reacts to a theme switch, alongside the existing `Glyphs.InvalidateThemeCache()` path.
+**Where to subscribe — verified against source, use this and do not go looking for a view-level hook.** Subscribe to **`Glyphs.ThemeCacheInvalidated`** (in `Bevel.UI`). It is the one event that already fires for every recolour path in the app, because all three engines call `Glyphs.InvalidateThemeCache()`, which raises it:
+
+| Engine | Call site | What changed |
+|---|---|---|
+| `ThemeService` | `ThemeService.cs:143` | the whole token bundle was swapped (theme change) |
+| `LunaVariant` | `LunaVariant.cs:200` | a Luna variant's colours (colourway re-hue) |
+| `ColorSchemeService` | `ColorSchemeService.cs:81` | classic colour-scheme colours (colourway re-hue) |
+
+This matters because spec §7 requires the push on **every theme AND colourway change**, and the two runtime recolour engines *override* static theme tokens — so a colourway re-hue produces the same token keys with different values and is as much a repaint trigger as a theme swap. Subscribing to a theme-variant event alone would miss both colourway engines, which is precisely the `bevel-voqo` staleness class.
+
+`GlyphIcon.cs:52-62` is the existing worked example of this exact subscription, including unsubscribing on detach. **Follow its lifecycle discipline:** `ThemeCacheInvalidated` is a `static` event, so a `ComponentBarHost` that subscribes and never unsubscribes leaks itself for the process lifetime and will keep pushing themes to disposed channels. Unsubscribe in `ComponentBarHost`'s existing disposal path, and add a test proving a disposed host stops receiving pushes.
+
+The event is documented as raised on the UI thread, so `OnThemeChanged` may touch `_channels` directly — but it must not *await* anything, which is why the pushes are fire-and-forget with their faults observed.
 
 - [ ] **Step 4: Run the tests**
 
@@ -918,47 +944,59 @@ git commit -m "feat(components): push theme tokens and a rising revision on ever
 
 ---
 
-### Task 5: Compose the stacks region for real
+### Task 5: Prove the stack's declared tree renders through the production entry point
 
 **Files:**
-- Modify: `src/Bevel.Taskbar/TaskbarView.axaml`, `src/Bevel.Taskbar/TaskbarView.axaml.cs`
+- Modify: `src/Bevel.Taskbar/TaskbarView.axaml` (comment only), `src/Bevel.Taskbar/TaskbarView.axaml.cs`
 - Test: `tests/Bevel.Taskbar.Tests/ComponentRegionFilterTests.cs`, `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`
 
-This is the task that makes spec §9's acceptance true: *"the bar is composed from a component registry with an ordered list, multiple instances, per-instance settings and visibility."*
+**Scope ruling — read this before anything else.** An earlier draft of this task said "widen the filter to `Stack` and delete the legacy stacks `ItemsControl`". **Do not do that.** Diffing what the legacy block renders (`TaskbarView.axaml:343-374`) against what `StackComponentManifest` declares shows the manifest cannot yet reach parity: there is no new-item attention cue, no way for a component to publish a per-instance accessible name or tooltip (so every stack would announce as "Folder stack"), nothing painting the preview surface, and no declared "Open folder" affordance. Switching over now would re-ship the regression `bevel-k3pr` exists to close. The switchover needs contract additions and is tracked as `bevel-5nx3`, which enumerates all four gaps.
+
+**What this task does instead:** prove the renderer is real by rendering the stack's *declared* tree through the production call path, with the legacy block left exactly where it is. Zero user-visible change.
 
 - [ ] **Step 1: Write the failing render test**
 
-Create `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs` — a headless **real-pixel** render of the composed region, in the style of the existing `Render*` tests (`UseSkia()` + `UseHeadlessDrawing=false` is already configured in `TestAppBuilder`). Assert that the composed stack slot contains a non-blank glyph region and a button carrying a flyout, by counting non-background pixels in the slot's bounds rather than by eyeballing. Model it on the existing `RenderStackGridTest` for harvesting shape.
+Create `tests/Bevel.Taskbar.Tests/RenderComposedStackTest.cs`. Model it on the existing `RenderStackGridTest.cs` for harness shape (`TestAppBuilder` already configures `UseSkia()` + `UseHeadlessDrawing=false`, so `CaptureRenderedFrame()` yields real pixels).
 
-Also update `ComponentRegionFilterTests`: the filter now admits `Stack`, so the full migrated list must produce exactly the Stack slots — one per configured folder — and still exclude every unmigrated type.
+It must go through **`ComponentBarHost.ApplyAsync`** — not `ComponentSlot.Live`, and not a hand-built slot list. Four defects in the previous sub-project escaped because tests called helpers directly instead of the production entry point, and `ApplyAsync` is where the off-thread `Task.Run` and the single `Dispatcher.UIThread.InvokeAsync` hop live. Assert:
+
+1. Applying one `ComponentInstance` of `TaskbarComponentTypes.Stack` to a host whose registry has `StackComponentManifest.Create()` registered yields exactly one non-inert slot.
+2. That slot's visual tree contains a `Button` whose `Content` is the glyph's visual shape (a `Viewbox` over a non-empty `Canvas`) and whose `Flyout` is null.
+3. It also contains a `Button` with a non-null `Flyout`, and that flyout's content contains the surface's `Image`, sized to the manifest's declared 320×98.
+4. Rendering the host's `View` to a bitmap produces **non-background pixels in the glyph's bounds** — count them rather than eyeballing. A glyph that renders blank passes every structural assertion above, which is the failure mode this step exists to catch.
 
 - [ ] **Step 2: Run to verify it fails**
 
-Expected: FAIL — the filter is still `Array.Empty<ComponentInstance>()`.
+Run: `dotnet test tests/Bevel.Taskbar.Tests/Bevel.Taskbar.Tests.csproj --filter RenderComposedStackTest`
+Expected: FAIL — `ApplyComponentRegion` returns `Array.Empty<ComponentInstance>()`, so nothing composes. The test must fail for *that* reason; if it fails on harness setup instead, fix the harness before continuing.
 
-- [ ] **Step 3: Widen the filter and remove the legacy block**
+- [ ] **Step 3: Widen the production filter to `Stack`**
 
-In `ApplyComponentRegion`, filter to `TaskbarComponentTypes.Stack` (the comment the previous plan left behind explains the staging). In `TaskbarView.axaml`, remove the restored legacy stacks `ItemsControl` — the component path now renders it — and leave `ComponentRegionHost` in its place. Restore `TaskbarViewModel`'s `StacksViewModel` construction to `Enumerable.Empty<string>()` and update `TaskbarViewModelSubscriptionOrderTests` back to `["subscribe", "read"]`, since the one-shot folder read goes away again.
+In `TaskbarView.axaml.cs`'s `ApplyComponentRegion`, filter the persisted component list to `TaskbarComponentTypes.Stack` instead of returning empty. **Leave `TaskbarView.axaml`'s legacy `ItemsControl` in place** — the component region and the legacy block both render, which is acceptable only because the component region is not yet given any instances in a shipped configuration. Verify that claim before you rely on it: read how `ApplyComponentRegion` is seeded and state in your report whether a stock install now shows two stack affordances. **If it does, that is a regression — stop and report it rather than shipping it.**
 
-**Do this only once the render test proves the composed stack draws.** The previous attempt removed the legacy block before anything could render it, which is how a shipped feature became a path-labelled button.
+- [ ] **Step 4: Update the stale comment**
 
-- [ ] **Step 4: Verify by eye as well as by test**
+`TaskbarView.axaml:340-342` says "the component substrate has no renderer yet". That is no longer true. Reword it to say the renderer exists, the legacy block remains because the manifest cannot yet express the new-item cue, per-instance accessible name, or painted previews, and name `bevel-5nx3` as the follow-up. CLAUDE.md requires comments stay honest; a comment that is now false is a defect.
 
-Run the full assembly, and additionally harvest the composed region's render to a file and look at it. A test that counts pixels can pass on a glyph in the wrong place. Attach the harvested image path to your report.
+- [ ] **Step 5: Update the filter test**
 
-- [ ] **Step 5: Run everything**
+In `ComponentRegionFilterTests`, the filter now admits `Stack`. Update it to assert the full migrated list produces exactly the Stack slots and still excludes every unmigrated type, naming them.
+
+- [ ] **Step 6: Verify by eye as well as by test**
+
+Harvest the composed region's render to a PNG and look at it. A pixel count can pass on a glyph drawn in the wrong place. Attach the file path to your report.
+
+- [ ] **Step 7: Run everything**
 
 Run: `dotnet build Bevel.sln -clp:ErrorsOnly && dotnet test Bevel.sln`
-Expected: only the two documented pre-existing failures.
+Expected: only the documented pre-existing `SymlinkCopyTest` failure.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 8: Commit**
 
 ```bash
 git add src/Bevel.Taskbar tests/Bevel.Taskbar.Tests
-git commit -m "feat(components): compose the stacks region from the component list for real"
+git commit -m "feat(components): compose the stacks region through the production path, legacy block retained"
 ```
-
----
 
 ## Deferred, with reasons
 
