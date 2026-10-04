@@ -72,7 +72,14 @@ public sealed class SurfaceFrameBuffer : IDisposable
     // ---- Region format --------------------------------------------------------------------------
     // Header (fixed 64 bytes; every multi-byte field is naturally aligned, and a view accessor over
     // offset 0 is page-aligned, so each field's load/store is a single atomic CPU access on
-    // x64/arm64 — the same argument MmfBgraPool's header rests on):
+    // x64/arm64 — the same argument MmfBgraPool's header rests on).
+    //
+    // 64-BIT ONLY, and ENFORCED in CreateOrOpen rather than merely assumed (fix round 1, Finding 9):
+    // the whole seqlock rests on `seq` being read and written WHOLE. On a 32-bit runtime an 8-byte
+    // accessor store is two 4-byte stores, so a reader could observe half of one sequence value and
+    // half of another — the lock would break SILENTLY, returning torn frames with every test still
+    // green. A 32-bit port would need an interlocked 64-bit store or a 32-bit sequence counter; until
+    // one exists, failing loudly at open is the only honest option.
     //   [ 0] uint32 magic
     //   [ 4] uint32 layoutVersion
     //   [ 8] uint64 seq            <- the seqlock: EVEN = stable, ODD = flip in progress
@@ -112,12 +119,19 @@ public sealed class SurfaceFrameBuffer : IDisposable
     private readonly int _maxBgraBytes;
     private readonly bool _isWriter;
     private long _seqRetries;
+    private volatile bool _disposed;
 
     // A reader that couldn't attach (no writer has created the region yet, wrong geometry, foreign
     // magic) is DETACHED: null accessor, every read misses. A reader must NEVER create, resize or
     // initialize the shared region — doing so could zero a frame the writer just published. Same
     // rule, and the same reason, as MmfBgraPool's reader role.
-    private bool Detached => _accessor is null;
+    //
+    // A DISPOSED instance counts as detached too (fix round 1, Finding 3). TryRead documents itself
+    // as no-throw, but the accessor stays non-null after Dispose, so a read after disposal used to
+    // throw ObjectDisposedException out of the mapped accessor. The bar survived that only because
+    // ComponentBarHost's posted blit is wrapped in try/catch — and that catch is what stands between
+    // a hostile component and the dispatcher loop (spec §6), not a general-purpose contract filler.
+    private bool Detached => _disposed || _accessor is null;
 
     private SurfaceFrameBuffer(
         MemoryMappedFile? mmf, MemoryMappedViewAccessor? accessor, int maxBgraBytes, bool isWriter)
@@ -152,6 +166,7 @@ public sealed class SurfaceFrameBuffer : IDisposable
     /// <c>64 + 2 * maxBgraBytes</c> bytes. Readers must pass the same value the writer used.</param>
     public static SurfaceFrameBuffer CreateOrOpen(string path, int maxBgraBytes, bool isWriter = true)
     {
+        RequireSixtyFourBit();
         if (maxBgraBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maxBgraBytes));
 
         long fileSize = HeaderSize + 2L * maxBgraBytes;
@@ -166,18 +181,23 @@ public sealed class SurfaceFrameBuffer : IDisposable
         // FileShare.ReadWrite so reader processes can map the same file while the writer holds it.
         var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
 
-        bool needInit = fs.Length != fileSize;
-        if (needInit)
-            fs.SetLength(fileSize);
-
-        // CreateFromFile takes ownership of the stream (leaveOpen: false) and closes it on Dispose.
-        var mmf = MemoryMappedFile.CreateFromFile(
-            fs, mapName: null, fileSize, MemoryMappedFileAccess.ReadWrite,
-            HandleInheritability.None, leaveOpen: false);
-        var accessor = mmf.CreateViewAccessor(0, fileSize, MemoryMappedFileAccess.ReadWrite);
-
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? accessor = null;
         try
         {
+            bool needInit = fs.Length != fileSize;
+            if (needInit)
+                fs.SetLength(fileSize);
+
+            // CreateFromFile takes ownership of the stream (leaveOpen: false) and closes it on
+            // Dispose — but ONLY once it has succeeded. If it throws, `fs` is still ours, which is
+            // why the catch below disposes it when `mmf` is null (fix round 1, Finding 10: a
+            // failed open used to leak one file handle, cold-start only but still a leak).
+            mmf = MemoryMappedFile.CreateFromFile(
+                fs, mapName: null, fileSize, MemoryMappedFileAccess.ReadWrite,
+                HandleInheritability.None, leaveOpen: false);
+            accessor = mmf.CreateViewAccessor(0, fileSize, MemoryMappedFileAccess.ReadWrite);
+
             if (!needInit)
             {
                 needInit = accessor.ReadUInt32(OffMagic) != Magic
@@ -209,12 +229,28 @@ public sealed class SurfaceFrameBuffer : IDisposable
         }
         catch
         {
-            accessor.Dispose();
-            mmf.Dispose();
+            accessor?.Dispose();
+            if (mmf is not null) mmf.Dispose();   // owns fs now; disposing it closes the stream
+            else fs.Dispose();                    // ownership never transferred — still ours
             throw;
         }
 
         return new SurfaceFrameBuffer(mmf, accessor, maxBgraBytes, isWriter: true);
+    }
+
+    /// <summary>Fix round 1, Finding 9. The seqlock is 64-bit-only and breaks SILENTLY on a 32-bit
+    /// runtime — an 8-byte accessor store becomes two 4-byte stores, so a reader can observe half of
+    /// one sequence value and half of another and return a torn frame with every test still green.
+    /// A silent break is the worst outcome available, so refuse to open at all. Unreachable on every
+    /// runtime Bevel ships (x64/arm64); here so a future 32-bit port fails loudly and is told what
+    /// it needs (an interlocked 64-bit store, or a 32-bit sequence counter).</summary>
+    private static void RequireSixtyFourBit()
+    {
+        if (!Environment.Is64BitProcess)
+            throw new PlatformNotSupportedException(
+                "SurfaceFrameBuffer's seqlock requires atomic 64-bit loads and stores of its sequence "
+                + "field; a 32-bit process would split them and tear silently. Port the sequence to an "
+                + "interlocked 64-bit store or a 32-bit counter before running 32-bit.");
     }
 
     /// <summary>Reader-role open: attach READ-ONLY to an existing, correctly-sized,
@@ -255,7 +291,10 @@ public sealed class SurfaceFrameBuffer : IDisposable
         catch
         {
             accessor?.Dispose();
-            mmf?.Dispose();
+            // Fix round 1, Finding 10: `fs` only becomes the mmf's to close once CreateFromFile has
+            // returned. If it threw, nothing else will close the stream.
+            if (mmf is not null) mmf.Dispose();
+            else fs.Dispose();
             return Detached();
         }
     }
@@ -271,6 +310,13 @@ public sealed class SurfaceFrameBuffer : IDisposable
     /// enforce monotonicity. Ordering is enforced one layer up, where ownership also is
     /// (<c>SurfaceHost.TryAcceptFrame</c>), so an out-of-order or replayed frame is refused before a
     /// blit is ever posted.</para>
+    ///
+    /// <para>Deliberately asymmetric with <see cref="TryRead(out PalImage, out ulong)"/> on failure
+    /// modes: malformed DATA returns false, while calling this on a reader-role instance throws, and
+    /// calling it after <see cref="Dispose"/> throws out of the closed accessor. Those two are
+    /// programmer errors in the writing process, not conditions a correct writer can hit, and the bar
+    /// is never the writer — so they should be loud. Only the read path has a no-throw contract,
+    /// because only the read path is driven by a component the bar does not control.</para>
     /// </summary>
     public bool TryPublish(PalImage image, ulong frame)
     {
@@ -317,9 +363,14 @@ public sealed class SurfaceFrameBuffer : IDisposable
 
     /// <summary>
     /// READER (any process). Copies the current front frame into a fresh <see cref="PalImage"/>.
-    /// Returns <c>false</c> — without throwing — when the region is detached, nothing has been
-    /// published yet, the header is corrupt, or a racing writer kept flipping for
+    /// Returns <c>false</c> — without throwing — when the region is detached or disposed, nothing has
+    /// been published yet, the header is corrupt, or a racing writer kept flipping for
     /// <see cref="MaxReadAttempts"/> attempts.
+    ///
+    /// <para>The BAR does not use this overload — it uses the size-checked one below, which pins the
+    /// dimensions to its target bitmap. This one exists for callers that do not know the frame's size
+    /// in advance (and for the transport's own tests); it is the looser of the two, so prefer the
+    /// size-checked overload wherever an expected size exists.</para>
     /// </summary>
     public bool TryRead(out PalImage image, out ulong frame)
         => TryReadCore(expectWidth: -1, expectHeight: -1, out image, out frame);
@@ -343,10 +394,14 @@ public sealed class SurfaceFrameBuffer : IDisposable
         for (var attempt = 0; attempt < MaxReadAttempts; attempt++)
         {
             // Re-checked per attempt, not just at open: the writer owns these bytes and a corrupt or
-            // hostile one can rewrite them after we attached. Cheap (two aligned loads) next to the
-            // pixel copy below.
+            // hostile one can rewrite them after we attached — which, for a file that is already the
+            // right LENGTH, is the only way the geometry field can go wrong, so the length check in
+            // OpenReadOnly cannot stand in for it. Three aligned loads, negligible next to the pixel
+            // copy below. (maxBgraBytes joined this check in fix round 1, Finding 5: the report
+            // claimed it was re-checked here when only magic and layoutVersion were.)
             if (_accessor!.ReadUInt32(OffMagic) != Magic
-                || _accessor.ReadUInt32(OffLayoutVersion) != LayoutVersion)
+                || _accessor.ReadUInt32(OffLayoutVersion) != LayoutVersion
+                || _accessor.ReadInt32(OffMaxBgra) != _maxBgraBytes)
                 return false;
 
             ulong s1 = ReadSeqAcquire();
@@ -369,11 +424,19 @@ public sealed class SurfaceFrameBuffer : IDisposable
 
             // Fail closed on anything a legitimate writer could not have stored. bgraLen == 0 is the
             // ordinary "nothing published in this buffer yet" state, which lands here too — a
-            // not-yet-written region reads false rather than returning garbage. The width/height
-            // product is widened to long first: a hostile 100000x100000 must compare as too large,
-            // not overflow into a small positive int.
+            // not-yet-written region reads false rather than returning garbage.
+            //
+            // The pixel-count comparison DIVIDES bgraLen rather than multiplying width*height*4,
+            // because the multiply form overflowed (fix round 1, Finding 1, BLOCKING): with
+            // width == height == int.MaxValue, (long)width * height is ~4.6e18 and fits, but the
+            // x4 wraps a signed 64-bit value to -17179869180 — and `bgraLen < negative` is false,
+            // so a 256-byte payload declaring 2147483647x2147483647 PASSED the guard. The comment
+            // that used to sit here asserted the opposite of what the code did. Division cannot
+            // wrap: (long)width * height alone is always in range for int operands, and for
+            // non-negative integers `bgraLen >= width*height*4` is exactly equivalent to
+            // `bgraLen / 4 >= width*height` (bgraLen = 4k+r with 0<=r<4 gives 4k+r >= 4n iff k >= n).
             if (width <= 0 || height <= 0 || bgraLen <= 0
-                || bgraLen > _maxBgraBytes || bgraLen < (long)width * height * 4)
+                || bgraLen > _maxBgraBytes || bgraLen / 4 < (long)width * height)
                 return false;
 
             // The caller's expectation is checked BEFORE the copy, so a mismatched frame costs
@@ -441,6 +504,9 @@ public sealed class SurfaceFrameBuffer : IDisposable
 
     public void Dispose()
     {
+        // Set FIRST, so a concurrent reader sees "detached" and returns false rather than racing
+        // into a closing accessor. Volatile by field declaration; double-dispose is safe.
+        _disposed = true;
         _accessor?.Dispose();   // null on a detached reader
         _mmf?.Dispose();
     }

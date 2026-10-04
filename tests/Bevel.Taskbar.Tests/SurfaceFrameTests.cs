@@ -152,8 +152,17 @@ public class SurfaceFrameTests : IDisposable
     /// logically independent and removing either left the other passing, while the size assertions
     /// held unconditionally from <c>CreateView</c>. This version drives the SAME surface the whole
     /// way through: the oversized publish targets the surface's own region, and the read that must
-    /// come back empty reads that same region. Delete the writer's size guard and the first
-    /// assertion fails; delete the transport's <c>bgraLen</c> validation and the second does.</para>
+    /// come back empty reads that same region.</para>
+    ///
+    /// <para>What each assertion actually discriminates (fix round 1, Finding 12 — the original
+    /// version of this note claimed the read-back assertion pinned the transport's <c>bgraLen</c>
+    /// validation, and it does not: with that validation gone, <c>width</c>/<c>height</c> read 0 and
+    /// the size-checked overload refuses on <c>0 != 32</c> anyway). Delete the writer's
+    /// <c>maxBgraBytes</c> guard and the FIRST assertion fails — the oversized <c>WriteArray</c>
+    /// throws instead of returning false. The read-back and all-transparent assertions are the
+    /// evidence that the refusal happened BEFORE shared memory was touched: a transport that wrote
+    /// the pixels and only then refused would leave this surface partially scribbled on, which is
+    /// the "collapsing or tearing the bar's layout" half of the Review Focus.</para>
     /// </summary>
     [AvaloniaFact]
     public void A_component_overpublishing_to_its_own_surface_leaves_it_empty_at_its_declared_size()

@@ -37,9 +37,15 @@ public sealed class SurfaceFrameReader(Func<string, SurfaceFrameBuffer?> regions
     /// <c>ComponentBarHost</c>'s blit coalescing correct: one dispatcher job that runs late still
     /// paints the newest frame rather than working through a backlog.</para>
     /// </summary>
+    // Validated at CONSTRUCTION, not at first read: a null resolver would otherwise NRE inside
+    // ComponentBarHost's posted blit, where its try/catch would swallow it as a per-frame "blit
+    // failed" forever instead of surfacing the wiring mistake at the point that made it.
+    private readonly Func<string, SurfaceFrameBuffer?> _regions =
+        regions ?? throw new ArgumentNullException(nameof(regions));
+
     public bool TryReadInto(string key, WriteableBitmap target)
     {
-        var region = regions(key);
+        var region = _regions(key);
         if (region is null) return false;
 
         if (!region.TryRead(target.PixelSize.Width, target.PixelSize.Height, out var image, out _))

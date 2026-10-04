@@ -1,3 +1,4 @@
+using System.IO.MemoryMappedFiles;
 using Bevel.Pal.Abstractions;
 using Xunit;
 
@@ -36,6 +37,21 @@ public sealed class SurfaceFrameBufferTests
         var bgra = new byte[w * h * 4];
         Array.Fill(bgra, value);
         return new PalImage(w, h, bgra);
+    }
+
+    /// <summary>Stamps a header field in a region that a reader may already have MAPPED. Goes
+    /// through a SECOND mapping of the same file rather than a <see cref="FileStream"/> write:
+    /// two mapped views of one file are coherent by construction, whereas mixing buffered file I/O
+    /// with an existing view is not guaranteed to be. Tests that corrupt a region BEFORE anyone
+    /// attaches can use a plain FileStream; tests that corrupt it after attach must use this.</summary>
+    private static void StampMapped(string path, long offset, uint value)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+        using var mmf = MemoryMappedFile.CreateFromFile(
+            fs, mapName: null, capacity: 0, MemoryMappedFileAccess.ReadWrite,
+            HandleInheritability.None, leaveOpen: false);
+        using var accessor = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.ReadWrite);
+        accessor.Write(offset, value);
     }
 
     // ---- The defect that produced this task ------------------------------------------------------
@@ -191,8 +207,16 @@ public sealed class SurfaceFrameBufferTests
         finally { TryDelete(path); }
     }
 
+    /// <summary>
+    /// Fix round 1, Finding 8: this used to assert only <c>Assert.NotSame(a.Bgra, b.Bgra)</c>, which
+    /// no implementation can fail — <see cref="PalImage"/> holds a <c>byte[]</c>, and aliasing the
+    /// mapped pages would need a span or pointer the record cannot express. It documented an intent
+    /// it could not enforce. The property that IS testable, and the one that matters: a frame already
+    /// handed to a reader must not change when the writer publishes the next one, and two reads must
+    /// not share a backing array.
+    /// </summary>
     [Fact]
-    public void Readers_get_their_own_copy_not_an_alias_of_the_shared_pages()
+    public void A_frame_already_read_is_unaffected_by_the_next_publish()
     {
         var path = TempPath();
         try
@@ -203,7 +227,18 @@ public sealed class SurfaceFrameBufferTests
 
             Assert.True(reader.TryRead(out var a, out _));
             Assert.True(reader.TryRead(out var b, out _));
-            Assert.NotSame(a.Bgra, b.Bgra);
+
+            // The writer moves on. Neither array already in a reader's hands may follow it.
+            Assert.True(writer.TryPublish(Solid(8, 8, 77), frame: 2));
+            Assert.All(a.Bgra, x => Assert.Equal(66, x));
+            Assert.All(b.Bgra, x => Assert.Equal(66, x));
+
+            // And the two reads do not share one array: scribbling on the first leaves the second
+            // alone (and the next read still sees the writer's real pixels, not the scribble).
+            a.Bgra[0] = 1;
+            Assert.Equal(66, b.Bgra[0]);
+            Assert.True(reader.TryRead(out var c, out _));
+            Assert.All(c.Bgra, x => Assert.Equal(77, x));
         }
         finally { TryDelete(path); }
     }
@@ -236,8 +271,10 @@ public sealed class SurfaceFrameBufferTests
         finally { TryDelete(path); }
     }
 
+    /// <summary>A reader expecting a different pixel ceiling expects a different FILE LENGTH, so the
+    /// length check in the reader-role open refuses it before the header is even read.</summary>
     [Fact]
-    public void A_region_sized_for_a_different_pixel_ceiling_is_refused()
+    public void A_region_of_the_wrong_length_for_the_expected_ceiling_is_refused()
     {
         var path = TempPath();
         try
@@ -252,6 +289,38 @@ public sealed class SurfaceFrameBufferTests
             using var ok = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
             Assert.True(ok.IsAttached);
             Assert.True(ok.TryRead(out _, out _));
+        }
+        finally { TryDelete(path); }
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 4: what the header's <c>maxBgraBytes</c> field is actually FOR. The test
+    /// above does not discriminate it — passing a different ceiling changes the expected file length,
+    /// so the length check decides and deleting the header comparison leaves it green. The field
+    /// earns its place against a case the length check structurally cannot see: a correctly-sized
+    /// file whose geometry field has been rewritten in place. That is the shape a hostile writer
+    /// would use, since resizing the file announces itself. Stamped directly, because no cooperative
+    /// writer can produce it.
+    /// </summary>
+    [Fact]
+    public void A_correctly_sized_region_whose_geometry_field_was_rewritten_is_refused()
+    {
+        var path = TempPath();
+        try
+        {
+            using (var writer = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true))
+                Assert.True(writer.TryPublish(Solid(8, 8, 88), frame: 1));
+
+            using (var sane = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false))
+                Assert.True(sane.TryRead(out _, out _));          // the fixture is sound
+
+            // Same length, lying header.
+            StampMapped(path, 20, (uint)(MaxBytes * 2));
+            Assert.Equal(64 + 2L * MaxBytes, new FileInfo(path).Length);
+
+            using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+            Assert.False(reader.IsAttached);
+            Assert.False(reader.TryRead(out _, out _));
         }
         finally { TryDelete(path); }
     }
@@ -294,6 +363,109 @@ public sealed class SurfaceFrameBufferTests
             using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
             Assert.False(reader.TryRead(out var image, out _));
             Assert.Null(image);
+        }
+        finally { TryDelete(path); }
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 1 (BLOCKING). The `bgraLen` vs. dimensions guard used to compute
+    /// <c>(long)width * height * 4</c>, which OVERFLOWS at the int boundary: with both dimensions
+    /// <see cref="int.MaxValue"/> the inner product is ~4.6e18 and fits, but the x4 wraps a signed
+    /// 64-bit value to -17179869180 — and `bgraLen &lt; negative` is false, so a 256-byte payload
+    /// declaring 2147483647x2147483647 passed the guard and <c>TryRead</c> returned TRUE. The
+    /// comment above the guard asserted this could not happen; it handled 1e5x1e5 and nothing near
+    /// the boundary. Not reachable through the bar (the size-checked overload pins dimensions first)
+    /// but it broke the documented invariant of a public API on a <c>Bevel.UI</c> type: any caller
+    /// computing <c>stride = width * 4</c> on the returned image reads out of bounds.
+    ///
+    /// <para>The theory above stamps ONE field per case, which cannot reach this — the overflow
+    /// needs both dimensions at once.</para>
+    /// </summary>
+    [Fact]
+    public void Dimensions_that_overflow_the_byte_count_arithmetic_are_refused()
+    {
+        var path = TempPath();
+        try
+        {
+            using (var writer = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true))
+            {
+                Assert.True(writer.TryPublish(Solid(8, 8, 1), frame: 1));
+                Assert.True(writer.TryPublish(Solid(8, 8, 2), frame: 2));   // front back on buffer 0
+            }
+
+            using (var sane = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false))
+                Assert.True(sane.TryRead(out _, out _));
+
+            // Buffer 0: width and height both int.MaxValue, bgraLen left at the honest 256.
+            StampMapped(path, 32, unchecked((uint)int.MaxValue));
+            StampMapped(path, 36, unchecked((uint)int.MaxValue));
+
+            using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+            Assert.False(reader.TryRead(out var image, out _));
+            Assert.Null(image);
+            Assert.False(reader.TryRead(int.MaxValue, int.MaxValue, out _, out _));
+        }
+        finally { TryDelete(path); }
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 6: the per-attempt header re-check had no coverage, because every other
+    /// corruption test stamps the file and then opens a NEW reader — exercising only the at-open
+    /// checks. A hostile writer rewrites the header of a region readers are ALREADY attached to,
+    /// which is what this drives: one good read, then the corruption, then the refusal.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 0xDEADBEEFu)]   // magic
+    [InlineData(4, 99u)]           // layoutVersion
+    [InlineData(20, 12345u)]       // maxBgraBytes — re-checked per read as of Finding 5
+    public void A_header_rewritten_after_attach_is_refused_on_the_next_read(int offset, uint value)
+    {
+        var path = TempPath();
+        try
+        {
+            using var writer = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true);
+            using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+
+            Assert.True(writer.TryPublish(Solid(8, 8, 123), frame: 1));
+            Assert.True(reader.IsAttached);
+            Assert.True(reader.TryRead(out var before, out _));
+            Assert.All(before.Bgra, b => Assert.Equal(123, b));
+
+            // The region goes foreign UNDER the attached reader.
+            StampMapped(path, offset, value);
+
+            Assert.False(reader.TryRead(out var after, out _));
+            Assert.Null(after);
+        }
+        finally { TryDelete(path); }
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 3: <c>TryRead</c> documents itself as no-throw, but <c>Detached</c> was
+    /// only "no accessor", which stays false after <see cref="SurfaceFrameBuffer.Dispose"/> — so a
+    /// read after disposal threw <c>ObjectDisposedException</c> out of the closed accessor. The bar
+    /// survived on <c>ComponentBarHost</c>'s try/catch, which is what stands between a hostile
+    /// component and the dispatcher loop (spec §6) and should not be load-bearing for a path
+    /// documented as no-throw.
+    /// </summary>
+    [Fact]
+    public void A_read_after_dispose_returns_false_rather_than_throwing()
+    {
+        var path = TempPath();
+        try
+        {
+            using var writer = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true);
+            var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+            Assert.True(writer.TryPublish(Solid(8, 8, 5), frame: 1));
+            Assert.True(reader.TryRead(out _, out _));
+
+            reader.Dispose();
+            Assert.False(reader.IsAttached);
+            Assert.False(reader.TryRead(out var image, out var frame));
+            Assert.Null(image);
+            Assert.Equal(0UL, frame);
+            Assert.False(reader.TryRead(8, 8, out _, out _));
+            reader.Dispose();   // double dispose stays safe
         }
         finally { TryDelete(path); }
     }
@@ -410,6 +582,61 @@ public sealed class SurfaceFrameBufferTests
             Assert.Null(image);
             // Refused because the odd parity was DETECTED, not because the region looked empty.
             Assert.True(reader.SeqRetries > 0, "the odd-sequence branch was never taken");
+        }
+        finally { TryDelete(path); }
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 2 (BLOCKING). The OTHER half of the dead-writer story, and the half that
+    /// shipped with zero coverage while the Task 3b report claimed it had a test: a region wedged at
+    /// an odd sequence must become readable again when a fresh writer publishes into it. That
+    /// recovery is <c>TryPublish</c>'s <c>if ((seq &amp; 1) != 0) seq++</c> — one line, and the single
+    /// most safety-critical one in the file.
+    ///
+    /// <para>Its removal is not a benign regression. From <c>seq == 3</c> the writer would store
+    /// <c>seq + 1 == 4</c>, which is EVEN, at the flip — so readers believe the header is stable
+    /// while <c>front</c> and <c>frame</c> are being changed under them and can return a genuinely
+    /// torn frame — and then store <c>seq + 2 == 5</c>, ODD, at rest, leaving the region unreadable
+    /// between every subsequent publish, forever. The parity inverts permanently. Twenty transport
+    /// tests and twenty-seven taskbar tests all stayed green with the line deleted; this one does
+    /// not.</para>
+    /// </summary>
+    [Fact]
+    public void A_fresh_writer_revives_a_region_a_dead_writer_left_mid_flip()
+    {
+        var path = TempPath();
+        try
+        {
+            using (var dead = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true))
+                Assert.True(dead.TryPublish(Solid(8, 8, 11), frame: 1));
+
+            // The writer died between "flip in progress" and "stable".
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Write))
+            {
+                fs.Seek(8, SeekOrigin.Begin);               // seq
+                fs.Write(BitConverter.GetBytes(3UL));       // odd
+            }
+
+            using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+            Assert.False(reader.TryRead(out _, out _));     // wedged, as it must be
+
+            // A fresh writer attaches. Geometry matches, so it must NOT re-initialize (that would
+            // blank a frame readers could still be showing) — it has to recover from the odd
+            // sequence instead.
+            using var revived = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true);
+            Assert.True(revived.TryPublish(Solid(8, 8, 44), frame: 2));
+
+            Assert.True(reader.TryRead(out var image, out var frame));
+            Assert.Equal(2UL, frame);
+            Assert.Equal(8, image.Width);
+            Assert.All(image.Bgra, b => Assert.Equal(44, b));
+
+            // And it keeps working: the region is genuinely back on an even/odd rhythm, not merely
+            // readable once.
+            Assert.True(revived.TryPublish(Solid(8, 8, 55), frame: 3));
+            Assert.True(reader.TryRead(out var next, out var nextFrame));
+            Assert.Equal(3UL, nextFrame);
+            Assert.All(next.Bgra, b => Assert.Equal(55, b));
         }
         finally { TryDelete(path); }
     }

@@ -307,7 +307,23 @@ public sealed class ComponentBarHost
         }
         Interlocked.Increment(ref _blitJobs);
 
-        Dispatcher.UIThread.Post(() =>
+        // Fix round 1, Finding 11. The mark is set OUTSIDE the job that clears it, so if the Post
+        // itself fails the mark would stay set and that surface would never blit again — the one
+        // piece of state here whose leak is permanent rather than self-healing. A throwing Post
+        // releases it. The remaining case (the Post succeeds but the job never runs) is reachable
+        // only at dispatcher shutdown, where a surface never blitting again is the correct outcome,
+        // so it is deliberately not defended.
+        try
+        {
+            PostBlit();
+        }
+        catch (Exception ex)
+        {
+            lock (_pendingGate) _pendingBlits.Remove(surface);
+            TaskbarLog.Swallowed($"surface frame blit post {frame.InstanceId}:{frame.PrimitiveKey}", ex);
+        }
+
+        void PostBlit() => Dispatcher.UIThread.Post(() =>
         {
             // Cleared BEFORE the read, never after: a frame published while this job is mid-copy
             // must be able to queue a FRESH job, or it would be dropped with no later frame to
