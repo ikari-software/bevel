@@ -311,20 +311,34 @@ public class ComponentConformanceTests
             await ch.ConnectAsync(inst, CancellationToken.None);
 
             var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
-            await ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
+            var task = ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
+
+            // Fix round 1, Finding 5: an IDENTICAL assertion on BOTH legs, not just the remote one
+            // — spec §7 requires identical assertions across local and remote, and a branch with
+            // nothing asserted on one leg reads as coverage while proving nothing (the previous
+            // version of this test had no Assert at all on `kind == "local"`). PushThemeAsync is
+            // fire-and-forget by construction on BOTH paths — local because it is a true no-op,
+            // remote because SendTo only enqueues onto the bus's NetMQQueue and never awaits the
+            // actual send — so the returned task is ALREADY complete the instant it comes back,
+            // for either implementation. That is a real, shared, observable property of the
+            // contract, not a restated "did not throw".
+            Assert.True(task.IsCompletedSuccessfully);
+            await task;
 
             if (scope is RemoteScope remote)
             {
+                // Additional, STRONGER evidence for the remote leg only: the envelope actually
+                // reaches the peer over a real socket, with every field intact. More assertions on
+                // one leg is fine; the point Finding 5 raised is a leg with none at all.
                 var env = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
                 Assert.NotNull(env);
                 Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
                 Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
                 Assert.Equal(5u, env.Theme.Revision);
             }
-            // Local: PushThemeAsync is a documented no-op — a built-in runs in-process and shares the
-            // bar's own theme resources directly, so there is no component-process boundary to push
-            // tokens across. Completing without throwing is the whole contract for that leg (same
-            // honesty call as Input_reaches_a_remote_peer_and_is_accepted_locally above).
+            // Local: nothing further to assert beyond the shared IsCompletedSuccessfully check
+            // above — PushThemeAsync is a documented no-op (LocalComponentChannel.cs), because a
+            // built-in has no process boundary to push tokens across.
         }
     }
 

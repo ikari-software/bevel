@@ -3,6 +3,7 @@ using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia.Threading;
 using Bevel.Core.Components;
 
@@ -65,9 +66,20 @@ public sealed class SurfaceHost
     public Control CreateView(SurfacePrimitive primitive, string instanceId)
     {
         uint slot;
+        // Fix round 1, Finding 13: PalImage's documented layout is BGRA, PREMULTIPLIED — confirmed
+        // against Bevel.UI.PalImageBitmap's own doc comment ("Converts a PAL PalImage (BGRA,
+        // premultiplied...) into an Avalonia bitmap") and against both PAL producers:
+        // MacOSIconProvider/MacOSThumbnailProvider comment their native buffers as
+        // "AlphaPremultipliedFirst... matches Avalonia's Bgra8888 + AlphaFormat.Premul", and
+        // WindowsIconBits.Premultiply's own doc says it premultiplies into "the layout PalImage
+        // carries". SurfaceFrameReader copies PalImage.Bgra into this bitmap verbatim (no
+        // conversion), so the target MUST be Bgra8888+Premul or a semi-transparent component
+        // pixel composites wrong (too bright). Pinned explicitly rather than left to the platform
+        // default — which happens to also be Bgra8888+Premul on Skia today, but that is a fact
+        // about the current backend, not a guarantee a future one keeps.
         var bitmap = new WriteableBitmap(
             new Avalonia.PixelSize(primitive.IntrinsicWidth, primitive.IntrinsicHeight),
-            new Avalonia.Vector(96, 96));
+            new Avalonia.Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
 
         var image = new Image
         {
@@ -107,6 +119,37 @@ public sealed class SurfaceHost
     {
         lock (_gate)
             return _images.TryGetValue((instanceId, primitiveKey), out var i) ? i : null;
+    }
+
+    /// <summary>
+    /// Fix round 1, Finding 2. The bitmap+image to paint into for <paramref name="instanceId"/>'s
+    /// <paramref name="primitiveKey"/> surface, or null when it must NOT be painted right now —
+    /// because it is unknown, OR because the instance has since been marked inert.
+    ///
+    /// This exists because <c>TryAcceptFrame</c> returning true and the actual pixel blit running
+    /// are NOT atomic: <c>ComponentBarHost.OnFrameReady</c> accepts the frame, then <c>Dispatcher
+    /// .UIThread.Post</c>s the blit, and that Post can be reordered behind another thread's
+    /// <c>MarkInert</c> (which also Posts, to clear the bitmap) — frame accepted while live, then
+    /// the instance goes inert, then the ALREADY-ACCEPTED frame's blit finally runs. Checking
+    /// inertness back when the frame was accepted cannot catch that, because the inert verdict
+    /// has not been reached yet at that point. The blit must therefore re-check at PAINT time, not
+    /// accept time — and it must do so under the SAME <see cref="_gate"/> <see cref="MarkInert"/>
+    /// uses to blank the bitmap and add to <see cref="_inert"/>, so the two can never interleave:
+    /// either this read happens before <c>MarkInert</c>'s lock (sees not-yet-inert, paints — and if
+    /// a clear was already Posted it still runs after, per dispatcher FIFO, so the clear wins), or
+    /// it happens after (sees inert, refuses). There is no window where it can see "not inert" and
+    /// then have <c>MarkInert</c> blank the bitmap out from under it, because both operations hold
+    /// the same lock for their entire read-or-write of this state.
+    /// </summary>
+    public (WriteableBitmap Bitmap, Image Image)? PaintTargetFor(string instanceId, string primitiveKey)
+    {
+        lock (_gate)
+        {
+            if (_inert.Contains(instanceId)) return null;
+            if (!_bitmaps.TryGetValue((instanceId, primitiveKey), out var bitmap)) return null;
+            if (!_images.TryGetValue((instanceId, primitiveKey), out var image)) return null;
+            return (bitmap, image);
+        }
     }
 
     /// <summary>

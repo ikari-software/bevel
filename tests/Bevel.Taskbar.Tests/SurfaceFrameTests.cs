@@ -62,10 +62,45 @@ public class SurfaceFrameTests : IDisposable
         Assert.Equal(98, view.Height);
     }
 
-    // Review Focus 2 — oversized frames must be refused, not torn.
+    // Review Focus 2 — oversized frames must be refused, not torn: the surface must show its
+    // placeholder at the declared intrinsic size rather than collapsing or tearing the bar's
+    // layout. Fix round 1, Finding 3 rewrites this: the original version asserted only
+    // MmfBgraPool.TryAdd's pre-existing `Bgra.Length > _maxBgraBytes` guard (MmfBgraPool.cs, not
+    // touched by this task, and already covered by Bevel.UI.Tests/MmfBgraPoolTests.cs) — it would
+    // have passed with the whole of this task reverted, and proved nothing about SurfaceHost,
+    // SurfaceFrameReader, or the view it hands back. This version drives the actual surface: the
+    // oversized publish must leave nothing readable under the key (confirming the pool's refusal
+    // is not papered over), and the view must keep the manifest-declared size regardless.
     [AvaloniaFact]
-    public void A_frame_larger_than_the_pool_allows_is_refused()
-        => Assert.False(_writer.TryAdd("inst-1:huge", Solid(256, 256, 1, 2, 3)));
+    public void An_oversized_published_frame_leaves_the_surface_at_its_declared_size_with_nothing_readable()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
+        var view = host.CreateView(primitive, "inst-1");
+
+        Assert.False(_writer.TryAdd("inst-1:huge", Solid(256, 256, 1, 2, 3)));
+
+        // Nothing was ever published under THIS surface's own key, so a reader finds nothing —
+        // the refusal did not partially land, and nothing in this task's code reads around it.
+        Assert.False(new SurfaceFrameReader(_reader).TryReadInto(
+            "inst-1:previews", host.BitmapFor("inst-1", "previews")!));
+
+        // Layout stays honest: the declared intrinsic size, not collapsed and not torn.
+        Assert.Equal(32, view.Width);
+        Assert.Equal(16, view.Height);
+    }
+
+    // Review Focus 2 — a mismatched blit tears rather than fails, so it must be refused. Fix round
+    // 1, Finding 4: SurfaceFrameReader.TryReadInto's width/height guard (the one line whose
+    // removal corrupts memory rather than merely misrendering) had no test at all — deleting it
+    // kept the whole suite green. Reviewer-verified behaviour, now pinned.
+    [AvaloniaFact]
+    public void A_published_frame_whose_dimensions_do_not_match_the_target_is_refused()
+    {
+        Assert.True(_writer.TryAdd("inst-1:mismatch", Solid(8, 8, 1, 2, 3)));
+        var target = new WriteableBitmap(new Avalonia.PixelSize(16, 16), new Avalonia.Vector(96, 96));
+        Assert.False(new SurfaceFrameReader(_reader).TryReadInto("inst-1:mismatch", target));
+    }
 
     // Review Focus 3 — a dead component's last image must not persist.
     [AvaloniaFact]

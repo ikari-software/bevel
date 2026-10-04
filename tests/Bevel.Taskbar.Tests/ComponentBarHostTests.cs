@@ -449,4 +449,117 @@ public class ComponentBarHostTests
             try { File.Delete(path); } catch { /* best effort */ }
         }
     }
+
+    /// <summary>
+    /// Fix round 1, Finding 2 (BLOCKING) + Finding 8: a GENUINE cross-thread race, not same-thread
+    /// call reordering. A real background <see cref="Thread"/> accepts a frame (as a remote
+    /// channel's bus poller thread would) and then calls the dispatcher-Post half from that SAME
+    /// background thread — exercising <c>Dispatcher.UIThread.Post</c> itself being invoked
+    /// cross-thread, not merely its callback. Two <see cref="ManualResetEventSlim"/> gates force
+    /// the exact interleaving the review named: accept while live, THEN mark inert on the main/UI
+    /// thread, THEN — only after that — let the background thread post the blit. Before the Finding
+    /// 2 fix, this reliably repaints the stale frame once drained, because the posted closure only
+    /// checked <c>BitmapFor</c> (never null once <c>CreateView</c> ran) rather than re-checking
+    /// inertness; after the fix, <see cref="SurfaceHost.PaintTargetFor"/> refuses to hand back a
+    /// target once <see cref="SurfaceHost.MarkInert"/> has run, regardless of Post order.
+    ///
+    /// Scope note (Finding 8): this is the ONE race this task's own Finding 2 is about, driven for
+    /// real rather than asserted from reading. I did not additionally write true-thread races for
+    /// concurrent `TryAcceptFrame`/`MarkInert` dictionary access or concurrent `CreateView`/
+    /// `BitmapFor`, because those paths are unchanged plain `_gate`-protected dictionary operations
+    /// the reviewer already verified lock-by-lock against the diff — the marginal evidence of
+    /// racing already-reviewed, unchanged locking is much lower than for the NEW decision
+    /// (`PaintTargetFor`) this fix round adds, which is what this test actually exercises under
+    /// real concurrency.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_frame_accepted_on_a_background_thread_does_not_repaint_after_MarkInert_races_it()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-race-{Guid.NewGuid():n}");
+        var writerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: true);
+        var readerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: false);
+        try
+        {
+            var manifest = new ComponentManifest(
+                Id: "test.surface.race", ContractVersion: 1, DisplayName: "Surface widget", Description: "",
+                MultiInstance: false, Sizing: ComponentSizing.Content, RequiresCapability: null,
+                SettingsSchema: Array.Empty<ComponentSettingsField>(),
+                View: new ComponentPrimitive[] { new SurfacePrimitive("previews", 8, 8, "Previews", "Image") });
+
+            var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+            r.Register(manifest, _ => new FrameChannel());
+            var geometry = new BarGeometry(1);
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
+            {
+                FrameReader = new SurfaceFrameReader(readerPool),
+            };
+
+            var inst = new ComponentInstance(
+                ComponentInstance.NewId(), "test.surface.race", new Dictionary<string, string>(), true);
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);   // CreateView runs on the UI thread here
+
+            // A REAL frame sits in the pool, so an unfixed blit would genuinely repaint something,
+            // not merely find nothing to read — the bug this test targets is "repaints stale
+            // pixels", not "reads a miss".
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+            var px = new byte[8 * 8 * 4];
+            for (var i = 0; i < px.Length; i += 4) { px[i] = 9; px[i + 1] = 8; px[i + 2] = 7; px[i + 3] = 255; }
+            Assert.True(writerPool.TryAdd(key, new PalImage(8, 8, px)));
+
+            var slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
+            var frame = new SurfaceFrame(inst.InstanceId, "previews", slot, Frame: 1, Width: 8, Height: 8);
+
+            using var accepted = new ManualResetEventSlim(false);
+            using var markedInert = new ManualResetEventSlim(false);
+            Exception? backgroundFailure = null;
+
+            var background = new Thread(() =>
+            {
+                try
+                {
+                    // The synchronous half of OnFrameReady — accepted while the instance is still
+                    // live, exactly as a remote channel's bus poller thread would do it for real.
+                    if (!host.Surfaces.TryAcceptFrame(frame.InstanceId, frame.Slot, frame.Frame))
+                        throw new InvalidOperationException("frame was not accepted while live");
+                    accepted.Set();
+
+                    // Block until the main/UI thread has marked the instance inert — forcing the
+                    // exact interleaving Finding 2 names: accept-while-live, THEN mark-inert, THEN
+                    // only AFTER that does the delayed Post half run.
+                    if (!markedInert.Wait(TimeSpan.FromSeconds(5)))
+                        throw new TimeoutException("main thread never signalled MarkInert had run");
+
+                    // The delayed half of OnFrameReady, called from THIS background thread after
+                    // the inert verdict already landed — PostBlitFor is internal exactly so this
+                    // test can drive it directly (see its own doc comment).
+                    host.PostBlitFor(frame);
+                }
+                catch (Exception ex) { backgroundFailure = ex; }
+            }) { IsBackground = true };
+            background.Start();
+
+            Assert.True(accepted.Wait(TimeSpan.FromSeconds(5)), "background thread never accepted the frame");
+            host.Surfaces.MarkInert(inst.InstanceId);   // queues the clear-post, on the main/UI thread
+            markedInert.Set();
+            Assert.True(background.Join(TimeSpan.FromSeconds(5)), "background thread never finished");
+            Assert.Null(backgroundFailure);
+
+            Dispatcher.UIThread.RunJobs();   // drains the clear, then the blit Post'd after it
+
+            var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+            using var buf = bitmap.Lock();
+            var row = new byte[buf.RowBytes];
+            Marshal.Copy(buf.Address, row, 0, row.Length);
+            // The fix: PaintTargetFor saw the instance was already inert and refused to hand back
+            // a target, so the blit never ran — the clear's zeros are what stuck, not frame 1's
+            // (9, 8, 7, 255) pixels.
+            Assert.All(row, b => Assert.Equal(0, b));
+        }
+        finally
+        {
+            writerPool.Dispose();
+            readerPool.Dispose();
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
 }

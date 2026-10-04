@@ -241,18 +241,55 @@ public sealed class ComponentBarHost
         // Ownership and frame-ordering are enforced here, off the UI thread, same as every other
         // caller of TryAcceptFrame — it is safe from any thread (see SurfaceHost's own locking).
         if (!_surfaces.TryAcceptFrame(frame.InstanceId, frame.Slot, frame.Frame)) return;
+        PostBlitFor(frame);
+    }
 
+    /// <summary>
+    /// Posts the pixel blit for a frame <see cref="OnFrameReady"/> has ALREADY accepted. Split out
+    /// from <see cref="OnFrameReady"/> (internal, not private — the same <c>InternalsVisibleTo</c>
+    /// seam <see cref="RemoteComponentChannel.OnBusMessage"/> already uses) so a test can insert
+    /// <see cref="SurfaceHost.MarkInert"/> between "frame accepted" and "blit posted" and
+    /// deterministically reproduce fix round 1's Finding 2 ordering inversion from a genuine second
+    /// thread, instead of relying on a flaky real-time race to land that exact interleaving.
+    ///
+    /// Fix round 1, Finding 2: the posted closure re-checks inertness AT PAINT TIME via <see
+    /// cref="SurfaceHost.PaintTargetFor"/> — under the SAME lock <see cref="SurfaceHost.MarkInert"/>
+    /// uses — rather than trusting the accept-time check `OnFrameReady` already did. Accepting and
+    /// posting are not atomic, so a frame accepted while the instance was still live can have its
+    /// blit run AFTER another thread's `MarkInert` clears the surface; without this re-check the
+    /// stale pixels would repaint right back, permanently (no later clear ever runs, because
+    /// `TryAcceptFrame` now refuses every further frame for that instance).
+    ///
+    /// Fix round 1, Finding 7: wrapped in try/catch — this is the one component-driven callback in
+    /// this class that runs on a POSTED dispatcher job rather than inline, so nothing upstream (not
+    /// `ComponentBusServer.OnReceiveReady`'s own try/catch around `MessageReceived`, not this
+    /// method's own caller) is in the call stack to catch an exception thrown from inside it — e.g.
+    /// `MmfBgraPool.TryGet` on a disposed pool. An uncaught exception here runs on the Avalonia
+    /// dispatcher loop, which would take the whole shell down — exactly what spec §6 forbids a
+    /// component from being able to do.
+    /// </summary>
+    internal void PostBlitFor(SurfaceFrame frame)
+    {
         var reader = FrameReader;
         if (reader is null) return;   // nothing published a pool for this bar to read from yet
 
         Dispatcher.UIThread.Post(() =>
         {
-            var bitmap = _surfaces.BitmapFor(frame.InstanceId, frame.PrimitiveKey);
-            if (bitmap is null) return;   // the slot was torn down between the notification and now
+            try
+            {
+                var target = _surfaces.PaintTargetFor(frame.InstanceId, frame.PrimitiveKey);
+                if (target is null) return;   // torn down, or marked inert, since the frame was accepted
 
-            var key = SurfaceFrameReader.KeyFor(frame.InstanceId, frame.PrimitiveKey);
-            if (reader.TryReadInto(key, bitmap))
-                _surfaces.ImageFor(frame.InstanceId, frame.PrimitiveKey)?.InvalidateVisual();
+                var key = SurfaceFrameReader.KeyFor(frame.InstanceId, frame.PrimitiveKey);
+                if (reader.TryReadInto(key, target.Value.Bitmap))
+                    target.Value.Image.InvalidateVisual();
+            }
+            catch (Exception ex)
+            {
+                // Never TaskbarLog.Debug: that is gated on BEVEL_DEBUG_TASKBAR=1 and would make a
+                // real failure invisible by default. Swallowed logs unconditionally.
+                TaskbarLog.Swallowed($"surface frame blit {frame.InstanceId}:{frame.PrimitiveKey}", ex);
+            }
         });
     }
 }
