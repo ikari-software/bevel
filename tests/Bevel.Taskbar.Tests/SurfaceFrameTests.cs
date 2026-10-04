@@ -11,25 +11,58 @@ using Xunit;
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// The surface path: a component paints its own pixels into shared memory and the bar blits them.
-/// Spec §3.3 makes this a PRIMITIVE rather than a parallel mode, so a component can be entirely
-/// bar-rendered, entirely a surface, or a surface for the one region that needs arbitrary pixels.
-/// Pixels never traverse the bus — only the FrameReady notification does.
+/// The surface path: a component paints its own pixels into its own shared-memory region and the bar
+/// blits them. Spec §3.3 makes this a PRIMITIVE rather than a parallel mode, so a component can be
+/// entirely bar-rendered, entirely a surface, or a surface for the one region that needs arbitrary
+/// pixels. Pixels never traverse the bus — only the FrameReady notification does.
+///
+/// <para>Task 3b: the transport is <see cref="SurfaceFrameBuffer"/>, not the append-only icon pool
+/// Task 3 was (wrongly) written against. The transport's own contract is tested without a UI in
+/// <c>Bevel.UI.Tests/SurfaceFrameBufferTests</c>; what is tested HERE is the bar's half — the
+/// reader, the dimension refusal, and the host's size/inertness guarantees.</para>
 /// </summary>
 [Collection("TaskbarTheme")]
 public class SurfaceFrameTests : IDisposable
 {
-    private readonly string _path = Path.Combine(Path.GetTempPath(), $"bevel-surf-{Guid.NewGuid():n}");
-    private readonly MmfBgraPool _writer;
-    private readonly MmfBgraPool _reader;
+    private const int MaxBytes = 64 * 64 * 4;
 
-    public SurfaceFrameTests()
+    private readonly string _dir =
+        Path.Combine(Path.GetTempPath(), $"bevel-surf-{Guid.NewGuid():n}");
+    private readonly Dictionary<string, SurfaceFrameBuffer> _writers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SurfaceFrameBuffer> _readers = new(StringComparer.Ordinal);
+
+    public SurfaceFrameTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
     {
-        _writer = MmfBgraPool.CreateOrOpen(_path, slotCapacity: 8, maxBgraBytes: 4 * 64 * 64, isWriter: true);
-        _reader = MmfBgraPool.CreateOrOpen(_path, slotCapacity: 8, maxBgraBytes: 4 * 64 * 64, isWriter: false);
+        foreach (var r in _readers.Values) r.Dispose();
+        foreach (var w in _writers.Values) w.Dispose();
+        try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
     }
 
-    public void Dispose() { _writer.Dispose(); _reader.Dispose(); try { File.Delete(_path); } catch { } }
+    /// <summary>The component's end of a surface key: creates (once) the region it publishes into.
+    /// Separate instance from <see cref="Reader"/> on purpose — writer and reader roles are distinct
+    /// in production (different processes), and the tests should not quietly share one accessor.</summary>
+    private SurfaceFrameBuffer Writer(string key, int maxBytes = MaxBytes)
+    {
+        if (!_writers.TryGetValue(key, out var w))
+            _writers[key] = w = SurfaceFrameBuffer.CreateOrOpen(PathFor(key), maxBytes, isWriter: true);
+        return w;
+    }
+
+    private SurfaceFrameBuffer Reader(string key, int maxBytes = MaxBytes)
+    {
+        if (!_readers.TryGetValue(key, out var r))
+            _readers[key] = r = SurfaceFrameBuffer.CreateOrOpen(PathFor(key), maxBytes, isWriter: false);
+        return r;
+    }
+
+    private string PathFor(string key) => Path.Combine(_dir, key.Replace(':', '_') + ".surf");
+
+    /// <summary>The bar's reader over whatever regions this test has opened. Mirrors production's
+    /// shape: a key-to-region resolver, with a miss returning null rather than throwing.</summary>
+    private SurfaceFrameReader BarReader() =>
+        new(key => _readers.TryGetValue(key, out var r) ? r : null);
 
     private static PalImage Solid(int w, int h, byte b, byte g, byte r, byte a = 255)
     {
@@ -41,15 +74,61 @@ public class SurfaceFrameTests : IDisposable
     [AvaloniaFact]
     public void A_published_frame_is_read_into_the_bitmap()
     {
-        Assert.True(_writer.TryAdd("inst-1:previews", Solid(8, 8, 10, 20, 30)));
+        Assert.True(Writer("inst-1:previews").TryPublish(Solid(8, 8, 10, 20, 30), frame: 1));
+        _ = Reader("inst-1:previews");
         var target = new WriteableBitmap(new Avalonia.PixelSize(8, 8), new Avalonia.Vector(96, 96));
-        Assert.True(new SurfaceFrameReader(_reader).TryReadInto("inst-1:previews", target));
+        Assert.True(BarReader().TryReadInto("inst-1:previews", target));
+    }
+
+    /// <summary>
+    /// Task 3b's reason for existing, asserted through the BAR's own read path rather than only the
+    /// transport's: a surface must show its SECOND frame. Task 3 shipped on <c>MmfBgraPool</c>,
+    /// whose <c>TryAdd</c> is an idempotent no-op for an existing key, so this read returned frame
+    /// 1's pixels while <c>_lastFrame</c> advanced, <c>TryAcceptFrame</c> returned true and a blit
+    /// was posted for every frame — the screen frozen with every layer above it reporting success.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_second_published_frame_replaces_the_first_on_screen()
+    {
+        var writer = Writer("inst-1:stream");
+        _ = Reader("inst-1:stream");
+        var target = new WriteableBitmap(
+            new Avalonia.PixelSize(8, 8), new Avalonia.Vector(96, 96),
+            Avalonia.Platform.PixelFormat.Bgra8888, Avalonia.Platform.AlphaFormat.Premul);
+        var reader = BarReader();
+
+        Assert.True(writer.TryPublish(Solid(8, 8, 1, 2, 3), frame: 1));
+        Assert.True(reader.TryReadInto("inst-1:stream", target));
+        Assert.Equal(new byte[] { 1, 2, 3, 255 }, FirstPixel(target));
+
+        Assert.True(writer.TryPublish(Solid(8, 8, 4, 5, 6), frame: 2));
+        Assert.True(reader.TryReadInto("inst-1:stream", target));
+        Assert.Equal(new byte[] { 4, 5, 6, 255 }, FirstPixel(target));
+    }
+
+    private static byte[] FirstPixel(WriteableBitmap bitmap)
+    {
+        using var buf = bitmap.Lock();
+        var px = new byte[4];
+        Marshal.Copy(buf.Address, px, 0, 4);
+        return px;
     }
 
     [AvaloniaFact]
     public void An_unpublished_key_reads_false_without_throwing()
-        => Assert.False(new SurfaceFrameReader(_reader).TryReadInto(
+        => Assert.False(BarReader().TryReadInto(
             "nobody:here", new WriteableBitmap(new Avalonia.PixelSize(8, 8), new Avalonia.Vector(96, 96))));
+
+    /// <summary>A region exists but its component has not published yet: still false, still no
+    /// throw, and nothing garbage blitted.</summary>
+    [AvaloniaFact]
+    public void An_attached_region_with_no_frame_yet_reads_false()
+    {
+        _ = Writer("inst-1:silent");
+        _ = Reader("inst-1:silent");
+        Assert.False(BarReader().TryReadInto(
+            "inst-1:silent", new WriteableBitmap(new Avalonia.PixelSize(8, 8), new Avalonia.Vector(96, 96))));
+    }
 
     // Review Focus 2 — a surface whose component never publishes must keep its declared size.
     [AvaloniaFact]
@@ -62,28 +141,46 @@ public class SurfaceFrameTests : IDisposable
         Assert.Equal(98, view.Height);
     }
 
-    // Review Focus 2 — oversized frames must be refused, not torn: the surface must show its
-    // placeholder at the declared intrinsic size rather than collapsing or tearing the bar's
-    // layout. Fix round 1, Finding 3 rewrites this: the original version asserted only
-    // MmfBgraPool.TryAdd's pre-existing `Bgra.Length > _maxBgraBytes` guard (MmfBgraPool.cs, not
-    // touched by this task, and already covered by Bevel.UI.Tests/MmfBgraPoolTests.cs) — it would
-    // have passed with the whole of this task reverted, and proved nothing about SurfaceHost,
-    // SurfaceFrameReader, or the view it hands back. This version drives the actual surface: the
-    // oversized publish must leave nothing readable under the key (confirming the pool's refusal
-    // is not papered over), and the view must keep the manifest-declared size regardless.
+    /// <summary>
+    /// Review Focus 2 — a component OVERPUBLISHES to its OWN surface, and that surface must stay
+    /// safely empty at its declared intrinsic size rather than collapsing or tearing the bar's
+    /// layout.
+    ///
+    /// <para>Task 3's version of this test was miswired (carried finding, Task 3b): it wrote the
+    /// oversized blob under <c>"inst-1:huge"</c> and then asserted "nothing readable" against the
+    /// surface's real key <c>"inst-1:previews"</c> — two unrelated keys, so the two assertions were
+    /// logically independent and removing either left the other passing, while the size assertions
+    /// held unconditionally from <c>CreateView</c>. This version drives the SAME surface the whole
+    /// way through: the oversized publish targets the surface's own region, and the read that must
+    /// come back empty reads that same region. Delete the writer's size guard and the first
+    /// assertion fails; delete the transport's <c>bgraLen</c> validation and the second does.</para>
+    /// </summary>
     [AvaloniaFact]
-    public void An_oversized_published_frame_leaves_the_surface_at_its_declared_size_with_nothing_readable()
+    public void A_component_overpublishing_to_its_own_surface_leaves_it_empty_at_its_declared_size()
     {
         var host = new SurfaceHost(new SurfaceOwnership());
         var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
         var view = host.CreateView(primitive, "inst-1");
 
-        Assert.False(_writer.TryAdd("inst-1:huge", Solid(256, 256, 1, 2, 3)));
+        // The region is sized for exactly this surface's declared 32x16. The component publishes a
+        // 256x256 frame into it — the same key the bar reads, not a decoy.
+        const string key = "inst-1:previews";
+        var writer = Writer(key, maxBytes: 32 * 16 * 4);
+        _ = Reader(key, maxBytes: 32 * 16 * 4);
 
-        // Nothing was ever published under THIS surface's own key, so a reader finds nothing —
-        // the refusal did not partially land, and nothing in this task's code reads around it.
-        Assert.False(new SurfaceFrameReader(_reader).TryReadInto(
-            "inst-1:previews", host.BitmapFor("inst-1", "previews")!));
+        Assert.False(writer.TryPublish(Solid(256, 256, 1, 2, 3), frame: 1));
+
+        // Refused BEFORE touching shared memory, so the surface the bar reads is still empty.
+        Assert.False(BarReader().TryReadInto(key, host.BitmapFor("inst-1", "previews")!));
+
+        // And the surface it leaves behind is fully transparent, not partially scribbled on.
+        var bitmap = host.BitmapFor("inst-1", "previews")!;
+        using (var buf = bitmap.Lock())
+        {
+            var all = new byte[buf.RowBytes * bitmap.PixelSize.Height];
+            Marshal.Copy(buf.Address, all, 0, all.Length);
+            Assert.All(all, b => Assert.Equal(0, b));
+        }
 
         // Layout stays honest: the declared intrinsic size, not collapsed and not torn.
         Assert.Equal(32, view.Width);
@@ -91,15 +188,17 @@ public class SurfaceFrameTests : IDisposable
     }
 
     // Review Focus 2 — a mismatched blit tears rather than fails, so it must be refused. Fix round
-    // 1, Finding 4: SurfaceFrameReader.TryReadInto's width/height guard (the one line whose
-    // removal corrupts memory rather than merely misrendering) had no test at all — deleting it
-    // kept the whole suite green. Reviewer-verified behaviour, now pinned.
+    // 1, Finding 4: SurfaceFrameReader.TryReadInto's width/height guard (the one line whose removal
+    // corrupts memory rather than merely misrendering) had no test at all — deleting it kept the
+    // whole suite green. Task 3b moves the guard INTO the transport, where it also refuses before
+    // any pixel is copied; the behaviour this pins is unchanged.
     [AvaloniaFact]
     public void A_published_frame_whose_dimensions_do_not_match_the_target_is_refused()
     {
-        Assert.True(_writer.TryAdd("inst-1:mismatch", Solid(8, 8, 1, 2, 3)));
+        Assert.True(Writer("inst-1:mismatch").TryPublish(Solid(8, 8, 1, 2, 3), frame: 1));
+        _ = Reader("inst-1:mismatch");
         var target = new WriteableBitmap(new Avalonia.PixelSize(16, 16), new Avalonia.Vector(96, 96));
-        Assert.False(new SurfaceFrameReader(_reader).TryReadInto("inst-1:mismatch", target));
+        Assert.False(BarReader().TryReadInto("inst-1:mismatch", target));
     }
 
     // Review Focus 3 — a dead component's last image must not persist.

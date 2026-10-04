@@ -10,9 +10,9 @@ using Bevel.Core.Components;
 namespace Bevel.Taskbar.Components;
 
 /// <summary>
-/// Hosts the pixel regions components paint for themselves. Frames arrive through shared memory
-/// (<c>MmfBgraPool</c>) and the bus carries only a FrameReady notification, so transport throughput
-/// never bounds surface rate.
+/// Hosts the pixel regions components paint for themselves. Frames arrive through a per-surface,
+/// double-buffered, seqlock-versioned shared-memory region (<c>SurfaceFrameBuffer</c>) and the bus
+/// carries only a FrameReady notification, so transport throughput never bounds surface rate.
 ///
 /// Three guarantees live here, all of them spec requirements rather than polish: a surface keeps its
 /// declared accessible name and role so it is not a hole in the UIA/AX tree; only the owning

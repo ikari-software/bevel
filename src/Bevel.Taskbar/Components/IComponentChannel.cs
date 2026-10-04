@@ -13,8 +13,8 @@ public sealed record ComponentInput(string InstanceId, string PrimitiveKey, stri
 
 /// <summary>
 /// One published frame for one instance's surface primitive. Carries only the NOTIFICATION — the
-/// pixels already sit in shared memory (<c>MmfBgraPool</c>) under a key <see
-/// cref="SurfaceFrameReader.KeyFor"/> derives from <see cref="InstanceId"/>/<see
+/// pixels already sit in that surface's own shared-memory region (<c>SurfaceFrameBuffer</c>) under a
+/// key <see cref="SurfaceFrameReader.KeyFor"/> derives from <see cref="InstanceId"/>/<see
 /// cref="PrimitiveKey"/>. <see cref="Slot"/> and <see cref="Frame"/> are what <see
 /// cref="SurfaceHost.TryAcceptFrame"/> validates ownership and ordering against before anything
 /// paints.

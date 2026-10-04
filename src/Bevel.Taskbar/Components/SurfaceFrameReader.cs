@@ -4,22 +4,46 @@ using Bevel.UI;
 namespace Bevel.Taskbar.Components;
 
 /// <summary>
-/// Reads a component-published BGRA frame out of the shared pool and blits it into the bitmap a
-/// slot's Image already shows. The pool is the same kind of <see cref="MmfBgraPool"/> the shell
-/// already uses for icons, so surfaces cost no new transport — and pixels never traverse the
-/// component bus, which carries only the FrameReady notification naming the slot that now holds them.
+/// Reads a component-published BGRA frame out of that surface's shared-memory region and blits it
+/// into the bitmap the slot's Image already shows. Pixels never traverse the component bus, which
+/// carries only the FrameReady notification naming the slot that now holds them.
+///
+/// <para>The transport is <see cref="SurfaceFrameBuffer"/> — a per-surface, double-buffered,
+/// seqlock-versioned region — and NOT the <c>MmfBgraPool</c> the shell uses for icons. The pool is
+/// append-only by design (re-adding a key is an idempotent no-op), so a surface routed through it
+/// would show exactly ONE frame forever while every layer above behaved as though streaming worked.
+/// See <see cref="SurfaceFrameBuffer"/>'s own doc for the full argument.</para>
+///
+/// <para>Pixels are BGRA PREMULTIPLIED, stride <c>width * 4</c>, top-down, copied into the target
+/// verbatim — which is why <c>SurfaceHost.CreateView</c> pins its <see cref="WriteableBitmap"/> to
+/// <c>Bgra8888</c> + <c>AlphaFormat.Premul</c> rather than inheriting a backend default.</para>
 /// </summary>
-public sealed class SurfaceFrameReader(MmfBgraPool pool)
+/// <param name="regions">Resolves a surface key (see <see cref="KeyFor"/>) to the region holding
+/// that surface's frames, or null when nothing has published one. A delegate rather than a
+/// dictionary so the bar can attach regions lazily — in production a region's file name is derived
+/// from the bus session secret plus the instance and primitive ids, so it is not known until the
+/// component has handshaked. Called on the UI thread from inside the posted blit, so it must not
+/// block; opening a region is cheap, but cache the result rather than re-mapping per frame.</param>
+public sealed class SurfaceFrameReader(Func<string, SurfaceFrameBuffer?> regions)
 {
     /// <summary>
-    /// Copies the frame published under <paramref name="key"/> into <paramref name="target"/>.
-    /// Returns false when nothing is published, or when the frame's dimensions do not match the
-    /// target — a mismatched blit would tear rather than fail, so it is refused.
+    /// Copies the newest frame published for <paramref name="key"/> into <paramref name="target"/>.
+    /// Returns false when no region is attached for that key, when nothing has been published yet,
+    /// when the region's header is corrupt, when a racing writer kept flipping, or when the frame's
+    /// dimensions do not match the target — a mismatched blit would tear rather than fail, so it is
+    /// refused (and refused inside the transport, BEFORE any pixel is copied).
+    ///
+    /// <para>Always reads the CURRENT front buffer, never a queue, which is what makes
+    /// <c>ComponentBarHost</c>'s blit coalescing correct: one dispatcher job that runs late still
+    /// paints the newest frame rather than working through a backlog.</para>
     /// </summary>
     public bool TryReadInto(string key, WriteableBitmap target)
     {
-        if (!pool.TryGet(key, out var image) || image is null) return false;
-        if (image.Width != target.PixelSize.Width || image.Height != target.PixelSize.Height) return false;
+        var region = regions(key);
+        if (region is null) return false;
+
+        if (!region.TryRead(target.PixelSize.Width, target.PixelSize.Height, out var image, out _))
+            return false;
 
         using var buf = target.Lock();
         var stride = image.Width * 4;
@@ -32,6 +56,6 @@ public sealed class SurfaceFrameReader(MmfBgraPool pool)
         return true;
     }
 
-    /// <summary>The pool key for one instance's surface primitive.</summary>
+    /// <summary>The region key for one instance's surface primitive.</summary>
     public static string KeyFor(string instanceId, string primitiveKey) => $"{instanceId}:{primitiveKey}";
 }

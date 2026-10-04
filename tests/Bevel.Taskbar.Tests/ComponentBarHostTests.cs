@@ -386,10 +386,19 @@ public class ComponentBarHostTests
         public void Raise(SurfaceFrame frame) => FrameReady?.Invoke(frame);
     }
 
+    /// <summary>A solid BGRA frame, in the premultiplied layout PalImage and SurfaceFrameBuffer
+    /// both carry.</summary>
+    private static PalImage SolidFrame(int w, int h, byte b, byte g, byte r)
+    {
+        var px = new byte[w * h * 4];
+        for (var i = 0; i < px.Length; i += 4) { px[i] = b; px[i + 1] = g; px[i + 2] = r; px[i + 3] = 255; }
+        return new PalImage(w, h, px);
+    }
+
     /// <summary>
-    /// End-to-end: a real MmfBgraPool, a real ComponentBarHost.FrameReader, driven through the
-    /// PRODUCTION entry point (ApplyAsync + a FrameReady event), asserting the slot's actual
-    /// displayed bitmap now shows the published pixels. This is the test the parent bead
+    /// End-to-end: a real SurfaceFrameBuffer region, a real ComponentBarHost.FrameReader, driven
+    /// through the PRODUCTION entry point (ApplyAsync + a FrameReady event), asserting the slot's
+    /// actual displayed bitmap now shows the published pixels. This is the test the parent bead
     /// (bevel-g7wa) asked for explicitly: "A FrameReady from a real component reaches SurfaceHost
     /// and updates the rendered surface" — driven the way production drives it, not by calling
     /// SurfaceHost.TryAcceptFrame/CreateView directly.
@@ -398,8 +407,8 @@ public class ComponentBarHostTests
     public async Task A_components_published_frame_paints_the_slots_bitmap_through_ApplyAsync()
     {
         var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-surf-{Guid.NewGuid():n}");
-        var writerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: true);
-        var readerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: false);
+        var writerPool = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: true);
+        var readerPool = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: false);
         try
         {
             var manifest = new ComponentManifest(
@@ -412,21 +421,19 @@ public class ComponentBarHostTests
             FrameChannel? captured = null;
             r.Register(manifest, _ => captured = new FrameChannel());
             var geometry = new BarGeometry(1);
-            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
-            {
-                FrameReader = new SurfaceFrameReader(readerPool),
-            };
-
             var inst = new ComponentInstance(
                 ComponentInstance.NewId(), "test.surface", new Dictionary<string, string>(), true);
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
+            {
+                FrameReader = new SurfaceFrameReader(k => k == key ? readerPool : null),
+            };
+
             await host.ApplyAsync(new[] { inst }, CancellationToken.None);
             Assert.NotNull(captured);
             Assert.False(host.Slots.Single().IsInert);
 
-            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
-            var px = new byte[8 * 8 * 4];
-            for (var i = 0; i < px.Length; i += 4) { px[i] = 9; px[i + 1] = 8; px[i + 2] = 7; px[i + 3] = 255; }
-            Assert.True(writerPool.TryAdd(key, new PalImage(8, 8, px)));
+            Assert.True(writerPool.TryPublish(SolidFrame(8, 8, 9, 8, 7), frame: 1));
 
             var slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
             captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, Frame: 1, Width: 8, Height: 8));
@@ -476,8 +483,8 @@ public class ComponentBarHostTests
     public async Task A_frame_accepted_on_a_background_thread_does_not_repaint_after_MarkInert_races_it()
     {
         var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-race-{Guid.NewGuid():n}");
-        var writerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: true);
-        var readerPool = MmfBgraPool.CreateOrOpen(path, slotCapacity: 4, maxBgraBytes: 4 * 8 * 8, isWriter: false);
+        var writerPool = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: true);
+        var readerPool = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: false);
         try
         {
             var manifest = new ComponentManifest(
@@ -489,22 +496,20 @@ public class ComponentBarHostTests
             var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
             r.Register(manifest, _ => new FrameChannel());
             var geometry = new BarGeometry(1);
-            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
-            {
-                FrameReader = new SurfaceFrameReader(readerPool),
-            };
-
             var inst = new ComponentInstance(
                 ComponentInstance.NewId(), "test.surface.race", new Dictionary<string, string>(), true);
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
+            {
+                FrameReader = new SurfaceFrameReader(k => k == key ? readerPool : null),
+            };
+
             await host.ApplyAsync(new[] { inst }, CancellationToken.None);   // CreateView runs on the UI thread here
 
-            // A REAL frame sits in the pool, so an unfixed blit would genuinely repaint something,
-            // not merely find nothing to read — the bug this test targets is "repaints stale
-            // pixels", not "reads a miss".
-            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
-            var px = new byte[8 * 8 * 4];
-            for (var i = 0; i < px.Length; i += 4) { px[i] = 9; px[i + 1] = 8; px[i + 2] = 7; px[i + 3] = 255; }
-            Assert.True(writerPool.TryAdd(key, new PalImage(8, 8, px)));
+            // A REAL frame sits in the region, so an unfixed blit would genuinely repaint
+            // something, not merely find nothing to read — the bug this test targets is "repaints
+            // stale pixels", not "reads a miss".
+            Assert.True(writerPool.TryPublish(SolidFrame(8, 8, 9, 8, 7), frame: 1));
 
             var slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
             var frame = new SurfaceFrame(inst.InstanceId, "previews", slot, Frame: 1, Width: 8, Height: 8);
@@ -559,6 +564,167 @@ public class ComponentBarHostTests
         {
             writerPool.Dispose();
             readerPool.Dispose();
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
+    /// Task 3b, Finding 12 — blit coalescing. Task 3 posted ONE dispatcher job per accepted frame,
+    /// each doing a full-surface Marshal.Copy on the UI thread, so a component publishing faster
+    /// than the UI thread drains floods the queue and starves the bar. At most one blit may be
+    /// pending per surface.
+    ///
+    /// <para>Driven exactly the way the flood happens: many frames accepted and posted with the
+    /// dispatcher NOT draining in between (nothing calls RunJobs until the end), then one drain.
+    /// Two assertions, and the second is the one that makes coalescing honest rather than merely
+    /// cheap: the pixels on screen are the LAST frame's, not an earlier one. Dropping a job must
+    /// drop redundant WORK, never the newest frame — which holds because the transport is
+    /// double-buffered, so the single surviving job reads whatever the front buffer holds when it
+    /// finally runs.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Frames_arriving_faster_than_the_dispatcher_drains_coalesce_to_the_newest_frame()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-coalesce-{Guid.NewGuid():n}");
+        var writer = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: true);
+        var reader = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: false);
+        try
+        {
+            var manifest = new ComponentManifest(
+                Id: "test.surface.coalesce", ContractVersion: 1, DisplayName: "Surface widget", Description: "",
+                MultiInstance: false, Sizing: ComponentSizing.Content, RequiresCapability: null,
+                SettingsSchema: Array.Empty<ComponentSettingsField>(),
+                View: new ComponentPrimitive[] { new SurfacePrimitive("previews", 8, 8, "Previews", "Image") });
+
+            var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+            FrameChannel? captured = null;
+            r.Register(manifest, _ => captured = new FrameChannel());
+            var geometry = new BarGeometry(1);
+            var inst = new ComponentInstance(
+                ComponentInstance.NewId(), "test.surface.coalesce", new Dictionary<string, string>(), true);
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry)
+            {
+                FrameReader = new SurfaceFrameReader(k => k == key ? reader : null),
+            };
+
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+            Assert.NotNull(captured);
+            var slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
+
+            const int frames = 200;
+            for (var n = 1; n <= frames; n++)
+            {
+                // The component publishes, then notifies — the production order, and the reason a
+                // coalesced job can safely read "whatever is current" instead of frame n.
+                Assert.True(writer.TryPublish(SolidFrame(8, 8, (byte)n, 1, 2), (ulong)n));
+                captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, (ulong)n, 8, 8));
+            }
+
+            // Every frame was ACCEPTED (ownership + ordering both passed), but the dispatcher was
+            // never drained, so the jobs are what must have collapsed.
+            Assert.True(host.BlitJobsPosted < frames / 10,
+                $"expected coalescing; {host.BlitJobsPosted} jobs posted for {frames} frames");
+            Assert.True(host.BlitJobsPosted >= 1, "nothing was posted at all");
+
+            Dispatcher.UIThread.RunJobs();
+
+            var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+            using var buf = bitmap.Lock();
+            var px = new byte[4];
+            Marshal.Copy(buf.Address, px, 0, 4);
+            // The LAST frame's blue channel, not frame 1's: coalescing dropped redundant work, not
+            // the newest pixels.
+            Assert.Equal(frames, px[0]);
+            Assert.Equal(1, px[1]);
+            Assert.Equal(2, px[2]);
+        }
+        finally
+        {
+            writer.Dispose();
+            reader.Dispose();
+            try { File.Delete(path); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
+    /// The other half of coalescing, and the half that is easy to get wrong: a frame arriving while
+    /// a blit is ALREADY RUNNING must still get a job of its own. The pending mark is therefore
+    /// cleared BEFORE the read, not after — clear it after and such a frame is dropped with no
+    /// later frame to supersede it, so the surface freezes on whatever that job happened to read,
+    /// which is precisely the class of bug this whole task exists to kill.
+    ///
+    /// <para>Driven by hooking the one seam that runs inside the posted job on the UI thread: the
+    /// region resolver <see cref="SurfaceFrameReader"/> calls per blit. It raises a second
+    /// FrameReady from inside the first blit, which is exactly the interleaving in question. The
+    /// discriminating assertion is the job COUNT — clear-after-read leaves the mark set while the
+    /// nested frame arrives, so no second job is ever posted.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_frame_arriving_while_a_blit_is_running_still_gets_its_own_job()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"bevel-barhost-nested-{Guid.NewGuid():n}");
+        var writer = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: true);
+        var reader = SurfaceFrameBuffer.CreateOrOpen(path, 4 * 8 * 8, isWriter: false);
+        try
+        {
+            var manifest = new ComponentManifest(
+                Id: "test.surface.nested", ContractVersion: 1, DisplayName: "Surface widget", Description: "",
+                MultiInstance: false, Sizing: ComponentSizing.Content, RequiresCapability: null,
+                SettingsSchema: Array.Empty<ComponentSettingsField>(),
+                View: new ComponentPrimitive[] { new SurfacePrimitive("previews", 8, 8, "Previews", "Image") });
+
+            var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+            FrameChannel? captured = null;
+            r.Register(manifest, _ => captured = new FrameChannel());
+            var geometry = new BarGeometry(1);
+            var inst = new ComponentInstance(
+                ComponentInstance.NewId(), "test.surface.nested", new Dictionary<string, string>(), true);
+            var key = SurfaceFrameReader.KeyFor(inst.InstanceId, "previews");
+
+            uint slot = 0;
+            var raisedNested = false;
+            var frameReader = new SurfaceFrameReader(k =>
+            {
+                if (k != key) return null;
+                if (!raisedNested)
+                {
+                    // We are INSIDE the first blit, on the UI thread. A second frame lands now.
+                    raisedNested = true;
+                    Assert.True(writer.TryPublish(SolidFrame(8, 8, 22, 1, 2), frame: 2));
+                    captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, 2, 8, 8));
+                }
+                return reader;
+            });
+
+            var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry) { FrameReader = frameReader };
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+            Assert.NotNull(captured);
+            slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
+
+            Assert.True(writer.TryPublish(SolidFrame(8, 8, 11, 1, 2), frame: 1));
+            captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, 1, 8, 8));
+            Assert.Equal(1L, host.BlitJobsPosted);
+
+            Dispatcher.UIThread.RunJobs();   // runs blit 1, which raises frame 2 from inside itself
+            Assert.True(raisedNested, "the nested frame never fired");
+
+            // The frame that arrived mid-blit got its own job rather than being swallowed by the
+            // mark the running job had not yet cleared.
+            Assert.Equal(2L, host.BlitJobsPosted);
+
+            Dispatcher.UIThread.RunJobs();   // runs blit 2
+
+            var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+            using var buf = bitmap.Lock();
+            var px = new byte[4];
+            Marshal.Copy(buf.Address, px, 0, 4);
+            Assert.Equal(22, px[0]);
+        }
+        finally
+        {
+            writer.Dispose();
+            reader.Dispose();
             try { File.Delete(path); } catch { /* best effort */ }
         }
     }

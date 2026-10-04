@@ -24,7 +24,8 @@ public sealed record FlyoutPrimitive(string Key, IReadOnlyList<ComponentPrimitiv
     : ComponentPrimitive(Key);
 
 /// <summary>
-/// A pixel region the component paints itself, delivered through <c>MmfBgraPool</c>. Accessibility
+/// A pixel region the component paints itself, delivered through a per-surface, double-buffered
+/// shared-memory region (<c>SurfaceFrameBuffer</c>) — NOT the append-only icon pool. Accessibility
 /// and theming degrade only INSIDE this region, which is why both accessible fields are mandatory
 /// and the bar pushes theme tokens to the component (see the spec, §3.3).
 /// </summary>

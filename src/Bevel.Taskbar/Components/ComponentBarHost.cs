@@ -33,6 +33,22 @@ public sealed class ComponentBarHost
     // "Collection was modified" or silently corrupting slot order. Serialise them.
     private readonly SemaphoreSlim _applyGate = new(1, 1);
 
+    // Task 3b, Finding 12 — blit coalescing. Which surfaces already have a dispatcher job queued,
+    // so a component publishing faster than the UI thread drains cannot flood the queue with one
+    // full-surface Marshal.Copy per frame. LOCKED rather than a ConcurrentDictionary: FrameReady
+    // arrives on the bus poller thread (many of them, one per remote channel) while the posted job
+    // clears the entry on the UI thread, and "add-if-absent and decide whether to post" has to be
+    // one indivisible step — a Concurrent* type would make each operation atomic without making the
+    // pair atomic, which is exactly the double-post this is here to prevent.
+    private readonly object _pendingGate = new();
+    private readonly HashSet<(string Instance, string Key)> _pendingBlits = new();
+    private long _blitJobs;
+
+    /// <summary>Diagnostic: how many surface blit jobs have been POSTED to the dispatcher. With
+    /// coalescing this is far below the number of frames accepted under load, which is the whole
+    /// point; a test asserts the gap, and a perf investigation can read it.</summary>
+    internal long BlitJobsPosted => Volatile.Read(ref _blitJobs);
+
     /// <param name="geometry">Accessor for the bar's LIVE geometry, not a snapshot (whole-branch
     /// review Fix 4). <see cref="TaskbarWindow.SetRows"/> replaces its <c>_geometry</c> field with a
     /// rebuilt instance on every row-count change; a plain <see cref="BarGeometry"/> captured once
@@ -75,7 +91,7 @@ public sealed class ComponentBarHost
     /// arguments, and this task must not change that. FrameReady still runs ownership and frame-
     /// ordering through <see cref="Surfaces"/> even with no reader attached — only the actual pixel
     /// blit needs one, so a bar that never sets this simply never paints a surface, which is honest:
-    /// without a pool there are no pixels published for it to show.
+    /// with no surface region attached there are no pixels published for it to show.
     /// </summary>
     public SurfaceFrameReader? FrameReader
     {
@@ -264,17 +280,42 @@ public sealed class ComponentBarHost
     /// this class that runs on a POSTED dispatcher job rather than inline, so nothing upstream (not
     /// `ComponentBusServer.OnReceiveReady`'s own try/catch around `MessageReceived`, not this
     /// method's own caller) is in the call stack to catch an exception thrown from inside it — e.g.
-    /// `MmfBgraPool.TryGet` on a disposed pool. An uncaught exception here runs on the Avalonia
-    /// dispatcher loop, which would take the whole shell down — exactly what spec §6 forbids a
-    /// component from being able to do.
+    /// a read against a disposed region. An uncaught exception here runs on the Avalonia dispatcher
+    /// loop, which would take the whole shell down — exactly what spec §6 forbids a component from
+    /// being able to do.
+    ///
+    /// <para>Task 3b, Finding 12: AT MOST ONE pending blit per surface. A component publishing
+    /// faster than the UI thread drains would otherwise queue one full-surface <c>Marshal.Copy</c>
+    /// job per frame and starve the bar — and every one but the last would be wasted work, since
+    /// <see cref="SurfaceFrameReader.TryReadInto"/> always reads the transport's CURRENT front
+    /// buffer rather than a queue. So a frame arriving while a blit is already queued for that
+    /// surface marks nothing and queues nothing: the job already in flight picks up the newest
+    /// frame when it runs. Coalescing is sound precisely because the transport is double-buffered
+    /// rather than a FIFO.</para>
     /// </summary>
     internal void PostBlitFor(SurfaceFrame frame)
     {
         var reader = FrameReader;
-        if (reader is null) return;   // nothing published a pool for this bar to read from yet
+        if (reader is null) return;   // nothing attached a surface region for this bar to read yet
+
+        var surface = (frame.InstanceId, frame.PrimitiveKey);
+        lock (_pendingGate)
+        {
+            // Already queued: that job will read the newest front buffer, so a second one would do
+            // identical work a frame later. Drop it.
+            if (!_pendingBlits.Add(surface)) return;
+        }
+        Interlocked.Increment(ref _blitJobs);
 
         Dispatcher.UIThread.Post(() =>
         {
+            // Cleared BEFORE the read, never after: a frame published while this job is mid-copy
+            // must be able to queue a FRESH job, or it would be dropped with no later frame to
+            // supersede it — the surface would freeze on whatever this job happened to read. The
+            // cost of clearing early is at most one redundant blit; the cost of clearing late is a
+            // permanently stale surface, which is the failure this whole task exists to kill.
+            lock (_pendingGate) _pendingBlits.Remove(surface);
+
             try
             {
                 var target = _surfaces.PaintTargetFor(frame.InstanceId, frame.PrimitiveKey);
