@@ -49,15 +49,38 @@ public class ComponentBarHostTests
         Assert.Equal(new[] { a.InstanceId, b.InstanceId }, host.Slots.Select(s => s.InstanceId));
     }
 
+    /// <summary>
+    /// Whole-branch review fix wave, Finding 6: the old second assertion was
+    /// <c>Assert.Equal("/kept", hidden.Settings["folder"])</c> — a read of the test's OWN record,
+    /// which the host never receives a mutable reference to, so no host behaviour could ever fail it.
+    /// "Keeps its settings" is only observable by SHOWING the instance again and watching the
+    /// settings reach the component through the channel factory, which is what this now does.
+    /// </summary>
     [AvaloniaFact]
-    public async Task A_hidden_instance_gets_no_slot_but_keeps_its_settings()
+    public async Task A_hidden_instance_gets_no_slot_and_its_settings_still_reach_the_component_when_shown()
     {
-        var host = Host();
-        var hidden = Stack("/kept") with { Visible = false };
-        await host.ApplyAsync(new[] { hidden }, CancellationToken.None);
+        ComponentInstance? handedToTheComponent = null;
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), inst =>
+        {
+            handedToTheComponent = inst;
+            return new LocalComponentChannel(
+                i => new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        });
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        var instance = Stack("/kept");
+        await host.ApplyAsync(new[] { instance with { Visible = false } }, CancellationToken.None);
 
         Assert.Empty(host.Slots);
-        Assert.Equal("/kept", hidden.Settings["folder"]);   // removal would have discarded this
+        Assert.Null(handedToTheComponent);   // hidden means no channel at all, not a hidden control
+
+        await host.ApplyAsync(new[] { instance }, CancellationToken.None);
+
+        Assert.Single(host.Slots);
+        Assert.NotNull(handedToTheComponent);
+        Assert.Equal("/kept", handedToTheComponent!.Settings["folder"]);
     }
 
     [AvaloniaFact]
@@ -79,7 +102,11 @@ public class ComponentBarHostTests
         var host = Host();
         await host.ApplyAsync(Array.Empty<ComponentInstance>(), CancellationToken.None);
 
-        Assert.NotNull(host.View);   // spec §6: an empty bar is still a shell; a crashed bar is not
+        // Whole-branch review fix wave, Finding 6: this used to be Assert.NotNull(host.View), which
+        // cannot fail — View => _panel, a non-nullable readonly field initialised inline. Spec §6's
+        // criterion ("zero resolvable components still renders a bar") is about the PANEL being a
+        // real, empty, mounted bar region, so assert that instead.
+        Assert.Empty(Assert.IsType<TaskbarComponentsPanel>(host.View).Children);
         Assert.Empty(host.Slots);
     }
 
@@ -118,8 +145,12 @@ public class ComponentBarHostTests
 
         await host.ApplyAsync(new[] { Stack("/boom") }, CancellationToken.None);
 
-        Assert.NotNull(host.View);
-        Assert.True(host.Slots.Single().IsInert);
+        // Finding 6 again: Assert.NotNull(host.View) could not fail. The real §6 claim is that the
+        // bar still renders the failed component's placeholder — so the panel holds exactly that one
+        // slot's control, not nothing and not a second ghost.
+        var slot = host.Slots.Single();
+        Assert.True(slot.IsInert);
+        Assert.Same(slot.Content, Assert.Single(Assert.IsType<TaskbarComponentsPanel>(host.View).Children));
     }
 
     /// <summary>
@@ -327,6 +358,158 @@ public class ComponentBarHostTests
 
         Assert.Equal(2, host.Slots.Count);
         Assert.All(host.Slots, s => Assert.False(s.IsInert));
+    }
+
+    /// <summary>
+    /// Whole-branch review fix wave, Finding 1 (BLOCKING). <c>ApplyAsync</c> serialises only against
+    /// ITSELF (<c>_applyGate</c>); <c>DisposeAsync</c> used to take nothing at all. So a window close
+    /// landing while a settings push was mid-<c>ConnectAsync</c> — an ordinary shutdown interleaving,
+    /// not an exotic one — left the apply free to finish: it added its channel to <c>_channels</c>
+    /// after dispose had already snapshot-and-cleared that list, then rebuilt <c>_slots</c> and
+    /// <c>_panel.Children</c> on a host that believed it was torn down. The review's probe measured
+    /// <c>channelDisposals=0 slots=1 panelChildren=1</c>.
+    ///
+    /// <para>That matters most for a <c>RemoteComponentChannel</c>, whose <c>DisposeAsync</c> is the
+    /// ONLY thing that runs <c>_bus.MessageReceived -=</c> and <c>_bus.Revoke(peerIdentity)</c> — a
+    /// leaked channel leaves the peer identity authenticated for the life of the bus, which that
+    /// code's own comment calls the whole threat model on loopback TCP.</para>
+    ///
+    /// <para>Driven deterministically through the real window: a channel whose <c>ConnectAsync</c>
+    /// blocks until the test releases it, with <c>DisposeAsync</c> started (and therefore its
+    /// disposed flag set) in between. The discriminating assertions are that the slot set and the
+    /// panel are both EMPTY afterwards — pre-fix they are 1 and 1 — and that the channel the
+    /// abandoned apply created was disposed exactly once and unsubscribed from <c>FrameReady</c>.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_dispose_racing_an_in_flight_apply_leaves_no_slot_and_still_disposes_the_channel()
+    {
+        using var connectEntered = new ManualResetEventSlim(false);
+        using var releaseConnect = new ManualResetEventSlim(false);
+
+        var channel = new GatedChannel(connectEntered, releaseConnect);
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), _ => channel);
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        var apply = Task.Run(() => host.ApplyAsync(new[] { Stack("/racing") }, CancellationToken.None));
+        Assert.True(connectEntered.Wait(TimeSpan.FromSeconds(10)), "the apply never reached ConnectAsync");
+
+        // Starting DisposeAsync runs its synchronous prologue — claiming end-of-life — before it
+        // awaits the apply gate, so by the time this call RETURNS its ValueTask the disposed flag is
+        // already set and the in-flight apply is guaranteed to observe it at its next checkpoint.
+        var dispose = host.DisposeAsync().AsTask();
+        releaseConnect.Set();
+
+        await apply;
+        await dispose;
+
+        Assert.Equal(1, channel.Disposals);
+        Assert.False(channel.HasFrameSubscribers, "FrameReady is still wired to a torn-down host");
+        Assert.Empty(host.Slots);
+        Assert.Empty(Assert.IsType<TaskbarComponentsPanel>(host.View).Children);
+    }
+
+    /// <summary>
+    /// The other half of Finding 1: an apply that ARRIVES after teardown must be a no-op rather than
+    /// a rebuild. Pre-fix, <c>ApplyCoreAsync</c> never consulted the disposed flag at all, so a
+    /// settings push landing after the window closed repopulated the panel of a dead host — and
+    /// created (and leaked) a channel to do it. The channel factory never running is the proof that
+    /// this returns before touching the registry at all.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task An_apply_after_dispose_builds_nothing_and_creates_no_channel()
+    {
+        var factoryCalls = 0;
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), _ =>
+        {
+            factoryCalls++;
+            return new LocalComponentChannel(
+                i => new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        });
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        await host.DisposeAsync();
+        await host.ApplyAsync(new[] { Stack("/too-late") }, CancellationToken.None);
+
+        Assert.Equal(0, factoryCalls);
+        Assert.Empty(host.Slots);
+        Assert.Empty(Assert.IsType<TaskbarComponentsPanel>(host.View).Children);
+    }
+
+    /// <summary>
+    /// <c>DisposeAsync</c> now disposes <c>_applyGate</c> (the review noted it never was). Disposing a
+    /// <see cref="SemaphoreSlim"/> while a queued <c>ApplyAsync</c> sits inside <c>WaitAsync</c> makes
+    /// that wait throw <see cref="ObjectDisposedException"/> — and the production caller is
+    /// fire-and-forget (<c>_ = Task.Run(() =&gt; host.ApplyAsync(...))</c>), where a fault is an
+    /// unobserved task exception nothing can handle. So an apply racing the gate's disposal must
+    /// return quietly. Two applies and a dispose, all overlapping, asserted by the absence of a fault.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Applies_racing_the_gates_disposal_return_quietly_rather_than_faulting()
+    {
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), _ => new DelayedChannel(TimeSpan.FromMilliseconds(30)));
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        var first = host.ApplyAsync(new[] { Stack("/one") }, CancellationToken.None);
+        var second = host.ApplyAsync(new[] { Stack("/two") }, CancellationToken.None);
+        var dispose = host.DisposeAsync().AsTask();
+
+        await Task.WhenAll(first, second, dispose);   // a fault on any of these fails the test
+        Assert.Empty(host.Slots);
+
+        // And a further apply against the disposed host is still a quiet no-op, not a throw.
+        await host.ApplyAsync(new[] { Stack("/three") }, CancellationToken.None);
+        Assert.Empty(host.Slots);
+    }
+
+    /// <summary>A channel whose <c>ConnectAsync</c> parks until the test releases it, so a dispose can
+    /// be interleaved at exactly the point Finding 1 names — inside the one genuinely long await the
+    /// apply holds <c>_applyGate</c> across.</summary>
+    private sealed class GatedChannel : IComponentChannel
+    {
+        private readonly ManualResetEventSlim _entered;
+        private readonly ManualResetEventSlim _release;
+        private int _disposals;
+
+        public GatedChannel(ManualResetEventSlim entered, ManualResetEventSlim release)
+        {
+            _entered = entered;
+            _release = release;
+        }
+
+        public int Disposals => Volatile.Read(ref _disposals);
+
+        /// <summary>Whether the host is still subscribed to this channel's frame notifications.
+        /// Readable only from inside the declaring type, which is why this double exposes it.</summary>
+        public bool HasFrameSubscribers => FrameReady is not null;
+
+#pragma warning disable CS0067 // never raised by this double — ConnectAsync returns state directly
+        public event Action<ComponentState>? StateChanged;
+#pragma warning restore CS0067
+        public event Action<SurfaceFrame>? FrameReady;
+
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+        {
+            _entered.Set();
+            if (!_release.Wait(TimeSpan.FromSeconds(10)))
+                throw new TimeoutException("the test never released ConnectAsync");
+            return Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        }
+
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref _disposals);
+            return ValueTask.CompletedTask;
+        }
     }
 
     private sealed class ThrowingChannel : IComponentChannel

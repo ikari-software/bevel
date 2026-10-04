@@ -81,7 +81,32 @@ public sealed class ComponentBarHost : IAsyncDisposable
     }
 
     private bool _themeListenerAttached;
-    private bool _disposed;
+
+    // Whole-branch review fix wave, Finding 1. Interlocked rather than a plain bool for two separate
+    // reasons: (a) it is WRITTEN on the UI thread (DisposeAsync, from TaskbarWindow.Closed) and READ
+    // on a thread-pool thread (every checkpoint in ApplyCoreAsync), so a plain field has no barrier
+    // on either side; (b) the previous `if (_disposed) return; _disposed = true;` pair was not
+    // atomic, so two concurrent DisposeAsync calls could both run the teardown. Exchange makes
+    // "claim end-of-life" one step, which is what lets the doc's "safe to call more than once" hold
+    // under concurrency rather than only sequentially.
+    private int _disposedFlag;
+
+    /// <summary>End-of-life has been claimed: every apply from here on is a no-op.</summary>
+    private bool IsDisposed => Volatile.Read(ref _disposedFlag) != 0;
+
+    /// <summary>
+    /// How long <see cref="DisposeAsync"/> waits for an in-flight <see cref="ApplyAsync"/> to leave
+    /// its critical section before tearing down anyway. DELIBERATELY bounded: <c>_applyGate</c> is
+    /// held across <c>channel.ConnectAsync</c>, which for a remote channel is up to
+    /// <c>connectTimeoutMs</c> (default 5 s) PER INSTANCE, so an unbounded wait would hand a hostile
+    /// or hung component the power to stall the bar's teardown for as long as it likes — and this
+    /// runs from <c>TaskbarWindow.Closed</c>, i.e. on the shutdown path. Timing out is SAFE rather
+    /// than merely expedient because <see cref="_disposedFlag"/> is set BEFORE the wait: an apply
+    /// still running past the timeout sees it at its next checkpoint, builds no slots, and disposes
+    /// whatever it already created itself (see <see cref="ApplyCoreAsync"/>). Two instances' worth of
+    /// connect timeout, so the common "one slow component" case still completes in order.
+    /// </summary>
+    private static readonly TimeSpan DisposeApplyWait = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Subscribes to <see cref="Glyphs.ThemeCacheInvalidated"/> so this host repaints on the next
@@ -121,15 +146,78 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// real I/O. Fix round 1, F2: call this from the owning window's genuinely-final hook (its
     /// <c>Closed</c> event in production), never from a detach hook that can fire on a routine
     /// reparent. Safe to call more than once, and safe to call with no live channels.
+    ///
+    /// <para>Whole-branch review fix wave, Finding 1 (BLOCKING): this used to take NO lock, so it
+    /// raced an <see cref="ApplyAsync"/> running on a thread-pool thread — which serialises only
+    /// against ITSELF through <see cref="_applyGate"/>. The observed result was
+    /// <c>channelDisposals=0 slots=1 panelChildren=1</c>: a channel created by the in-flight apply
+    /// was added to <see cref="_channels"/> AFTER this method had already snapshot-and-cleared it, so
+    /// it was never disposed — and for a <see cref="RemoteComponentChannel"/> that disposal is the
+    /// only thing that runs <c>_bus.MessageReceived -=</c> and <c>_bus.Revoke(peerIdentity)</c>,
+    /// leaving the peer identity AUTHENTICATED for the life of the bus (that method's own comment
+    /// names this as the whole threat model on loopback TCP). The apply also went on to rebuild
+    /// <see cref="_slots"/> and <c>_panel.Children</c> after teardown. The production trigger is
+    /// ordinary: a settings push landing inside the window of a window close.</para>
+    ///
+    /// <para>So disposal now takes <see cref="_applyGate"/> too — making apply and dispose mutually
+    /// exclusive — with a bounded wait (<see cref="DisposeApplyWait"/>) and a pre-set disposed flag
+    /// that turns any apply still in flight into a no-op. <c>_applyGate</c> stays a
+    /// <see cref="SemaphoreSlim"/>: it is held across <c>await</c>s and across
+    /// <c>Dispatcher.UIThread.InvokeAsync</c>, which is legal for a semaphore and illegal for a
+    /// monitor. This method is `await`ing that semaphore, never blocking on it, so running it on the
+    /// UI thread (its production call site, <c>TaskbarView.DisposeComponentHostOnWindowClosed</c>)
+    /// still lets the dispatcher pump an in-flight apply's <c>InvokeAsync</c> to completion.</para>
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
+        // Claim end-of-life FIRST, before the wait: every checkpoint in ApplyCoreAsync reads this, so
+        // an apply that is mid-ConnectAsync stops building as soon as it comes back, whether or not
+        // the gate below is ever acquired.
+        if (Interlocked.Exchange(ref _disposedFlag, 1) != 0) return;
         DetachThemeListener();
 
-        // Fix round 1, F1: snapshot-and-clear under the lock, then dispose OUTSIDE it — never hold
-        // _channelsGate across an await, and ch.DisposeAsync() may do real I/O.
+        var exclusive = false;
+        try { exclusive = await _applyGate.WaitAsync(DisposeApplyWait).ConfigureAwait(false); }
+        catch (ObjectDisposedException) { /* a concurrent disposer won the race; teardown anyway */ }
+
+        if (!exclusive)
+            TaskbarLog.Info("component bar host dispose proceeded without the apply gate " +
+                            $"(an apply held it for more than {DisposeApplyWait.TotalSeconds:0}s)");
+
+        try
+        {
+            await DisposeChannelsAsync("component bar host dispose").ConfigureAwait(false);
+        }
+        finally
+        {
+            // Released BEFORE Dispose, and only if we actually acquired it: releasing a semaphore we
+            // never entered throws, and disposing one while a queued ApplyAsync is still inside
+            // WaitAsync makes that wait throw ObjectDisposedException — which is why ApplyAsync
+            // catches it rather than faulting a fire-and-forget task. (SemaphoreSlim.Dispose only
+            // releases the lazily-allocated AvailableWaitHandle, which nothing here uses, so this is
+            // symmetry rather than resource recovery.)
+            if (exclusive)
+            {
+                try { _applyGate.Release(); } catch (ObjectDisposedException) { }
+            }
+            _applyGate.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Snapshot-and-clear <see cref="_channels"/> under L1, then UNSUBSCRIBE and dispose each one
+    /// OUTSIDE it — never hold <c>_channelsGate</c> across an await, and <c>DisposeAsync</c> may do
+    /// real I/O. Shared by <see cref="DisposeAsync"/> and <see cref="ApplyCoreAsync"/>'s re-apply
+    /// teardown so the two can never drift apart.
+    ///
+    /// <para>Whole-branch review fix wave, Finding 1: the <c>FrameReady -=</c> is new. Nothing used
+    /// to unsubscribe it, so a torn-down channel that kept publishing still reached
+    /// <see cref="OnFrameReady"/> on a host that believed it was gone. Unsubscribing before disposing
+    /// is the order that matters: a channel may raise a final event from inside its own
+    /// <c>DisposeAsync</c>.</para>
+    /// </summary>
+    private async Task DisposeChannelsAsync(string logContext)
+    {
         IComponentChannel[] toDispose;
         lock (_channelsGate)
         {
@@ -139,8 +227,12 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
         foreach (var ch in toDispose)
         {
-            try { await ch.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception ex) { TaskbarLog.Swallowed("component bar host dispose", ex); }
+            try
+            {
+                ch.FrameReady -= OnFrameReady;
+                await ch.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) { TaskbarLog.Swallowed(logContext, ex); }
         }
     }
 
@@ -189,28 +281,42 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// </summary>
     public async Task ApplyAsync(IReadOnlyList<ComponentInstance> instances, CancellationToken ct)
     {
-        await _applyGate.WaitAsync(ct).ConfigureAwait(false);
+        // Whole-branch review fix wave, Finding 1: a post-dispose apply is a NO-OP, not a rebuild.
+        // Checked here as well as inside ApplyCoreAsync so a call that arrives after teardown never
+        // even queues on a gate that is about to be disposed.
+        if (IsDisposed) return;
+
+        try { await _applyGate.WaitAsync(ct).ConfigureAwait(false); }
+        catch (ObjectDisposedException)
+        {
+            // DisposeAsync disposed the gate while this call was queued inside WaitAsync. The bar is
+            // gone, so there is nothing to apply — and this must NOT fault, because the production
+            // caller is fire-and-forget (`_ = Task.Run(() => host.ApplyAsync(...))`), where a fault
+            // is an unobserved task exception rather than anything a caller can handle.
+            return;
+        }
+
         try { await ApplyCoreAsync(instances, ct).ConfigureAwait(false); }
-        finally { _applyGate.Release(); }
+        finally
+        {
+            // Same race from the other side: DisposeAsync may have timed out waiting for this
+            // critical section and disposed the gate underneath us.
+            try { _applyGate.Release(); } catch (ObjectDisposedException) { }
+        }
     }
 
     private async Task ApplyCoreAsync(IReadOnlyList<ComponentInstance> instances, CancellationToken ct)
     {
+        // Finding 1 again: disposal can land between ApplyAsync's check and the gate being acquired
+        // (DisposeAsync sets the flag BEFORE it waits on the gate), so re-check now that this call
+        // actually holds exclusivity.
+        if (IsDisposed) return;
+
         // Fix round 1, F1: snapshot-and-clear under _channelsGate, then dispose OUTSIDE it — see the
         // gate's own doc. Without this, OnThemeChanged's concurrent read (UI thread) of this same
         // list via ToArray() could observe a torn snapshot while this Clear() runs on the thread
         // pool thread ApplyAsync's one caller (TaskbarView's Task.Run) uses.
-        IComponentChannel[] oldChannels;
-        lock (_channelsGate)
-        {
-            oldChannels = _channels.ToArray();
-            _channels.Clear();
-        }
-        foreach (var ch in oldChannels)
-        {
-            try { await ch.DisposeAsync().ConfigureAwait(false); }
-            catch (Exception) { /* a component misbehaving on teardown is its problem, not the bar's */ }
-        }
+        await DisposeChannelsAsync("component re-apply teardown").ConfigureAwait(false);
 
         var normalized = ComponentListNormalizer.Normalize(
             instances, id => _registry.TryResolve(id, out var m) ? m : null);
@@ -268,6 +374,16 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 // See OnFrameReady's own doc for the full thread-safety accounting.
                 channel.FrameReady += OnFrameReady;
                 var state = await channel.ConnectAsync(inst, ct).ConfigureAwait(false);
+
+                // Finding 1, the checkpoint that actually closes the leak: ConnectAsync is the one
+                // genuinely long await in this loop (up to connectTimeoutMs — 5 s by default — per
+                // remote instance), so it is the window a window-close lands in. If DisposeAsync
+                // claimed end-of-life while we were inside it, stop here and tear down everything
+                // this apply created — including the channel just added above, whose own
+                // DisposeAsync is the ONLY thing that unsubscribes from the bus and revokes its peer
+                // identity. Breaking out rather than returning so the teardown below runs once.
+                if (IsDisposed) break;
+
                 if (state.Inert)
                 {
                     // Whole-branch review Fix 5, spec §6: "Hangs count as failures." A timed-out
@@ -305,11 +421,26 @@ public sealed class ComponentBarHost : IAsyncDisposable
             }
         }
 
+        // Finding 1: disposal claimed while this apply was connecting. Nothing may be built into the
+        // panel after teardown — the observed bug was `slots=1 panelChildren=1` on a disposed host —
+        // and every channel this apply created must be disposed HERE, because DisposeAsync's own
+        // snapshot either already ran or found this list empty.
+        if (IsDisposed)
+        {
+            await DisposeChannelsAsync("component apply abandoned by dispose").ConfigureAwait(false);
+            return;
+        }
+
         // The ONE UI-thread hop: build every ComponentSlot's actual control here, then swap the
         // panel's children. Everything above this line is plain .NET state (lists, dictionaries,
         // IComponentChannel) with no UI-thread requirement of its own.
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
+            // Last checkpoint. Reached only when DisposeAsync timed out waiting for this apply's
+            // critical section (it is otherwise mutually excluded by _applyGate), which is exactly
+            // the case where the panel must be left alone.
+            if (IsDisposed) return;
+
             // Whole-branch review Fix 6: build into a LOCAL list first, with each plan guarded by
             // its own try/catch, so one throwing plan cannot leave _slots half-built against a
             // _panel.Children that was already cleared — neither field is touched until every plan
@@ -338,7 +469,13 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// </summary>
     public void OnThemeChanged()
     {
-        _surfaces.PushTheme(CurrentTokens());
+        // Whole-branch review fix wave, Finding 8 (nit): built ONCE, beside `revision`, which was
+        // already hoisted for exactly this reason. The per-channel loop below used to call
+        // CurrentTokens() again for every channel, so N channels cost N+1 sweeps of four
+        // TryFindResource lookups on the UI thread during a theme switch — and two channels could in
+        // principle be handed dictionaries built either side of a token write.
+        var tokens = CurrentTokens();
+        _surfaces.PushTheme(tokens);
         var revision = _surfaces.Revision;
 
         // Fix round 1, F1: snapshot under _channelsGate rather than an unguarded ToArray() — see
@@ -351,7 +488,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // Fire-and-forget, fault observed: a component that refuses a theme push must not stall
             // a theme switch for the whole bar. TaskbarLog.Swallowed, not Debug — Debug is gated on
             // BEVEL_DEBUG_TASKBAR=1, which would make a real failure invisible on a user's machine.
-            _ = ch.PushThemeAsync(CurrentTokens(), revision, CancellationToken.None)
+            _ = ch.PushThemeAsync(tokens, revision, CancellationToken.None)
                   .ContinueWith(t => TaskbarLog.Swallowed("component theme push", t.Exception!),
                                 TaskContinuationOptions.OnlyOnFaulted);
         }
