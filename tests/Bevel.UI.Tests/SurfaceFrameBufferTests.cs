@@ -194,6 +194,52 @@ public sealed class SurfaceFrameBufferTests
         finally { TryDelete(path); }
     }
 
+    /// <summary>
+    /// Fix round 2, Finding N1. The same int-boundary overflow Finding 1 fixed in the READER
+    /// survived in <c>TryPublish</c>, 110 lines above it in the same file: with both dimensions
+    /// <see cref="int.MaxValue"/> the byte-count guard's <c>x4</c> wrapped negative, so a 256-byte
+    /// payload declaring 2147483647x2147483647 was ACCEPTED and that impossible geometry was stamped
+    /// into the shared region.
+    ///
+    /// <para>No memory-safety consequence, because the hardened reader refuses it — which is exactly
+    /// why it had to be fixed rather than noted. The writer's refusal is what makes the reader's
+    /// validation defence in DEPTH instead of the only layer, and the method's own doc asserted a
+    /// guarantee ("a malformed frame never becomes a reader's problem") that the code did not keep.
+    /// A writer that stamps impossible geometry into a region other processes map is a bad neighbour
+    /// even while the current reader copes.</para>
+    ///
+    /// <para>The test above covers the ordinary short-blob case; it cannot reach this one, because
+    /// the overflow needs dimensions whose product only wraps after the <c>x4</c>.</para>
+    /// </summary>
+    [Fact]
+    public void A_frame_whose_dimensions_overflow_the_byte_count_arithmetic_is_refused_by_the_writer()
+    {
+        var path = TempPath();
+        try
+        {
+            using var writer = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: true);
+            using var reader = SurfaceFrameBuffer.CreateOrOpen(path, MaxBytes, isWriter: false);
+
+            // A good frame first, so the refusal below is demonstrably a refusal and not a region
+            // that never worked — and so a bad publish that slipped through would be visible as a
+            // CHANGE rather than as silence.
+            Assert.True(writer.TryPublish(Solid(8, 8, 9), frame: 1));
+
+            Assert.False(writer.TryPublish(
+                new PalImage(int.MaxValue, int.MaxValue, new byte[256]), frame: 2));
+            Assert.False(writer.TryPublish(
+                new PalImage(int.MaxValue, 2, new byte[256]), frame: 2));
+
+            // Nothing reached shared memory: frame 1 is still what a reader sees, intact.
+            Assert.True(reader.TryRead(out var image, out var frame));
+            Assert.Equal(1UL, frame);
+            Assert.Equal(8, image.Width);
+            Assert.Equal(8, image.Height);
+            Assert.All(image.Bgra, b => Assert.Equal(9, b));
+        }
+        finally { TryDelete(path); }
+    }
+
     [Fact]
     public void A_reader_role_region_refuses_to_publish()
     {

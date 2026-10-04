@@ -304,7 +304,11 @@ public sealed class SurfaceFrameBuffer : IDisposable
     /// back buffer, then flips the front index under the seqlock. Returns <c>false</c>, leaving the
     /// PREVIOUS frame intact and readable, when the image is malformed (non-positive dimensions, or
     /// fewer bytes than <c>width * height * 4</c>) or exceeds <see cref="MaxBgraBytes"/> — a
-    /// rejected oversized frame must never destroy a good one.
+    /// rejected oversized frame must never destroy a good one. So a malformed frame never becomes a
+    /// reader's problem, and the reader's own validation is defence in depth rather than the only
+    /// layer. That holds for EVERY <c>int</c> pair, including <c>int.MaxValue</c> square: the
+    /// byte-count comparison divides rather than multiplying, because the multiply overflows (fix
+    /// round 2, Finding N1 — until then this paragraph described a guarantee the code did not keep).
     ///
     /// <para>Frame numbers are the CALLER's: this transport stores whatever it is given and does not
     /// enforce monotonicity. Ordering is enforced one layer up, where ownership also is
@@ -326,7 +330,21 @@ public sealed class SurfaceFrameBuffer : IDisposable
         if (image is null || image.Bgra is null) return false;
         if (image.Width <= 0 || image.Height <= 0) return false;
         if (image.Bgra.Length > _maxBgraBytes) return false;
-        if (image.Bgra.Length < (long)image.Width * image.Height * 4) return false;
+        // Fix round 2, Finding N1 — the SAME overflow Finding 1 fixed in the reader, 110 lines
+        // below, survived here: `(long)Width * Height * 4` wraps a signed 64-bit value negative at
+        // Width == Height == int.MaxValue, so `Bgra.Length < negative` was false and
+        // TryPublish(new PalImage(int.MaxValue, int.MaxValue, new byte[256]), 1) returned TRUE and
+        // stamped that impossible geometry into the shared region. Division cannot wrap, and is
+        // exactly equivalent for non-negative integers — see the full argument at the reader's
+        // matching guard in TryReadCore.
+        //
+        // Why fix a writer-side hole the hardened reader already refuses: the doc above this method
+        // asserted the opposite of what the code did (the same aggravating factor that made Finding
+        // 1 a fix rather than a documented caveat); "a malformed frame never becomes a reader's
+        // problem" has to be TRUE for the reader's validation to be defence in DEPTH rather than
+        // the only layer; and a writer that will stamp impossible geometry into a region other
+        // processes map is a bad neighbour even while the current reader copes.
+        if (image.Bgra.Length / 4 < (long)image.Width * image.Height) return false;
 
         // Single writer, so a plain load of our own sequence is enough. If it is ODD, a previous
         // writer for this region died mid-flip; round up to even and continue from there rather than
