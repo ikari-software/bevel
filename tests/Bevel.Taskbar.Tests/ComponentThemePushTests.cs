@@ -242,4 +242,77 @@ public class ComponentThemePushTests
         Glyphs.InvalidateThemeCache();
         Assert.Equal(beforeClose, host.Surfaces.Revision);
     }
+
+    // Fix round 2: this is the only artefact in this plan that REPRODUCES one of this sub-project's
+    // five unsynchronized-shared-collection races (SurfaceOwnership, ComponentHealth, SurfaceHost,
+    // BarGeometry, and this one — _channels) rather than reasoning about it after the fact. Without
+    // it, a future edit that removes OnThemeChanged/ApplyCoreAsync's `lock (_channelsGate)` because
+    // it "looks unnecessary" has nothing in the suite to catch it — exactly how the previous four
+    // were each found only after the next one shipped.
+    //
+    // Hammers ApplyAsync (Add()s/Clear()s _channels on a background thread, matching production's
+    // `Task.Run(() => host.ApplyAsync(...))`) concurrently with OnThemeChanged called repeatedly
+    // from THIS test method's own thread/context — which AvaloniaFact gives dispatcher access on,
+    // matching production exactly, since Glyphs.ThemeCacheInvalidated always fires on the UI thread.
+    // (Calling OnThemeChanged from a second Task.Run instead was tried first and reliably reproduced
+    // a DIFFERENT, unrelated crash: Avalonia's resource lookup inside CurrentTokens() is itself not
+    // safe to call off the dispatcher thread — not the _channels race this test means to isolate.)
+    //
+    // MEASURED HIT RATE (fix round 2): with the three `lock (_channelsGate)` sites in
+    // ComponentBarHost temporarily reverted to a no-op, this exact iteration count
+    // (ApplyIterations=40, InstancesPerApply=60) reproduced the NullReferenceException in
+    // Bevel.Taskbar.Components.ComponentBarHost.OnThemeChanged() in 10/10 runs (each run ~1s).
+    // With the real locks restored, 10/10 runs were clean. This count was not tuned further once it
+    // hit 10/10 — there was no need to chase a smaller number once the hit rate was already
+    // maximal and the per-run time already met the "roughly a second or two" target. If a future
+    // reader sees this test pass consistently with the lock removed, the race has changed shape (or
+    // this count no longer reproduces it) and the count/comment need re-measuring, not silent trust
+    // in a green run.
+    [AvaloniaFact]
+    public async Task Stress_concurrent_apply_and_theme_change_do_not_throw()
+    {
+        const int ApplyIterations = 40;
+        const int InstancesPerApply = 60;
+
+        var registry = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        registry.Register(StackComponentManifest.Create(), _ => new RecordingChannel());
+        var host = new ComponentBarHost(registry, new ComponentHealth(), () => new BarGeometry(1));
+
+        Exception? captured = null;
+        using var stop = new CancellationTokenSource();
+
+        // A bigger _channels list widens the window during Clear()'s two-step zero (clear elements,
+        // THEN zero _size) and Add()'s possible backing-array reallocation, raising the odds a
+        // concurrently-running ToArray() lands mid-operation.
+        var instances = Enumerable.Range(0, InstancesPerApply)
+            .Select(_ => new ComponentInstance(ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
+                new Dictionary<string, string>(), true))
+            .ToArray();
+
+        var applyTask = Task.Run(async () =>
+        {
+            try
+            {
+                for (int i = 0; i < ApplyIterations; i++)
+                    await host.ApplyAsync(instances, CancellationToken.None);
+            }
+            catch (Exception ex) { captured = ex; }
+            finally { stop.Cancel(); }
+        });
+
+        try
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                for (int i = 0; i < 500; i++) host.OnThemeChanged();
+                Dispatcher.UIThread.RunJobs();   // let ApplyCoreAsync's UI-thread hop progress
+            }
+        }
+        catch (Exception ex) { captured ??= ex; }
+
+        await applyTask;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Null(captured);
+    }
 }
