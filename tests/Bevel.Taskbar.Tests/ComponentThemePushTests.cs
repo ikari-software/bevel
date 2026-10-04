@@ -1,4 +1,6 @@
 using Avalonia.Headless.XUnit;
+using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
 using Bevel.UI;
@@ -56,7 +58,12 @@ public class ComponentThemePushTests
         await host.DisposeAsync();
     }
 
-    // Review Focus 4 — a switch with no live component must not blank the region or throw.
+    // Review Focus 4 / fix round 1, F3 (non-blocking): the original version of this test only
+    // checked no-throw + an intact View/Slots, which is two-thirds of the stated condition ("bumps
+    // the revision, pushes to nobody, and neither blanks the region nor throws"). Asserting the
+    // bump too means a future regression that makes OnThemeChanged early-return before
+    // _surfaces.PushTheme(...) when _channels is empty would actually fail this test, instead of
+    // silently passing because nothing threw.
     [AvaloniaFact]
     public async Task A_theme_change_with_no_live_component_is_a_no_op_rather_than_a_throw()
     {
@@ -64,8 +71,11 @@ public class ComponentThemePushTests
         var host = new ComponentBarHost(registry, new ComponentHealth(), () => new BarGeometry(1));
         await host.ApplyAsync(Array.Empty<ComponentInstance>(), CancellationToken.None);
 
+        var revisionBefore = host.Surfaces.Revision;
+
         host.OnThemeChanged();   // must not throw
 
+        Assert.True(host.Surfaces.Revision > revisionBefore);   // pushes to nobody, but still bumps
         Assert.NotNull(host.View);
         Assert.Empty(host.Slots);
 
@@ -92,12 +102,16 @@ public class ComponentThemePushTests
 
     // NOTE: this deliberately checks host.Surfaces.Revision rather than a channel's recorded
     // pushes. DisposeAsync clears _channels as part of its own teardown, so a channel-count
-    // assertion would stay green even with the Glyphs.ThemeCacheInvalidated unsubscribe deleted
-    // (verified by mutation: removing the unsubscribe left a channel-based version of this test
-    // passing, because the empty channel list — not the missing unsubscribe — was what kept the
-    // count from rising). Revision is bumped directly by OnThemeChanged and is untouched by
-    // channel teardown, so it is the one signal that actually proves the static event stopped
-    // reaching this host.
+    // assertion would stay green even with the unsubscribe deleted (verified by mutation: removing
+    // the unsubscribe left a channel-based version of this test passing, because the empty channel
+    // list — not the missing unsubscribe — was what kept the count from rising). Revision is bumped
+    // directly by OnThemeChanged and is untouched by channel teardown, so it is the one signal that
+    // actually proves the static event stopped reaching this host.
+    //
+    // Fix round 1, F2: goes through AttachThemeListener()/the real Glyphs.ThemeCacheInvalidated
+    // event rather than calling host.OnThemeChanged() directly — the earlier version of this test
+    // called OnThemeChanged() directly and would have passed even with no subscription at all,
+    // since subscribing is no longer automatic in the constructor.
     [AvaloniaFact]
     public async Task A_disposed_host_stops_receiving_theme_pushes()
     {
@@ -105,7 +119,8 @@ public class ComponentThemePushTests
         var host = new ComponentBarHost(registry, new ComponentHealth(), () => new BarGeometry(1));
         await host.ApplyAsync(Array.Empty<ComponentInstance>(), CancellationToken.None);
 
-        host.OnThemeChanged();
+        host.AttachThemeListener();
+        Glyphs.InvalidateThemeCache();
         var revisionAfterFirstPush = host.Surfaces.Revision;
 
         await host.DisposeAsync();
@@ -128,5 +143,103 @@ public class ComponentThemePushTests
 
         // Disposing twice must also not throw.
         await host.DisposeAsync();
+    }
+
+    // Fix round 1, F2: the split-lifecycle contract at the ComponentBarHost level, independent of
+    // TaskbarView — Attach/Detach must be cheap, symmetric, and idempotent, and must NOT touch any
+    // channel. A detach-then-reattach round trip must resume the push with no disposal involved.
+    [AvaloniaFact]
+    public void Detach_then_reattach_of_the_theme_listener_resumes_the_push_without_disposing()
+    {
+        var registry = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        var host = new ComponentBarHost(registry, new ComponentHealth(), () => new BarGeometry(1));
+
+        host.AttachThemeListener();
+        host.AttachThemeListener();   // idempotent: a second attach must not double-subscribe
+        Glyphs.InvalidateThemeCache();
+        var afterFirst = host.Surfaces.Revision;
+
+        host.DetachThemeListener();
+        host.DetachThemeListener();   // idempotent: a second detach must not throw or double-remove
+        Glyphs.InvalidateThemeCache();
+        Assert.Equal(afterFirst, host.Surfaces.Revision);   // detached: no bump
+
+        host.AttachThemeListener();
+        Glyphs.InvalidateThemeCache();
+        Assert.True(host.Surfaces.Revision > afterFirst);   // reattached: bumps again, no dispose needed
+    }
+
+    // Fix round 1, F2: the TaskbarView-level round trip. The reviewer's directed concern was that
+    // disposing the WHOLE host (including live channels) from OnUnloaded would turn a routine
+    // reparent into a full teardown/reconnect of every live component, because OnLoaded/OnUnloaded
+    // fire on every re-attach, not only at final teardown (TaskbarView.axaml.cs's own pre-existing
+    // comment on the `_wired` guard). This proves the SAME host instance survives a detach and
+    // resumes receiving theme pushes on re-attach, through the real production call sites
+    // (OnLoaded/OnUnloaded), not a direct call to the host's own methods.
+    [AvaloniaFact]
+    public void A_detach_and_reattach_of_the_view_restores_the_push_without_rebuilding_the_host()
+    {
+        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(new BevelSettings());
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var host = view.ComponentHost;
+        Assert.NotNull(host);
+
+        Glyphs.InvalidateThemeCache();
+        var afterAttach = host!.Surfaces.Revision;
+        Assert.True(afterAttach > 0);
+
+        // Detach: a transient reparent. Only the cheap theme-listener subscription must stop — the
+        // host itself, and any live channel, must survive untouched.
+        window.Content = null;
+        Dispatcher.UIThread.RunJobs();
+
+        Glyphs.InvalidateThemeCache();
+        Assert.Equal(afterAttach, host.Surfaces.Revision);   // detached: no bump while unloaded
+        Assert.Same(host, view.ComponentHost);               // the SAME host instance survives detach
+
+        // Re-attach: OnLoaded must re-arm the EXISTING host's listener, not rebuild a fresh one
+        // (InitComponentRegion's own guard is `_componentHost is null`, which is now false).
+        window.Content = view;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Same(host, view.ComponentHost);
+        Glyphs.InvalidateThemeCache();
+        Assert.True(host.Surfaces.Revision > afterAttach);
+    }
+
+    // Fix round 1, F2: proves the hook actually chosen for genuine end-of-life (the owning window's
+    // Closed event) really fires and really disposes — a reviewer should be able to see this run
+    // rather than take the choice on faith.
+    [AvaloniaFact]
+    public void Closing_the_window_disposes_the_component_host()
+    {
+        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(new BevelSettings());
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var host = view.ComponentHost;
+        Assert.NotNull(host);
+        Glyphs.InvalidateThemeCache();
+        var beforeClose = host!.Surfaces.Revision;
+
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Null(view.ComponentHost);   // nulled by DisposeComponentHostOnWindowClosed
+
+        // The listener must be detached too: a further theme invalidation must not reach the
+        // disposed host's OnThemeChanged.
+        Glyphs.InvalidateThemeCache();
+        Assert.Equal(beforeClose, host.Surfaces.Revision);
     }
 }

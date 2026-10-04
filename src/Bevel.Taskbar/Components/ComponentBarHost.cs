@@ -22,6 +22,21 @@ public sealed class ComponentBarHost : IAsyncDisposable
     private readonly List<IComponentChannel> _channels = new();
     private readonly List<ComponentSlot> _slots = new();
 
+    // Fix round 1, F1 (directed item): _channels is written by ApplyCoreAsync — confirmed to run on
+    // a THREAD-POOL thread, since TaskbarView's one production caller reaches it via
+    // `Task.Run(() => host.ApplyAsync(...))` — and read by OnThemeChanged on the UI thread
+    // (Glyphs.ThemeCacheInvalidated is raised synchronously from inside a Dispatcher.UIThread.Post
+    // callback in App.axaml.cs's theme apply). _applyGate only serialises ApplyAsync against itself,
+    // never against a reader. A plain List<T> torn by a concurrent Clear()/Add() during ToArray() can
+    // hand back a snapshot containing null, which throws NullReferenceException INLINE in
+    // OnThemeChanged's foreach — on the UI thread, during event dispatch, outside any Task boundary
+    // TaskbarLog.Swallowed could catch. This is the same unsynchronized-shared-state class already
+    // fixed four times over in this sub-project (SurfaceOwnership, ComponentHealth, SurfaceHost,
+    // BarGeometry, all `lock (_gate)`-protected) — same idiom here. Held only across an in-memory
+    // ToArray/Clear/Add (no I/O, no await inside the critical section), so this is not the kind of
+    // UI-thread blocking the "never block the UI thread" rule targets.
+    private readonly object _channelsGate = new();
+
     // Owns surface slot assignment and the theme-push revision for every SurfacePrimitive this bar
     // hosts. Kept here (rather than threaded through the constructor) so this task does not have to
     // change the existing constructor signature that TaskbarView.axaml.cs and the conformance tests
@@ -63,37 +78,70 @@ public sealed class ComponentBarHost : IAsyncDisposable
         _registry = registry;
         _health = health;
         _geometry = geometry;
-
-        // This host has no Avalonia attach/detach lifecycle of its own (unlike GlyphIcon.cs, which
-        // subscribes on OnAttachedToVisualTree) — it is constructed once by its call site and torn
-        // down once via DisposeAsync, so constructor/dispose is the correct analogous pair.
-        // Glyphs.ThemeCacheInvalidated is a STATIC event; leaving this subscribed forever would root
-        // the host for the process lifetime and keep pushing themes to channels DisposeAsync already
-        // tore down (worse in tests: every host any test ever constructs would stay subscribed, so
-        // one theme mutation fans out to every leaked host from every earlier test in this suite).
-        Glyphs.ThemeCacheInvalidated += OnThemeChanged;
     }
 
+    private bool _themeListenerAttached;
     private bool _disposed;
 
     /// <summary>
-    /// Unsubscribes from <see cref="Glyphs.ThemeCacheInvalidated"/> and disposes every live channel.
-    /// Mirrors the channel-teardown loop <see cref="ApplyCoreAsync"/> already runs on re-apply — the
-    /// async shape is the honest one here too, since channel disposal may do real I/O. Safe to call
-    /// more than once, and safe to call with no live channels.
+    /// Subscribes to <see cref="Glyphs.ThemeCacheInvalidated"/> so this host repaints on the next
+    /// theme/colourway switch. Fix round 1, F2: deliberately NOT done in the constructor or tied to
+    /// <see cref="DisposeAsync"/> — <c>TaskbarView</c>'s own pre-existing comment
+    /// ("OnLoaded runs again on every re-attach to the visual tree") proves attach/detach of the
+    /// owning view is a routine, repeatable event, not end-of-life. This is the cheap, symmetric,
+    /// idempotent half of that lifecycle (mirrors <see cref="GlyphIcon"/>'s
+    /// OnAttachedToVisualTree/OnDetachedFromVisualTree pair): call once per attach. Safe to call
+    /// more than once — a second call while already attached is a no-op.
+    /// </summary>
+    public void AttachThemeListener()
+    {
+        if (_themeListenerAttached) return;
+        _themeListenerAttached = true;
+        Glyphs.ThemeCacheInvalidated += OnThemeChanged;
+    }
+
+    /// <summary>
+    /// Unsubscribes from <see cref="Glyphs.ThemeCacheInvalidated"/> without touching any channel.
+    /// Call once per detach (see <see cref="AttachThemeListener"/>) — this is the cheap half of the
+    /// split lifecycle fix round 1, F2 introduced: a transient reparent must stop the push, not tear
+    /// down and reconnect every live (possibly IPC-backed) component. Safe to call more than once.
+    /// </summary>
+    public void DetachThemeListener()
+    {
+        if (!_themeListenerAttached) return;
+        _themeListenerAttached = false;
+        Glyphs.ThemeCacheInvalidated -= OnThemeChanged;
+    }
+
+    /// <summary>
+    /// Genuine end-of-life teardown: detaches the theme listener (safety net — a caller that forgot
+    /// <see cref="DetachThemeListener"/>, or called this instead, still unsubscribes) and disposes
+    /// every live channel. Mirrors the channel-teardown loop <see cref="ApplyCoreAsync"/> already
+    /// runs on re-apply — the async shape is the honest one here too, since channel disposal may do
+    /// real I/O. Fix round 1, F2: call this from the owning window's genuinely-final hook (its
+    /// <c>Closed</c> event in production), never from a detach hook that can fire on a routine
+    /// reparent. Safe to call more than once, and safe to call with no live channels.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
         _disposed = true;
-        Glyphs.ThemeCacheInvalidated -= OnThemeChanged;
+        DetachThemeListener();
 
-        foreach (var ch in _channels)
+        // Fix round 1, F1: snapshot-and-clear under the lock, then dispose OUTSIDE it — never hold
+        // _channelsGate across an await, and ch.DisposeAsync() may do real I/O.
+        IComponentChannel[] toDispose;
+        lock (_channelsGate)
+        {
+            toDispose = _channels.ToArray();
+            _channels.Clear();
+        }
+
+        foreach (var ch in toDispose)
         {
             try { await ch.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { TaskbarLog.Swallowed("component bar host dispose", ex); }
         }
-        _channels.Clear();
     }
 
     /// <summary>The control to place on the bar. Stable across <see cref="ApplyAsync"/> calls.</summary>
@@ -148,12 +196,21 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
     private async Task ApplyCoreAsync(IReadOnlyList<ComponentInstance> instances, CancellationToken ct)
     {
-        foreach (var ch in _channels)
+        // Fix round 1, F1: snapshot-and-clear under _channelsGate, then dispose OUTSIDE it — see the
+        // gate's own doc. Without this, OnThemeChanged's concurrent read (UI thread) of this same
+        // list via ToArray() could observe a torn snapshot while this Clear() runs on the thread
+        // pool thread ApplyAsync's one caller (TaskbarView's Task.Run) uses.
+        IComponentChannel[] oldChannels;
+        lock (_channelsGate)
+        {
+            oldChannels = _channels.ToArray();
+            _channels.Clear();
+        }
+        foreach (var ch in oldChannels)
         {
             try { await ch.DisposeAsync().ConfigureAwait(false); }
             catch (Exception) { /* a component misbehaving on teardown is its problem, not the bar's */ }
         }
-        _channels.Clear();
 
         var normalized = ComponentListNormalizer.Normalize(
             instances, id => _registry.TryResolve(id, out var m) ? m : null);
@@ -202,7 +259,9 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     continue;
                 }
 
-                _channels.Add(channel);
+                // Fix round 1, F1: same gate as the teardown loop above and OnThemeChanged's
+                // snapshot — this Add races the UI thread's concurrent read via ToArray().
+                lock (_channelsGate) { _channels.Add(channel); }
                 // FrameReady routing: ownership/ordering (TryAcceptFrame) runs immediately on
                 // whichever thread raises the event — for a remote channel, the bus poller thread —
                 // and the actual pixel blit marshals to the UI thread without blocking that poller.
@@ -272,15 +331,22 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// Call on every theme AND colourway change. Bumps the surface revision and pushes the active
     /// palette to each live component, so a component painting its own pixels repaints in the new
     /// skin instead of going stale (the bevel-voqo failure class). Wired to <see
-    /// cref="Glyphs.ThemeCacheInvalidated"/> in the constructor, which is documented as raised on
-    /// the UI thread for exactly this reason: this method touches <see cref="_channels"/> directly
-    /// but must never await, or it would block a theme switch for the whole bar on one component.
+    /// cref="Glyphs.ThemeCacheInvalidated"/> via <see cref="AttachThemeListener"/>, which is
+    /// documented as raised on the UI thread for exactly this reason: this method touches <see
+    /// cref="_channels"/> directly but must never await, or it would block a theme switch for the
+    /// whole bar on one component.
     /// </summary>
     public void OnThemeChanged()
     {
         _surfaces.PushTheme(CurrentTokens());
         var revision = _surfaces.Revision;
-        foreach (var ch in _channels.ToArray())
+
+        // Fix round 1, F1: snapshot under _channelsGate rather than an unguarded ToArray() — see
+        // the gate's own doc for why an unsynchronized read here could throw mid-foreach.
+        IComponentChannel[] snapshot;
+        lock (_channelsGate) { snapshot = _channels.ToArray(); }
+
+        foreach (var ch in snapshot)
         {
             // Fire-and-forget, fault observed: a component that refuses a theme push must not stall
             // a theme switch for the whole bar. TaskbarLog.Swallowed, not Debug — Debug is gated on

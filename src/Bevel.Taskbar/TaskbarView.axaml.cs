@@ -579,6 +579,12 @@ public partial class TaskbarView : UserControl
         if (_componentHost is null && _initialSettings is not null)
             InitComponentRegion(_initialSettings);
 
+        // Fix round 1, F2: re-arm the theme listener on EVERY OnLoaded (including a re-attach of an
+        // ALREADY-BUILT host), not just the first build above. AttachThemeListener is idempotent, so
+        // this is a no-op on the very first load (the host was just built with no listener yet) and
+        // the thing that actually restores the push after OnUnloaded's matching Detach below.
+        _componentHost?.AttachThemeListener();
+
         // Hand the Start menu the reconciled Programs projection (bevel-d2z) so its cascade binds
         // the off-thread collection instead of enumerating + rendering icons on the UI thread.
         _startMenu ??= new StartMenu(_appEnv, _iconProvider, _quit, _restart, _vm?.StartMenu, _openSettings, _openFolder, _openSearch, _toggleDesktop, _desktopRunning);
@@ -676,6 +682,19 @@ public partial class TaskbarView : UserControl
             // Drag-to-resize the bar in whole button-row steps (bevel-0ml).
             if (_window is not null)
                 _window.RowsChanged += _ => ApplyRowLayout();
+
+            // Fix round 1, F2: genuine end-of-life for the component host is the OWNING WINDOW'S
+            // Closed event, not this view's OnUnloaded — OnUnloaded fires on every re-attach too
+            // (see the comment on the Subscribe-exactly-once guard just above), so disposing there
+            // would tear down and reconnect every live component on a routine reparent. Closed is
+            // the real final hook: TaskbarWindow.OnClosed's own comment notes "a graceful shutdown
+            // closes the window first," and this view is not DI-registered as a singleton, so a
+            // fresh TaskbarView/TaskbarWindow pair is what the next launch gets anyway — there is no
+            // "reopen this same window" path to protect against. Wired once here (inside the
+            // `_wired` guard), same as RowsChanged just above, since _window is stable for this
+            // view's life once set.
+            if (_window is not null)
+                _window.Closed += (_, _) => DisposeComponentHostOnWindowClosed();
             ResizeGrip.PointerPressed += OnGripPressed;
             ResizeGrip.PointerMoved += OnGripMoved;
             ResizeGrip.PointerReleased += OnGripReleased;
@@ -705,22 +724,38 @@ public partial class TaskbarView : UserControl
             _startHotkeyMonitor = IntPtr.Zero;
         }
 
-        // ComponentBarHost subscribes to the STATIC Glyphs.ThemeCacheInvalidated event in its own
-        // constructor; leaving it live past this view's teardown would root the host for the
-        // process and keep pushing theme tokens to channels it can no longer paint anywhere.
-        // Fire-and-forget like every other disposal in this class — OnUnloaded cannot await, and a
-        // component misbehaving on teardown is its own problem, not this view's (same reasoning as
-        // ApplyCoreAsync's channel-teardown loop).
-        var host = _componentHost;
-        _componentHost = null;
-        if (host is not null)
-        {
-            _ = host.DisposeAsync().AsTask()
-                .ContinueWith(t => TaskbarLog.Swallowed("component bar host dispose", t.Exception!),
-                              TaskContinuationOptions.OnlyOnFaulted);
-        }
+        // Fix round 1, F2: OnUnloaded is a DETACH hook, not end-of-life — it fires on every
+        // re-attach to the visual tree too (see the Subscribe-exactly-once comment in OnLoaded,
+        // which predates this task). Disposing the whole host (and its possibly IPC-backed
+        // channels) here would turn a routine reparent into a full teardown/reconnect of every live
+        // component. Only the cheap, symmetric half of the lifecycle belongs here: stop the STATIC
+        // Glyphs.ThemeCacheInvalidated push. The matching Attach happens in OnLoaded, every time.
+        // Full disposal is wired to the owning window's Closed event instead — see
+        // DisposeComponentHostOnWindowClosed and the `_wired` block in OnLoaded.
+        _componentHost?.DetachThemeListener();
 
         base.OnUnloaded(e);
+    }
+
+    /// <summary>
+    /// The component host's genuine end-of-life, wired to <see cref="TaskbarWindow.Closed"/> (see
+    /// the `_wired` block in <see cref="OnLoaded"/>) rather than to this view's <see
+    /// cref="OnUnloaded"/>, which is only a detach hook (fix round 1, F2). Nulls <see
+    /// cref="_componentHost"/> first so nothing can observe a disposed-but-still-referenced host;
+    /// fire-and-forget because this runs from an event handler that must not await, with faults
+    /// routed through <see cref="TaskbarLog.Swallowed"/> (a component misbehaving on teardown is its
+    /// own problem, not this view's — same reasoning as <c>ApplyCoreAsync</c>'s channel-teardown
+    /// loop).
+    /// </summary>
+    private void DisposeComponentHostOnWindowClosed()
+    {
+        var host = _componentHost;
+        _componentHost = null;
+        if (host is null) return;
+
+        _ = host.DisposeAsync().AsTask()
+            .ContinueWith(t => TaskbarLog.Swallowed("component bar host dispose", t.Exception!),
+                          TaskContinuationOptions.OnlyOnFaulted);
     }
 
     /// <summary>
