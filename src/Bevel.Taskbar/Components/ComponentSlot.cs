@@ -46,15 +46,21 @@ public sealed class ComponentSlot
     /// <see cref="ComponentBarHost"/>; every test that builds a slot without one still gets the
     /// honest Task 3 placeholder for any surface in the tree instead of a missing argument error.
     /// </param>
+    /// <param name="targets">Where this build records which control renders which published key
+    /// (Task 1), so a later <c>StateChanged</c> publish can update that control in place instead of
+    /// rebuilding this slot. Optional for the same reason <paramref name="surfaces"/> is: the ONE
+    /// production caller that owns a bar-wide <see cref="SlotRenderTargets"/> is
+    /// <see cref="ComponentBarHost"/>; a test that builds a slot without one just gets no live
+    /// updates, not a missing argument error.</param>
     public static ComponentSlot Live(
         ComponentInstance inst, ComponentManifest type, ComponentState state,
         ComponentSizing effectiveSizing, int glyphSize, Action<ComponentInput> onInput,
-        SurfaceHost? surfaces = null)
+        SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
     {
         var content = PrimitiveRenderer.RenderAll(
             type.View, state, glyphSize,
             (primitiveKey, kind) => onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind)),
-            surfaces);
+            surfaces, targets);
 
         var host = new Border
         {

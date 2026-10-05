@@ -29,9 +29,9 @@ public static class PrimitiveRenderer
     /// </summary>
     public static Control Render(
         ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
-        SurfaceHost? surfaces = null)
+        SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
     {
-        var visual = Build(primitive, state, glyphSize, onInput, surfaces);
+        var visual = Build(primitive, state, glyphSize, onInput, surfaces, targets);
 
         // Fix round 1, Finding 1: a separator is never interactive — no sink, no wrapper, no focus,
         // no tab stop. A divider that can be tabbed to and activated is wrong regardless of what the
@@ -75,18 +75,18 @@ public static class PrimitiveRenderer
     /// <summary>Renders a whole tree in declared order into a horizontal strip.</summary>
     public static Control RenderAll(
         IReadOnlyList<ComponentPrimitive> primitives, ComponentState state, int glyphSize,
-        Action<string, string> onInput, SurfaceHost? surfaces = null)
+        Action<string, string> onInput, SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3,
                                      VerticalAlignment = VerticalAlignment.Center };
         foreach (var p in primitives ?? Array.Empty<ComponentPrimitive>())
-            panel.Children.Add(Render(p, state, glyphSize, onInput, surfaces));
+            panel.Children.Add(Render(p, state, glyphSize, onInput, surfaces, targets));
         return panel;
     }
 
     private static Control Build(
         ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
-        SurfaceHost? surfaces)
+        SurfaceHost? surfaces, SlotRenderTargets? targets)
     {
         switch (primitive)
         {
@@ -95,6 +95,12 @@ public static class PrimitiveRenderer
                 var text = Value(state, label.Key) ?? label.Text ?? "";
                 var t = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center };
                 t[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.TrayText");
+                // Task 1 (bevel-4jmz): the live-update half of "state updates replace it" (see
+                // LabelPrimitive's own doc). The sink lives on the control, same mechanism as
+                // InputSinkProperty below, so ComponentBarHost never has to know this is a
+                // TextBlock — only that SOMETHING here knows how to take a published value.
+                t.SetValue(ValueSinkProperty, MakeSink(v => t.Text = v ?? label.Text ?? ""));
+                targets?.Record(state.InstanceId, label.Key, t);
                 return t;
             }
 
@@ -130,13 +136,21 @@ public static class PrimitiveRenderer
 
             case BadgePrimitive badge:
             {
-                var raw = Value(state, badge.Key);
-                var count = int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n)
-                    ? n : badge.Count;
+                var count = ParseCount(Value(state, badge.Key), badge.Count);
                 var host = new ContentControl { Content = count, VerticalAlignment = VerticalAlignment.Center };
                 host[!ContentControl.ThemeProperty] = new DynamicResourceExtension("Bevel.Theme.TaskBadge");
                 // Hidden at zero, and hidden for an unparseable value — a badge is a count or nothing.
                 host.IsVisible = count > 0;
+                // Task 1: live updates must re-apply the SAME zero-hides rule a fresh build would —
+                // dropping back to hidden at zero is Review Focus 1's second half, not just "the
+                // number changed".
+                host.SetValue(ValueSinkProperty, MakeSink(v =>
+                {
+                    var c = ParseCount(v, badge.Count);
+                    host.Content = c;
+                    host.IsVisible = c > 0;
+                }));
+                targets?.Record(state.InstanceId, badge.Key, host);
                 return host;
             }
 
@@ -178,7 +192,8 @@ public static class PrimitiveRenderer
                 // Button, so a Button rendered among those children (a nested interactive primitive)
                 // is not the nested-button problem the wrapper rule below guards against.
                 var content = RenderAll(
-                    flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput, surfaces);
+                    flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput, surfaces,
+                    targets);
 
                 // An anchor with nothing published to it and no visible chrome would be a zero-width,
                 // invisible click target — a usability bug on a taskbar, not a cosmetic one. MinWidth/
@@ -203,6 +218,11 @@ public static class PrimitiveRenderer
                 // NotWrappedProperty's doc. Behaviour identical to before this task: Render() still
                 // calls Attach() on this exact Button because it IS one.
                 SetNotWrapped(button, true);
+                // Task 1: the anchor's own published label (Value(state, flyout.Key) above) can
+                // change live too — e.g. the stack's "N new" cue — same sink mechanism as every
+                // other value-bearing primitive.
+                button.SetValue(ValueSinkProperty, MakeSink(v => button.Content = v));
+                targets?.Record(state.InstanceId, flyout.Key, button);
                 return button;
             }
 
@@ -232,6 +252,15 @@ public static class PrimitiveRenderer
 
     private static string? Value(ComponentState state, string key)
         => state.Values is not null && state.Values.TryGetValue(key, out var v) ? v : null;
+
+    /// <summary>
+    /// A badge's count: the published value when it parses, the manifest's declared fallback
+    /// otherwise (missing key, or an unparseable one). Shared by the initial Build() and the live
+    /// <see cref="ValueSinkProperty"/> update so a later publish applies the exact same rule a fresh
+    /// build would — including dropping back to hidden at zero (Review Focus 1).
+    /// </summary>
+    private static int ParseCount(string? raw, int fallback)
+        => int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : fallback;
 
     /// <summary>
     /// Declares that a primitive's Build() visual must NOT be wrapped in the bar's interactive
@@ -276,6 +305,37 @@ public static class PrimitiveRenderer
         Action<string> sink = kind => onInput(key, kind);
         control.SetValue(InputSinkProperty, sink);
         control.Click += (_, _) => sink("tapped");
+    }
+
+    /// <summary>
+    /// Task 1 (bevel-4jmz): the live-update counterpart of <see cref="InputSinkProperty"/>. A
+    /// value-bearing primitive stores HOW to re-render itself on the control it built, the same way
+    /// an interactive one stores how to forward input — so <see cref="ComponentBarHost"/> can apply
+    /// a published value to a control without knowing or switching on what primitive type produced
+    /// it. That keeps this renderer the ONLY place the primitive vocabulary is interpreted (spec
+    /// §3.3): a type-switch in <c>ComponentBarHost</c> would duplicate the one here.
+    /// </summary>
+    private static readonly AttachedProperty<Action<string?>?> ValueSinkProperty =
+        AvaloniaProperty.RegisterAttached<Control, Action<string?>?>("ValueSink", typeof(PrimitiveRenderer));
+
+    /// <summary>Boxes a lambda as the attached property's declared delegate type — a plain lambda
+    /// assignment resolves ambiguously against <see cref="AvaloniaProperty.RegisterAttached"/>'s
+    /// generic overloads without this.</summary>
+    private static Action<string?> MakeSink(Action<string?> sink) => sink;
+
+    /// <summary>
+    /// Applies a freshly published value to the control that renders it, via whatever sink
+    /// <see cref="Build"/> attached. Returns false when <paramref name="control"/> carries none —
+    /// e.g. a <see cref="SeparatorPrimitive"/> or <see cref="GlyphPrimitive"/>, neither of which has
+    /// a live value to take. Used by <see cref="ComponentBarHost"/>'s state-apply job; also the seam
+    /// a test can use to apply a value without going through a whole publish.
+    /// </summary>
+    internal static bool TryApplyValue(Control control, string? value)
+    {
+        var sink = control.GetValue(ValueSinkProperty);
+        if (sink is null) return false;
+        sink(value);
+        return true;
     }
 
     /// <summary>

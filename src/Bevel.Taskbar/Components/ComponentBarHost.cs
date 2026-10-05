@@ -67,6 +67,39 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// point; a test asserts the gap, and a perf investigation can read it.</summary>
     internal long BlitJobsPosted => Volatile.Read(ref _blitJobs);
 
+    // Task 1 (bevel-4jmz): which control renders which (instanceId, primitiveKey). Rebuilt on every
+    // apply (cleared, then repopulated as each ComponentSlot.Live is built, inside the SAME
+    // UI-thread hop that constructs the controls) and read only from the UI-thread-marshalled job
+    // OnStateChanged posts below — see SlotRenderTargets' own doc for why that means no lock is
+    // needed here, unlike _channelsGate/_pendingGate.
+    private readonly SlotRenderTargets _renderTargets = new();
+
+    // The ComponentInstance behind every currently-LIVE (non-inert) slot, keyed by instanceId. Needed
+    // so a late StateChanged publish with Inert: true can build the SAME placeholder ApplyCoreAsync
+    // would have built at connect time (ComponentSlot.Inert wants the instance, and the resolved
+    // manifest for its DisplayName) without re-resolving anything through the channel. Touched only
+    // on the UI thread — populated in ApplyCoreAsync's UI-thread hop, read/mutated in
+    // TransitionToInert, which only ever runs from the UI-thread job PostStateApply posts.
+    private readonly Dictionary<string, ComponentInstance> _liveInstances = new(StringComparer.Ordinal);
+
+    // Task 1, Review Focus 1 — state coalescing. Mirrors _pendingGate/_pendingBlits exactly: a
+    // component publishing state faster than the UI thread drains must not queue one apply job per
+    // publish, and the one job that does run must read the NEWEST state, not whichever one happened
+    // to schedule it. _latestState is the "double buffer" (OnFrameReady's analogue is the transport's
+    // own front buffer); _pendingStateApplies is the at-most-one-job-per-instance gate. LOCKED for the
+    // same reason _pendingGate is: StateChanged arrives on the bus poller thread for a remote channel
+    // (many of them), while the posted job clears the entry on the UI thread, and "stash the newest
+    // value and decide whether to post" must be one indivisible step.
+    private readonly object _stateGate = new();
+    private readonly Dictionary<string, ComponentState> _latestState = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _pendingStateApplies = new(StringComparer.Ordinal);
+    private long _stateApplyJobs;
+
+    /// <summary>Diagnostic: how many state-apply jobs have been POSTED to the dispatcher. With
+    /// coalescing this is far below the number of states published under load — the same shape as
+    /// <see cref="BlitJobsPosted"/>, and for the same reason.</summary>
+    internal long StateApplyJobsPosted => Volatile.Read(ref _stateApplyJobs);
+
     /// <param name="geometry">Accessor for the bar's LIVE geometry, not a snapshot (whole-branch
     /// review Fix 4). <see cref="TaskbarWindow.SetRows"/> replaces its <c>_geometry</c> field with a
     /// rebuilt instance on every row-count change; a plain <see cref="BarGeometry"/> captured once
@@ -267,6 +300,10 @@ public sealed class ComponentBarHost : IAsyncDisposable
             try
             {
                 ch.FrameReady -= OnFrameReady;
+                // Task 1: the StateChanged counterpart of the FrameReady unsubscribe above, and for
+                // the identical reason — a torn-down channel that keeps publishing must not reach
+                // OnStateChanged on a host that believes it is gone.
+                ch.StateChanged -= OnStateChanged;
                 await ch.DisposeAsync().ConfigureAwait(false);
             }
             catch (Exception ex) { TaskbarLog.Swallowed(logContext, ex); }
@@ -365,7 +402,11 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // Inert construct real Button/Border controls, and Avalonia's AvaloniaObject constructor
         // asserts VerifyAccess(); building one here would throw "Call from invalid thread" on the
         // very first real apply. Defer construction to the UI-thread hop below instead.
-        var plans = new List<Func<ComponentSlot>>();
+        // Task 1: each plan now carries the ComponentInstance it was built from alongside the
+        // Func<ComponentSlot> itself, so the UI-thread hop below can populate _liveInstances (needed
+        // if a later StateChanged publish marks this slot Inert) without re-deriving it from
+        // anywhere else.
+        var plans = new List<(ComponentInstance Instance, Func<ComponentSlot> Plan)>();
 
         foreach (var inst in normalized.Instances)
         {
@@ -378,7 +419,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
             if (!_registry.TryResolve(inst.TypeId, out var type))
             {
-                plans.Add(() => ComponentSlot.Inert(inst, "This component is not installed."));
+                plans.Add((inst, () => ComponentSlot.Inert(inst, "This component is not installed.")));
                 continue;
             }
 
@@ -391,7 +432,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 var channel = _registry.CreateChannel(inst);
                 if (channel is null)
                 {
-                    plans.Add(() => ComponentSlot.Inert(inst, "This component could not start.", type));
+                    plans.Add((inst, () => ComponentSlot.Inert(inst, "This component could not start.", type)));
                     continue;
                 }
 
@@ -408,6 +449,10 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 // RemoteComponentChannel has already left the bus and can raise nothing), but
                 // subscribing first means the teardown's `-=` always has something to remove.
                 channel.FrameReady += OnFrameReady;
+                // Task 1: same subscribe-before-add reasoning as FrameReady immediately above —
+                // wired at the identical point so the two can never drift apart, and unsubscribed
+                // together in DisposeChannelsAsync.
+                channel.StateChanged += OnStateChanged;
                 // Fix round 1, F1: same gate as the teardown loop above and OnThemeChanged's
                 // snapshot — this Add races the UI thread's concurrent read via ToArray().
                 lock (_channelsGate) { _channels.Add(channel); }
@@ -429,9 +474,9 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     // used to record nothing — so a hung component was retried on every settings
                     // push forever and never reached the health budget's quarantine.
                     var hungVerdict = _health.RecordCrash(inst.InstanceId);
-                    plans.Add(() => ComponentSlot.Inert(inst, hungVerdict == ComponentVerdict.Quarantine
+                    plans.Add((inst, () => ComponentSlot.Inert(inst, hungVerdict == ComponentVerdict.Quarantine
                         ? "This component failed repeatedly and has been disabled."
-                        : "This component stopped responding.", type));
+                        : "This component stopped responding.", type)));
                 }
                 else
                 {
@@ -441,10 +486,10 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     // demotion, letting two greedy components both lay out greedy.
                     var sizing = normalized.EffectiveSizing.TryGetValue(inst.InstanceId, out var s)
                         ? s : type.Sizing;
-                    plans.Add(() => ComponentSlot.Live(inst, type, state, sizing,
+                    plans.Add((inst, () => ComponentSlot.Live(inst, type, state, sizing,
                         _geometry().TaskIconSize,
                         input => _ = SendInputAsync(channel, input),
-                        _surfaces));
+                        _surfaces, _renderTargets)));
                 }
             }
             catch (Exception)
@@ -453,9 +498,9 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 // Quarantine decides whether it is retried; it must never reach the shell's
                 // CrashLoop budget.
                 var verdict = _health.RecordCrash(inst.InstanceId);
-                plans.Add(() => ComponentSlot.Inert(inst, verdict == ComponentVerdict.Quarantine
+                plans.Add((inst, () => ComponentSlot.Inert(inst, verdict == ComponentVerdict.Quarantine
                     ? "This component failed repeatedly and has been disabled."
-                    : "This component failed to start.", type));
+                    : "This component failed to start.", type)));
 
                 // The SAME checkpoint the success path has (re-review, Finding 1 trace, sub-case 1).
                 // A throwing ConnectAsync is also a long await, so a dispose can land inside it; with
@@ -487,14 +532,29 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // the case where the panel must be left alone.
             if (IsDisposed) return;
 
+            // Task 1: cleared here, at the top of the SAME UI-thread hop that rebuilds _slots and
+            // _panel.Children below, so a stale render target or stored instance from the PREVIOUS
+            // apply can never survive into this one — a key recorded against a control this apply
+            // is about to discard would otherwise let a later StateChanged publish write into a
+            // detached control nobody can see.
+            _renderTargets.Clear();
+            _liveInstances.Clear();
+
             // Whole-branch review Fix 6: build into a LOCAL list first, with each plan guarded by
             // its own try/catch, so one throwing plan cannot leave _slots half-built against a
             // _panel.Children that was already cleared — neither field is touched until every plan
             // has been attempted, and a single bad plan costs only its own slot.
             var built = new List<ComponentSlot>(plans.Count);
-            foreach (var plan in plans)
+            foreach (var (instance, plan) in plans)
             {
-                try { built.Add(plan()); }
+                try
+                {
+                    var slot = plan();
+                    built.Add(slot);
+                    // Task 1: only a LIVE slot can later be told Inert by a publish — an already-
+                    // inert slot has nothing for OnStateChanged to transition.
+                    if (!slot.IsInert) _liveInstances[instance.InstanceId] = instance;
+                }
                 catch (Exception) { /* one failing control must not blank the whole region */ }
             }
             _slots.Clear();
@@ -689,5 +749,141 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 TaskbarLog.Swallowed($"surface frame blit {frame.InstanceId}:{frame.PrimitiveKey}", ex);
             }
         });
+    }
+
+    /// <summary>
+    /// Task 1 (bevel-4jmz): the ONE subscriber to <c>IComponentChannel.StateChanged</c>. Before this,
+    /// every value-bearing primitive was frozen at whatever state <c>ConnectAsync</c> returned — a
+    /// label never changed, a badge never changed — because the renderer resolves
+    /// <c>state.Values[primitive.Key]</c> correctly but was never asked a second time. CROSS-THREAD,
+    /// same caveat as <see cref="OnFrameReady"/>: for a remote channel this runs on the bus poller
+    /// thread, so this method touches only the locked coalescing state below and MUST NOT touch any
+    /// Avalonia control directly or block waiting for the UI thread — the actual apply is POSTED,
+    /// not InvokeAsync'd, for exactly that reason.
+    ///
+    /// <para>Review Focus 1: a component publishing faster than the UI thread drains must coalesce
+    /// like <see cref="OnFrameReady"/>/<see cref="PostBlitFor"/> already do — at most one pending
+    /// apply job per INSTANCE (not per key: one ComponentState carries every key's current value
+    /// together, so one job can apply all of them), with the queued job reading <see
+    /// cref="_latestState"/> at the moment it actually runs rather than the state captured when it
+    /// was queued. That is what makes "far fewer re-renders, but the LAST value wins" true at once:
+    /// dropping a redundant job never drops the newest publish, because the newest publish already
+    /// overwrote <see cref="_latestState"/> before this method decided whether to post.</para>
+    /// </summary>
+    private void OnStateChanged(ComponentState state)
+    {
+        bool shouldPost;
+        lock (_stateGate)
+        {
+            // Unconditional overwrite: the latest publish always wins, whether or not a job is
+            // already pending — this is the "double buffer" PostBlitFor's job reads from.
+            _latestState[state.InstanceId] = state;
+            shouldPost = _pendingStateApplies.Add(state.InstanceId);
+        }
+        if (!shouldPost) return;   // a job is already queued for this instance; it will pick up the above
+
+        Interlocked.Increment(ref _stateApplyJobs);
+
+        // Same discipline as PostBlitFor, Finding 11: the mark is set OUTSIDE the job that clears
+        // it, so a throwing Post would otherwise leave this instance's state frozen forever.
+        try
+        {
+            PostStateApply(state.InstanceId);
+        }
+        catch (Exception ex)
+        {
+            lock (_stateGate) _pendingStateApplies.Remove(state.InstanceId);
+            TaskbarLog.Swallowed($"component state apply post {state.InstanceId}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Posts the UI-thread job that applies whatever <see cref="_latestState"/> holds for <paramref
+    /// name="instanceId"/> at the moment the job actually runs — not the state that was current when
+    /// <see cref="OnStateChanged"/> queued it. Split out so a test can drive it directly, same reason
+    /// <see cref="PostBlitFor"/> is internal rather than private.
+    /// </summary>
+    internal void PostStateApply(string instanceId) => Dispatcher.UIThread.Post(() =>
+    {
+        ComponentState? latest;
+        lock (_stateGate)
+        {
+            // Cleared BEFORE the read, never after — identical reasoning to PostBlitFor: a state
+            // published while this job is mid-apply must be able to queue a FRESH job, or it would
+            // be dropped with no later publish to supersede it and the slot would freeze on
+            // whatever this job happened to read.
+            _pendingStateApplies.Remove(instanceId);
+            _latestState.TryGetValue(instanceId, out latest);
+        }
+        if (latest is null) return;
+
+        // Last checkpoint, same as ApplyCoreAsync's own UI-thread hop: a dispose that won the race
+        // against this job leaves the panel alone rather than mutating a torn-down host.
+        if (IsDisposed) return;
+
+        try { ApplyState(latest); }
+        catch (Exception ex) { TaskbarLog.Swallowed($"component state apply {instanceId}", ex); }
+    });
+
+    /// <summary>
+    /// Applies one published <see cref="ComponentState"/> to the already-built slot for its
+    /// instance, IN PLACE — never by rebuilding the slot (see this class's own and
+    /// <see cref="ComponentSlot"/>'s docs on why: a rebuild would discard focus, close an open
+    /// flyout, and throw away a surface's <c>Image</c>/<c>WriteableBitmap</c>). Runs only from the
+    /// UI thread, via <see cref="PostStateApply"/>.
+    /// </summary>
+    private void ApplyState(ComponentState state)
+    {
+        // Review Focus 2: Inert arriving after the slot is already live must move it to the SAME
+        // placeholder ApplyCoreAsync would have built at connect time — today that transition only
+        // happens at apply time, which is exactly the gap this closes.
+        if (state.Inert)
+        {
+            TransitionToInert(state.InstanceId);
+            return;
+        }
+
+        // A hand-built ComponentState can have a null Values (see ComponentState's own doc, and the
+        // one other place the renderer already guards this) — nothing to apply, and nothing to
+        // throw over.
+        if (state.Values is null) return;
+
+        foreach (var (key, value) in state.Values)
+        {
+            // A published key with no corresponding primitive — a component that publishes more
+            // than its manifest declared a view for — is ignored rather than throwing. TryApplyValue
+            // itself also returns false for a primitive that has no live value to take (a separator,
+            // a glyph); both are silent, deliberate misses, not errors.
+            if (_renderTargets.TryGet(state.InstanceId, key, out var control))
+                PrimitiveRenderer.TryApplyValue(control, value);
+        }
+    }
+
+    /// <summary>
+    /// Moves one instance's LIVE slot to the placeholder <see cref="ComponentSlot.Inert"/> builds —
+    /// visible and keyboard-focusable, the same one a component that failed at connect time gets —
+    /// rather than leaving stale content on screen for a component that has since failed. Replaces
+    /// only this one slot's entry in <see cref="_slots"/> and <see cref="_panel"/>'s children, at
+    /// its existing index, so every sibling slot is left completely alone.
+    /// </summary>
+    private void TransitionToInert(string instanceId)
+    {
+        var idx = _slots.FindIndex(s => s.InstanceId == instanceId && !s.IsInert);
+        if (idx < 0) return;   // already inert (or transitioned already), or no such slot any more
+
+        if (!_liveInstances.TryGetValue(instanceId, out var instance)) return;
+
+        // The manifest, so the placeholder's accessible name reads type.DisplayName rather than the
+        // raw TypeId (ComponentSlot.Inert's own doc) — resolved fresh rather than cached, since
+        // nothing here is on a hot path and the registry's contents do not change at runtime.
+        _registry.TryResolve(instance.TypeId, out var type);
+        var inertSlot = ComponentSlot.Inert(instance, "This component stopped responding.", type);
+
+        _slots[idx] = inertSlot;
+        _panel.Children[idx] = inertSlot.Content;
+
+        // The old slot's controls are gone from the panel; nothing may publish into them again.
+        _renderTargets.Remove(instanceId);
+        _liveInstances.Remove(instanceId);
     }
 }
