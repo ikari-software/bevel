@@ -348,6 +348,47 @@ public sealed class ComponentBarHost : IAsyncDisposable
     }
 
     /// <summary>
+    /// The bar's current composite scale (Avalonia's RenderScaling convention). Forwards straight
+    /// to <see cref="SurfaceHost.Scale"/> — the single source of truth <see
+    /// cref="SurfaceHost.CreateView"/> sizes a surface's bitmap against — kept here too, rather than
+    /// making every caller reach through <see cref="Surfaces"/>, for the same reason <see
+    /// cref="FrameReader"/> is a plain settable property on THIS class instead: a future caller
+    /// (wiring <c>TaskbarWindow.ScalingChanged</c> — out of this task's scope; see Task 4's own
+    /// "Files" list) sets one thing on one host, not two.
+    ///
+    /// <para>Plain forwarding, no side effect: setting this does NOT by itself push anything to any
+    /// channel, matching <see cref="FrameReader"/>'s own precedent. A caller that changes this MUST
+    /// also call <see cref="OnThemeChanged"/> — exactly the existing discipline for a theme or
+    /// colourway change, now extended to scale (see that method's own doc).</para>
+    /// </summary>
+    public double Scale
+    {
+        get => _surfaces.Scale;
+        set => _surfaces.Scale = value;
+    }
+
+    // Stacks-switchover Task 4 — the late-joiner hole. CROSS-THREAD, same shape as _frameReader
+    // immediately above: written only inside OnThemeChanged (the UI thread, per that method's own
+    // doc) and read from ApplyCoreAsync's connect loop, which runs on a thread-pool thread (see that
+    // method's own doc on why). A plain field reference has no barrier on either side; Volatile,
+    // matching _frameReader's own idiom. NOT recomputed on the reader's thread: CurrentTokens()
+    // calls into Avalonia resource lookup, which ComponentThemePushTests' own
+    // Stress_concurrent_apply_and_theme_change_do_not_throw comment records as "itself not safe to
+    // call off the dispatcher thread" — measured by trying exactly that and hitting a different
+    // crash than the one that test means to isolate. Caching what OnThemeChanged already computed
+    // on the UI thread, rather than recomputing here, is what keeps the connect-time push below
+    // thread-safe without taking on that risk.
+    private IReadOnlyDictionary<string, string> _lastTokens = EmptyTokens;
+    private static readonly IReadOnlyDictionary<string, string> EmptyTokens =
+        new Dictionary<string, string>();
+
+    private IReadOnlyDictionary<string, string> LastTokens
+    {
+        get => Volatile.Read(ref _lastTokens);
+        set => Volatile.Write(ref _lastTokens, value);
+    }
+
+    /// <summary>
     /// Rebuilds the region from <paramref name="instances"/>. Safe to call on a settings change —
     /// re-applying replaces slots rather than accumulating them, and a hidden instance releases its
     /// geometry contribution. NOTE: no Stack slot CONTRIBUTES height yet, so the shrink path is not
@@ -467,6 +508,28 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 // identity. Breaking out rather than returning so the teardown below runs once.
                 if (IsDisposed) break;
 
+                // Stacks-switchover Task 4 — the late-joiner hole. Nothing above this point has
+                // ever pushed a theme/scale to THIS channel: OnThemeChanged only fans out to
+                // channels that were already in _channels at the time it ran, and this one was
+                // added to _channels only a few lines up, inside THIS apply. A channel that connects
+                // between two theme/colourway/scale events would otherwise paint in the default skin
+                // at the default (1.0) scale forever — immediate and visible for scale, since the
+                // component cannot even size its own paint buffer correctly without it. Push
+                // whatever this host last knew (the pre-switch defaults — empty tokens, revision 0,
+                // scale 1.0 — if OnThemeChanged has never run yet) to this one channel, fire-and-
+                // forget and fault-swallowed exactly like OnThemeChanged's own fan-out, and for the
+                // identical reason: a component that refuses this push must not cost anything beyond
+                // itself. LastTokens/_surfaces.Revision/_surfaces.Scale are all safe to read from
+                // this thread-pool thread (see their own docs) — CurrentTokens() itself is not, which
+                // is exactly why this reads the CACHE rather than recomputing it here.
+                var connectArgb = LastTokens;
+                var connectRevision = _surfaces.Revision;
+                var connectScale = _surfaces.Scale;
+                _ = channel.PushThemeAsync(connectArgb, connectRevision, connectScale, CancellationToken.None)
+                      .ContinueWith(t => TaskbarLog.Swallowed(
+                          $"component connect-time presentation push {inst.InstanceId}", t.Exception!),
+                                    TaskContinuationOptions.OnlyOnFaulted);
+
                 if (state.Inert)
                 {
                     // Whole-branch review Fix 5, spec §6: "Hangs count as failures." A timed-out
@@ -565,13 +628,18 @@ public sealed class ComponentBarHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// Call on every theme AND colourway change. Bumps the surface revision and pushes the active
-    /// palette to each live component, so a component painting its own pixels repaints in the new
-    /// skin instead of going stale (the bevel-voqo failure class). Wired to <see
-    /// cref="Glyphs.ThemeCacheInvalidated"/> via <see cref="AttachThemeListener"/>, which is
-    /// documented as raised on the UI thread for exactly this reason: this method touches <see
-    /// cref="_channels"/> directly but must never await, or it would block a theme switch for the
-    /// whole bar on one component.
+    /// Call on every theme, colourway, OR SCALE change (stacks-switchover Task 4 widens this from
+    /// "theme AND colourway" — a scale change is the identical class of event: "repaint, the world
+    /// changed under you"). Bumps the surface revision and pushes the active palette AND the current
+    /// <see cref="Scale"/> to each live component, so a component painting its own pixels repaints
+    /// in the new skin — and at the new device size — instead of going stale (bevel-voqo) or soft on
+    /// a HiDPI display (spec §3.3 rule 3). Wired to <see cref="Glyphs.ThemeCacheInvalidated"/> via
+    /// <see cref="AttachThemeListener"/> for the theme/colourway case; a future caller driving a
+    /// scale change (not this task's job — see Task 4's own "Files" scope) sets <see cref="Scale"/>
+    /// and then calls this method directly, the same two-step <see cref="Scale"/>'s own doc
+    /// describes. Documented as raised on the UI thread for exactly this reason: this method touches
+    /// <see cref="_channels"/> directly but must never await, or it would block a theme switch for
+    /// the whole bar on one component.
     /// </summary>
     public void OnThemeChanged()
     {
@@ -581,8 +649,14 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // TryFindResource lookups on the UI thread during a theme switch — and two channels could in
         // principle be handed dictionaries built either side of a token write.
         var tokens = CurrentTokens();
+        // Stacks-switchover Task 4: cached so a channel that connects AFTER this push but BEFORE the
+        // next one (ApplyCoreAsync's own connect-time push, above) can hand it the same tokens
+        // without recomputing CurrentTokens() off the UI thread. Written here, on the UI thread —
+        // see LastTokens' own doc for why that side of the pairing matters.
+        LastTokens = tokens;
         _surfaces.PushTheme(tokens);
         var revision = _surfaces.Revision;
+        var scale = _surfaces.Scale;
 
         // Fix round 1, F1: snapshot under _channelsGate rather than an unguarded ToArray() — see
         // the gate's own doc for why an unsynchronized read here could throw mid-foreach.
@@ -594,7 +668,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // Fire-and-forget, fault observed: a component that refuses a theme push must not stall
             // a theme switch for the whole bar. TaskbarLog.Swallowed, not Debug — Debug is gated on
             // BEVEL_DEBUG_TASKBAR=1, which would make a real failure invisible on a user's machine.
-            _ = ch.PushThemeAsync(tokens, revision, CancellationToken.None)
+            _ = ch.PushThemeAsync(tokens, revision, scale, CancellationToken.None)
                   .ContinueWith(t => TaskbarLog.Swallowed("component theme push", t.Exception!),
                                 TaskContinuationOptions.OnlyOnFaulted);
         }

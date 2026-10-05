@@ -39,18 +39,34 @@ public sealed class LocalComponentChannel : IComponentChannel
 
     public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
 
+    /// <summary>The ARGB/revision/scale this channel was most recently handed by
+    /// <see cref="PushThemeAsync"/>, or null before the first push. Stacks-switchover Task 4: a
+    /// conformance assertion that this leg "received" a pushed scale needs something OBSERVABLE to
+    /// read back — before this, <see cref="PushThemeAsync"/> was <c>=&gt; Task.CompletedTask</c>,
+    /// which made "did the local leg receive the scale" untestable on this leg specifically (any
+    /// implementation, correct or not, passes a check that only asks "did it throw"). Exposed as a
+    /// plain property rather than three separate ones so a test reads one coherent snapshot instead
+    /// of three fields that could, in principle, belong to two different pushes.</summary>
+    public (IReadOnlyDictionary<string, string> Argb, int Revision, double Scale)? LastPushed
+        { get; private set; }
+
     // Fix round 1, Finding 6 corrects the reasoning this comment used to give. DynamicResource
     // does NOT cover a surface: spec §3.3's mandatory rule is that theme tokens are PUSHED to the
     // component, with a repaint signal on switch, precisely because a surface paints its own BGRA
     // into shared memory — it gets no automatic recolouring the way an ordinary Bevel control
     // bound to a DynamicResource does. That rule is the reason PushThemeAsync exists at all.
-    // This is a no-op today for a narrower, correct reason: no built-in SURFACE exists yet (every
-    // built-in so far renders ordinary primitives — label/glyph/badge — which DO recolour for
-    // free via DynamicResource, same as any other Bevel control). The day a built-in surface is
-    // written, it will need an ACTUAL push path — this method doing something, or a direct
-    // accessor it reads from — not a free ride off this comment's old claim.
-    public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
-        => Task.CompletedTask;
+    // Recording the push (rather than discarding it, as this method used to) is the narrowly
+    // correct behaviour even with no built-in SURFACE yet (every built-in so far renders ordinary
+    // primitives — label/glyph/badge — which DO recolour for free via DynamicResource, same as any
+    // other Bevel control): the day a built-in surface is written, it reads <see cref="LastPushed"/>
+    // for exactly the accessor this comment used to say would be needed, and the conformance suite
+    // already depends on this leg exposing it today.
+    public Task PushThemeAsync(
+        IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+    {
+        LastPushed = (argb, revision, scale);
+        return Task.CompletedTask;
+    }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

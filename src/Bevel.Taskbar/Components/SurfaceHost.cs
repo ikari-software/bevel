@@ -14,10 +14,13 @@ namespace Bevel.Taskbar.Components;
 /// double-buffered, seqlock-versioned shared-memory region (<c>SurfaceFrameBuffer</c>) and the bus
 /// carries only a FrameReady notification, so transport throughput never bounds surface rate.
 ///
-/// Three guarantees live here, all of them spec requirements rather than polish: a surface keeps its
+/// Four guarantees live here, all of them spec requirements rather than polish: a surface keeps its
 /// declared accessible name and role so it is not a hole in the UIA/AX tree; only the owning
-/// instance may write its slot; and a theme or colourway change bumps a revision the component must
-/// observe, or the surface paints a stale palette forever (bevel-voqo).
+/// instance may write its slot; a theme or colourway change bumps a revision the component must
+/// observe, or the surface paints a stale palette forever (bevel-voqo); and the bitmap a surface
+/// paints into is built at the bar's real composite <see cref="Scale"/>, not a hardcoded 96 dpi, or
+/// a surface is soft on every HiDPI display while the rest of the bar stays crisp (spec §3.3 rule 3,
+/// stacks-switchover Task 4).
 /// </summary>
 public sealed class SurfaceHost
 {
@@ -39,6 +42,7 @@ public sealed class SurfaceHost
     private readonly Dictionary<(string Instance, string Key), WriteableBitmap> _bitmaps = new();
     private readonly Dictionary<(string Instance, string Key), Image> _images = new();
     private int _revision;
+    private double _scale = 1.0;
 
     public SurfaceHost(SurfaceOwnership ownership) => _ownership = ownership;
 
@@ -47,6 +51,27 @@ public sealed class SurfaceHost
     /// Interlocked.Increment (a full fence) but a reader on another thread needs its own barrier to
     /// be guaranteed to observe it rather than a cached value.</remarks>
     public int Revision => Volatile.Read(ref _revision);
+
+    /// <summary>
+    /// The bar's current composite scale (Avalonia's RenderScaling convention: 1.0 == 96 dpi, 1.5 ==
+    /// 144 dpi, 2.0 == 192 dpi…). <see cref="CreateView"/> builds a surface's <see
+    /// cref="WriteableBitmap"/> at <c>intrinsic * Scale</c> DEVICE pixels — spec §3.3 rule 3: a
+    /// surface "declares intrinsic size, honours the scale it is handed, never positions itself."
+    /// Defaults to 1.0 (96 dpi — today's previously-hardcoded value) so every existing caller that
+    /// never sets this builds exactly the 1x bitmap it always did.
+    ///
+    /// <para>Volatile.Read/Write, not a bare field, for the same cross-thread reason <see
+    /// cref="Revision"/> already is: <see cref="CreateView"/> runs on the UI thread (the single hop
+    /// <c>ComponentBarHost.ApplyCoreAsync</c> builds controls inside), but the setter is reachable
+    /// from any thread a future caller chooses to drive it from (a window's <c>ScalingChanged</c>,
+    /// which fires on the UI thread in production, but nothing here should assume that) — a bare
+    /// <c>double</c> field has no memory barrier on either side.</para>
+    /// </summary>
+    public double Scale
+    {
+        get => Volatile.Read(ref _scale);
+        set => Volatile.Write(ref _scale, value);
+    }
 
     /// <summary>The slot assigned to one instance's surface primitive.</summary>
     public uint SlotOf(string instanceId, string primitiveKey)
@@ -66,6 +91,21 @@ public sealed class SurfaceHost
     public Control CreateView(SurfacePrimitive primitive, string instanceId)
     {
         uint slot;
+        // Stacks-switchover Task 4: the surface's declared intrinsic size (primitive.IntrinsicWidth/
+        // Height) stays LOGICAL — the bar lays out in logical units, per spec §3.3 rule 3 — but the
+        // BITMAP must be built at the real DEVICE size, or a component paints 1x into a region the
+        // bar then upscales, soft on a 150%/200% display while every other bar element stays crisp
+        // (vector-only, never-disabled-antialiasing is the stated north star). Math.Round with no
+        // explicit MidpointRounding uses banker's/to-even rounding — the exact rule a third-party
+        // component's own device-size calculation must replicate, or its published FrameReady will
+        // disagree with this bitmap's PixelSize by a device pixel and every frame will be refused
+        // (see the .proto's own doc on ThemePush.scale for the cross-process contract this is half
+        // of). Math.Max(1, ...) refuses a degenerate 0x0 bitmap at a pathological scale rather than
+        // throwing out of WriteableBitmap's own constructor.
+        var scale = Scale;
+        var deviceWidth = Math.Max(1, (int)Math.Round(primitive.IntrinsicWidth * scale));
+        var deviceHeight = Math.Max(1, (int)Math.Round(primitive.IntrinsicHeight * scale));
+
         // Fix round 1, Finding 13: PalImage's documented layout is BGRA, PREMULTIPLIED — confirmed
         // against Bevel.UI.PalImageBitmap's own doc comment ("Converts a PAL PalImage (BGRA,
         // premultiplied...) into an Avalonia bitmap") and against both PAL producers:
@@ -77,9 +117,17 @@ public sealed class SurfaceHost
         // pixel composites wrong (too bright). Pinned explicitly rather than left to the platform
         // default — which happens to also be Bgra8888+Premul on Skia today, but that is a fact
         // about the current backend, not a guarantee a future one keeps.
+        //
+        // The DPI vector is 96 * scale, not a bare 96: that is what makes Bitmap.Size (the DIP size
+        // Avalonia derives from PixelSize and this DPI) come back out to the LOGICAL intrinsic size
+        // — PixelSize / (dpi/96) == (intrinsic*scale) / scale == intrinsic — so the Image below,
+        // with Stretch=None, paints this bitmap 1:1 in device pixels while still occupying exactly
+        // the logical footprint the bar's layout (Width/Height, set from the same intrinsic values)
+        // expects. Get this backwards (bare 96 with a scaled PixelSize) and the bitmap renders at
+        // intrinsic*scale LOGICAL units — scale squared on screen — not intrinsic.
         var bitmap = new WriteableBitmap(
-            new Avalonia.PixelSize(primitive.IntrinsicWidth, primitive.IntrinsicHeight),
-            new Avalonia.Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            new Avalonia.PixelSize(deviceWidth, deviceHeight),
+            new Avalonia.Vector(96 * scale, 96 * scale), PixelFormat.Bgra8888, AlphaFormat.Premul);
 
         var image = new Image
         {

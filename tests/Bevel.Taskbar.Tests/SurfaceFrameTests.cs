@@ -210,6 +210,39 @@ public class SurfaceFrameTests : IDisposable
         Assert.False(BarReader().TryReadInto("inst-1:mismatch", target));
     }
 
+    /// <summary>
+    /// Stacks-switchover Task 4, end-to-end: the refusal mechanism above already existed (Task 3b);
+    /// what this task adds is that <see cref="SurfaceHost.CreateView"/>'s bitmap size now depends on
+    /// <see cref="SurfaceHost.Scale"/>. A frame sized for the OLD, unscaled 1x intrinsic size — what
+    /// a component that ignored the pushed scale would publish — must now be refused, because the
+    /// host's own bitmap is no longer 1x. Delete the <c>* scale</c> from <c>CreateView</c>'s device-
+    /// size calculation and this fails: the bitmap goes back to 32x16, the "wrong" 32x16 publish
+    /// below suddenly matches, and the regression this task exists to close (soft pixels on a HiDPI
+    /// display) ships silently.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_frame_sized_for_the_old_1x_intrinsic_size_is_refused_once_the_host_is_scaled()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership()) { Scale = 2.0 };
+        var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
+        host.CreateView(primitive, "inst-1");
+
+        const string key = "inst-1:previews";
+        var writer = Writer(key, maxBytes: 64 * 32 * 4);
+        _ = Reader(key, maxBytes: 64 * 32 * 4);
+        var bitmap = host.BitmapFor("inst-1", "previews")!;
+        Assert.Equal(64, bitmap.PixelSize.Width);
+        Assert.Equal(32, bitmap.PixelSize.Height);
+
+        // Published at the UNSCALED 32x16 — a component that never looked at the pushed scale.
+        Assert.True(writer.TryPublish(Solid(32, 16, 1, 2, 3), frame: 1));
+        Assert.False(BarReader().TryReadInto(key, bitmap));
+
+        // The CORRECTLY-sized 64x32 publish (32*2 x 16*2) is accepted.
+        Assert.True(writer.TryPublish(Solid(64, 32, 4, 5, 6), frame: 2));
+        Assert.True(BarReader().TryReadInto(key, bitmap));
+    }
+
     // Review Focus 3 — a dead component's last image must not persist.
     [AvaloniaFact]
     public void A_frame_for_an_inert_instance_is_refused_by_the_host()

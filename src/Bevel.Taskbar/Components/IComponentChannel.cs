@@ -62,11 +62,24 @@ public interface IComponentChannel : IAsyncDisposable
     Task SendAsync(ComponentInput input, CancellationToken ct);
 
     /// <summary>
-    /// Pushes the active theme's tokens (and the <paramref name="revision"/> they belong to — see
-    /// <see cref="SurfaceHost.Revision"/>) down to the component, so a surface can paint in-skin and
-    /// repaint on a theme or colourway switch rather than going stale (bevel-voqo). Bar→component
-    /// only: nothing a component sends upward is ever accepted as a theme push (see
-    /// <c>ComponentBusServer</c>'s own doc on <c>ThemePush</c>).
+    /// Pushes the active theme's tokens, the <paramref name="revision"/> they belong to (see
+    /// <see cref="SurfaceHost.Revision"/>), and the bar's current composite <paramref name="scale"/>
+    /// (Avalonia's RenderScaling convention — see <see cref="SurfaceHost.Scale"/>) down to the
+    /// component, so a surface can paint in-skin, at the right device size, and repaint on a theme,
+    /// colourway, OR SCALE switch rather than going stale (bevel-voqo) or soft on a HiDPI display
+    /// (spec §3.3 rule 3, stacks-switchover Task 4). Bar→component only: nothing a component sends
+    /// upward is ever accepted as a theme push (see <c>ComponentBusServer</c>'s own doc on
+    /// <c>ThemePush</c>).
+    ///
+    /// <para>MUST be delivered twice over a component's life: once when it first connects (a
+    /// component that connects AFTER the bar last pushed has otherwise received NOTHING — no
+    /// palette, no scale — and for scale that is immediate and visible, not merely stale, since the
+    /// component cannot even know how big a buffer to paint into), and again every time
+    /// <c>ComponentBarHost.OnThemeChanged</c> runs. <see cref="RemoteComponentChannel"/> and
+    /// <see cref="LocalComponentChannel"/> both just forward whatever they are given — the
+    /// "on connect too" guarantee is <c>ComponentBarHost.ApplyCoreAsync</c>'s job, not this
+    /// method's.</para>
     /// </summary>
-    Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct);
+    Task PushThemeAsync(
+        IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct);
 }

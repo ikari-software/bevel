@@ -103,14 +103,17 @@ public sealed class RemoteComponentChannel : IComponentChannel
     }
 
     /// <summary>
-    /// Pushes the active theme down to the component as a <c>ThemePush</c> envelope. Bar→component
-    /// only (see the interface doc and <c>ComponentBusServer</c>'s own doc on <c>ThemePush</c>) — the
-    /// bus's <c>SendTo</c> is the SAME outbound queue <see cref="SendAsync"/> already uses, so the
-    /// identical "bus torn down mid-send costs this one push, not an exception" handling applies.
+    /// Pushes the active theme, and the bar's current composite <paramref name="scale"/> (spec
+    /// §3.3 rule 3, stacks-switchover Task 4), down to the component as a <c>ThemePush</c> envelope.
+    /// Bar→component only (see the interface doc and <c>ComponentBusServer</c>'s own doc on
+    /// <c>ThemePush</c>) — the bus's <c>SendTo</c> is the SAME outbound queue <see cref="SendAsync"/>
+    /// already uses, so the identical "bus torn down mid-send costs this one push, not an exception"
+    /// handling applies.
     /// </summary>
-    public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+    public Task PushThemeAsync(
+        IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
     {
-        var env = new ComponentEnvelope { Theme = new ThemePush { Revision = (uint)revision } };
+        var env = new ComponentEnvelope { Theme = new ThemePush { Revision = (uint)revision, Scale = scale } };
         foreach (var (key, value) in argb) env.Theme.Argb[key] = value;
         try
         {

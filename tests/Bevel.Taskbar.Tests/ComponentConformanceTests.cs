@@ -363,7 +363,7 @@ public class ComponentConformanceTests
             var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
 
             // (1) BEFORE connect — the bar's real interleaving. Must not throw, on either leg.
-            var early = ch.PushThemeAsync(argb, revision: 4, CancellationToken.None);
+            var early = ch.PushThemeAsync(argb, revision: 4, scale: 1.5, CancellationToken.None);
             Assert.True(early.IsCompletedSuccessfully);   // never blocks a theme switch on a component
             await early;
 
@@ -375,8 +375,10 @@ public class ComponentConformanceTests
             Assert.Equal("/Downloads", state.Values["folder"]);
             Assert.False(state.Inert);
 
-            // (3) A second push, now connected, behaves the same way.
-            var task = ch.PushThemeAsync(argb, revision: 5, CancellationToken.None);
+            // (3) A second push, now connected, behaves the same way — and carries a DIFFERENT
+            // scale (stacks-switchover Task 4), so a bug that hardcoded or coalesced scale away
+            // cannot hide behind the first push's value happening to already be right.
+            var task = ch.PushThemeAsync(argb, revision: 5, scale: 2.0, CancellationToken.None);
             Assert.True(task.IsCompletedSuccessfully);
             await task;
 
@@ -392,11 +394,23 @@ public class ComponentConformanceTests
                 Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
                 Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
                 Assert.Equal(4u, env.Theme.Revision);
+                Assert.Equal(1.5, env.Theme.Scale);
 
                 var second = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
                 Assert.NotNull(second);
                 Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, second!.PayloadCase);
                 Assert.Equal(5u, second.Theme.Revision);
+                Assert.Equal(2.0, second.Theme.Scale);
+            }
+            else if (ch is LocalComponentChannel local)
+            {
+                // Stacks-switchover Task 4: the genuinely-discriminating counterpart for the LOCAL
+                // leg (see this method's own doc on why "did not throw" alone is tautological here).
+                // LocalComponentChannel.LastPushed is the accessor this leg needs to exist AT ALL for
+                // "the local leg received the scale" to be a checkable claim — delete the assignment
+                // inside PushThemeAsync and THIS assertion fails, on this leg only.
+                Assert.Equal(2.0, local.LastPushed!.Value.Scale);
+                Assert.Equal(5, local.LastPushed!.Value.Revision);
             }
         }
     }

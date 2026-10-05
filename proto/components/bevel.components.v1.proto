@@ -52,12 +52,37 @@ message FrameReady {
   uint32 height = 6;
 }
 
-// Pushed by the bar so a surface can paint in-skin, and re-pushed on theme or colourway change.
+// Pushed by the bar so a surface can paint in-skin, and re-pushed on theme, colourway, OR SCALE
+// change (stacks-switchover Task 4) — spec §3.3 rule 3: a surface "declares intrinsic size, honours
+// the scale it is handed, never positions itself." All three are the identical class of event from
+// a component's point of view ("repaint, the world changed under you"), so they share one push
+// rather than three.
+//
 // Named ThemePush, not ThemeTokens: Bevel.UI already has a public static ThemeTokens class, and a
-// Taskbar file importing both namespaces would hit CS0104.
+// Taskbar file importing both namespaces would hit CS0104. NOT renamed to something like
+// PresentationPush now that it also carries `scale`, even though a message literally named
+// ThemePush that also carries scale is, on its face, a small lie: the type is already documented
+// (this comment) as the bar's general "something about how you must render changed" signal rather
+// than literally "only colours", and the cost side is real — ComponentBusServer's own
+// ThemePush-is-bar-only security gate (see its doc on this message), every channel implementation,
+// and every conformance/unit test that names the type would all need touching for a purely
+// cosmetic gain. Documented here, deliberately, rather than silently kept.
 message ThemePush {
   map<string, string> argb = 1;
   uint32 revision = 2;
+  // The bar's current composite scale, in Avalonia's RenderScaling convention: 1.0 == 96 dpi,
+  // 1.5 == 144 dpi, 2.0 == 192 dpi, etc. A surface primitive's declared intrinsic size
+  // (SurfacePrimitive.IntrinsicWidth/Height) stays LOGICAL — the bar lays out in logical units
+  // (spec §3.3 rule 3: "the bar owns layout... never positions itself") — so the component must
+  // paint intrinsic * scale DEVICE pixels into its SurfaceFrameBuffer region and publish a
+  // FrameReady naming that exact device size, or SurfaceFrameReader's size-checked read refuses the
+  // frame rather than let it tear or blit at the wrong size (SurfaceHost.CreateView builds its
+  // WriteableBitmap at that same intrinsic * scale device size, which is what makes the two sides
+  // agree). CROSS-PROCESS ROUNDING CONTRACT: intrinsic * scale is not always an integer (e.g.
+  // 98 * 1.25 = 122.5) — the bar rounds with Math.Round's default (banker's/to-even) rounding, and a
+  // third-party component MUST replicate that exact rule, or its buffer's declared dimensions will
+  // disagree with the bar's bitmap by one device pixel and every frame will be refused.
+  double scale = 3;
 }
 
 message Heartbeat {

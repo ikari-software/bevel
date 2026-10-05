@@ -29,7 +29,7 @@ public class ComponentThemePushTests
             return Task.FromResult(s);
         }
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
         {
             Revisions.Add(revision);
             return Task.CompletedTask;
@@ -49,11 +49,16 @@ public class ComponentThemePushTests
             ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
             new Dictionary<string, string> { ["folder"] = "/d" }, true) }, CancellationToken.None);
 
+        // Stacks-switchover Task 4: connecting now pushes the CURRENT presentation once immediately
+        // (the late-joiner fix — ApplyCoreAsync's own connect-time push), so Revisions already holds
+        // one entry from the apply above, before either OnThemeChanged call below.
+        var afterConnect = ch.Revisions.Count;
+
         host.OnThemeChanged();
         host.OnThemeChanged();
 
-        Assert.Equal(2, ch.Revisions.Count);
-        Assert.True(ch.Revisions[1] > ch.Revisions[0]);
+        Assert.Equal(afterConnect + 2, ch.Revisions.Count);
+        Assert.True(ch.Revisions[^1] > ch.Revisions[^2]);
 
         await host.DisposeAsync();
     }
@@ -98,7 +103,10 @@ public class ComponentThemePushTests
 
         host.OnThemeChanged();
         host.OnThemeChanged();
-        Assert.NotEqual(ch.Revisions[0], ch.Revisions[1]);
+        // Last two, not [0]/[1] — Task 4's connect-time push (ApplyCoreAsync) already added one
+        // entry from the apply above, so index 0 is that push, not the first of the "two identical
+        // pushes" this test means to compare.
+        Assert.NotEqual(ch.Revisions[^2], ch.Revisions[^1]);
 
         await host.DisposeAsync();
     }

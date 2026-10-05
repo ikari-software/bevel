@@ -104,6 +104,59 @@ public class SurfaceHostTests
         Assert.Equal(16, view.Height);
     }
 
+    // Stacks-switchover Task 4, closing the scale bead: spec §3.3 rule 3 — a surface "declares
+    // intrinsic size, honours the scale it is handed, never positions itself." Regression guard for
+    // every EXISTING caller that never sets Scale: before this task CreateView hardcoded 96 dpi,
+    // which is exactly what Scale's 1.0 default reproduces.
+    [AvaloniaFact]
+    public void A_default_scale_of_one_builds_the_bitmap_at_the_previously_hardcoded_1x_size()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        host.CreateView(Face(), "inst-a");
+
+        var bitmap = host.BitmapFor("inst-a", "face")!;
+        Assert.Equal(32, bitmap.PixelSize.Width);
+        Assert.Equal(16, bitmap.PixelSize.Height);
+    }
+
+    /// <summary>
+    /// The core of Task 4: at a non-1.0 scale, the component paints <c>intrinsic * scale</c> DEVICE
+    /// pixels (<see cref="SurfaceHost.BitmapFor"/>'s <c>PixelSize</c>) while the BAR still lays out
+    /// <c>intrinsic</c> LOGICAL units (the view's own <c>Width</c>/<c>Height</c> — what
+    /// <c>ComponentBarHost</c>/<c>BarGeometry</c> measure against). Get the two backwards — scale
+    /// the LOGICAL size instead of the device one, or leave the bitmap at 1x — and either this
+    /// surface is laid out at the wrong size on screen, or it paints soft on a HiDPI display, which
+    /// is the exact regression this task exists to close.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_surface_bitmap_is_built_at_intrinsic_times_scale_device_pixels()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership()) { Scale = 2.0 };
+        var view = host.CreateView(Face(), "inst-a");   // Face(): 32x16 intrinsic
+
+        Assert.Equal(32, view.Width);    // logical — unchanged by scale
+        Assert.Equal(16, view.Height);
+
+        var bitmap = host.BitmapFor("inst-a", "face")!;
+        Assert.Equal(64, bitmap.PixelSize.Width);    // device — intrinsic * scale
+        Assert.Equal(32, bitmap.PixelSize.Height);
+    }
+
+    // A non-integer intrinsic*scale product (98 * 1.25 == 122.5) must still produce a buildable
+    // bitmap rather than throwing, and must round by a rule a third-party component can replicate
+    // exactly (the .proto's own doc on ThemePush.scale names it: Math.Round's default, banker's/
+    // to-even rounding — 122.5 rounds to 122, the nearer EVEN integer, not 123).
+    [AvaloniaFact]
+    public void A_non_integer_device_size_rounds_to_even_rather_than_throwing()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership()) { Scale = 1.25 };
+        host.CreateView(new SurfacePrimitive("previews", 98, 16, "Recent items", "List"), "inst-a");
+
+        var bitmap = host.BitmapFor("inst-a", "previews")!;
+        Assert.Equal(122, bitmap.PixelSize.Width);     // 98 * 1.25 == 122.5 -> 122 (round-to-even)
+        Assert.Equal(20, bitmap.PixelSize.Height);     // 16 * 1.25 == 20, exact
+    }
+
     [AvaloniaFact]
     public void Only_the_owning_instance_may_publish_a_frame()
     {

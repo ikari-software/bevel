@@ -135,6 +135,66 @@ public class ComponentBarHostTests
         Assert.Equal(2, host.Slots.Select(s => s.InstanceId).Distinct().Count());
     }
 
+    // Stacks-switchover Task 4 — the late-joiner hole. A channel that connects AFTER the bar's
+    // scale is already known (e.g. the ordinary first apply on a machine already running at 200%)
+    // must not have to wait for the NEXT theme/colourway/scale change to learn how big a buffer to
+    // paint — until then it has nothing to paint WITH. ApplyCoreAsync's connect-time push (right
+    // after ConnectAsync succeeds, before this method returns) is what closes that; delete it and
+    // this fails, because LocalComponentChannel.LastPushed would stay null.
+    [AvaloniaFact]
+    public async Task A_component_that_connects_after_the_bars_scale_is_set_receives_it_immediately()
+    {
+        LocalComponentChannel? created = null;
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), inst =>
+        {
+            created = new LocalComponentChannel(
+                i => new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+            return created;
+        });
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+        host.Scale = 2.0;   // set BEFORE the instance ever connects — the scenario the hole names
+
+        await host.ApplyAsync(new[] { Stack("/one") }, CancellationToken.None);
+
+        Assert.NotNull(created);
+        Assert.NotNull(created!.LastPushed);
+        Assert.Equal(2.0, created.LastPushed!.Value.Scale);
+
+        await host.DisposeAsync();
+    }
+
+    // The "on change" half of the same requirement — through the SAME push mechanism <see
+    // cref="ComponentBarHost.Scale"/>'s own doc describes (set Scale, then call OnThemeChanged,
+    // exactly the two-step discipline a theme switch already requires), not a separate code path.
+    // That reuse is the whole argument for extending the existing theme push rather than adding a
+    // second message for scale.
+    [AvaloniaFact]
+    public async Task A_component_already_connected_receives_a_changed_scale_via_OnThemeChanged()
+    {
+        LocalComponentChannel? created = null;
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        r.Register(StackComponentManifest.Create(), inst =>
+        {
+            created = new LocalComponentChannel(
+                i => new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+            return created;
+        });
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        await host.ApplyAsync(new[] { Stack("/one") }, CancellationToken.None);
+        Assert.Equal(1.0, created!.LastPushed!.Value.Scale);   // the connect-time push, at the default
+
+        host.Scale = 2.0;
+        host.OnThemeChanged();
+
+        Assert.Equal(2.0, created.LastPushed!.Value.Scale);
+
+        await host.DisposeAsync();
+    }
+
     [AvaloniaFact]
     public async Task A_channel_that_throws_on_connect_yields_an_inert_slot_and_the_bar_survives()
     {
@@ -269,7 +329,7 @@ public class ComponentBarHostTests
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), Inert: true));
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -582,7 +642,7 @@ public class ComponentBarHostTests
         }
 
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
 
         public ValueTask DisposeAsync()
@@ -601,7 +661,7 @@ public class ComponentBarHostTests
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => throw new InvalidOperationException("component blew up on start");
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -623,7 +683,7 @@ public class ComponentBarHostTests
             return new ComponentState(i.InstanceId, new Dictionary<string, string>(), false);
         }
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -643,7 +703,7 @@ public class ComponentBarHostTests
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         public void Raise(SurfaceFrame frame) => FrameReady?.Invoke(frame);

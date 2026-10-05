@@ -250,7 +250,8 @@ public class RemoteComponentChannelTests
     /// <summary>
     /// Task 3 (bevel-g7wa): the outbound half of the theme seam — <see
     /// cref="RemoteComponentChannel.PushThemeAsync"/> must actually reach the peer as a ThemePush
-    /// envelope, with the tokens and revision intact, not merely complete without throwing.
+    /// envelope, with the tokens, revision AND SCALE (stacks-switchover Task 4) intact, not merely
+    /// complete without throwing.
     /// </summary>
     [Fact]
     public async Task PushThemeAsync_sends_a_ThemePush_envelope_the_peer_can_read()
@@ -266,12 +267,14 @@ public class RemoteComponentChannelTests
         await using var channel = new RemoteComponentChannel(bus, "peer-6");
 
         var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
-        await channel.PushThemeAsync(argb, revision: 9, CancellationToken.None);
+        await channel.PushThemeAsync(argb, revision: 9, scale: 2.0, CancellationToken.None);
 
         var env = peer.TryReceive(TimeSpan.FromSeconds(5));
         Assert.NotNull(env);
         Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, env!.PayloadCase);
         Assert.Equal("#FFD4D0C8", env.Theme.Argb["Bevel.Brush.TaskbarBackground"]);
         Assert.Equal(9u, env.Theme.Revision);
+        // Stacks-switchover Task 4: the scale travels in the SAME envelope, intact, over the wire.
+        Assert.Equal(2.0, env.Theme.Scale);
     }
 }

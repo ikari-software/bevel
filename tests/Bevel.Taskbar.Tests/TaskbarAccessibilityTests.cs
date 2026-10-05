@@ -345,7 +345,7 @@ public class TaskbarAccessibilityTests
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), Inert: false));
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         public void Raise(ComponentState state) => StateChanged?.Invoke(state);

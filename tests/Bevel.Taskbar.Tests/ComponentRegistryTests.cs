@@ -96,7 +96,7 @@ public class ComponentRegistryTests
             return Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
         }
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
-        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
