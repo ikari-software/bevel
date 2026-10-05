@@ -12,9 +12,13 @@ namespace Bevel.Taskbar.Components;
 /// <para>Root chosen to match <c>Bevel.App.BevelRuntimeDir</c> — <c>%LOCALAPPDATA%\bevel</c> on
 /// Windows (which inherits the user profile's user-only ACL, the 0700 equivalent, and is exempt from
 /// Storage Sense), the historical temp location elsewhere, where the 0700 mode below is what does the
-/// work. Duplicated rather than referenced because <c>BevelRuntimeDir</c> is internal to
-/// <c>Bevel.App</c> and a feature module must not reference the composition root (ARCH-03); the
-/// shell can still pass its own directory explicitly, which is what production should do.</para>
+/// work. Duplicated rather than referenced for a reason stronger than any rule: <c>Bevel.App</c>
+/// already references <c>Bevel.Taskbar</c>, so a reference back the other way is a circular project
+/// dependency and simply cannot be written — and <c>BevelRuntimeDir</c> is <c>internal</c> to
+/// <c>Bevel.App</c> besides. (An earlier version of this comment cited ARCH-03 for it; ARCH-03's
+/// actual text is scoped to feature modules not referencing a CONCRETE PAL, which is a different
+/// rule, and a reference that does not say what it was invoked for is worse than none — fix round 2.)
+/// The shell can still pass its own directory explicitly, which is what production should do.</para>
 /// </summary>
 public static class SurfaceRegions
 {

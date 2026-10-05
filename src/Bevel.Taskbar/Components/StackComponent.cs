@@ -686,12 +686,14 @@ public sealed class StackComponent : IComponentChannel
     private SurfaceFrameBuffer? EnsureRegion(int width, int height, out bool created)
     {
         created = false;
-        // 64-bit, so a pathological device size cannot wrap POSITIVE and slip past this guard. The
-        // painter has already refused anything past its own ceiling; this is the arithmetic half of
-        // the same defence, kept because the int cast below is where a wrap would land.
-        var needed64 = (long)width * height * 4;
-        if (needed64 <= 0 || needed64 > StackGridPainter.MaxFrameBytes) return null;
-        var needed = (int)needed64;
+        // Measured in PIXELS, then converted — never `(long)width * height * 4` compared against a
+        // byte ceiling (fix round 2). That form wraps NEGATIVE at int.MaxValue square, and this guard
+        // only failed closed by accident, through its own `<= 0` arm; the painter's identically-shaped
+        // guard had no such arm and was skipped outright. `(long)width * height` cannot overflow for
+        // int operands, and the multiply below is safe because the ceiling has already bounded it.
+        var pixels = (long)width * height;
+        if (pixels <= 0 || pixels > StackGridPainter.MaxFramePixels) return null;
+        var needed = (int)(pixels * StackGridPainter.BytesPerPixel);
         if (_region is not null && _regionBytes == needed) return _region;
 
         var previous = _region;

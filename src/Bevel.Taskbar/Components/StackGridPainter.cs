@@ -107,14 +107,35 @@ internal static class StackGridPainter
     private static readonly Color FallbackHighlight = Color.FromRgb(0xFF, 0xFF, 0xFF);
 
     /// <summary>
-    /// Per-frame byte ceiling. 64 MiB is far past any real display (a 4x grid is ~2 MB) and exists
-    /// only so an absurd pushed scale fails LOUDLY here instead of silently: <see cref="DeviceSize"/>
-    /// deliberately clamps nothing, because the moment it normalizes a scale differently from
-    /// <c>SurfaceHost.DeviceSize</c> the two disagree and every frame is refused with nothing logged
-    /// (fix round 1). So the scale is honoured verbatim, and the ONE place an impossible one is
-    /// rejected is <see cref="Render"/>, which says so.
+    /// Per-frame ceiling, expressed in PIXELS. 16 Mpx (64 MiB of BGRA) is far past any real display —
+    /// a 4x grid is ~0.5 Mpx — and exists only so an absurd pushed scale fails LOUDLY here instead of
+    /// silently: <see cref="DeviceSize"/> deliberately clamps nothing, because the moment it
+    /// normalizes a scale differently from <c>SurfaceHost.DeviceSize</c> the two disagree and every
+    /// frame is refused with nothing logged (fix round 1). So the scale is honoured verbatim, and the
+    /// ONE place an impossible one is rejected is <see cref="Render"/>, which says so.
+    ///
+    /// <para><b>PIXELS, not bytes, and that is the whole point (fix round 2).</b> The limit was a byte
+    /// count, and the guard that enforced it computed <c>(long)width * height * 4</c> — which is the
+    /// FOURTH instance of this exact overflow in this codebase (after <c>MmfBgraPool.TryGet</c>,
+    /// <c>PalImageBitmap</c>, and <c>SurfaceFrameBuffer</c>'s reader, one of which was fixed while an
+    /// identical sibling survived 110 lines away in the same file). <c>(long)int.MaxValue *
+    /// int.MaxValue</c> is ~4.6e18 and fits; the <c>* 4</c> wraps it NEGATIVE, so the loud-refusal
+    /// branch was skipped for exactly the saturated/infinite-scale case its own doc claimed to handle.
+    /// Dividing instead of multiplying fixes an instance; measuring in pixels removes the multiply
+    /// from the comparison altogether, so there is no arithmetic left to get wrong.
+    /// <c>(long)width * height</c> cannot overflow for <c>int</c> operands, which is the invariant
+    /// every one of these guards actually needs.</para>
     /// </summary>
-    internal const long MaxFrameBytes = 64L * 1024 * 1024;
+    internal const long MaxFramePixels = 16L * 1024 * 1024;
+
+    /// <summary>The same ceiling in bytes, for a caller sizing a buffer rather than validating one.
+    /// Derived from <see cref="MaxFramePixels"/> so the two can never drift; never used in a
+    /// comparison against a computed <c>w * h * 4</c> — see that constant's own doc.</summary>
+    internal const long MaxFrameBytes = MaxFramePixels * BytesPerPixel;
+
+    /// <summary>BGRA, so 4 — named rather than spelled, since a literal <c>4</c> in a size computation
+    /// is the shape all four of this codebase's overflow defects shared.</summary>
+    internal const int BytesPerPixel = 4;
 
     /// <summary>
     /// The device pixel size this surface paints at for <paramref name="scale"/>. Replicates
@@ -185,14 +206,18 @@ internal static class StackGridPainter
         Dispatcher.UIThread.VerifyAccess();
 
         var (deviceWidth, deviceHeight) = DeviceSize(scale);
-        if ((long)deviceWidth * deviceHeight * 4 > MaxFrameBytes)
+        // Compared in PIXELS: (long)w * h cannot overflow for int operands, where the byte form
+        // (`* 4`) wraps negative at int.MaxValue square and skipped this branch entirely — see
+        // MaxFramePixels' own doc, and the three sibling instances it names.
+        var framePixels = (long)deviceWidth * deviceHeight;
+        if (framePixels > MaxFramePixels)
         {
             // Loud, and the only place a scale is judged: see DeviceSize's own doc on why it refuses
             // to normalize one. Not an exception — a component must not throw at the bar over bar
             // input (spec §6) — but not silent either, which is what the removed clamp was.
             TaskbarLog.Info(
                 $"stack surface refusing a {deviceWidth}x{deviceHeight} frame at scale {scale}: "
-                + $"past the {MaxFrameBytes} byte ceiling");
+                + $"{framePixels} pixels is past the {MaxFramePixels} ceiling");
             return null;
         }
 
@@ -211,11 +236,15 @@ internal static class StackGridPainter
 
         using var transcode = new WriteableBitmap(
             new PixelSize(deviceWidth, deviceHeight), dpi, PixelFormat.Bgra8888, AlphaFormat.Premul);
-        var bgra = new byte[deviceWidth * deviceHeight * 4];
+        // From the ALREADY-VALIDATED pixel count, not a fresh `deviceWidth * deviceHeight * 4`:
+        // that expression is int arithmetic and would wrap long before the ceiling above is reached.
+        // It is correct here only because the guard ran first, and "correct because of a check twenty
+        // lines up" is precisely how the sibling instances survived (fix round 2's inward sweep).
+        var bgra = new byte[framePixels * BytesPerPixel];
         using (var framebuffer = transcode.Lock())
         {
             target.CopyPixels(framebuffer, AlphaFormat.Premul);
-            var stride = deviceWidth * 4;
+            var stride = deviceWidth * BytesPerPixel;
             for (var y = 0; y < deviceHeight; y++)
                 Marshal.Copy(framebuffer.Address + y * framebuffer.RowBytes, bgra, y * stride, stride);
         }

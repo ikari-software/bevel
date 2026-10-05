@@ -614,6 +614,38 @@ public class StackComponentTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Fix round 2: the FOURTH <c>width * height * 4</c> overflow in this codebase, after
+    /// <c>MmfBgraPool.TryGet</c>, <c>PalImageBitmap</c> and <c>SurfaceFrameBuffer</c>'s reader. The
+    /// guard meant to refuse an impossible scale LOUDLY computed its byte count by multiplying, and
+    /// .NET's double→int conversion saturates (measured: <c>(int)1e300 == int.MaxValue</c>, on x64 as
+    /// well as arm64 — this is not platform-divergent), so an infinite or merely enormous scale gave
+    /// <c>DeviceSize</c> exactly <c>(int.MaxValue, int.MaxValue)</c>. <c>(long)int.MaxValue *
+    /// int.MaxValue</c> fits a long at ~4.6e18; the <c>* 4</c> wraps it to <b>-17179869180</b>, so
+    /// <c>negative &gt; ceiling</c> was false and the refusal branch never ran — for precisely the
+    /// case its own doc named.
+    /// </summary>
+    [AvaloniaFact]
+    public void An_impossible_scale_is_refused_instead_of_overflowing_its_own_guard()
+    {
+        var tokens = Tokens("#FF000000");
+        var cells = new[] { new StackCell("a.png", null, false) };
+
+        foreach (var scale in new[] { double.PositiveInfinity, 1e300, 1e9, 1e7 })
+        {
+            var (width, height) = StackGridPainter.DeviceSize(scale);
+            // Pin the premise, so this test still means something if DeviceSize ever changes: the
+            // scale really does produce a frame past the ceiling.
+            Assert.True((long)width * height > StackGridPainter.MaxFramePixels,
+                $"scale {scale} produced {width}x{height}, which is not past the ceiling at all");
+
+            Assert.Null(StackGridPainter.Render(cells, -1, scale, tokens));
+        }
+
+        // And the ceiling does not refuse anything real: 4x the declared size is still ~8 Mpx.
+        Assert.NotNull(StackGridPainter.Render(cells, -1, 4.0, tokens));
+    }
+
     [AvaloniaFact]
     public void The_painters_device_size_is_the_size_the_bar_builds_its_bitmap_at()
     {
@@ -689,7 +721,12 @@ public class StackComponentTests : IDisposable
     private static byte[] Snapshot(WriteableBitmap bitmap)
     {
         using var buffer = bitmap.Lock();
-        var bytes = new byte[bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4];
+        // `checked`, for the shape's sake: this is the same `w * h * 4` that has produced four
+        // overflow defects in this codebase, and the one site that already gets it right
+        // (WindowsIconBits.Premultiply) gets it right exactly this way. Unreachable here — the
+        // dimensions come from a WriteableBitmap the bar successfully allocated — but a test helper
+        // that models the broken shape is a bad place to learn it from.
+        var bytes = new byte[checked(bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4)];
         var stride = bitmap.PixelSize.Width * 4;
         for (var y = 0; y < bitmap.PixelSize.Height; y++)
             Marshal.Copy(buffer.Address + y * buffer.RowBytes, bytes, y * stride, stride);
