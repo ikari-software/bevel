@@ -228,6 +228,47 @@ The component owns a `StackViewModel` per instance (`StackViewModel` already exp
 
 ---
 
+### Task 6b: the metadata channel the stack proved missing
+
+**Closes `bevel-gfsi`, `bevel-pka3` and `bevel-kn5g`. All three required before Task 7.** Task 6 built the stack as a real component and, in doing so, discovered three things the contract cannot express. Spec §2.1 is explicit about what that obliges: *"If the stack cannot be expressed as a third-party component, the contract is wrong."* Filing them is not the permitted response.
+
+**Message A — bar→component slot assignment (`bevel-gfsi`), and this is the §2.1 one.** `FrameReady` requires the component to name its shared-memory slot; `SurfaceHost.CreateView` assigns that slot **bar-side**; `SurfaceOwnership.Assign` is a bar-private monotonic counter derivable from nothing a component knows; and `TryAcceptFrame` refuses any other value. No message carries it back. The built-in stack works around this with an injected `Func<string,uint?>` over the bar's own `SurfaceHost` plus a bounded wait — **an option no third-party process has, which makes the surface primitive built-in-only today.** A reviewer judged this the privileged shortcut §2.1 forbids, on the grounds that §5.1 licenses in-process *binding* so the operative test is capability parity rather than process boundary.
+
+**The gap is ordering as well as absence.** The connect-time push fires *before* `CreateView` assigns the slot, so adding a `slot` field to the existing push would not work unchanged — the contract needs the field **and** a post-`CreateView` delivery. That ordering is exactly what the 500 ms bounded wait is papering over, so removing the wait is the test that the fix is real.
+
+Fold in the region-naming question deferred in `SurfaceFrameBuffer`'s doc: both are "how does a component find its own region/slot", and both want this same message. Resolve them together or the next person solves half of it again.
+
+**Message C — component→bar intrinsic size change (`bevel-kn5g`).** The painter emits a fixed 316x396 even for two files, where the legacy flyout auto-sized. The bar sizes BOTH the `WriteableBitmap` and the `Image`'s logical footprint from the manifest's declared intrinsic size, and `SurfaceFrameReader` refuses any other size by design, so a shorter frame is impossible. Every alternative within the current contract is worse: painting only the occupied rows leaves the identical empty region, centring splits the empty space, and a one-row surface with paging hides 12 of 16 files behind navigation the bar cannot drive and the component cannot draw a themed scrollbar for. Regression scope is folders under roughly 13 items — i.e. most of them.
+
+Spec reading, which matters because it looks like a §3.3 violation and is not: §3.3's "never positions itself" governs **layout and placement**. Reporting content size is not placement, and `SurfaceHost` already holds most of the machinery.
+
+**These three are one missing channel, not three features — design them together.** A is bar→component; B and C are component→bar; all three are "tell the other side something about this instance that is not state, not input, and not pixels". Three ad-hoc messages would be the contract growing by accretion, which is how it ends up with the inconsistencies this plan has spent six tasks discovering. Decide whether one envelope with a discriminated payload serves all three, and say why if you conclude it does not.
+
+**Message B — component→bar flyout dismissal (`bevel-pka3`).**
+
+**The defect.** The legacy stack's flyout closes itself when a file is opened: `StackFileViewModel` raises `Opened` and `StackFlyoutView`'s host dismisses the popup. A component has no equivalent. The **bar** owns the `Flyout` (`PrimitiveRenderer` builds it), and nothing in `ComponentState`, `ComponentInput` or any bus message lets a component say "close the flyout you opened for me". So after Task 7, clicking a thumbnail opens the file and **leaves the flyout open** — worse than the legacy behaviour it replaces, and a direct violation of `bevel-5nx3`'s "no user-visible regression" acceptance criterion.
+
+**Files:** modify `src/Bevel.Taskbar/Components/IComponentChannel.cs`, both channel implementations, `proto/components/bevel.components.v1.proto`, `src/Bevel.Taskbar/Components/PrimitiveRenderer.cs`, `src/Bevel.Taskbar/Components/ComponentBarHost.cs`, `StackComponent.cs`; tests in `ComponentConformanceTests.cs`, `PrimitiveRendererFlyoutTests.cs`, `StackComponentTests.cs`.
+
+**Pick the shape deliberately; the obvious one is probably wrong.** Three candidates:
+
+1. **An implicit rule in `PrimitiveRenderer`: a surface tap dismisses the enclosing flyout.** Cheapest, no contract change — and wrong, because it is a policy the *bar* invents on the component's behalf. A component whose surface is a palette, a scrubber, or anything you interact with repeatedly would have its flyout yanked shut on every tap, with no way to opt out. The bar does not know which taps are terminal.
+2. **A reserved value in `ComponentState`.** Avoid, for the reason decision 2 of this plan already rejected reserved keys in `Values`: implicit magic inside an author-keyed dictionary, needing validator rules to prevent collisions. It also abuses *state* (a description of what is) to carry a *command* (do this once), so a re-publish or a late-joining subscriber could re-trigger it.
+3. **An explicit bar-ward message — the recommended shape.** A component asks the bar to dismiss the flyout it owns for that instance. It is a command, modelled as one; it is per-instance, so it rides the existing peer→instance binding; and it leaves the bar free to refuse (a flyout that is not open, an instance that is not live).
+
+**Direction matters and is the security-relevant part.** Every existing component→bar message carries `instance_id` and passes through `ComponentBusServer.InstanceOf`'s binding check — **your new message must appear in that switch**. An omission there returns null and *silently* disables binding for that payload type; that exact bug shipped once for `InputEvent`. Conversely `ThemePush` is bar→component only and is dropped by `PayloadCase` *before* the binding check because it structurally cannot be validated. Your message is component→bar, so it belongs in `InstanceOf`, and a peer must not be able to dismiss **another instance's** flyout.
+
+- [ ] **Step 1: Write the failing tests**
+  1. A component requesting dismissal closes the flyout the bar opened for it.
+  2. A request for an instance whose flyout is not open is a no-op, not a throw.
+  3. **Discrimination, not blanket dropping:** a peer cannot dismiss another instance's flyout, **and** a legitimate dismissal of its own still works — in the same test or an adjacent one.
+  4. Conformance: identical assertions on **both** channel legs (§7), using the `LastPushed`/`LastInput` capture pattern already established for exactly this.
+  5. The stack: a positioned surface tap opens the file **and** dismisses the flyout — the parity behaviour this task exists for. Assert both, since asserting only the open leaves the regression uncaught.
+- [ ] **Step 2: Run to verify they fail**, and record which assertion fails first.
+- [ ] **Step 3: Implement**, additively in the proto with stable field numbers via the existing MSBuild `<Protobuf>` pipeline.
+- [ ] **Step 4: Run, then mutate** — remove the `InstanceOf` arm and confirm the discrimination test fails; remove the dismissal call and confirm the stack parity test fails.
+- [ ] **Step 5: Commit** — `feat(components): a component can ask the bar to dismiss its flyout`
+
 ### Task 7: Switch over
 
 **Only after Tasks 1-6 are green.** This is the task that makes §9's first clause true and closes `bevel-k3pr`.
