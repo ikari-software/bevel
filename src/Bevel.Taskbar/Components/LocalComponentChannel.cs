@@ -37,7 +37,22 @@ public sealed class LocalComponentChannel : IComponentChannel
         return Task.FromResult(state);
     }
 
-    public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+    /// <summary>The most recent <see cref="ComponentInput"/> this channel was asked to forward, or
+    /// null before the first <see cref="SendAsync"/>. Stacks-switchover Task 5, Fix round 2: the
+    /// SAME pattern <see cref="LastPushed"/> already established in Task 4 for the identical
+    /// problem — before this, <see cref="SendAsync"/> was <c>=&gt; Task.CompletedTask</c>, which
+    /// made "did the local leg receive the position" untestable on this leg specifically (any
+    /// implementation, correct or not, passes a check that only asks "did it throw"). Capturing the
+    /// whole <see cref="ComponentInput"/>, not just its <c>Position</c>, mirrors <see
+    /// cref="LastPushed"/>'s own reasoning: a test reads one coherent snapshot of what was actually
+    /// sent, not a field that could, in principle, belong to a different call.</summary>
+    public ComponentInput? LastInput { get; private set; }
+
+    public Task SendAsync(ComponentInput input, CancellationToken ct)
+    {
+        LastInput = input;
+        return Task.CompletedTask;
+    }
 
     /// <summary>The ARGB/revision/scale this channel was most recently handed by
     /// <see cref="PushThemeAsync"/>, or null before the first push. Stacks-switchover Task 4: a

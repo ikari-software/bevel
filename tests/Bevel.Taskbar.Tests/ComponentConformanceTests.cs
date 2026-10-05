@@ -304,29 +304,28 @@ public class ComponentConformanceTests
     /// Task 5 (bevel-me9b): the position half of the conformance pair above — a surface gesture's
     /// <see cref="ComponentInput.Position"/> must reach the remote peer intact, field for field.
     ///
-    /// <para>Fix round 1, item 3: REMOTE-ONLY on purpose, not a <c>[Theory]</c> over
-    /// <see cref="Channels"/> like every other case in this suite. <c>LocalComponentChannel.SendAsync</c>
-    /// is <c>=&gt; Task.CompletedTask</c> by construction (see its own doc) — it captures nothing, so
-    /// there is no observable effect of <c>Position</c> on that leg today to assert, for a built-in
-    /// that does not exist yet (the stack's actual surface implementation is a later task). A
-    /// <c>[Theory]</c> whose local case runs zero assertions reads as identical coverage to the
-    /// remote case while proving nothing — exactly the "leg that cannot fail" problem spec §7 exists
-    /// to catch — so this is a plain <c>[Fact]</c> against the remote leg specifically, rather than
-    /// repeating that shape silently. (The pre-existing sibling
-    /// <see cref="Input_reaches_a_remote_peer_and_is_accepted_locally"/> has the identical asymmetry
-    /// for the SAME reason, documented on itself; this one makes the asymmetry part of the test's
-    /// own shape instead of an untaken branch inside a Theory.)</para>
+    /// <para>Fix round 2: restored to a two-leg <c>[Theory]</c> over <see cref="Channels"/>, per
+    /// spec §7. Fix round 1 had downgraded this to a remote-only <c>[Fact]</c> on the grounds that
+    /// <c>LocalComponentChannel.SendAsync</c> captured nothing to assert against — true at the time,
+    /// but the identical problem was already solved ONE task earlier: Task 4 gave
+    /// <c>LocalComponentChannel.PushThemeAsync</c> a <c>LastPushed</c> capture for exactly this
+    /// reason. <c>LocalComponentChannel.LastInput</c> applies the same pattern to
+    /// <c>SendAsync</c>, so both legs can now assert the SAME observable property —
+    /// <c>ComponentInput.Position</c> — rather than the local leg asserting nothing at all.</para>
     ///
-    /// <para>Genuinely discriminating on the remote leg: remove
-    /// <see cref="RemoteComponentChannel.SendAsync"/>'s <c>if (input.Position is { } p) ...</c> line
-    /// and this assertion fails because the position arrives absent — verified by deleting exactly
-    /// that line and re-running this test.</para>
+    /// <para>Genuinely discriminating on BOTH legs (verified by breaking each in turn): on the
+    /// REMOTE leg, remove <see cref="RemoteComponentChannel.SendAsync"/>'s
+    /// <c>if (input.Position is { } p) ...</c> line and the wire-delivered position arrives absent.
+    /// On the LOCAL leg, remove <c>LocalComponentChannel.SendAsync</c>'s <c>LastInput = input;</c>
+    /// assignment and <c>LastInput</c> stays null forever, so this assertion fails there instead.
+    /// </para>
     /// </summary>
-    [Fact]
-    public async Task A_surfaces_input_position_reaches_a_remote_peer_intact()
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_surfaces_input_position_reaches_a_remote_peer_intact(string kind)
     {
         var inst = StackInstance("/Downloads");
-        var (ch, scope) = Make("remote", inst);
+        var (ch, scope) = Make(kind, inst);
         using (scope)
         await using (ch)
         {
@@ -335,11 +334,20 @@ public class ComponentConformanceTests
                 new ComponentInput(inst.InstanceId, "previews", "tapped", new SurfacePoint(12, 34)),
                 CancellationToken.None);
 
-            var remote = Assert.IsType<RemoteScope>(scope);
-            var delivered = remote.TryReceiveInput(TimeSpan.FromSeconds(5));
-            Assert.NotNull(delivered);
-            Assert.Equal("previews", delivered!.PrimitiveKey);
-            Assert.Equal(new SurfacePoint(12, 34), delivered.Position);
+            if (scope is RemoteScope remote)
+            {
+                var delivered = remote.TryReceiveInput(TimeSpan.FromSeconds(5));
+                Assert.NotNull(delivered);
+                Assert.Equal("previews", delivered!.PrimitiveKey);
+                Assert.Equal(new SurfacePoint(12, 34), delivered.Position);
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                Assert.NotNull(local.LastInput);
+                Assert.Equal("previews", local.LastInput!.PrimitiveKey);
+                Assert.Equal(new SurfacePoint(12, 34), local.LastInput.Position);
+            }
         }
     }
 

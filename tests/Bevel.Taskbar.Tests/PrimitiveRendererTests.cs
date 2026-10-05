@@ -403,64 +403,88 @@ public class PrimitiveRendererTests
     /// than a non-focusable one — the same reasoning <see cref="ComponentSlot.Inert"/>'s own doc
     /// gives for why its placeholder must be visible AND reachable, applied here to the surface:
     /// Tab must not land somewhere a keyboard user cannot perceive. Interrogates the real
-    /// <see cref="AdornerLayer"/> the way a reviewer would — not <c>Focusable == true</c>, which
-    /// was found passing while the adorner layer had zero children.
+    /// <see cref="AdornerLayer"/> the way a reviewer would — not <c>Focusable == true</c>.
+    ///
+    /// <para>Fix round 2 correction: a re-reviewer settled, experimentally, that the BLOCKING
+    /// framing in fix round 1 was wrong. At the pre-fix commit, real Tab navigation
+    /// (<c>Focus(NavigationMethod.Tab)</c>) already produced ONE <see cref="AdornerLayer"/> child —
+    /// <c>Classic.Avalonia.Theme</c>'s own <c>AdornerLayer</c> ControlTheme sets an app-wide
+    /// <c>DefaultFocusAdorner</c> fallback for any <c>Focusable</c> control that does not customise
+    /// its own, so "a keyboard user tabs into a void" was never true. Zero children appeared only
+    /// under a bare <c>Focus()</c> call with no navigation method — the original reviewer's probe,
+    /// not what a real Tab keypress produces. The fix in this file stands on DIFFERENT grounds,
+    /// found by the re-reviewer: the ambient fallback leaves <c>IsHitTestVisible=true</c> — a real
+    /// latent bug on a surface that is itself clickable — and under Luna its stroke is
+    /// <c>SystemColors.ControlTextBrushKey</c> (always black), genuinely wrong against
+    /// <c>Bevel.Brush.TrayText</c>'s <c>#EAF2FF</c>. Under Win2000 the two merely happen to
+    /// coincide (both black), which is why the colour assertion below must run under BOTH skins —
+    /// Win2000 alone cannot discriminate this.</para>
     ///
     /// <para>Focuses with <see cref="NavigationMethod.Tab"/> explicitly, not the parameterless
-    /// <c>Focus()</c>: confirmed by probe that Avalonia's own focus-adorner machinery only engages
-    /// for keyboard-style navigation — a bare <c>Focus()</c> (NavigationMethod.Unspecified, what a
-    /// pointer click or a direct programmatic call produces) never asks the <see cref="AdornerLayer"/>
-    /// to show anything at all, by design (the same "don't ring the bell for a mouse click" rule
-    /// WPF's FocusVisualStyle follows). <c>NavigationMethod.Tab</c> is what a real Tab keypress
-    /// produces, which is exactly the scenario this test and the keyboard decision are about.</para>
+    /// <c>Focus()</c>, to drive the real production path (a real Tab keypress), not the
+    /// non-representative probe above.</para>
+    ///
+    /// <para>Fix round 2, item 2: loops both skins, the same worked pattern Task 3's
+    /// <c>An_attention_cues_fill_resolves_from_the_highlight_token_under_both_skins</c> already
+    /// established for a theme-mutating assertion in this exact file's sibling class — joined to
+    /// <c>[Collection("TaskbarTheme")]</c> at the class level, same as that test, so no other test
+    /// can observe <c>Application.Current</c> mid-switch.</para>
     /// </summary>
     [AvaloniaFact]
     public void A_focused_surface_shows_a_themed_focus_adorner_in_the_bars_text_colour()
     {
-        var host = new SurfaceHost(new SurfaceOwnership());
-        var c = PrimitiveRenderer.Render(
-            new SurfacePrimitive("previews", 32, 16, "Recent items", "List"), State(), 16,
-            (_, _, _) => { }, host);
-        var image = Assert.IsType<Image>(c);
-
-        // VisualLayerManager, not a bare Window: a plain Window's content has no AdornerLayer
-        // unless the active theme's own chrome template supplies one (which this bare test host does
-        // not apply) — VisualLayerManager builds its AdornerLayer/OverlayLayer directly, with no
-        // external ControlTheme dependency, which is exactly the real machinery a focused control's
-        // FocusAdorner renders into in production (ClassicWindow's own template wraps its content in
-        // one — see Window.axaml).
-        var layerManager = new VisualLayerManager { Child = image };
-        var window = new Window { SystemDecorations = SystemDecorations.None, Content = layerManager };
-        window.Show();
-        Dispatcher.UIThread.RunJobs();
-        try
+        foreach (var themeId in new[] { "win2000", "luna" })
         {
-            image.Focus(NavigationMethod.Tab);
-            Dispatcher.UIThread.RunJobs();
-            var adornerLayer = Assert.Single(window.GetVisualDescendants().OfType<AdornerLayer>());
-            var adorner = Assert.IsType<Rectangle>(Assert.Single(adornerLayer.Children));
+            Assert.True(Bevel.UI.ThemeService.Apply(themeId));
+            try
+            {
+                var host = new SurfaceHost(new SurfaceOwnership());
+                var c = PrimitiveRenderer.Render(
+                    new SurfacePrimitive("previews", 32, 16, "Recent items", "List"), State(), 16,
+                    (_, _, _) => { }, host);
+                var image = Assert.IsType<Image>(c);
 
-            // Mutation-verified which assertion actually catches the regression: removing
-            // AttachSurfaceInput's FocusAdorner assignment does NOT remove the Rectangle here at
-            // all — AdornerLayer falls back to its own ambient DefaultFocusAdorner (Classic.Avalonia
-            // .Theme's AdornerLayer ControlTheme sets one, bound to SystemColors.ControlTextBrushKey,
-            // which happens to resolve to the SAME colour as Bevel.Brush.TrayText under this theme,
-            // so the colour assertion alone passed against the fallback too). What the fallback does
-            // NOT share is IsHitTestVisible=False — Classic.Avalonia.Theme's own Rectangle leaves it
-            // at the default (true) — so THAT is the assertion that actually fails without the fix
-            // (confirmed by running this exact mutation). Kept the colour assertion anyway: it is
-            // still real coverage that our adorner binds the bar's own text token via
-            // DynamicResource, never a literal, even though it is not the one that discriminates
-            // THIS particular mutation in THIS theme.
-            Assert.True(Avalonia.Application.Current!.TryGetResource(
-                "Bevel.Brush.TrayText", Avalonia.Application.Current.ActualThemeVariant, out var token));
-            var expected = Assert.IsAssignableFrom<ISolidColorBrush>(token);
-            var actual = Assert.IsAssignableFrom<ISolidColorBrush>(adorner.Stroke);
-            Assert.Equal(expected.Color, actual.Color);
+                // VisualLayerManager, not a bare Window: a plain Window's content has no
+                // AdornerLayer unless the active theme's own chrome template supplies one (which
+                // this bare test host does not apply) — VisualLayerManager builds its
+                // AdornerLayer/OverlayLayer directly, with no external ControlTheme dependency,
+                // which is exactly the real machinery a focused control's FocusAdorner renders into
+                // in production (ClassicWindow's own template wraps its content in one — see
+                // Window.axaml).
+                var layerManager = new VisualLayerManager { Child = image };
+                var window = new Window { SystemDecorations = SystemDecorations.None, Content = layerManager };
+                window.Show();
+                Dispatcher.UIThread.RunJobs();
+                try
+                {
+                    image.Focus(NavigationMethod.Tab);
+                    Dispatcher.UIThread.RunJobs();
+                    var adornerLayer = Assert.Single(window.GetVisualDescendants().OfType<AdornerLayer>());
+                    var adorner = Assert.IsType<Rectangle>(Assert.Single(adornerLayer.Children));
 
-            Assert.False(adorner.IsHitTestVisible, "a focus cue must not itself steal pointer input");
+                    // The discriminator Fix round 2 adds: under LUNA, Bevel.Brush.TrayText is
+                    // #EAF2FF while the ambient DefaultFocusAdorner fallback (Classic.Avalonia
+                    // .Theme's AdornerLayer ControlTheme) stays SystemColors.ControlTextBrushKey —
+                    // always black. Removing AttachSurfaceInput's FocusAdorner assignment therefore
+                    // fails THIS assertion under Luna specifically, where under Win2000 alone the
+                    // two tokens happen to coincide and this assertion would pass either way.
+                    Assert.True(Avalonia.Application.Current!.TryGetResource(
+                        "Bevel.Brush.TrayText", Avalonia.Application.Current.ActualThemeVariant, out var token));
+                    var expected = Assert.IsAssignableFrom<ISolidColorBrush>(token);
+                    var actual = Assert.IsAssignableFrom<ISolidColorBrush>(adorner.Stroke);
+                    Assert.Equal(expected.Color, actual.Color);
+
+                    // Real regardless of theme: the ambient fallback never sets this, so this is
+                    // the assertion that discriminates under Win2000, where the colours coincide.
+                    Assert.False(adorner.IsHitTestVisible, "a focus cue must not itself steal pointer input");
+                }
+                finally { window.Close(); }
+            }
+            finally
+            {
+                Bevel.UI.ThemeService.Apply("win2000");
+            }
         }
-        finally { window.Close(); }
     }
 
     /// <summary>
