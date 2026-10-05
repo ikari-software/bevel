@@ -30,7 +30,7 @@ public class PrimitiveRendererTests
     }
 
     private static Control Render(ComponentPrimitive p, ComponentState? state = null)
-        => PrimitiveRenderer.Render(p, state ?? State(), glyphSize: 16, onInput: (_, _) => { });
+        => PrimitiveRenderer.Render(p, state ?? State(), glyphSize: 16, onInput: (_, _, _) => { });
 
     // Fix round 1: every interactive primitive's visual is now the Content of a borderless themed
     // Button wrapper (Finding 1), so these drill through Assert.IsType<Button>(c).Content to reach
@@ -344,18 +344,126 @@ public class PrimitiveRendererTests
     }
 
     // With a real SurfaceHost, Render() hands back the live Image+WriteableBitmap pair a
-    // SurfaceFrameReader blits into — still not wrapped, still with no input sink.
+    // SurfaceFrameReader blits into — still not wrapped in the bar's generic Button, but (Task 5,
+    // bevel-me9b) no longer input-dead either: ComponentInput can now carry WHERE within the
+    // painted region a gesture landed, so the whole reason a surface was kept non-interactive in
+    // the predecessor plan no longer applies.
     [AvaloniaFact]
-    public void A_surface_with_a_SurfaceHost_renders_its_real_view_also_unwrapped()
+    public void A_surface_with_a_SurfaceHost_renders_its_real_view_still_unwrapped_but_now_interactive()
     {
         var host = new SurfaceHost(new SurfaceOwnership());
         var c = PrimitiveRenderer.Render(
             new SurfacePrimitive("previews", 8, 8, "Recent items", "List"), State(), 16,
-            (_, _) => { }, host);
+            (_, _, _) => { }, host);
 
-        var image = Assert.IsType<Image>(c);
+        var image = Assert.IsType<Image>(c);   // NOT Assert.IsType<Button>(c).Content
         Assert.Same(host.BitmapFor("inst-1", "previews"), image.Source);
-        Assert.False(PrimitiveRenderer.TryInvokeInput(image, "tapped"));
+        Assert.True(image.Focusable, "a surface must be keyboard-reachable once it is interactive");
+        Assert.True(PrimitiveRenderer.TryInvokeSurfaceInput(image, new SurfacePoint(1, 2), "tapped"));
+    }
+
+    /// <summary>
+    /// Task 5 (bevel-me9b), Review Focus 3: a click at the SAME visual spot must resolve the SAME
+    /// cell whether the bar is compositing at 1.0 or at 2.0 scale — this is the test that fails if
+    /// the mapping is dropped (verified: deleting the `* bitmap.PixelSize... / layoutWidth` ratio in
+    /// favour of a bare `(int)logical.X` makes the scale-2.0 case assert a wrong position while
+    /// 1.0's happens to still pass, since at 1.0 the bug is invisible).
+    /// </summary>
+    [AvaloniaFact]
+    public void A_surface_click_resolves_the_same_cell_at_scale_1_and_scale_2()
+    {
+        // Renders a surface at the given composite scale, raises a real pointer click at the same
+        // LOGICAL position, and reads back the position ComponentInput would have carried — the
+        // production PointerPressed path (AttachSurfaceInput), not the test-only
+        // TryInvokeSurfaceInput seam, so this actually exercises the mapping under test.
+        SurfacePoint? ClickViaOnInput(double scale, Avalonia.Point logical)
+        {
+            var host = new SurfaceHost(new SurfaceOwnership()) { Scale = scale };
+            var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
+            SurfacePoint? reported = null;
+            var c = PrimitiveRenderer.Render(primitive, State(), 16,
+                (_, _, position) => reported = position, host);
+            var image = Assert.IsType<Image>(c);
+
+            var window = new Window { SystemDecorations = SystemDecorations.None, Content = image };
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            try
+            {
+                image.RaiseEvent(new PointerPressedEventArgs(
+                    image, new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true),
+                    image, logical, 0,
+                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonPressed),
+                    KeyModifiers.None));
+                return reported;
+            }
+            finally { window.Close(); }
+        }
+
+        var atScale1 = ClickViaOnInput(1.0, new Avalonia.Point(16, 8));
+        var atScale2 = ClickViaOnInput(2.0, new Avalonia.Point(16, 8));
+
+        Assert.NotNull(atScale1);
+        Assert.NotNull(atScale2);
+        // Same visual spot (dead centre of a 32x16 surface, logically) — the painted-space position
+        // at scale 2.0 must be exactly double the scale-1.0 position, per axis, not merely "some
+        // position": the bitmap is 2x as many device pixels at scale 2.0, so the SAME logical click
+        // must land on the SAME relative cell, which at double resolution is double the coordinate.
+        Assert.Equal(atScale1!.Value.X * 2, atScale2!.Value.X);
+        Assert.Equal(atScale1!.Value.Y * 2, atScale2!.Value.Y);
+        // And pinned to the actual expected device pixel, not just the 2x relationship (guards
+        // against both sides being wrong by the same factor).
+        Assert.Equal(16, atScale1!.Value.X);
+        Assert.Equal(8, atScale1!.Value.Y);
+        Assert.Equal(32, atScale2!.Value.X);
+        Assert.Equal(16, atScale2!.Value.Y);
+    }
+
+    // Task 5: Position is populated ONLY for a surface primitive's gesture — every other primitive
+    // must report null, so a label's or a glyph's activation never grows a meaningless coordinate.
+    [AvaloniaFact]
+    public void A_non_surface_primitives_input_always_reports_a_null_position()
+    {
+        SurfacePoint? reported = new SurfacePoint(-1, -1);   // sentinel, overwritten below
+        var c = PrimitiveRenderer.Render(new LabelPrimitive("l", "L"), State(), 16,
+            (_, _, position) => reported = position);
+        Assert.True(PrimitiveRenderer.TryInvokeInput(c, "tapped"));
+        Assert.Null(reported);
+    }
+
+    // Task 5: the keyboard path. Enter/Space activates with no position (the component resolves its
+    // own notion of "the focused cell"); the arrow keys send the directional semantic Kind the
+    // component is expected to move its own focus cursor by. Neither carries a position — see
+    // PrimitiveRenderer.AttachSurfaceInput's own doc on why this, not a bar-synthesized coordinate,
+    // is the keyboard contract.
+    [AvaloniaFact]
+    public void A_surfaces_keyboard_path_sends_semantic_kinds_with_no_position()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var events = new List<(string Kind, SurfacePoint? Position)>();
+        var c = PrimitiveRenderer.Render(
+            new SurfacePrimitive("previews", 32, 16, "Recent items", "List"), State(), 16,
+            (_, kind, position) => events.Add((kind, position)), host);
+        var image = Assert.IsType<Image>(c);
+
+        var window = new Window { SystemDecorations = SystemDecorations.None, Content = image };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        image.Focus();
+        Dispatcher.UIThread.RunJobs();
+
+        foreach (var key in new[] { Key.Right, Key.Left, Key.Up, Key.Down, Key.Enter })
+        {
+            image.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, Source = image });
+        }
+        window.Close();
+
+        Assert.Equal(5, events.Count);
+        Assert.Equal(("focus-right", (SurfacePoint?)null), events[0]);
+        Assert.Equal(("focus-left", (SurfacePoint?)null), events[1]);
+        Assert.Equal(("focus-up", (SurfacePoint?)null), events[2]);
+        Assert.Equal(("focus-down", (SurfacePoint?)null), events[3]);
+        Assert.Equal(("tapped", (SurfacePoint?)null), events[4]);
     }
 
     // Fix round 1, Finding 3: strengthened from only counting children to asserting the actual order.
@@ -364,7 +472,7 @@ public class PrimitiveRendererTests
     {
         var panel = Assert.IsType<StackPanel>(PrimitiveRenderer.RenderAll(
             new ComponentPrimitive[] { new GlyphPrimitive("i", "folder"), new LabelPrimitive("l", "L") },
-            State(), 16, (_, _) => { }));
+            State(), 16, (_, _, _) => { }));
         Assert.Equal(2, panel.Children.Count);
         Assert.IsType<GlyphIcon>(Assert.IsType<Button>(panel.Children[0]).Content);
         Assert.IsType<TextBlock>(Assert.IsType<Button>(panel.Children[1]).Content);
@@ -375,7 +483,7 @@ public class PrimitiveRendererTests
     {
         string? key = null, kind = null;
         var c = PrimitiveRenderer.Render(new LabelPrimitive("l", "L"), State(), 16,
-            (k, n) => { key = k; kind = n; });
+            (k, n, _) => { key = k; kind = n; });
         // Invokes the SAME delegate the gesture handlers call, read back off the control. Raising a
         // synthetic TappedEventArgs is avoided deliberately — its constructor wants a real
         // PointerEventArgs, so a test that fabricated one would be testing Avalonia, not this code.
@@ -390,7 +498,7 @@ public class PrimitiveRendererTests
         string? key = null;
         var panel = Assert.IsType<StackPanel>(PrimitiveRenderer.RenderAll(
             new ComponentPrimitive[] { new GlyphPrimitive("i", "folder"), new LabelPrimitive("l", "L") },
-            State(), 16, (k, _) => key = k));
+            State(), 16, (k, _, _) => key = k));
         Assert.True(PrimitiveRenderer.TryInvokeInput((Control)panel.Children[1], "tapped"));
         Assert.Equal("l", key);
     }

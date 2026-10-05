@@ -80,13 +80,16 @@ public sealed class RemoteComponentChannel : IComponentChannel
 
     public Task SendAsync(ComponentInput input, CancellationToken ct)
     {
-        var env = new ComponentEnvelope
+        var ev = new InputEvent
         {
-            Input = new InputEvent
-            {
-                InstanceId = input.InstanceId, PrimitiveKey = input.PrimitiveKey, Kind = input.Kind,
-            },
+            InstanceId = input.InstanceId, PrimitiveKey = input.PrimitiveKey, Kind = input.Kind,
         };
+        // Task 5 (bevel-me9b): populated ONLY when the bar actually computed one — a surface
+        // primitive's gesture. Every other primitive's ComponentInput.Position is null, and the
+        // proto field (a message type) is left unset rather than defaulted to (0,0), which is what
+        // lets a component tell "no position" from "the top-left pixel" on the wire.
+        if (input.Position is { } p) ev.Position = new SurfacePosition { X = p.X, Y = p.Y };
+        var env = new ComponentEnvelope { Input = ev };
         try
         {
             _bus.SendTo(_peerIdentity, env.ToByteArray());

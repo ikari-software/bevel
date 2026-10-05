@@ -4,6 +4,7 @@ using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Bevel.Core.Components;
@@ -23,13 +24,20 @@ namespace Bevel.Taskbar.Components;
 public static class PrimitiveRenderer
 {
     /// <summary>
-    /// Renders one primitive. <paramref name="onInput"/> receives (primitiveKey, kind).
+    /// Renders one primitive. <paramref name="onInput"/> receives (primitiveKey, kind, position) —
+    /// <c>position</c> is Task 5's addition (bevel-me9b) and is non-null ONLY for a gesture on a
+    /// real <see cref="SurfacePrimitive"/>'s painted pixels; every other primitive always passes
+    /// null, which is what keeps a label's or a glyph's activation from growing a meaningless
+    /// coordinate.
     /// <paramref name="surfaces"/> is where a <see cref="SurfacePrimitive"/>'s real pixel region
     /// comes from; null renders the Task 3 placeholder instead (every existing caller that does not
-    /// yet have a <see cref="SurfaceHost"/> to pass, kept compiling on purpose).
+    /// yet have a <see cref="SurfaceHost"/> to pass, kept compiling on purpose) — and, as of Task 5,
+    /// also means the surface stays non-interactive, because there is no painted bitmap to map a
+    /// gesture into.
     /// </summary>
     public static Control Render(
-        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
+        ComponentPrimitive primitive, ComponentState state, int glyphSize,
+        Action<string, string, SurfacePoint?> onInput,
         SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
     {
         var visual = Build(primitive, state, glyphSize, onInput, surfaces, targets);
@@ -57,7 +65,9 @@ public static class PrimitiveRenderer
             // see NotWrappedProperty's own doc for why that is now an explicit marker rather than a
             // `visual is Button` type test. A Button that made the declaration (FlyoutPrimitive
             // today) still needs its OWN Attach so input forwarding keeps working; a non-Button that
-            // made it (SurfacePrimitive) does not get one, which IS the point — it has no sink.
+            // made it (SurfacePrimitive, as of Task 5) is NOT missing a sink — Build() already wired
+            // its own, position-aware one (AttachSurfaceInput) before returning it NotWrapped — it
+            // simply does not go through THIS method's generic Button-wrapping sink at all.
             if (visual is Button ownButton) Attach(ownButton, primitive.Key, onInput);
             return visual;
         }
@@ -88,7 +98,8 @@ public static class PrimitiveRenderer
     /// <summary>Renders a whole tree in declared order into a horizontal strip.</summary>
     public static Control RenderAll(
         IReadOnlyList<ComponentPrimitive> primitives, ComponentState state, int glyphSize,
-        Action<string, string> onInput, SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
+        Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces = null,
+        SlotRenderTargets? targets = null)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3,
                                      VerticalAlignment = VerticalAlignment.Center };
@@ -98,8 +109,8 @@ public static class PrimitiveRenderer
     }
 
     private static Control Build(
-        ComponentPrimitive primitive, ComponentState state, int glyphSize, Action<string, string> onInput,
-        SurfaceHost? surfaces, SlotRenderTargets? targets)
+        ComponentPrimitive primitive, ComponentState state, int glyphSize,
+        Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces, SlotRenderTargets? targets)
     {
         switch (primitive)
         {
@@ -224,17 +235,22 @@ public static class PrimitiveRenderer
                 var view = surfaces?.CreateView(surface, state.InstanceId)
                     ?? Placeholder(surface.IntrinsicWidth, surface.IntrinsicHeight, surface.AccessibleName);
 
-                // DECISION (Task 3): a surface does NOT get the interactive wrapper. A 320x98 region
-                // of painted pixels has internal structure — individual thumbnails in the Downloads
-                // stack's case — and ComponentInput(InstanceId, PrimitiveKey, Kind) carries no
-                // coordinates (filed separately as bevel-me9b; not this task's to fix, and
-                // ComponentInput must not be widened to work around it here). A single wrapper Click
-                // could only ever report "the surface as a whole was tapped", which is not a click
-                // ANY component could interpret — a region that looks clickable but reports an
-                // uninterpretable gesture is worse than one that is plainly not interactive yet. So
-                // it is marked NotWrapped the same as Flyout, but — unlike Flyout — it is not a
-                // Button, so Render() attaches no input sink to it at all.
+                // DECISION (Task 3, superseded by Task 5 below): a surface does NOT get the bar's
+                // GENERIC interactive Button wrapper. A 320x98 region of painted pixels has internal
+                // structure — individual thumbnails in the Downloads stack's case — and the bar's
+                // normal wrapper could only ever report "the surface as a whole was tapped", which
+                // no component could interpret. It is marked NotWrapped the same as Flyout, but —
+                // unlike Flyout — it is not a Button.
                 SetNotWrapped(view, true);
+
+                // Task 5 (bevel-me9b): a surface IS interactive now that ComponentInput can carry
+                // WHERE a gesture landed, in the component's own painted space — see
+                // AttachSurfaceInput's own doc for the exact mapping and the keyboard decision. Only
+                // wired when a REAL SurfaceHost built this view: the Task 3 placeholder (surfaces is
+                // null) has no bitmap to map a click into, so it stays exactly as non-interactive as
+                // it was before this task — a region that looks clickable but reports an
+                // uninterpretable gesture is worse than one that plainly is not.
+                if (surfaces is not null) AttachSurfaceInput(view, surface, state.InstanceId, surfaces, onInput);
                 return view;
             }
 
@@ -374,11 +390,139 @@ public static class PrimitiveRenderer
     /// pointer click AND for Enter/Space while focused, which is the whole point of wrapping in a
     /// themed Button in the first place: it inherits the skin's own activation, not a hand-rolled one.
     /// </summary>
-    private static void Attach(Button control, string key, Action<string, string> onInput)
+    private static void Attach(Button control, string key, Action<string, string, SurfacePoint?> onInput)
     {
-        Action<string> sink = kind => onInput(key, kind);
+        // A Button wrapper's own activation never carries a position — only a SurfacePrimitive's
+        // gesture does (see AttachSurfaceInput) — so this leg of onInput always passes null.
+        Action<string> sink = kind => onInput(key, kind, null);
         control.SetValue(InputSinkProperty, sink);
         control.Click += (_, _) => sink("tapped");
+    }
+
+    /// <summary>
+    /// The position-bearing counterpart of <see cref="InputSinkProperty"/>, stored on a surface's
+    /// view so the pointer/keyboard handlers <see cref="AttachSurfaceInput"/> installs and the test
+    /// seam <see cref="TryInvokeSurfaceInput"/> invoke the same delegate.
+    /// </summary>
+    private static readonly AttachedProperty<Action<SurfacePoint?, string>?> SurfaceInputSinkProperty =
+        AvaloniaProperty.RegisterAttached<Control, Action<SurfacePoint?, string>?>(
+            "SurfaceInputSink", typeof(PrimitiveRenderer));
+
+    /// <summary>
+    /// Wires a real surface's view to forward BOTH a pointer gesture — with a position mapped into
+    /// the component's own PAINTED pixel space, Review Focus 3's whole point — and a keyboard
+    /// activation, which carries no position at all. Only called when <paramref name="surfaces"/> is
+    /// a real <see cref="SurfaceHost"/> (Build()'s own caller already guards this: the Task 3
+    /// placeholder path, with no bitmap to map a click into, is never passed here).
+    ///
+    /// <para><b>THE MAPPING (Review Focus 3, contract decision 3):</b> a pointer position arrives
+    /// relative to <paramref name="view"/> — <see cref="PointerEventArgs.GetPosition"/> already
+    /// returns it in the SAME logical/DIP units the bar lays out in, i.e. <paramref
+    /// name="view"/>'s own arranged <see cref="Visual.Bounds"/> (or, before any arrange pass has
+    /// run, <paramref name="surface"/>'s declared intrinsic size — the same LOGICAL size
+    /// <see cref="SurfaceHost.CreateView"/> sets <c>Image.Width</c>/<c>Height</c> to). <see
+    /// cref="MapToPaintedSpace"/> converts that into the component's PAINTED space by dividing by
+    /// THAT logical layout size and multiplying by the bitmap's actual device <c>PixelSize</c> —
+    /// never by multiplying the logical position by <see cref="SurfaceHost.Scale"/> directly, which
+    /// disagrees with <see cref="SurfaceHost"/>'s own <c>Math.Round(intrinsic*scale)</c> device size
+    /// by up to one device pixel whenever the product is not an integer (e.g. 98*1.25=122.5) — the
+    /// exact cross-process rounding contract the .proto's own <c>ThemePush.scale</c> doc states, now
+    /// honoured on the READ side too. This is what makes a click at the SAME visual spot resolve the
+    /// SAME cell at scale 1.0 and at scale 2.0 (Review Focus 3): the ratio-based conversion is exact
+    /// at both, where a bare <c>* scale</c> would merely happen to agree at integral scales.</para>
+    ///
+    /// <para><b>KEYBOARD DECISION (stacks-switchover Task 5):</b> the bar does not know a surface's
+    /// internal structure — only the component does (spec §3.3: "the component declares intrinsic
+    /// size and never positions itself, and must never learn where it sits on the bar"). The bar
+    /// therefore cannot synthesize a coordinate for "the third thumbnail" the way it could for a
+    /// pointer click landing directly on one. Of the options the brief raised — (a) a semantic,
+    /// non-positional activation the component resolves against its OWN focused-cell notion, (b) the
+    /// component publishing cell geometry back to the bar, (c) a bar-drawn keyboard-navigable
+    /// overlay — this picks (a): Enter/Space sends <c>Kind="tapped"</c> with <c>Position=null</c>
+    /// ("activate whichever cell you consider focused"), and the arrow keys send
+    /// <c>Kind="focus-left"/"focus-right"/"focus-up"/"focus-down"</c>, also with no position ("move
+    /// your own focus cursor this way"). (b) and (c) both require the bar to learn or render cell
+    /// geometry it has no business owning — exactly the §3.3 rule this task is built around — and
+    /// would duplicate, in bar-owned layout data, structure only the component's own paint logic
+    /// actually has. (a) costs nothing beyond this small Kind vocabulary and leaves the component
+    /// free to render its own focus highlight into the pixels it already owns painting, the same
+    /// mechanism it would use for hover/selection chrome anywhere else in the grid.</para>
+    ///
+    /// <para>What a keyboard user CAN do after this: Tab to the surface (now <see
+    /// cref="InputElement.Focusable"/>), move a focus cursor the COMPONENT tracks and renders with
+    /// the arrow keys, and activate the focused cell with Enter/Space — the same three operations
+    /// (move attention, see where it is, activate) a pointer user has, with the bar knowing nothing
+    /// about cell geometry at any point. What they CANNOT do: jump straight to an arbitrary cell by
+    /// coordinate, or discover a cell's position without moving focus onto it one step at a time —
+    /// only the component could resolve either, and the component this task ships alongside (the
+    /// Downloads stack migration, a later task) has no more than 16 cells to traverse this way.</para>
+    /// </summary>
+    private static void AttachSurfaceInput(
+        Control view, SurfacePrimitive surface, string instanceId, SurfaceHost surfaces,
+        Action<string, string, SurfacePoint?> onInput)
+    {
+        view.Focusable = true;
+
+        Action<SurfacePoint?, string> sink = (position, kind) => onInput(surface.Key, kind, position);
+        view.SetValue(SurfaceInputSinkProperty, sink);
+        // The kind-only seam every other interactive primitive's keyboard path already uses
+        // (Attach's own InputSinkProperty) — kept here too so a caller that only has a semantic
+        // Kind (no gesture to read a position from) can raise it without going through
+        // TryInvokeSurfaceInput's position parameter at all.
+        view.SetValue(InputSinkProperty, kind => sink(null, kind));
+
+        view.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
+        {
+            if (!e.GetCurrentPoint(view).Properties.IsLeftButtonPressed) return;
+            sink(MapToPaintedSpace(view, surface, instanceId, surfaces, e.GetPosition(view)), "tapped");
+            e.Handled = true;
+        });
+
+        view.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            string? kind = e.Key switch
+            {
+                Key.Enter or Key.Space => "tapped",
+                Key.Left => "focus-left",
+                Key.Right => "focus-right",
+                Key.Up => "focus-up",
+                Key.Down => "focus-down",
+                _ => null,
+            };
+            if (kind is null) return;
+            sink(null, kind);
+            e.Handled = true;
+        });
+    }
+
+    /// <summary>
+    /// Converts <paramref name="logical"/> — a pointer position relative to <paramref name="view"/>,
+    /// in the bar's logical/DIP units — into the component's PAINTED device-pixel space. See
+    /// <see cref="AttachSurfaceInput"/>'s own doc for why this divides by the LAYOUT size and
+    /// multiplies by the bitmap's actual <c>PixelSize</c> rather than multiplying by <see
+    /// cref="SurfaceHost.Scale"/> directly. Null when there is no painted space to map into at all —
+    /// no bitmap built yet for this surface — or the layout size is degenerate (zero or negative,
+    /// which a real arranged control never reports, but a synthetic one in a test might before its
+    /// first layout pass).
+    /// </summary>
+    private static SurfacePoint? MapToPaintedSpace(
+        Control view, SurfacePrimitive surface, string instanceId, SurfaceHost surfaces, Point logical)
+    {
+        var bitmap = surfaces.BitmapFor(instanceId, surface.Key);
+        if (bitmap is null) return null;
+
+        // The Image's own ARRANGED size when one exists (the honest "layout size" a real click is
+        // always measured against); its declared intrinsic size otherwise — the same logical value
+        // SurfaceHost.CreateView set Image.Width/Height to, for a control no arrange pass has
+        // reached yet (e.g. a test that raises a pointer event with no prior layout).
+        var layoutWidth = view.Bounds.Width > 0 ? view.Bounds.Width : surface.IntrinsicWidth;
+        var layoutHeight = view.Bounds.Height > 0 ? view.Bounds.Height : surface.IntrinsicHeight;
+        if (layoutWidth <= 0 || layoutHeight <= 0) return null;
+
+        var x = (int)Math.Round(logical.X * bitmap.PixelSize.Width / layoutWidth);
+        var y = (int)Math.Round(logical.Y * bitmap.PixelSize.Height / layoutHeight);
+        return new SurfacePoint(
+            Math.Clamp(x, 0, bitmap.PixelSize.Width - 1), Math.Clamp(y, 0, bitmap.PixelSize.Height - 1));
     }
 
     /// <summary>
@@ -422,6 +566,21 @@ public static class PrimitiveRenderer
         var sink = control.GetValue(InputSinkProperty);
         if (sink is null) return false;
         sink(kind);
+        return true;
+    }
+
+    /// <summary>
+    /// Delivers <paramref name="kind"/> and <paramref name="position"/> through a surface's position-
+    /// bearing input binding (<see cref="AttachSurfaceInput"/>). Returns false when the control
+    /// carries none — every primitive but a real, SurfaceHost-backed surface. Used by tests that need
+    /// to assert the EXACT mapped position a gesture produced, which <see cref="TryInvokeInput"/>
+    /// cannot carry.
+    /// </summary>
+    internal static bool TryInvokeSurfaceInput(Control control, SurfacePoint? position, string kind)
+    {
+        var sink = control.GetValue(SurfaceInputSinkProperty);
+        if (sink is null) return false;
+        sink(position, kind);
         return true;
     }
 }

@@ -22,7 +22,31 @@ public sealed record ComponentState(
     string? AccessibleName = null, string? Tooltip = null);
 
 /// <summary>A semantic input event the bar forwards to a component. The bar handled the gesture.</summary>
-public sealed record ComponentInput(string InstanceId, string PrimitiveKey, string Kind);
+/// <param name="Position">
+/// The gesture's position in the component's own PAINTED pixel space (stacks-switchover contract
+/// decision 3) — populated ONLY when <paramref name="PrimitiveKey"/> names a
+/// <see cref="SurfacePrimitive"/>, and null for every other primitive, so a label's or a badge's
+/// activation never grows a meaningless coordinate. Defaults to null so every existing construction
+/// site (tests included) keeps compiling.
+///
+/// <para>Rejected alternative: a separate message/record type for surface input. The bar owns
+/// placement and scale, and a surface "must never learn where it sits on the bar" (spec §3.3), so
+/// the bar maps the pointer back into painted space before sending — <see cref="PrimitiveRenderer"/>
+/// is the ONE place that mapping happens (see its own doc on the exact formula). Widening this one
+/// record keeps every other primitive's input path — Button.Click, <c>Attach</c> — completely
+/// unaware that positions exist at all.</para>
+/// </param>
+public sealed record ComponentInput(
+    string InstanceId, string PrimitiveKey, string Kind, SurfacePoint? Position = null);
+
+/// <summary>
+/// A pointer (or, for a keyboard activation, absent-by-convention) position in a surface's own
+/// PAINTED pixel space — the same device-pixel space <see cref="SurfaceHost"/> builds its
+/// <c>WriteableBitmap</c> in, NOT the bar's logical layout space. See <see cref="ComponentInput.Position"/>'s
+/// own doc for when this is populated, and <see cref="PrimitiveRenderer"/>'s surface-input mapping
+/// for how it is computed from a real pointer gesture.
+/// </summary>
+public readonly record struct SurfacePoint(int X, int Y);
 
 /// <summary>
 /// One published frame for one instance's surface primitive. Carries only the NOTIFICATION — the

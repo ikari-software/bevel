@@ -19,7 +19,7 @@ public class PrimitiveRendererFlyoutTests
     private static ComponentState Empty() => new("inst-1", new Dictionary<string, string>(), false);
 
     private static Control Render(ComponentPrimitive p)
-        => PrimitiveRenderer.Render(p, Empty(), 16, (_, _) => { });
+        => PrimitiveRenderer.Render(p, Empty(), 16, (_, _, _) => { });
 
     [AvaloniaFact]
     public void A_flyout_primitive_renders_a_button_carrying_a_flyout()
@@ -82,7 +82,7 @@ public class PrimitiveRendererFlyoutTests
     {
         var manifest = StackComponentManifest.Create();
         var strip = Assert.IsType<StackPanel>(
-            PrimitiveRenderer.RenderAll(manifest.View, Empty(), 16, (_, _) => { }));
+            PrimitiveRenderer.RenderAll(manifest.View, Empty(), 16, (_, _, _) => { }));
         Assert.Equal(2, strip.Children.Count);
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);

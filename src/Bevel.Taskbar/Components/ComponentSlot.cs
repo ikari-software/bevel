@@ -59,7 +59,12 @@ public sealed class ComponentSlot
     {
         var content = PrimitiveRenderer.RenderAll(
             type.View, state, glyphSize,
-            (primitiveKey, kind) => onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind)),
+            // Task 5 (bevel-me9b): `position` is non-null ONLY when PrimitiveRenderer's own surface
+            // input handling computed one — see ComponentInput.Position's own doc. Forwarded
+            // verbatim, never synthesized here: this is the ONE place a ComponentInput is actually
+            // constructed, so it must not re-derive or discard what the renderer already resolved.
+            (primitiveKey, kind, position) =>
+                onInput(new ComponentInput(inst.InstanceId, primitiveKey, kind, position)),
             surfaces, targets);
 
         var host = new Border

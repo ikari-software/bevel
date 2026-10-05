@@ -294,6 +294,59 @@ public class ComponentBusAuthTests
         Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.State);
     }
 
+    // Stacks-switchover Task 5 (bevel-me9b): InputEvent just grew a `position` field — the exact
+    // payload type whose InstanceOf omission shipped once before (Finding 1/2 above). Re-confirms
+    // the SAME per-instance binding still holds for InputEvent specifically, now that it carries
+    // more data, with BOTH halves of discrimination exercised on InputEvent alone rather than mixed
+    // with State/Heartbeat as the earlier test does: a wrong-instance InputEvent (position included)
+    // must never reach the handler, and the peer's OWN InputEvent — same Kind, same shape — must.
+    [Fact]
+    public void An_authenticated_peer_cannot_send_input_for_a_different_instance_but_its_own_still_arrives()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        // (a) An InputEvent — with a position, same as a real surface click — claiming an instance
+        // this peer never authenticated as must never reach the handler.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Input = new InputEvent
+            {
+                InstanceId = "inst-2", PrimitiveKey = "previews", Kind = "tapped",
+                Position = new SurfacePosition { X = 12, Y = 34 },
+            },
+        }.ToByteArray());
+
+        // (b) The SAME peer's input for the instance it actually claimed — discrimination, not a
+        // blanket drop of every InputEvent this connection ever sends.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Input = new InputEvent
+            {
+                InstanceId = "inst-1", PrimitiveKey = "previews", Kind = "tapped",
+                Position = new SurfacePosition { X = 12, Y = 34 },
+            },
+        }.ToByteArray());
+
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Input);
+
+        var inputs = received
+            .Where(e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Input)
+            .Select(e => e.Input)
+            .ToList();
+        Assert.Single(inputs);
+        Assert.Equal("inst-1", inputs[0].InstanceId);
+        Assert.Equal(12, inputs[0].Position.X);
+        Assert.Equal(34, inputs[0].Position.Y);
+    }
+
     // Finding 7, and the arm this branch newly made load-bearing: FrameReady is how a component
     // claims it has painted pixels into a surface slot, so a peer naming an instance it did not
     // claim must be dropped at the bus. ComponentBusAuthTests covered State and Input only — and the

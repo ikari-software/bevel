@@ -154,7 +154,11 @@ public class ComponentConformanceTests
             try { env = ComponentEnvelope.Parser.ParseFrom(payload); }
             catch (InvalidProtocolBufferException) { return null; }
             if (env.PayloadCase != ComponentEnvelope.PayloadOneofCase.Input) return null;
-            return new ComponentInput(env.Input.InstanceId, env.Input.PrimitiveKey, env.Input.Kind);
+            // Task 5 (bevel-me9b): round-trips Position too, the same proto3-presence pattern
+            // HandleState already uses for AccessibleName/Tooltip — a message-typed field's null-
+            // ness IS its presence, no HasX needed.
+            var position = env.Input.Position is { } p ? new SurfacePoint(p.X, p.Y) : (SurfacePoint?)null;
+            return new ComponentInput(env.Input.InstanceId, env.Input.PrimitiveKey, env.Input.Kind, position);
         }
 
         /// <summary>Publishes a FrameReady envelope as the real component process would — pixels
@@ -288,6 +292,42 @@ public class ComponentConformanceTests
                 Assert.Equal(inst.InstanceId, delivered!.InstanceId);
                 Assert.Equal("grid", delivered.PrimitiveKey);
                 Assert.Equal("tapped", delivered.Kind);
+                // Task 5 (bevel-me9b): a non-surface input (no Position given) must round-trip as
+                // NO position, not (0,0) — a message-typed proto3 field defaults to absent, never a
+                // zeroed value standing in for "unset".
+                Assert.Null(delivered.Position);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Task 5 (bevel-me9b): the position half of the conformance pair above — a surface gesture's
+    /// <see cref="ComponentInput.Position"/> must reach the remote peer intact, field for field.
+    /// Genuinely discriminating on the remote leg (same reasoning as the test above): remove
+    /// <see cref="RemoteComponentChannel.SendAsync"/>'s <c>if (input.Position is { } p) ...</c> line
+    /// and this assertion fails because the position arrives absent — verified by deleting exactly
+    /// that line and re-running this theory.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_surfaces_input_position_reaches_a_remote_peer_intact(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+            await ch.SendAsync(
+                new ComponentInput(inst.InstanceId, "previews", "tapped", new SurfacePoint(12, 34)),
+                CancellationToken.None);
+
+            if (scope is RemoteScope remote)
+            {
+                var delivered = remote.TryReceiveInput(TimeSpan.FromSeconds(5));
+                Assert.NotNull(delivered);
+                Assert.Equal("previews", delivered!.PrimitiveKey);
+                Assert.Equal(new SurfacePoint(12, 34), delivered.Position);
             }
         }
     }

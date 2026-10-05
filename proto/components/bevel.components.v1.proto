@@ -40,6 +40,28 @@ message InputEvent {
   string instance_id = 1;
   string primitive_key = 2;
   string kind = 3;
+  // The gesture's position in the surface's own PAINTED pixel space — device pixels, the same space
+  // the component rendered into via its SurfaceFrameBuffer (stacks-switchover contract decision 3).
+  // Populated ONLY when primitive_key names a SurfacePrimitive; absent for every other primitive, so
+  // a label's or a badge's activation never grows a meaningless coordinate. The bar computes this,
+  // never the component: a surface "declares intrinsic size and never positions itself, and must
+  // never learn where it sits on the bar" (spec §3.3), so the bar maps the pointer from its own
+  // layout space into the component's painted space before sending — see PrimitiveRenderer's own
+  // doc on the exact formula (divide by the Image's logical LAYOUT size, multiply by the bitmap's
+  // actual DEVICE PixelSize; never just `* scale` directly, which disagrees with
+  // Math.Round(intrinsic*scale) by up to one device pixel at a non-integral product). A message
+  // type, not two bare optional int32 fields, because proto3 presence on a message field is
+  // automatic (null means "not sent") with no `optional` keyword needed, and because "a position" is
+  // one coherent unit, not two independently-optional numbers.
+  SurfacePosition position = 4;
+}
+
+// See InputEvent.position's own doc. A keyboard activation of a surface carries NO position at all
+// (Kind="tapped"/"focus-left"/"focus-right"/"focus-up"/"focus-down" with this field simply absent) —
+// the bar has no notion of a surface's internal cell geometry, so it cannot synthesize one.
+message SurfacePosition {
+  int32 x = 1;
+  int32 y = 2;
 }
 
 // Pixels NEVER travel on the bus: this only names the shared-memory slot that now holds frame n.
