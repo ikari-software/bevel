@@ -83,6 +83,16 @@ public static class SurfaceRegions
     /// SHA-256 here is a name discriminator, not a security boundary — unguessability comes from the
     /// owner-only directory (<see cref="EnsureDirectory"/>), which is why a truncated prefix of it
     /// is fine.</para>
+    ///
+    /// <para><b>The truncated shape is DISJOINT from the untruncated one</b> (fix round 2,
+    /// finding F), which is what keeps injectivity structural across that boundary instead of
+    /// resting on the hash. An untruncated output can never contain <c>__</c>: letters and digits
+    /// pass through, every other character becomes <c>_</c> followed by four HEX digits, and hex
+    /// digits are not <c>_</c> — so no two underscores can ever become adjacent, and the output
+    /// never ends in one either. The truncation marker is therefore <c>__</c>: its presence alone
+    /// proves a name was truncated, so a truncated name cannot collide with ANY untruncated one at
+    /// all. Within the truncated class the discriminator is still the hash, which is the one place
+    /// 48 bits is doing the work and is stated here rather than implied.</para>
     /// </summary>
     internal static string Sanitize(string value)
     {
@@ -98,7 +108,7 @@ public static class SurfaceRegions
         if (escaped.Length <= MaxSegmentLength) return escaped.ToString();
 
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..HashLength];
-        return string.Concat(escaped.ToString(0, MaxSegmentLength - HashLength - 1), "_", hash);
+        return string.Concat(escaped.ToString(0, MaxSegmentLength - HashLength - 2), "__", hash);
     }
 
     /// <summary>Segment ceiling. Two of these plus the <c>surface-</c> prefix, the dimensions and the
@@ -108,16 +118,54 @@ public static class SurfaceRegions
 
     private const int HashLength = 12;
 
-    /// <summary>Creates <paramref name="directory"/> owner-only (0700 off Windows), the same mode and
-    /// the same reasoning as <c>FilerControlEndpoint.EnsureDir</c>. Idempotent; does NOT re-harden a
-    /// directory that already exists, matching that precedent.</summary>
+    /// <summary>
+    /// Creates <paramref name="directory"/> owner-only (0700 off Windows), the same mode and the
+    /// same reasoning as <c>FilerControlEndpoint.EnsureDir</c> — and, unlike that precedent,
+    /// <b>RE-HARDENS one that already exists</b>.
+    ///
+    /// <para>Fix round 2, finding C. The deliberate "do not re-mode an existing directory" choice
+    /// was defensible while the mode was nobody's business but the shell's. It stopped being
+    /// defensible when <c>SurfaceAssignment</c> began PROMISING a third-party writer that the parent
+    /// of its region path is already owner-only: the default location sits under
+    /// <see cref="Path.GetTempPath"/> off Windows, where a pre-existing directory may be anything at
+    /// all — so the contract was asserting something the bar did not always deliver. A contract that
+    /// overstates is worse than a modest one, and of the two ways to close that gap (weaken the
+    /// promise, or keep it) keeping it is the one that protects the user's rendered file previews.
+    /// Both were done: this is now unconditional, and the proto says "owner-only where the platform
+    /// expresses it", because on Windows the guarantee really is the inherited user-profile ACL
+    /// rather than a mode this code sets.</para>
+    ///
+    /// <para>Re-moding is safe to repeat: it is this process's own runtime directory, the mode it
+    /// sets is the most restrictive useful one, and a user who widened it did not do so for a
+    /// directory of thumbnail caches. Failure to re-mode is swallowed — an existing directory we
+    /// cannot chmod (someone else's, a read-only mount) must not take the apply down; the caller
+    /// logs, and the component's own file creation fails honestly afterwards.</para>
+    /// </summary>
     public static void EnsureDirectory(string directory)
     {
         if (OperatingSystem.IsWindows())
+        {
             Directory.CreateDirectory(directory);
-        else
-            Directory.CreateDirectory(
-                directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            return;
+        }
+
+        const UnixFileMode OwnerOnly =
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var existed = Directory.Exists(directory);
+        Directory.CreateDirectory(directory, OwnerOnly);
+        if (!existed) return;
+
+        // Created-with-mode only applies to a directory this call CREATED, so an existing one needs
+        // the mode set explicitly — the whole point of the finding.
+        try
+        {
+            if (File.GetUnixFileMode(directory) != OwnerOnly)
+                File.SetUnixFileMode(directory, OwnerOnly);
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"surface region directory harden {directory}", ex);
+        }
     }
 }
 
@@ -188,11 +236,36 @@ public sealed class SurfaceRegionCache : IDisposable
         {
             if (_disposed) return;
 
-            // Strictly older: a push that lost a race. Equal is allowed through to the idempotency
-            // check below, because the bar legitimately re-pushes the SAME assignment (an apply's
-            // fan-out and a resize can both carry it) and that must stay a no-op rather than a drop
-            // that could skip a first-ever registration.
+            // Strictly older: a push that lost a race.
             if (_revisions.TryGetValue(key, out var seen) && revision < seen) return;
+
+            // EQUAL: no new information, so do nothing — the same thing the COMPONENT does with an
+            // equal revision, which is the point of finding D. A revision identifies one immutable
+            // assignment (stated normatively on SurfaceAssignment.revision in the .proto), and the
+            // bar legitimately sends one twice because the apply's fan-out and a resize can both be
+            // holding it. Returning here rather than falling through to the path/bytes comparison
+            // below means the two ends now agree by CONSTRUCTION rather than by both happening to
+            // reach a no-op down different code paths.
+            //
+            // Unless the contents DIFFER, which the invariant says cannot happen — so if it does,
+            // something upstream is reusing or rewriting a revision, and quietly preferring one of
+            // two readings is exactly how a surface ends up reading a path nothing is writing. Say
+            // so and keep what is already registered.
+            if (_revisions.ContainsKey(key) && revision == seen)
+            {
+                var sameLocation = _locations.TryGetValue(key, out var held)
+                    ? string.Equals(held.Path, path, StringComparison.Ordinal)
+                      && held.MaxBgraBytes == maxBgraBytes
+                    : string.IsNullOrEmpty(path) || maxBgraBytes <= 0;
+                if (!sameLocation)
+                    TaskbarLog.Swallowed(
+                        $"surface region registration {key}",
+                        new InvalidOperationException(
+                            $"revision {revision} was re-sent with different contents; a revision "
+                            + "identifies one immutable assignment (see SurfaceAssignment.revision)"));
+                return;
+            }
+
             _revisions[key] = revision;
 
             // Fix round 1, finding 3: a Set that CHANGES NOTHING must not retire a live mapping.

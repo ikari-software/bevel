@@ -108,6 +108,19 @@ public sealed class StackComponent : IComponentChannel
     /// </summary>
     private SurfaceAssignment? _assignment;
 
+    /// <summary>
+    /// Region files this component has finished writing but has NOT unlinked, because unlinking on
+    /// the publish path cannot be made safe (fix round 2 — see <see cref="EnsureRegion"/>). Emptied
+    /// in <see cref="DisposeAsync"/>, when nothing is publishing any more.
+    ///
+    /// <para>Its own tiny monitor rather than <see cref="_publishGate"/>: it is added to from inside
+    /// that gate but DRAINED by teardown, which must not wait on a gate held across a region
+    /// creation and a half-megabyte copy — the same reason round 1 took the assignment out of it.</para>
+    /// </summary>
+    private readonly object _retiredGate = new();
+
+    private readonly HashSet<string> _retiredRegionPaths = new(StringComparer.Ordinal);
+
     /// <summary>The intrinsic HEIGHT this component last told the bar it wanted (bevel-kn5g), or 0
     /// before the first request. Compared before every request so a repaint storm does not become a
     /// request storm: the height only changes when the item COUNT crosses a row boundary.</summary>
@@ -832,6 +845,30 @@ public sealed class StackComponent : IComponentChannel
             {
                 if (IsDisposed) return;
 
+                // FIX ROUND 2 (BLOCKING) — RE-VALIDATE THE SNAPSHOT BEFORE TOUCHING THE REGION.
+                // Reading the snapshot outside the gate is what unblocked the UI thread (round 1,
+                // finding 2), but it also means this publish may have been overtaken while it was
+                // rasterizing: `assignment` can be stale by the time we get here. Acting on a stale
+                // assignment is not a wasted frame, it is DESTRUCTIVE — EnsureRegion below would
+                // see a different region open and swap it out, and in the version that also deleted
+                // the previous file it unlinked the LIVE one the component had just started writing.
+                //
+                // Platform-divergent in the worst direction, which is why this is worth a comment
+                // rather than a line: on Windows the unlink of a mapped file FAILS, so the bug hides
+                // on the machine this was developed on; on macOS and Linux it succeeds, orphaning
+                // the bar's cached reader mapping (file-backed, mapName null — SurfaceRegionCache
+                // never refreshes an open it already holds), and the surface then freezes on one
+                // frame forever with nothing logged. That is finding 1's class exactly, reached by a
+                // path that compared no revision. Bevel is macOS-first.
+                //
+                // Compared by REVISION, not by reference: a revision identifies one immutable
+                // assignment (the invariant is stated normatively on SurfaceAssignment.revision in
+                // the .proto), so equal revision means equal content — which is also what makes the
+                // remote leg behave identically, where two pushes of one revision are two distinct
+                // deserialized objects and ReferenceEquals would wrongly refuse the second.
+                if (Volatile.Read(ref _assignment) is not { } live
+                    || live.Revision != assignment.Revision) return;
+
                 var region = EnsureRegion(assignment);
                 if (region is null) return;
 
@@ -878,13 +915,23 @@ public sealed class StackComponent : IComponentChannel
         _regionPath = null;
         _regionBytes = 0;
         previous?.Dispose();
-        // Fix round 1: every scale change used to leave its old region file behind forever — a
-        // 2 MB-class file per DPI switch, accumulating across sessions, because the path is
-        // size-stamped (deliberately: a replacement must never truncate a file other processes still
-        // have mapped). Deleted here, now that OUR mapping is closed; a reader that still holds one
-        // makes this fail on Windows, which is why it is best-effort rather than load-bearing.
-        if (!string.Equals(previousPath, assignment.RegionPath, StringComparison.Ordinal))
-            TryDeleteRegionFile(previousPath);
+
+        // FIX ROUND 2 (BLOCKING) — NOTHING IS UNLINKED HERE ANY MORE. This used to File.Delete the
+        // previous region as soon as our own mapping was closed (round 1's answer to region files
+        // accumulating per DPI switch). Deleting on the publish path cannot be made safe: the only
+        // thing that establishes "the previous region is dead" is the assignment this publish is
+        // acting on, and that assignment is read outside the gate, so it can be stale — the
+        // reviewer's probe caught a stale snapshot deleting the LIVE region file. Deferring every
+        // retirement to DisposeAsync removes the hazard structurally rather than narrowing its
+        // window: no live file can be unlinked, because no file is unlinked while this component is
+        // alive at all.
+        //
+        // Still bounded, which is why deferral is affordable: a path is stamped with its DEVICE
+        // SIZE, so the set is one file per distinct geometry this component ever paints — four row
+        // counts times the handful of scales a session sees, not one per frame or per event.
+        if (!string.Equals(previousPath, assignment.RegionPath, StringComparison.Ordinal)
+            && !string.IsNullOrEmpty(previousPath))
+            lock (_retiredGate) _retiredRegionPaths.Add(previousPath!);
 
         try
         {
@@ -965,16 +1012,33 @@ public sealed class StackComponent : IComponentChannel
         }
 
         // Outside the gate, like every other access to it (fix round 1, finding 2).
+        //
+        // TEARDOWN IS DELIBERATELY EXEMPT FROM THE CAS PROTOCOL (fix round 2, finding E), and that
+        // is sound rather than an oversight. The monotonic rule answers "which of two assignments
+        // wins"; this answers "there will be no more", which no revision can express — a CAS would
+        // have to refuse null for want of one. It is safe because end-of-life was already claimed
+        // (Interlocked.Exchange on _disposed, at the top of this method) BEFORE this write, and
+        // every path that could act on an assignment re-checks IsDisposed inside the gate, so a
+        // push still in flight cannot resurrect publishing whichever order it lands in. The write
+        // exists only to drop the reference.
         Volatile.Write(ref _assignment, null);
 
         region?.Dispose();
-        // Best-effort, and deliberately not coordinated with the bar any more: the bar NAMES the
-        // region now (Task 6b), so it knows which mapping belongs to a torn-down instance and
-        // retires it on the next assignment or when the host's region cache is disposed. Where it
-        // still holds this file mapped, the delete fails on Windows and is swallowed — a leftover
-        // region is harmless (the next writer re-attaches to a matching one, or the bar stamps a
-        // fresh name).
+
+        // THE ONE PLACE REGION FILES ARE UNLINKED (fix round 2 — see EnsureRegion for why the
+        // publish path must not). Nothing is publishing any more: end-of-life is claimed, the
+        // current mapping is closed above, and every retired path is one this component had already
+        // stopped writing. Best-effort: where the bar still holds a file mapped the delete fails on
+        // Windows and is swallowed, and a leftover region is harmless (the next writer re-attaches
+        // to a matching one, or the bar stamps a fresh name).
         TryDeleteRegionFile(path);
+        string[] retired;
+        lock (_retiredGate)
+        {
+            retired = _retiredRegionPaths.ToArray();
+            _retiredRegionPaths.Clear();
+        }
+        foreach (var stale in retired) TryDeleteRegionFile(stale);
 
         _viewModel.Dispose();
         await _local.DisposeAsync().ConfigureAwait(false);

@@ -785,29 +785,28 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// Doing it here means a component only ever OPENS an already-existing, already-correct path, so
     /// the obligation is discharged by the one process that both names the path and knows the rule.
     ///
-    /// <para>Once per host (the flag), because this sits on the per-assignment path and a scale
-    /// change or a resize re-assigns: <c>Directory.CreateDirectory</c> is idempotent but still a
-    /// syscall. Failure is swallowed and logged, not thrown — the component's own
-    /// <c>CreateOrOpen</c> then fails and that surface shows nothing, which costs one component
-    /// rather than the apply (spec §6).</para>
+    /// <para><b>Unconditional, and the once-per-host flag it used to carry is GONE</b> (fix round 2,
+    /// finding B). That flag was <c>Interlocked.Exchange</c>, so the SECOND concurrent pusher
+    /// RETURNED rather than waited — and this method is reached from two threads (the apply's
+    /// post-hop fan-out on the pool, a resize on the UI thread), so the UI thread could hand a
+    /// component a path while the pool thread was still inside <c>CreateDirectory</c>. It bought
+    /// nothing but that race: <c>Directory.CreateDirectory</c> is idempotent and cheap, and
+    /// "skipping a syscall" is not worth a window in which the contract's own promise is not yet
+    /// true. Failure is swallowed and logged, not thrown — the component's own <c>CreateOrOpen</c>
+    /// then fails and that surface shows nothing, which costs one component rather than the apply
+    /// (spec §6).</para>
     /// </summary>
     private void EnsureRegionDirectory()
     {
-        if (Interlocked.Exchange(ref _regionDirectoryReady, 1) != 0) return;
         try
         {
             SurfaceRegions.EnsureDirectory(_surfaces.RegionDirectory);
         }
         catch (Exception ex)
         {
-            // Cleared, so the NEXT assignment retries rather than this host never having a usable
-            // region directory because one transient failure consumed the only attempt.
-            Interlocked.Exchange(ref _regionDirectoryReady, 0);
             TaskbarLog.Swallowed($"surface region directory {_surfaces.RegionDirectory}", ex);
         }
     }
-
-    private int _regionDirectoryReady;
 
     /// <summary>
     /// The ONE subscriber to <c>IComponentChannel.RequestReceived</c> (stacks-switchover Task 6b).

@@ -408,6 +408,38 @@ public class SurfaceFrameTests : IDisposable
     }
 
     /// <summary>
+    /// Fix round 2, finding D: the two ends must treat an EQUAL revision the same way, and the
+    /// invariant that makes that correct — a revision identifies ONE IMMUTABLE assignment — has to be
+    /// enforced rather than assumed. The bar legitimately re-sends one assignment (the apply's
+    /// fan-out and a resize can both be holding it), so equal means "no new information" and both
+    /// ends do nothing. A same-revision message whose CONTENTS differ is a contract violation, not a
+    /// race, and quietly preferring one of two readings is how a surface ends up reading a path
+    /// nothing is writing — so the registration is refused and the existing one kept.
+    /// </summary>
+    [AvaloniaFact]
+    public void An_equal_revision_carrying_different_contents_is_refused_rather_than_preferred()
+    {
+        var kept = Path.Combine(_dir, "immutable-kept.sfb");
+        var impostor = Path.Combine(_dir, "immutable-impostor.sfb");
+        using var writerKept = SurfaceFrameBuffer.CreateOrOpen(kept, MaxBytes, isWriter: true);
+        using var writerImpostor = SurfaceFrameBuffer.CreateOrOpen(impostor, MaxBytes, isWriter: true);
+
+        using var cache = new SurfaceRegionCache();
+        cache.Set("inst:previews", kept, MaxBytes, revision: 4);
+        var original = cache.Find("inst:previews");
+        Assert.NotNull(original);
+
+        // Same revision, different path: refused, and what was already registered stays.
+        cache.Set("inst:previews", impostor, MaxBytes, revision: 4);
+        Assert.Same(original, cache.Find("inst:previews"));
+
+        // Same revision, same contents: the legitimate re-send, and still a no-op rather than a
+        // retire — this is the half that must NOT be broken by enforcing the half above.
+        cache.Set("inst:previews", kept, MaxBytes, revision: 4);
+        Assert.Same(original, cache.Find("inst:previews"));
+    }
+
+    /// <summary>
     /// Fix round 1, finding 7: <c>SurfaceRegions.PathFor</c>'s escaping must be INJECTIVE. It used to
     /// replace every disallowed character with <c>_</c>, so <c>"a.b"</c> and <c>"a_b"</c> collapsed
     /// onto ONE region file — two different primitives of one instance sharing a region, i.e. two
@@ -438,6 +470,45 @@ public class SurfaceFrameTests : IDisposable
             // Bounded: one path component must stay inside the 255-byte limit every filesystem Bevel
             // targets enforces, however long a third party's key is.
             Assert.True(Path.GetFileName(path).Length <= 255, $"{Path.GetFileName(path).Length} chars");
+        }
+    }
+
+    /// <summary>
+    /// Fix round 2, finding F: injectivity ACROSS the truncation boundary must be structural, not a
+    /// bet on 48 bits of hash. It is, because the two shapes are disjoint: an untruncated segment can
+    /// never contain <c>__</c> (letters and digits pass through, everything else becomes <c>_</c>
+    /// plus four HEX digits, and hex digits are never <c>_</c>, so two underscores can never become
+    /// adjacent), and the truncation marker IS <c>__</c>. So no truncated name can collide with any
+    /// untruncated one at all, whatever the hash does.
+    ///
+    /// <para>Asserted as the property, over inputs chosen to attack it: strings made entirely of the
+    /// characters the escape emits, strings of literal underscores (which escape, and so must not
+    /// produce <c>__</c> either), and lengths either side of the boundary.</para>
+    /// </summary>
+    [Fact]
+    public void A_truncated_region_name_cannot_be_confused_with_an_untruncated_one()
+    {
+        foreach (var raw in new[]
+                 {
+                     "_", "__", "___", "_005f", "a_005fb", "005f005f",
+                     new string('_', 20), new string('a', 47), new string('a', 48),
+                     new string('a', 49), new string('a', 4000),
+                 })
+        {
+            var segment = SurfaceRegions.Sanitize(raw);
+            var truncated = segment.Contains("__", StringComparison.Ordinal);
+
+            // The marker is present if and only if the name was shortened — which is exactly what
+            // makes the two shapes tell themselves apart.
+            Assert.Equal(raw.Length > 0 && EscapedLength(raw) > 48, truncated);
+            Assert.True(segment.Length <= 48, $"{raw.Length}-char input gave {segment.Length} chars");
+        }
+
+        static int EscapedLength(string raw)
+        {
+            var n = 0;
+            foreach (var c in raw) n += char.IsAsciiLetterOrDigit(c) ? 1 : 5;
+            return n;
         }
     }
 }

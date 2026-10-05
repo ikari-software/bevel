@@ -828,6 +828,140 @@ public class StackComponentTests : IDisposable
     }
 
     /// <summary>
+    /// Fix round 2 (BLOCKING): a publish already in flight when a NEWER assignment lands must be
+    /// refused, not completed against its stale snapshot. Reading the snapshot outside
+    /// <c>_publishGate</c> is what unblocked the UI thread in round 1, and it opened this: the
+    /// publish could reach the region work believing a geometry that had since been superseded, swap
+    /// the live mapping out, and — in the version that also unlinked the previous file — delete the
+    /// region the component had just started writing.
+    ///
+    /// <para><b>Platform-independent, deliberately.</b> The WORST consequence of the hole is
+    /// Unix-only (unlink of a mapped file succeeds there and fails on Windows, orphaning the bar's
+    /// cached reader mapping so the surface freezes forever), and a test that reproduced the freeze
+    /// would therefore be green on Windows while implying coverage. So this asserts the GUARD's own
+    /// observable effect instead, which holds identically on every platform: the stale publish
+    /// announces NO frame. The unlink is separately removed outright rather than guarded — see
+    /// <see cref="Replacing_a_region_never_unlinks_the_previous_file_while_the_component_is_alive"/>,
+    /// also platform-independent.</para>
+    ///
+    /// <para>Deterministic by holding the gate: the snapshot is read before the gate and the region
+    /// work happens inside it, so parking a publish on the gate and delivering the newer assignment
+    /// while it waits reproduces the interleaving exactly, with no timing assumptions. The control
+    /// arm matters as much as the negative — a component that simply stopped publishing would
+    /// satisfy the negative alone.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_publish_in_flight_when_a_newer_assignment_lands_is_refused()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        var announced = new List<SurfaceFrame>();
+        component.FrameReady += f => { lock (announced) announced.Add(f); };
+
+        // Current geometry (an empty folder's one row), slot 11. Control arm: it publishes.
+        await AssignAsync(component, instance, count: 0, slot: 11);
+        Pump(() => { lock (announced) return announced.Count > 0; });
+        lock (announced)
+        {
+            Assert.NotEmpty(announced);
+            Assert.All(announced, f => Assert.Equal(11u, f.Slot));
+            announced.Clear();
+        }
+
+        var gate = typeof(StackComponent)
+            .GetField("_publishGate", System.Reflection.BindingFlags.Instance
+                                      | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(component)!;
+
+        var held = new ManualResetEventSlim(false);
+        var release = new ManualResetEventSlim(false);
+        var holder = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        });
+
+        try
+        {
+            Assert.True(held.Wait(TimeSpan.FromSeconds(5)), "the premise: the gate is held");
+
+            // A paint now snapshots the CURRENT assignment (slot 11) and then parks on the gate.
+            component.RequestRepaint();
+            Pump(() => false, iterations: 20);
+
+            // The newer assignment lands while that publish is parked — same geometry so the size
+            // check cannot be what refuses it, different slot so a frame published against the
+            // stale snapshot is unmistakable.
+            await AssignAsync(component, instance, count: 0, slot: 22);
+        }
+        finally
+        {
+            release.Set();
+            await holder;
+        }
+
+        // The parked publish now proceeds — and must refuse, because its snapshot is superseded.
+        Pump(() => { lock (announced) return announced.Any(f => f.Slot == 22u); });
+
+        lock (announced)
+        {
+            Assert.DoesNotContain(announced, f => f.Slot == 11u);
+            // And the surface is alive, not merely silent: the newer assignment's own repaint
+            // publishes under the newer slot.
+            Assert.Contains(announced, f => f.Slot == 22u);
+        }
+    }
+
+    /// <summary>
+    /// Fix round 2 (BLOCKING), the structural half: replacing a region must not unlink the previous
+    /// file while this component is alive. Unlinking on the publish path cannot be made safe —
+    /// the only thing that establishes "the previous region is dead" is an assignment read outside
+    /// the gate, which can be stale — so every retirement is deferred to <c>DisposeAsync</c>
+    /// instead of narrowing the window.
+    ///
+    /// <para>Platform-independent: it asserts the file is STILL THERE, which is the same on every
+    /// platform, rather than reproducing the Unix-only orphaned-mapping freeze that made the hole
+    /// severe. (On Windows the old code's delete failed anyway, which is precisely why a test
+    /// written against the symptom would have passed here while the primary platform broke.)</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Replacing_a_region_never_unlinks_the_previous_file_while_the_component_is_alive()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        var announced = 0;
+        component.FrameReady += _ => Interlocked.Increment(ref announced);
+
+        // Publish into geometry A (an empty folder's one row).
+        await AssignAsync(component, instance, count: 0);
+        Pump(() => Volatile.Read(ref announced) > 0);
+        var first = Assert.Single(Directory.GetFiles(_regions));
+
+        // Now a real geometry change. A SCALE change rather than a content change on purpose:
+        // seeding files does not re-enumerate (only a refresh does), so the painted size would not
+        // have moved and the publish would have been refused on size — the premise has to be driven,
+        // not assumed. A pushed scale repaints immediately, by contract.
+        await component.PushThemeAsync(
+            Tokens("#FF000000"), revision: 2, scale: 2.0, CancellationToken.None);
+        await AssignAsync(component, instance, count: 0, scale: 2.0);
+        Pump(() => Directory.GetFiles(_regions).Length > 1);
+
+        var files = Directory.GetFiles(_regions);
+        Assert.Equal(2, files.Length);
+        Assert.Contains(first, files);
+        Assert.True(File.Exists(first),
+            "the previous region was unlinked on the publish path — on Unix that orphans the bar's "
+            + "cached reader mapping and the surface freezes forever, silently");
+    }
+
+    /// <summary>
     /// Fix round 1, finding 1 — the PERMANENT STALL, which the reviewer reproduced and my own report
     /// had wrongly claimed was self-healing. The bar pushes assignments from two places with no
     /// ordering between them (<c>PushAssignments</c> on a pool thread after the apply's hop,

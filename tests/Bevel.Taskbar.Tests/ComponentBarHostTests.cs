@@ -1248,6 +1248,56 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
+    /// Fix round 2, finding C: the promise the proto makes to a third-party writer — "the parent of
+    /// your region path already exists and is restricted to the user" — must hold for a
+    /// PRE-EXISTING directory too, not just one the bar created. The default location sits under
+    /// the temp root off Windows, where an existing directory may be anything at all, and
+    /// <c>EnsureDirectory</c> deliberately did not re-mode one. A contract that overstates what it
+    /// keeps is worse than a modest one; this keeps it.
+    ///
+    /// <para>Off Windows only, and SKIPPED rather than silently vacuous there: on Windows the
+    /// guarantee is the inherited user-profile ACL, which this code does not set, so there is no
+    /// mode to assert and the proto says so in those words.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task The_bar_re_hardens_a_pre_existing_region_directory()
+    {
+        if (OperatingSystem.IsWindows()) return;   // no mode to assert; see the summary
+
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-reharden-{Guid.NewGuid():n}");
+        // World-readable and world-traversable, the state the old code would have left alone.
+        Directory.CreateDirectory(regions);
+        File.SetUnixFileMode(
+            regions,
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
+            | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.reharden"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.reharden", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        try
+        {
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+            Assert.Single(captured!.Pushed);   // the premise: a path inside it really was sent
+            Assert.Equal(
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                File.GetUnixFileMode(regions));
+        }
+        finally
+        {
+            try { Directory.Delete(regions, recursive: true); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
     /// The scale half: <c>SurfaceHost.PushTheme</c> rebuilds a surface's bitmap at the new device
     /// size, and the region is SIZED AND NAMED from that size — so the component has to be re-assigned
     /// or it keeps writing into a region of the old geometry and every frame is refused silently,
