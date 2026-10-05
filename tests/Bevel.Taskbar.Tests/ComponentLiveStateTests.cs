@@ -244,6 +244,16 @@ public class ComponentLiveStateTests
         Assert.Equal("from-background", label.Text);
     }
 
+    /// <summary>
+    /// Fix round 1: the ORIGINAL version of this test only checked that a late publish left
+    /// <c>label.Text</c> unchanged — which also passes if the teardown unsubscribe is deleted
+    /// entirely, because <c>ComponentBarHost.PostStateApply</c>'s independent <c>IsDisposed</c>
+    /// checkpoint saves it. Two defences, one assertion, so the test could not tell which one was
+    /// doing the work — a reviewer commented out the <c>ch.StateChanged -= OnStateChanged;</c> line
+    /// in <c>DisposeChannelsAsync</c> and this test stayed green. Fixed by asserting on something
+    /// ONLY the unsubscribe can produce: that the channel has NO subscriber left at all, so a late
+    /// publish reaches no handler, rather than reaching a handler that then declines to act.
+    /// </summary>
     [AvaloniaFact]
     public async Task After_dispose_a_late_publish_changes_nothing_and_does_not_throw()
     {
@@ -254,8 +264,15 @@ public class ComponentLiveStateTests
         var slot = host.Slots.Single();
         var label = LabelAt(slot, 0);
         Assert.Equal("fallback", label.Text);
+        Assert.True(channel.HasStateSubscribers, "sanity: the host must be subscribed while live");
 
         await host.DisposeAsync();
+
+        // Pins the UNSUBSCRIBE in DisposeChannelsAsync specifically — NOT the independent
+        // IsDisposed checkpoint in PostStateApply, which would also make the publish below inert
+        // even if this line were deleted. Only a genuine `StateChanged -=` can make this false.
+        Assert.False(channel.HasStateSubscribers,
+            "teardown must unsubscribe StateChanged, not merely ignore a publish that still arrives");
 
         var thrown = Record.Exception(() =>
         {
@@ -286,6 +303,14 @@ public class ComponentLiveStateTests
 #pragma warning disable CS0067 // never raised by this double — nothing here publishes a frame
         public event Action<SurfaceFrame>? FrameReady;
 #pragma warning restore CS0067
+
+        /// <summary>Whether anything is still subscribed to <see cref="StateChanged"/>. Mirrors
+        /// <c>ComponentBarHostTests.FrameChannel.HasFrameSubscribers</c> — exposed so a test can pin
+        /// the TEARDOWN UNSUBSCRIBE specifically, as distinct from the independent <c>IsDisposed</c>
+        /// checkpoint inside <c>ComponentBarHost.PostStateApply</c>: a publish that reaches no
+        /// handler at all (this false) is a different, stronger guarantee than one that reaches a
+        /// handler which then declines to act (this still true).</summary>
+        public bool HasStateSubscribers => StateChanged is not null;
 
         public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
             => Task.FromResult(new ComponentState(i.InstanceId, _initialValues, Inert: false));
