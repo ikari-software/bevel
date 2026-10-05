@@ -1248,6 +1248,106 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
+    /// Fix round 3, finding I: when the region directory cannot be created or restricted to the
+    /// user, the bar <b>withholds the assignment</b> rather than sending a path inside it.
+    /// <c>SurfaceAssignment</c> PROMISES a writer an owner-only parent, and the previous version
+    /// swallowed a hardening failure and sent the path anyway — so the contract's own statement could
+    /// be false exactly when it mattered (a pre-existing <c>$TMPDIR/bevel-surfaces</c> owned by
+    /// somebody else). Losing one surface's pixels, visibly, beats silently downgrading a guarantee
+    /// about the user's rendered documents.
+    ///
+    /// <para>Platform-independent, by making the directory genuinely impossible rather than
+    /// un-chmod-able: the parent is a regular FILE, so <c>CreateDirectory</c> fails on every
+    /// platform. The slot must still be LIVE — the component started fine; it simply has no region
+    /// to paint into, which is honest degradation and not a failed component.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task No_assignment_is_sent_when_the_region_directory_cannot_be_secured()
+    {
+        var blocker = Path.Combine(Path.GetTempPath(), $"bevel-blocked-{Guid.NewGuid():n}");
+        File.WriteAllText(blocker, "a file where a directory would have to be");
+        var regions = Path.Combine(blocker, "surfaces");
+
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.blocked"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.blocked", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        try
+        {
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+            Assert.Empty(captured!.Pushed);
+            Assert.False(Assert.Single(host.Slots).IsInert,
+                "the component started fine — it just has nowhere safe to paint, which must not be "
+                + "reported as a failed component");
+        }
+        finally
+        {
+            try { File.Delete(blocker); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
+    /// Fix round 3, findings G and H: the bar reclaims orphaned region files at startup — which is
+    /// both the leak fix (nothing cleans up after a crash, and <c>TaskbarWindow.Closed</c> is not
+    /// reached on one) and what lets components stop deleting entirely, closing finding G's class
+    /// rather than its third door.
+    ///
+    /// <para>Three properties, because the sweep is a deletion primitive pointed at a configurable
+    /// directory: it removes what a previous run left, it removes ONLY files the bar itself names
+    /// (an unrelated file in the same directory survives), and it happens exactly ONCE — a sweep on
+    /// a later apply would delete the regions of surfaces this host is still reading, which is the
+    /// very bug being fixed.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task The_bar_reclaims_orphaned_regions_once_at_startup_and_nothing_else()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-sweep-{Guid.NewGuid():n}");
+        Directory.CreateDirectory(regions);
+        var orphan = Path.Combine(regions, "surface-deadbeef1234-previews-8x8.sfb");
+        var bystander = Path.Combine(regions, "not-a-region.txt");
+        File.WriteAllText(orphan, "left behind by a crashed run");
+        File.WriteAllText(bystander, "nothing to do with surfaces");
+
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.sweep"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.sweep", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        try
+        {
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+            Assert.False(File.Exists(orphan), "the orphaned region from a previous run was not reclaimed");
+            Assert.True(File.Exists(bystander),
+                "the sweep deleted a file the bar never named — it must match SurfaceRegions'"
+                + " own pattern, not 'everything in the directory'");
+
+            // ONCE: a file created after the first apply (as a live component's region would be)
+            // must survive every later apply.
+            var live = Assert.Single(captured!.Pushed).RegionPath;
+            File.WriteAllText(live, "a live surface's region");
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+            Assert.True(File.Exists(live),
+                "a re-apply swept again and deleted a live surface's region — that is the bug the "
+                + "sweep exists to avoid, reintroduced by the sweep itself");
+        }
+        finally
+        {
+            try { Directory.Delete(regions, recursive: true); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>
     /// Fix round 2, finding C: the promise the proto makes to a third-party writer — "the parent of
     /// your region path already exists and is restricted to the user" — must hold for a
     /// PRE-EXISTING directory too, not just one the bar created. The default location sits under

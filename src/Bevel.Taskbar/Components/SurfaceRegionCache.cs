@@ -45,7 +45,10 @@ public static class SurfaceRegions
     ///
     /// <para>The DEVICE SIZE is in the name deliberately — a replacement region (a scale change, an
     /// accepted intrinsic-size change) must never truncate a file another process still has mapped, so
-    /// a new geometry gets a new name and the old file is deleted by its writer once it is closed.</para>
+    /// a new geometry gets a new name. The old file is NOT deleted by its writer (fix round 3, finding
+    /// G — a mapping does not follow an unlink, and the bar keeps one); the bar reclaims the directory
+    /// at startup instead, and the name being derived from instance plus geometry is what makes a
+    /// later run RE-ATTACH rather than accumulate.</para>
     ///
     /// <para>Both ids are sanitized: an instance id is 12 hex characters by construction
     /// (<c>ComponentInstance.NewId</c>) and a primitive key comes from a manifest, but a hand-edited
@@ -137,36 +140,52 @@ public static class SurfaceRegions
     ///
     /// <para>Re-moding is safe to repeat: it is this process's own runtime directory, the mode it
     /// sets is the most restrictive useful one, and a user who widened it did not do so for a
-    /// directory of thumbnail caches. Failure to re-mode is swallowed — an existing directory we
-    /// cannot chmod (someone else's, a read-only mount) must not take the apply down; the caller
-    /// logs, and the component's own file creation fails honestly afterwards.</para>
+    /// directory of thumbnail caches.</para>
+    ///
+    /// <para><b>Reports a VERDICT rather than swallowing failure</b> (fix round 3, finding I). The
+    /// previous version logged a failed re-mode and returned as if it had succeeded, so the bar went
+    /// on to send a region path inside a directory that was not restricted at all — the proto's
+    /// promise to a writer could be false exactly when it mattered (a pre-existing
+    /// <c>$TMPDIR/bevel-surfaces</c> owned by another user). The caller withholds the assignment on
+    /// false. Also NO LONGER PROBES <c>Exists</c> FIRST: the mode is set unconditionally after the
+    /// idempotent create, which removes a narrow <c>Exists</c>→<c>CreateDirectory</c> TOCTOU as well
+    /// as the "created-with-mode only applies to a directory this call created" trap, and then read
+    /// back — a verdict based on what the filesystem reports, not on which branch was taken.</para>
     /// </summary>
-    public static void EnsureDirectory(string directory)
+    /// <returns>True when the directory exists and is restricted to the user as far as the platform
+    /// expresses it: mode 0700 off Windows; on Windows, existence plus the ACL inherited from the
+    /// user profile, which this code does not set and therefore does not verify.</returns>
+    public static bool EnsureDirectory(string directory)
     {
-        if (OperatingSystem.IsWindows())
-        {
-            Directory.CreateDirectory(directory);
-            return;
-        }
-
         const UnixFileMode OwnerOnly =
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
-        var existed = Directory.Exists(directory);
-        Directory.CreateDirectory(directory, OwnerOnly);
-        if (!existed) return;
 
-        // Created-with-mode only applies to a directory this call CREATED, so an existing one needs
-        // the mode set explicitly — the whole point of the finding.
         try
         {
-            if (File.GetUnixFileMode(directory) != OwnerOnly)
-                File.SetUnixFileMode(directory, OwnerOnly);
+            if (OperatingSystem.IsWindows())
+            {
+                Directory.CreateDirectory(directory);
+                return Directory.Exists(directory);
+            }
+
+            Directory.CreateDirectory(directory, OwnerOnly);
+            File.SetUnixFileMode(directory, OwnerOnly);
+            return File.GetUnixFileMode(directory) == OwnerOnly;
         }
         catch (Exception ex)
         {
             TaskbarLog.Swallowed($"surface region directory harden {directory}", ex);
+            return false;
         }
     }
+
+    /// <summary>
+    /// The glob matching every file <see cref="PathFor"/> produces, and nothing else. Used by the
+    /// bar's startup sweep (fix round 3, findings G and H) so that reclaiming orphaned regions can
+    /// never delete a file the bar did not name — the directory is configurable, and a sweep of
+    /// "everything in it" would be a deletion primitive pointed at whatever a caller passed.
+    /// </summary>
+    public const string RegionFilePattern = "surface-*.sfb";
 }
 
 /// <summary>
@@ -232,12 +251,26 @@ public sealed class SurfaceRegionCache : IDisposable
     public void Set(string key, string? path, int maxBgraBytes, uint revision)
     {
         if (string.IsNullOrEmpty(key)) return;
+
+        // Reported AFTER the lock, never inside it (fix round 3 — finding K's lesson applied to
+        // finding J's fix). TaskbarLog.Info writes stderr and appends to the process log, taking
+        // TaskbarLog's own file monitor to do it: calling it under _gate would put file I/O beneath a
+        // lock the posted BLIT takes on the UI thread, and would add a second simultaneously-held
+        // monitor pair to a feature whose lock inventory says there is exactly one.
+        var report = Apply(key, path, maxBgraBytes, revision);
+        if (report is not null) TaskbarLog.Info(report);
+    }
+
+    /// <summary>The locked half of <see cref="Set"/>. Returns a line to report, or null when there is
+    /// nothing to say — so the reporting happens outside the monitor.</summary>
+    private string? Apply(string key, string? path, int maxBgraBytes, uint revision)
+    {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed) return null;
 
             // Strictly older: a push that lost a race.
-            if (_revisions.TryGetValue(key, out var seen) && revision < seen) return;
+            if (_revisions.TryGetValue(key, out var seen) && revision < seen) return null;
 
             // EQUAL: no new information, so do nothing — the same thing the COMPONENT does with an
             // equal revision, which is the point of finding D. A revision identifies one immutable
@@ -257,13 +290,11 @@ public sealed class SurfaceRegionCache : IDisposable
                     ? string.Equals(held.Path, path, StringComparison.Ordinal)
                       && held.MaxBgraBytes == maxBgraBytes
                     : string.IsNullOrEmpty(path) || maxBgraBytes <= 0;
-                if (!sameLocation)
-                    TaskbarLog.Swallowed(
-                        $"surface region registration {key}",
-                        new InvalidOperationException(
-                            $"revision {revision} was re-sent with different contents; a revision "
-                            + "identifies one immutable assignment (see SurfaceAssignment.revision)"));
-                return;
+                return sameLocation
+                    ? null
+                    : $"surface region {key}: refused revision {revision} re-sent with DIFFERENT "
+                      + "contents; a revision identifies one immutable assignment (see "
+                      + "SurfaceAssignment.revision). Keeping what is registered.";
             }
 
             _revisions[key] = revision;
@@ -279,11 +310,12 @@ public sealed class SurfaceRegionCache : IDisposable
             if (_locations.TryGetValue(key, out var existing)
                 && string.Equals(existing.Path, path, StringComparison.Ordinal)
                 && existing.MaxBgraBytes == maxBgraBytes)
-                return;
+                return null;
 
             if (_open.Remove(key, out var previous)) _retired.Add(previous);   // see the class doc
             if (string.IsNullOrEmpty(path) || maxBgraBytes <= 0) _locations.Remove(key);
             else _locations[key] = (path, maxBgraBytes);
+            return null;
         }
     }
 

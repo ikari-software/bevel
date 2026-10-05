@@ -478,6 +478,8 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // actually holds exclusivity.
         if (IsDisposed) return;
 
+        SweepRegionDirectoryOnce();
+
         // Fix round 1, F1: snapshot-and-clear under _channelsGate, then dispose OUTSIDE it — see the
         // gate's own doc. Without this, OnThemeChanged's concurrent read (UI thread) of this same
         // list via ToArray() could observe a torn snapshot while this Clear() runs on the thread
@@ -747,7 +749,19 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // handled where it can be atomic instead: SurfaceRegionCache.Set ignores a lower revision
         // under the same lock that stores it, and the component CASes on the same number. Neither
         // end needs to know the order things happened in.
-        EnsureRegionDirectory();
+        // Finding I: no assignment is sent for a directory we could not restrict to the user. The
+        // contract PROMISES a writer an owner-only parent, so sending a path inside a directory we
+        // failed to harden would make the proto's own statement false at the one moment it matters.
+        // Costs this surface its pixels, visibly, rather than silently downgrading a guarantee.
+        if (!EnsureRegionDirectory())
+        {
+            TaskbarLog.Swallowed(
+                $"surface assignment withheld {assignment.InstanceId}:{assignment.PrimitiveKey}",
+                new InvalidOperationException(
+                    $"region directory '{_surfaces.RegionDirectory}' could not be restricted to the "
+                    + "user, and SurfaceAssignment promises a writer that it is"));
+            return;
+        }
 
         try
         {
@@ -796,17 +810,83 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// then fails and that surface shows nothing, which costs one component rather than the apply
     /// (spec §6).</para>
     /// </summary>
-    private void EnsureRegionDirectory()
+    /// <returns>
+    /// False when the directory could not be created OR could not be restricted to the user — in
+    /// which case no assignment naming a path inside it may be sent (fix round 3, finding I). This
+    /// used to swallow a hardening failure and send the path anyway, so the proto's "restricted to
+    /// the user" could be false exactly when it mattered: a pre-existing
+    /// <c>$TMPDIR/bevel-surfaces</c> owned by somebody else. Of the honest options — refuse, or
+    /// weaken the guarantee to best-effort — this refuses: the files hold rendered previews of the
+    /// user's own documents, so losing one surface's pixels is the cheaper failure, and it is
+    /// visible (the slot renders, empty) rather than a silent downgrade of a stated guarantee.
+    /// </returns>
+    private bool EnsureRegionDirectory()
     {
         try
         {
-            SurfaceRegions.EnsureDirectory(_surfaces.RegionDirectory);
+            return SurfaceRegions.EnsureDirectory(_surfaces.RegionDirectory);
         }
         catch (Exception ex)
         {
             TaskbarLog.Swallowed($"surface region directory {_surfaces.RegionDirectory}", ex);
+            return false;
         }
     }
+
+    /// <summary>
+    /// Deletes every surface region file left behind by a previous run, ONCE, before this bar
+    /// registers or assigns anything (fix round 3, findings G and H).
+    ///
+    /// <para><b>Why this is where unlinking lives now.</b> Three separate fixes in this task each
+    /// closed one path by which a COMPONENT could unlink a region the bar still had mapped — and a
+    /// third path appeared anyway, because the bar's <see cref="SurfaceRegionCache"/> outlives the
+    /// channel teardown that <see cref="ApplyCoreAsync"/> performs on every re-apply. Rather than
+    /// close a third door, components no longer delete at all; the only unlink in the feature is
+    /// this one, performed by the process that owns every mapping, at the one moment it holds none.
+    /// "A writer unlinks a file a reader has mapped" is then unreachable rather than guarded.</para>
+    ///
+    /// <para><b>It also fixes the leak teardown never could</b> (finding H). <c>TaskbarWindow.Closed</c>
+    /// is not reached on a crash or a hard-killed wedged shutdown — established earlier in this plan
+    /// — so nothing cleaned up after one: ~1 MB per region at scale 1 and ~4 MB at scale 2, and a
+    /// removed (or re-id'd) instance left files nothing would ever own again, permanently, precisely
+    /// because round 1 moved regions off <c>%TEMP%</c> to escape Storage Sense.</para>
+    ///
+    /// <para>ONCE, and only before the first apply builds anything: a sweep on a LATER apply would
+    /// delete the regions of surfaces this host is still reading, which is the very bug being fixed.
+    /// The flag needs no interlock — <see cref="ApplyAsync"/> serialises every apply on
+    /// <c>_applyGate</c>, so this is only ever reached single-threaded. Matched by NAME PATTERN, not
+    /// by "everything in the directory": the path may be configured, and a sweep must not be able to
+    /// delete files the bar did not name (<see cref="SurfaceRegions.PathFor"/> builds exactly this
+    /// shape). Runs on the apply's thread-pool thread, never the UI thread.</para>
+    /// </summary>
+    private void SweepRegionDirectoryOnce()
+    {
+        if (_regionsSwept) return;
+        _regionsSwept = true;
+
+        try
+        {
+            var directory = _surfaces.RegionDirectory;
+            if (!Directory.Exists(directory)) return;
+            foreach (var orphan in Directory.GetFiles(directory, SurfaceRegions.RegionFilePattern))
+            {
+                try { File.Delete(orphan); }
+                catch (Exception ex)
+                {
+                    // A file another live process still has mapped cannot be deleted on Windows.
+                    // Harmless: the name is derived from the instance and geometry, so the next
+                    // writer re-attaches to a matching region rather than being blocked by it.
+                    TaskbarLog.Swallowed($"surface region sweep {Path.GetFileName(orphan)}", ex);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"surface region sweep {_surfaces.RegionDirectory}", ex);
+        }
+    }
+
+    private bool _regionsSwept;
 
     /// <summary>
     /// The ONE subscriber to <c>IComponentChannel.RequestReceived</c> (stacks-switchover Task 6b).

@@ -962,6 +962,101 @@ public class StackComponentTests : IDisposable
     }
 
     /// <summary>
+    /// Fix round 3 (BLOCKING, finding G): <b>teardown must not unlink the region either.</b> Round 2
+    /// moved the delete from the publish path to <c>DisposeAsync</c> on the argument that nothing is
+    /// unlinked while the component is alive — true, and falsified by a third path:
+    /// <c>ComponentBarHost.ApplyCoreAsync</c> disposes every channel at the top of EVERY re-apply,
+    /// while the host's <c>SurfaceRegionCache</c> survives it. The rebuilt component has the same
+    /// instance id and, at unchanged geometry, the same region path, so its higher-revision
+    /// registration hits the path/bytes idempotency early-return — the one added as round 1's
+    /// finding 3 — and the bar keeps the mapping it already holds without re-opening the file. On
+    /// macOS/Linux the unlink succeeds, the replacement creates a fresh inode, and the bar reads the
+    /// dead one forever.
+    ///
+    /// <para>Platform-independent for the same reason as its sibling: it asserts the file is STILL
+    /// THERE after a dispose, not that the freeze happens (which is Unix-only — on Windows the
+    /// delete fails and the bug hides, so a symptom test would be green here while the primary
+    /// platform broke).</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Disposing_a_component_never_unlinks_its_region_so_a_re_apply_cannot_orphan_it()
+    {
+        var instance = new ComponentInstance(
+            ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
+            new Dictionary<string, string> { [StackComponentManifest.FolderSetting] = _folder },
+            Visible: true);
+
+        string region;
+        var component = new StackComponent(
+            instance, new RecordingAppEnv(), new Bevel.Pal.Fake.FakeIconProvider(),
+            new Bevel.Pal.Fake.FakeThumbnailProvider());
+        try
+        {
+            var announced = 0;
+            component.FrameReady += _ => Interlocked.Increment(ref announced);
+            await component.ConnectAsync(instance, CancellationToken.None);
+            await AssignAsync(component, instance, count: 0);
+            Pump(() => Volatile.Read(ref announced) > 0);
+            region = Assert.Single(Directory.GetFiles(_regions));
+        }
+        finally
+        {
+            // What a re-apply does to every channel, at the top of ApplyCoreAsync.
+            await component.DisposeAsync();
+        }
+
+        Assert.True(File.Exists(region),
+            "teardown unlinked the region. A re-apply tears every channel down while the host's "
+            + "region cache survives, and the rebuilt component re-registers the IDENTICAL path — "
+            + "so the bar keeps its mapping and, on Unix, reads an unlinked inode forever");
+
+        // And the replacement — same instance, same geometry, as a re-apply produces — re-attaches
+        // to that very file rather than needing it gone.
+        await using var rebuilt = new StackComponent(
+            instance, new RecordingAppEnv(), new Bevel.Pal.Fake.FakeIconProvider(),
+            new Bevel.Pal.Fake.FakeThumbnailProvider());
+        var reannounced = 0;
+        rebuilt.FrameReady += _ => Interlocked.Increment(ref reannounced);
+        await rebuilt.ConnectAsync(instance, CancellationToken.None);
+        await AssignAsync(rebuilt, instance, count: 0);
+        Pump(() => Volatile.Read(ref reannounced) > 0);
+
+        Assert.True(Volatile.Read(ref reannounced) > 0, "the rebuilt component never published");
+        Assert.Equal(region, Assert.Single(Directory.GetFiles(_regions)));
+    }
+
+    /// <summary>
+    /// Fix round 3, finding J: the stale-assignment drop has to be DETECTABLE, which is what I was
+    /// asked for in round 1 and did not deliver. It went to <c>TaskbarLog.Swallowed</c> →
+    /// <c>Trace.TraceWarning</c>, and <b>no <c>TraceListener</c> is registered anywhere in this
+    /// process</b> (measured by grep over <c>src/</c>), so in a shipped build it reached nothing but
+    /// an attached debugger. It now goes to <c>TaskbarLog.Info</c>, the established always-on sink
+    /// (stderr, plus the process log file), which this test reads back off stderr.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_dropped_stale_assignment_is_actually_reported()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        var captured = new StringWriter();
+        var previous = Console.Error;
+        try
+        {
+            Console.SetError(captured);
+            await AssignAsync(component, instance, count: 0, revision: 9);
+            await AssignAsync(component, instance, count: 0, revision: 8);   // stale
+        }
+        finally
+        {
+            Console.SetError(previous);
+        }
+
+        Assert.Contains("stale surface assignment", captured.ToString(), StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Fix round 1, finding 1 — the PERMANENT STALL, which the reviewer reproduced and my own report
     /// had wrongly claimed was self-healing. The bar pushes assignments from two places with no
     /// ordering between them (<c>PushAssignments</c> on a pool thread after the apply's hop,

@@ -60,8 +60,20 @@ message ComponentEnvelope {
 // this message (ComponentBarHost.EnsureRegionDirectory). A component must NOT create it, and must
 // NOT re-mode it: these files hold rendered previews of the user's own files, so the permissions are
 // the shell's business, and an obligation a third-party writer has to read about and then remember
-// to honour is one that will be missed. Create the file, write frames, delete it when you are done
-// with it; that is the whole of a writer's filesystem contract.
+// to honour is one that will be missed.
+//
+// A WRITER MUST NOT DELETE ITS REGION FILE EITHER — not when it stops using one, not at exit (fix
+// round 3, finding G; this instruction previously said the opposite, and every third-party component
+// would have inherited the bug). The bar keeps a long-lived READ-ONLY mapping of the file, and a
+// mapping does not follow an unlink: on macOS and Linux the delete succeeds, a replacement writer
+// creates a fresh inode, and the bar goes on reading the dead one — the surface freezes on its last
+// frame, permanently, with nothing logged. (On Windows the delete merely fails, which is why this
+// hid.) Nor is "only at exit" safe: the bar re-creates every component on a settings re-apply while
+// its region cache survives, so a writer's own teardown is inside the window. THE BAR RECLAIMS THE
+// DIRECTORY AT STARTUP, when it holds no mappings at all; that is also what cleans up after a crash.
+// So: create the file, write frames, and leave it. That is the whole of a writer's filesystem
+// contract — and because a region's name is derived from the instance and the device size, a later
+// run re-attaches to the same file rather than accumulating new ones.
 //
 // "Restricted to the user" is deliberately stated at the strength the bar actually delivers (fix
 // round 2, finding C): mode 0700 off Windows, set unconditionally including on a pre-existing

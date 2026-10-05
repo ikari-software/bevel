@@ -108,19 +108,6 @@ public sealed class StackComponent : IComponentChannel
     /// </summary>
     private SurfaceAssignment? _assignment;
 
-    /// <summary>
-    /// Region files this component has finished writing but has NOT unlinked, because unlinking on
-    /// the publish path cannot be made safe (fix round 2 — see <see cref="EnsureRegion"/>). Emptied
-    /// in <see cref="DisposeAsync"/>, when nothing is publishing any more.
-    ///
-    /// <para>Its own tiny monitor rather than <see cref="_publishGate"/>: it is added to from inside
-    /// that gate but DRAINED by teardown, which must not wait on a gate held across a region
-    /// creation and a half-megabyte copy — the same reason round 1 took the assignment out of it.</para>
-    /// </summary>
-    private readonly object _retiredGate = new();
-
-    private readonly HashSet<string> _retiredRegionPaths = new(StringComparer.Ordinal);
-
     /// <summary>The intrinsic HEIGHT this component last told the bar it wanted (bevel-kn5g), or 0
     /// before the first request. Compared before every request so a repaint storm does not become a
     /// request storm: the height only changes when the item COUNT crosses a row boundary.</summary>
@@ -308,11 +295,10 @@ public sealed class StackComponent : IComponentChannel
                 // Not an error anywhere: two correct bar-side pushes raced. Logged because the
                 // alternative — dropping it quietly — is how finding 1 stayed invisible until
                 // somebody probed the pixels.
-                TaskbarLog.Swallowed(
-                    $"stack component stale surface assignment {_instanceId}",
-                    new InvalidOperationException(
-                        $"revision {assignment.Revision} is not newer than {current.Revision}; "
-                        + "keeping the newer geometry"));
+                TaskbarLog.Info(
+                    $"stack component {_instanceId}: dropped a stale surface assignment "
+                    + $"(revision {assignment.Revision} is not newer than {current.Revision}); "
+                    + "keeping the newer geometry");
                 return forwarded;
             }
             if (Interlocked.CompareExchange(ref _assignment, assignment, current) == current) break;
@@ -916,22 +902,28 @@ public sealed class StackComponent : IComponentChannel
         _regionBytes = 0;
         previous?.Dispose();
 
-        // FIX ROUND 2 (BLOCKING) — NOTHING IS UNLINKED HERE ANY MORE. This used to File.Delete the
-        // previous region as soon as our own mapping was closed (round 1's answer to region files
-        // accumulating per DPI switch). Deleting on the publish path cannot be made safe: the only
-        // thing that establishes "the previous region is dead" is the assignment this publish is
-        // acting on, and that assignment is read outside the gate, so it can be stale — the
-        // reviewer's probe caught a stale snapshot deleting the LIVE region file. Deferring every
-        // retirement to DisposeAsync removes the hazard structurally rather than narrowing its
-        // window: no live file can be unlinked, because no file is unlinked while this component is
-        // alive at all.
+        // FIX ROUND 3 (BLOCKING, finding G) — A WRITER NEVER UNLINKS A REGION. NOT HERE, NOT AT
+        // TEARDOWN, NOT ANYWHERE.
         //
-        // Still bounded, which is why deferral is affordable: a path is stamped with its DEVICE
-        // SIZE, so the set is one file per distinct geometry this component ever paints — four row
-        // counts times the handful of scales a session sees, not one per frame or per event.
-        if (!string.Equals(previousPath, assignment.RegionPath, StringComparison.Ordinal)
-            && !string.IsNullOrEmpty(previousPath))
-            lock (_retiredGate) _retiredRegionPaths.Add(previousPath!);
+        // Round 2 moved the unlink off the publish path to DisposeAsync and argued "no live file is
+        // unlinked because no file is unlinked while the component is alive". True within one
+        // component's life — and falsified by a third path: ComponentBarHost.ApplyCoreAsync tears
+        // every channel down at the top of EVERY re-apply, while the host's SurfaceRegionCache
+        // SURVIVES it. The rebuilt component has the same instance id and, at unchanged geometry,
+        // the same region path, so its higher-revision Set hits the path/bytes idempotency
+        // early-return (added as round 1's finding 3!) and the bar keeps the mapping it already
+        // holds without re-opening the file. On macOS/Linux the unlink succeeds, the new component
+        // creates a fresh inode, and the bar reads the unlinked one forever. Frozen surface,
+        // nothing logged. Windows survives only because delete-while-mapped fails.
+        //
+        // That is the THIRD door onto one failure class, each previous fix locally correct. So this
+        // round removes the CAPABILITY rather than the door: a component has no deletion code at
+        // all, and the only process that unlinks a region is the bar, at startup, before it has
+        // mapped anything (ComponentBarHost.SweepRegionDirectoryOnce). "A writer unlinks a file a
+        // reader has mapped" then has nowhere left to happen — there is no writer-side unlink to
+        // race. The .proto's instruction to third parties is changed to match, because it used to
+        // tell them to do exactly this.
+        _ = previousPath;   // kept for the mapping dispose above; nothing to retire any more
 
         try
         {
@@ -978,16 +970,6 @@ public sealed class StackComponent : IComponentChannel
         }
     }
 
-    /// <summary>Best-effort removal of a region file this component is finished with. Never throws:
-    /// on Windows a file another process still has mapped cannot be deleted, and a leftover file is
-    /// harmless (the next writer re-attaches to a matching one, or stamps a fresh name).</summary>
-    private void TryDeleteRegionFile(string? path)
-    {
-        if (string.IsNullOrEmpty(path)) return;
-        try { File.Delete(path); }
-        catch (Exception ex) { TaskbarLog.Swallowed($"stack component region delete {_instanceId}", ex); }
-    }
-
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
@@ -1023,22 +1005,21 @@ public sealed class StackComponent : IComponentChannel
         // exists only to drop the reference.
         Volatile.Write(ref _assignment, null);
 
+        // The WRITER mapping is closed — restored here after a fix-round-3 edit dropped it, which
+        // leaked a mapped view per component AND (on Windows, where delete-while-mapped fails)
+        // masked finding G's own mutation, so the test that should have caught the regression below
+        // passed instead. Found by a mutation that failed to fail.
         region?.Dispose();
 
-        // THE ONE PLACE REGION FILES ARE UNLINKED (fix round 2 — see EnsureRegion for why the
-        // publish path must not). Nothing is publishing any more: end-of-life is claimed, the
-        // current mapping is closed above, and every retired path is one this component had already
-        // stopped writing. Best-effort: where the bar still holds a file mapped the delete fails on
-        // Windows and is swallowed, and a leftover region is harmless (the next writer re-attaches
-        // to a matching one, or the bar stamps a fresh name).
-        TryDeleteRegionFile(path);
-        string[] retired;
-        lock (_retiredGate)
-        {
-            retired = _retiredRegionPaths.ToArray();
-            _retiredRegionPaths.Clear();
-        }
-        foreach (var stale in retired) TryDeleteRegionFile(stale);
+        // Closing our WRITER mapping is the whole of teardown's filesystem work. The region FILE is
+        // left alone — deliberately, and this is the fix for finding G (see EnsureRegion's own note
+        // for the full trace). Deleting it here is what froze a surface across a re-apply: the bar's
+        // region cache outlives the channel teardown, keeps the mapping it already holds because the
+        // rebuilt component re-registers the identical path, and on macOS/Linux then reads an
+        // unlinked inode forever. The bar reclaims the directory at startup instead
+        // (ComponentBarHost.SweepRegionDirectoryOnce), which also cleans up after a crash — a path
+        // teardown could never cover, since TaskbarWindow.Closed is not reached on one.
+        _ = path;
 
         _viewModel.Dispose();
         await _local.DisposeAsync().ConfigureAwait(false);
