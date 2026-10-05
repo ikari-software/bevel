@@ -11,8 +11,20 @@ namespace Bevel.Taskbar.Components;
 public sealed class LocalComponentChannel : IComponentChannel
 {
     private readonly Func<ComponentInstance, ComponentState> _project;
+    private readonly Action<ComponentInput>? _onInput;
 
-    public LocalComponentChannel(Func<ComponentInstance, ComponentState> project) => _project = project;
+    /// <param name="project">The built-in's current state for an instance, asked for on connect.</param>
+    /// <param name="onInput">Where <see cref="SendAsync"/> forwards a semantic input event — the local
+    /// leg's counterpart of the remote leg's <c>InputEvent</c> arriving over the bus. Optional, so
+    /// every existing built-in (clock, label, badge: all display-only) keeps compiling unchanged; a
+    /// built-in that declares an interactive primitive and passes nothing here simply never hears
+    /// about the gesture, same as a remote component that ignores the message.</param>
+    public LocalComponentChannel(
+        Func<ComponentInstance, ComponentState> project, Action<ComponentInput>? onInput = null)
+    {
+        _project = project;
+        _onInput = onInput;
+    }
 
     public event Action<ComponentState>? StateChanged;
 
@@ -21,14 +33,12 @@ public sealed class LocalComponentChannel : IComponentChannel
     // holds. But outside the declaring type, a `public event` supports only `+=`/`-=` in C#; it
     // cannot be invoked. So a built-in CANNOT "raise FrameReady itself" the way the old comment
     // said, and the comparison to StateChanged above is wrong too — StateChanged is raised from
-    // INSIDE this class (ConnectAsync, above), not by the built-in's own code. Today this seam is
-    // genuinely unreachable: no built-in surface exists, and if one is ever written, this class
-    // needs an internal `RaiseFrame(SurfaceFrame)` method (or the event moved behind one) for it
-    // to call — NOT "raise FrameReady itself". CS0067 is suppressed because nothing invokes it yet,
-    // not because a caller outside this file could.
-#pragma warning disable CS0067
+    // INSIDE this class (ConnectAsync, above), not by the built-in's own code. The comment that
+    // used to sit here predicted that "if one is ever written, this class needs an internal
+    // RaiseFrame(SurfaceFrame) method for it to call"; stacks-switchover Task 6 wrote that
+    // built-in (StackComponent), so RaiseFrame and Publish below are that seam, and the CS0067
+    // suppression is gone because FrameReady is genuinely invoked now.
     public event Action<SurfaceFrame>? FrameReady;
-#pragma warning restore CS0067
 
     public Task<ComponentState> ConnectAsync(ComponentInstance instance, CancellationToken ct)
     {
@@ -36,6 +46,30 @@ public sealed class LocalComponentChannel : IComponentChannel
         StateChanged?.Invoke(state);
         return Task.FromResult(state);
     }
+
+    /// <summary>
+    /// Raises <see cref="StateChanged"/> for a built-in that has new state to publish — the local
+    /// leg's counterpart of <c>RemoteComponentChannel</c> raising it from a <c>StatePublish</c>
+    /// message off the bus. A built-in cannot raise the event itself (a <c>public event</c> only
+    /// supports <c>+=</c>/<c>-=</c> outside its declaring type), and this is deliberately the ONLY
+    /// way in: the state still travels as a <see cref="ComponentState"/> through the same single
+    /// subscriber (<c>ComponentBarHost.OnStateChanged</c>, which coalesces it), so a built-in gets no
+    /// shortcut past the live-update path a third party uses.
+    ///
+    /// <para>May be called from any thread, with the same caveat <see cref="StateChanged"/> itself
+    /// carries: the handler marshals, so the caller must not assume the UI thread — and must not
+    /// hold a lock across this call, because the subscriber runs inline.</para>
+    /// </summary>
+    internal void Publish(ComponentState state) => StateChanged?.Invoke(state);
+
+    /// <summary>
+    /// Raises <see cref="FrameReady"/> for a built-in that has written a frame into its surface's
+    /// shared-memory region. Carries only the NOTIFICATION; the pixels are already in the region
+    /// (<see cref="SurfaceFrame"/>'s own doc). Same thread caveat as <see cref="Publish"/>: the
+    /// subscriber (<c>ComponentBarHost.OnFrameReady</c>) runs inline on the calling thread, takes
+    /// <c>SurfaceHost</c>'s lock, and posts the blit — so never call this holding a monitor.
+    /// </summary>
+    internal void RaiseFrame(SurfaceFrame frame) => FrameReady?.Invoke(frame);
 
     /// <summary>The most recent <see cref="ComponentInput"/> this channel was asked to forward, or
     /// null before the first <see cref="SendAsync"/>. Stacks-switchover Task 5, Fix round 2: the
@@ -51,6 +85,11 @@ public sealed class LocalComponentChannel : IComponentChannel
     public Task SendAsync(ComponentInput input, CancellationToken ct)
     {
         LastInput = input;
+        // Forwarded, not handled: this channel stays a transport. A throwing built-in handler
+        // propagates to ComponentBarHost.SendInputAsync, whose catch already costs that component
+        // its own input event and nothing more (spec §6) — swallowing it here as well would only
+        // hide the fault from the one place that logs it.
+        _onInput?.Invoke(input);
         return Task.CompletedTask;
     }
 

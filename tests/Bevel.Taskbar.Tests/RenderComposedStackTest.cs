@@ -68,12 +68,14 @@ public class RenderComposedStackTest
         var slot = Assert.Single(host.Slots);
         Assert.False(slot.IsInert);
 
-        // 2 + 3. The real declared tree: a glyph button (Viewbox/Canvas, no flyout) beside a
-        // flyout button (non-null Flyout) whose content carries the surface's Image at the
-        // manifest's declared 320x98 — ComponentSlot.Live's host Border wrapping a horizontal strip.
+        // 2 + 3. The real declared tree, completed by stacks-switchover Task 6: a glyph button
+        // (Viewbox/Canvas, no flyout), the boolean attention cue beside it (bare, never wrapped in a
+        // button — PrimitiveRenderer excludes it by primitive type), then a flyout button (non-null
+        // Flyout) whose content carries the surface's Image at the manifest's declared intrinsic size
+        // plus the "Open folder" row — ComponentSlot.Live's host Border wrapping a horizontal strip.
         var border = Assert.IsType<Border>(slot.Content);
         var strip = Assert.IsType<StackPanel>(border.Child);
-        Assert.Equal(2, strip.Children.Count);
+        Assert.Equal(3, strip.Children.Count);
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
         Assert.Null(glyphButton.Flyout);
@@ -82,19 +84,30 @@ public class RenderComposedStackTest
         var canvas = Assert.IsType<Canvas>(viewbox.Child);
         Assert.NotEmpty(canvas.Children);   // a glyph that renders an empty Canvas is blank, not drawn
 
-        var flyoutButton = Assert.IsType<Button>(strip.Children[1]);
+        // The attention cue: hidden, because nothing truthy has been published for it by this test's
+        // stub channel — which is the correct default, not a missing primitive.
+        var cue = Assert.IsType<ContentControl>(strip.Children[1]);
+        Assert.False(cue.IsVisible);
+
+        var flyoutButton = Assert.IsType<Button>(strip.Children[2]);
         var flyout = Assert.IsType<Flyout>(flyoutButton.Flyout);
         Assert.NotNull(flyout);
         var flyoutPanel = Assert.IsType<StackPanel>(flyout.Content);
         var image = Assert.Single(flyoutPanel.Children.OfType<Image>());
-        // Declared intrinsic size from StackComponentManifest's SurfacePrimitive("previews", 320, 98, ...),
-        // with no frame published yet — the surface stays at its declared size rather than collapsing
-        // or stretching (SurfaceHost.CreateView builds the WriteableBitmap/Image from that same size).
-        Assert.Equal(320, image.Width);
-        Assert.Equal(98, image.Height);
+        // Declared intrinsic size from StackComponentManifest's SurfacePrimitive("previews", ...),
+        // which derives it from StackGridPainter's cell geometry — with no frame published yet, the
+        // surface stays at that declared size rather than collapsing or stretching
+        // (SurfaceHost.CreateView builds the WriteableBitmap/Image from the same size).
+        Assert.Equal(StackGridPainter.IntrinsicWidth, image.Width);
+        Assert.Equal(StackGridPainter.IntrinsicHeight, image.Height);
         var bitmap = Assert.IsType<WriteableBitmap>(image.Source);
-        Assert.Equal(320, bitmap.PixelSize.Width);
-        Assert.Equal(98, bitmap.PixelSize.Height);
+        Assert.Equal(StackGridPainter.IntrinsicWidth, bitmap.PixelSize.Width);
+        Assert.Equal(StackGridPainter.IntrinsicHeight, bitmap.PixelSize.Height);
+
+        // The "Open folder" row, inside the flyout and wrapped in the bar's own themed button so it
+        // inherits the active skin's hover/focus/activation (bevel-5nx3 gap 4).
+        var openRow = Assert.Single(flyoutPanel.Children.OfType<Button>());
+        Assert.Equal("Open folder", Assert.IsType<TextBlock>(openRow.Content).Text);
 
         // 4. Render the host's View for real and count non-background pixels INSIDE the glyph's own
         // bounds. Every assertion above is purely structural — a glyph whose Canvas carries shapes

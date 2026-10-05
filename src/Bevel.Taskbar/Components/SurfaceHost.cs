@@ -89,6 +89,21 @@ public sealed class SurfaceHost
     }
 
     /// <summary>
+    /// As <see cref="SlotOf"/>, but null instead of a <see cref="KeyNotFoundException"/> for a surface
+    /// that has no slot yet. Stacks-switchover Task 6: a COMPONENT has to name its slot in every
+    /// <see cref="SurfaceFrame"/> it publishes, and the slot is not assigned until
+    /// <see cref="CreateView"/> runs — which happens in <c>ApplyCoreAsync</c>'s UI-thread hop, strictly
+    /// AFTER the channel's <c>ConnectAsync</c>. So "no slot yet" is an ordinary, expected answer on a
+    /// component's first paint, not an error, and the throwing overload would make a component's own
+    /// start-up race the bar's exception.
+    /// </summary>
+    public uint? TrySlotOf(string instanceId, string primitiveKey)
+    {
+        lock (_gate)
+            return _slots.TryGetValue((instanceId, primitiveKey), out var slot) ? slot : null;
+    }
+
+    /// <summary>
     /// Builds the control that displays a surface. The accessible name and role come from the
     /// MANIFEST and are mandatory there, so this never has to invent them. A <see
     /// cref="WriteableBitmap"/> at the primitive's declared intrinsic size becomes the Image's

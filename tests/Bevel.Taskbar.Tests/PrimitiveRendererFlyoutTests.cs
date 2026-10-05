@@ -83,13 +83,19 @@ public class PrimitiveRendererFlyoutTests
         var manifest = StackComponentManifest.Create();
         var strip = Assert.IsType<StackPanel>(
             PrimitiveRenderer.RenderAll(manifest.View, Empty(), 16, (_, _, _) => { }));
-        Assert.Equal(2, strip.Children.Count);
+        // Three arms as of stacks-switchover Task 6, which completed the declared tree: the glyph,
+        // the boolean attention cue the legacy "New items" dot became, and the flyout.
+        Assert.Equal(3, strip.Children.Count);
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
         Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
         Assert.Null(glyphButton.Flyout);
 
-        var flyoutButton = Assert.IsType<Button>(strip.Children[1]);
+        // The cue is NOT a Button: PrimitiveRenderer excludes an AttentionPrimitive from the
+        // interactive wrapper by primitive type, so "tapped the dot" is a gesture that cannot exist.
+        Assert.IsType<ContentControl>(strip.Children[1]);
+
+        var flyoutButton = Assert.IsType<Button>(strip.Children[2]);
         Assert.NotNull(flyoutButton.Flyout);
     }
 }
