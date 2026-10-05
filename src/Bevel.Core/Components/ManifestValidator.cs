@@ -57,6 +57,14 @@ public static class ManifestValidator
                 case FlyoutPrimitive f:
                     ValidateView(f.Children ?? Array.Empty<ComponentPrimitive>(), errors);
                     break;
+                case AttentionPrimitive a:
+                    // Same obligation as SurfacePrimitive's accessible name, and for the same
+                    // reason: a purely visual cue with an empty name is invisible to assistive
+                    // technology, which would be an accessibility regression versus the legacy dot
+                    // it replaces (that dot's "New items" text alternative is not optional).
+                    if (string.IsNullOrWhiteSpace(a.AccessibleName))
+                        errors.Add($"attention cue '{a.Key}' must declare an accessible name");
+                    break;
             }
         }
     }

@@ -36,7 +36,19 @@ public static class PrimitiveRenderer
         // Fix round 1, Finding 1: a separator is never interactive — no sink, no wrapper, no focus,
         // no tab stop. A divider that can be tabbed to and activated is wrong regardless of what the
         // contract permits.
-        if (primitive is SeparatorPrimitive) return visual;
+        //
+        // Task 3 DECISION: an AttentionPrimitive gets the identical bare treatment, for the same
+        // reason, not a new one. The legacy "New items" dot it generalizes was never clickable
+        // itself — it is a passive indicator that happened to sit visually on top of the stack's
+        // already-clickable button (TaskBadge's own IsHitTestVisible="False" on the unread pill is
+        // the same call for the same reason). Wrapping it in its own Button would invent a gesture
+        // ("tapped the dot") that no component has ever had a reason to handle, purely because the
+        // wrapper rule defaults to "interactive unless told otherwise". So it is excluded here by
+        // PRIMITIVE type, same as Separator — not via NotWrappedProperty, which exists for the
+        // different problem of a visual whose TYPE alone can't say whether Build() already made it
+        // interactive (Flyout, Surface). An attention cue never needs that: it is non-interactive
+        // regardless of what Build() returns for it.
+        if (primitive is SeparatorPrimitive or AttentionPrimitive) return visual;
 
         if (GetNotWrapped(visual))
         {
@@ -154,6 +166,34 @@ public static class PrimitiveRenderer
                 return host;
             }
 
+            case AttentionPrimitive attention:
+            {
+                // A boolean cue, not a count — deliberately a DIFFERENT shape from TaskBadge's pill
+                // (a plain filled dot, no content) so the two affordances stay visually distinct at
+                // a glance even sitting in the same row of primitives: a pill with a number inside
+                // reads as "N of something"; a bare dot reads as "look here", which is exactly what
+                // the legacy 6px "New items" dot communicated. Built the SAME way the pill is built —
+                // a ContentControl whose ControlTheme templates a Border and clamps CornerRadius past
+                // any plausible half-height — just with no ContentPresenter, because there is never a
+                // number to show inside it.
+                var diameter = AttentionDiameter(glyphSize);
+                var host = new ContentControl
+                {
+                    Width = diameter,
+                    Height = diameter,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsVisible = IsTruthy(Value(state, attention.Key)),
+                };
+                host[!ContentControl.ThemeProperty] = new DynamicResourceExtension("Bevel.Theme.TaskAttention");
+                AutomationProperties.SetName(host, attention.AccessibleName);
+                // Task 1 parity (same obligation BadgePrimitive honours below): a later publish must
+                // re-apply the EXACT same truthy rule a fresh build would, including hiding again
+                // when the flag goes false.
+                host.SetValue(ValueSinkProperty, MakeSink(v => host.IsVisible = IsTruthy(v)));
+                targets?.Record(state.InstanceId, attention.Key, host);
+                return host;
+            }
+
             case SeparatorPrimitive:
             {
                 var d = new Border { Width = 1, Margin = new Avalonia.Thickness(2, 2) };
@@ -230,7 +270,7 @@ public static class PrimitiveRenderer
                 // Verified against ManifestValidator.ValidateView (Bevel.Core.Components): it has no
                 // default arm either, so it does not specifically reject an unrecognised primitive
                 // type — and today nothing CAN produce one anyway, since ComponentPrimitive is a
-                // closed six-variant hierarchy and no manifest is deserialized from external data yet
+                // closed seven-variant hierarchy and no manifest is deserialized from external data yet
                 // (every manifest is built in C#, e.g. StackComponentManifest). This arm is therefore
                 // unreachable in production today. It stays as defence-in-depth: if a future
                 // contract version adds a seventh primitive, or an older build reads a manifest from
@@ -261,6 +301,26 @@ public static class PrimitiveRenderer
     /// </summary>
     private static int ParseCount(string? raw, int fallback)
         => int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : fallback;
+
+    /// <summary>
+    /// The ONE place "truthy" is defined for the component vocabulary (Task 3 brief: define it once,
+    /// explicitly, not as scattered <c>== "true"</c> comparisons). <c>bool.TryParse</c> matches how
+    /// components already publish booleans (<c>TaskbarComponentsMigration.B</c>: "true"/"false",
+    /// case-insensitively parseable), and mirrors <see cref="ParseCount"/>'s own choice for an
+    /// <see cref="AttentionPrimitive"/>'s bad-data case: nothing published, an empty string, or
+    /// anything that fails to parse is NOT truthy, so the cue hides rather than throwing — the same
+    /// decision a badge makes for an unparseable count.
+    /// </summary>
+    private static bool IsTruthy(string? raw) => bool.TryParse(raw, out var b) && b;
+
+    /// <summary>
+    /// An <see cref="AttentionPrimitive"/>'s dot diameter, proportional to the SAME glyphSize every
+    /// sibling primitive renders at (GlyphPrimitive already ties its own size to it) — so a
+    /// Large-icons bar grows the dot too, instead of a literal pixel size fighting that lever. The
+    /// floor keeps it from vanishing at the smallest configured icon size; the ratio is close to the
+    /// legacy dot's 6px against its 16px icon.
+    /// </summary>
+    private static double AttentionDiameter(int glyphSize) => Math.Max(6.0, glyphSize / 3.0);
 
     /// <summary>
     /// Declares that a primitive's Build() visual must NOT be wrapped in the bar's interactive

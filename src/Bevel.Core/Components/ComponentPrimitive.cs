@@ -19,6 +19,23 @@ public sealed record BadgePrimitive(string Key, int Count) : ComponentPrimitive(
 /// <summary>A themed divider.</summary>
 public sealed record SeparatorPrimitive(string Key) : ComponentPrimitive(Key);
 
+/// <summary>
+/// A boolean attention cue — "this needs a look", distinct from <see cref="BadgePrimitive"/>'s
+/// count. Visible exactly when the published value for <see cref="ComponentPrimitive.Key"/> parses
+/// as a truthy flag (see <c>PrimitiveRenderer</c>'s single definition of "truthy" for the exact
+/// rule); hidden otherwise, including when nothing has been published yet or the value fails to
+/// parse. Generalizes the legacy folder stack's "New items" dot, which a count primitive has
+/// nowhere to carry — a boolean and a count are different affordances with different visual
+/// treatments in every skin, so this is its own primitive rather than an overload of
+/// <see cref="BadgePrimitive"/> (plan contract decision 1).
+/// </summary>
+/// <param name="AccessibleName">
+/// Mandatory, like <see cref="SurfacePrimitive.AccessibleName"/>: a purely visual cue is invisible
+/// to assistive technology, and the legacy dot it replaces has a text alternative ("New items")
+/// today. <see cref="ManifestValidator"/> rejects an empty one.
+/// </param>
+public sealed record AttentionPrimitive(string Key, string AccessibleName) : ComponentPrimitive(Key);
+
 /// <summary>A popup whose children are themselves primitives.</summary>
 public sealed record FlyoutPrimitive(string Key, IReadOnlyList<ComponentPrimitive> Children)
     : ComponentPrimitive(Key);

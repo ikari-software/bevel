@@ -13,6 +13,10 @@
             <ResourceDictionary.MergedDictionaries>
                 <!-- The unread/attention pill on a task button (bevel-ijln) — theme-tokened, code-drawn. -->
                 <ResourceInclude Source="avares://Bevel.Taskbar/TaskBadge.axaml" />
+                <!-- The component vocabulary's boolean attention cue (bevel-k3pr / Task 3) — theme-tokened,
+                     code-drawn; see TaskAttention.axaml for why its shape deliberately differs from the
+                     count pill above. -->
+                <ResourceInclude Source="avares://Bevel.Taskbar/TaskAttention.axaml" />
             </ResourceDictionary.MergedDictionaries>
             <!-- Task-button glyph edge in logical px (bevel-c54t). Declared here as the Normal-tier default
                  and REPLACED at runtime from TaskbarTheme.TaskIconSize (see ApplyTaskIconMetric) whenever

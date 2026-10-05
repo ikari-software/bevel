@@ -2,6 +2,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
+using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -168,6 +169,109 @@ public class PrimitiveRendererTests
     [AvaloniaFact]
     public void A_badge_with_an_unparseable_count_hides_rather_than_throwing()
         => Assert.False(Render(new BadgePrimitive("unread", 0), State(("unread", "lots"))).IsVisible);
+
+    // Task 3 (bevel-k3pr): AttentionPrimitive — a BOOLEAN cue, distinct from BadgePrimitive's count.
+    // Not wrapped in the bar's interactive Button (same decision as SeparatorPrimitive, see Render()'s
+    // own comment on that early return), so these read the Render() return value directly rather than
+    // drilling through Assert.IsType<Button>(c).Content the way every wrapped primitive's tests do.
+
+    [AvaloniaFact]
+    public void An_attention_cue_is_visible_when_its_published_value_is_truthy()
+        => Assert.True(Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true"))).IsVisible);
+
+    [AvaloniaFact]
+    public void An_attention_cue_is_hidden_when_its_published_value_is_false()
+        => Assert.False(Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "false"))).IsVisible);
+
+    [AvaloniaFact]
+    public void An_attention_cue_is_hidden_when_nothing_has_been_published()
+        => Assert.False(Render(new AttentionPrimitive("hasNew", "New items")).IsVisible);
+
+    [AvaloniaFact]
+    public void An_attention_cue_with_an_unparseable_value_hides_rather_than_throwing()
+        => Assert.False(
+            Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "lots"))).IsVisible);
+
+    [AvaloniaFact]
+    public void An_attention_cue_carries_its_accessible_name()
+    {
+        var c = Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true")));
+        Assert.Equal("New items", AutomationProperties.GetName(c));
+    }
+
+    [AvaloniaFact]
+    public void An_attention_cue_is_not_wrapped_in_a_button_and_carries_no_input_sink()
+    {
+        var c = Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true")));
+        Assert.IsType<ContentControl>(c);   // NOT Assert.IsType<Button>(c).Content
+        Assert.False(PrimitiveRenderer.TryInvokeInput(c, "tapped"));
+    }
+
+    // Task 1 parity (bevel-4jmz): a published value updates the cue IN PLACE, re-applying the exact
+    // same truthy rule a fresh build would — including hiding again on a later false/unparseable value.
+    [AvaloniaFact]
+    public void An_attention_cues_live_update_re_applies_the_same_truthy_rule()
+    {
+        var c = Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "false")));
+        Assert.False(c.IsVisible);
+
+        Assert.True(PrimitiveRenderer.TryApplyValue(c, "true"));
+        Assert.True(c.IsVisible);
+
+        Assert.True(PrimitiveRenderer.TryApplyValue(c, "nonsense"));
+        Assert.False(c.IsVisible);
+    }
+
+    // The design obligation the token idiom doesn't discharge on its own: the brush must actually
+    // resolve from Bevel.Brush.Highlight — the same key TaskBadge's pill uses — under BOTH skins, not
+    // just whichever one happens to be active by default when this test runs.
+    [AvaloniaFact]
+    public void An_attention_cues_fill_resolves_from_the_highlight_token_under_both_skins()
+    {
+        foreach (var themeId in new[] { "win2000", "luna" })
+        {
+            Assert.True(Bevel.UI.ThemeService.Apply(themeId));
+            try
+            {
+                var c = Assert.IsType<ContentControl>(
+                    Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true"))));
+
+                // Bevel.Theme.TaskAttention is scoped to TaskbarView.axaml's own Resources (merged via
+                // ResourceInclude, same as Bevel.Theme.TaskBadge) rather than Application-level, so a
+                // bare Window needs the same ResourceInclude merged in before the Theme DynamicResource
+                // on the control can resolve — exactly what TaskbarView.axaml does for the real bar.
+                var window = new Window
+                {
+                    SystemDecorations = SystemDecorations.None,
+                    Resources = new ResourceDictionary
+                    {
+                        MergedDictionaries =
+                        {
+                            new ResourceInclude(new Uri("avares://Bevel.Taskbar/"))
+                            {
+                                Source = new Uri("avares://Bevel.Taskbar/TaskAttention.axaml"),
+                            },
+                        },
+                    },
+                    Content = c,
+                };
+                window.Show();
+                Dispatcher.UIThread.RunJobs();
+
+                Assert.True(Avalonia.Application.Current!.TryGetResource(
+                    "Bevel.Brush.Highlight", Avalonia.Application.Current.ActualThemeVariant, out var token));
+                var expected = Assert.IsAssignableFrom<ISolidColorBrush>(token);
+                var actual = Assert.IsAssignableFrom<ISolidColorBrush>(c.Background);
+                Assert.Equal(expected.Color, actual.Color);
+
+                window.Close();
+            }
+            finally
+            {
+                Bevel.UI.ThemeService.Apply("win2000");
+            }
+        }
+    }
 
     // Fix round 1, Finding 2: a separator is non-interactive (Finding 1, item 3), so Render() returns
     // it bare — no Button wrapper — and this now asserts its actual shape (type, width, and that its

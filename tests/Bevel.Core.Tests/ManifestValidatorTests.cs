@@ -57,6 +57,22 @@ public class ManifestValidatorTests
         Assert.Contains(r.Errors, e => e.Contains("accessible role"));
     }
 
+    // Task 3 (bevel-k3pr): AttentionPrimitive carries the same mandatory-accessible-name obligation
+    // as SurfacePrimitive, and for the same reason — a purely visual cue is invisible to assistive
+    // technology, and the legacy "New items" dot it replaces has a text alternative today.
+    [Fact]
+    public void An_attention_cue_without_an_accessible_name_is_rejected()
+    {
+        var m = Clock(new AttentionPrimitive("hasNew", AccessibleName: ""));
+        var r = ManifestValidator.Validate(m);
+        Assert.False(r.IsValid);
+        Assert.Contains(r.Errors, e => e.Contains("accessible name"));
+    }
+
+    [Fact]
+    public void An_attention_cue_with_an_accessible_name_validates()
+        => Assert.True(ManifestValidator.Validate(Clock(new AttentionPrimitive("hasNew", "New items"))).IsValid);
+
     [Fact]
     public void An_empty_id_is_rejected()
         => Assert.False(ManifestValidator.Validate(Clock() with { Id = "" }).IsValid);

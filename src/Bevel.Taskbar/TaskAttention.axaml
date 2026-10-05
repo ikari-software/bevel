@@ -1,0 +1,42 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!--
+      The boolean attention cue (bevel-k3pr / Task 3) — "this needs a look", not a count. Generalizes
+      the folder stack's legacy "New items" dot into the component vocabulary: BadgePrimitive is a
+      COUNT, this is a FLAG, and the two must read as different affordances at a glance even when
+      they sit in the same row of primitives — a pill with a number inside says "N of something"; a
+      bare filled dot says "look here", which is exactly what the legacy 6px dot communicated and
+      the only shape question this control answers.
+
+      All colour comes from theme tokens, never the legacy's hardcoded #2E86D8: the fill is
+      Bevel.Brush.Highlight — the SAME key TaskBadge.axaml's pill uses, for the SAME reason. It is
+      the Win2000 scheme's highlight colour under Win2000, the variant's blue/olive/silver under
+      Luna, and both runtime recolor engines (ColorSchemeService via SchemeAliases, LunaVariantService)
+      already own that key, so a live scheme/variant switch repaints this cue for free — nothing
+      extra to Clear().
+
+      Built the SAME way TaskBadge's pill is built — a ContentControl whose template is a Border
+      with CornerRadius clamped well past any plausible half-height, so it renders a true circle at
+      any size Width/Height are given — just with no ContentPresenter, because an attention cue
+      never has a number to show inside it (that is what makes it visually distinct from the badge).
+      Width/Height are NOT set here: PrimitiveRenderer computes them from the same glyphSize every
+      sibling primitive renders at (GlyphPrimitive already ties its own size to it), so a Large-
+      icons bar grows the dot too, instead of a literal pixel size here fighting that lever.
+
+      IsHitTestVisible is False for the same reason TaskBadge's pill is: a purely visual cue reports
+      no gesture of its own. PrimitiveRenderer never wraps this primitive in the bar's interactive
+      Button either (see PrimitiveRenderer.Render's SeparatorPrimitive-or-AttentionPrimitive early
+      return) — this is belt-and-braces, in case some future composition ever layers the cue over
+      another control the way the legacy dot overlaid the folder icon.
+    -->
+    <ControlTheme x:Key="Bevel.Theme.TaskAttention" TargetType="ContentControl">
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
+        <Setter Property="Template">
+            <ControlTemplate>
+                <Border Background="{TemplateBinding Background}" CornerRadius="99" ClipToBounds="True" />
+            </ControlTemplate>
+        </Setter>
+    </ControlTheme>
+</ResourceDictionary>
