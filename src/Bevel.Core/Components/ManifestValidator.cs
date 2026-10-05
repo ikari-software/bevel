@@ -34,9 +34,45 @@ public static class ManifestValidator
         }
 
         if (m.View is null) errors.Add("view must not be null");
-        else ValidateView(m.View, errors);
+        else
+        {
+            // Keys are UNIQUE across the WHOLE view, nesting included — the same obligation the
+            // settings schema above already carries, and for a sharper reason. A primitive's key is
+            // what a published value is addressed to: the bar records one render target per
+            // (instance, key) and routes every ComponentState.Values entry and every
+            // DismissFlyoutRequest through that table. Two primitives sharing a key means the second
+            // record silently REPLACES the first, so one of them stops responding to publishes
+            // altogether — a component that looks correct and is half-dead, with no error anywhere.
+            //
+            // Reachable in a new way since the anchor landed (stacks-switchover Task 7): an anchor
+            // sits inside its own flyout's declaration, so `new FlyoutPrimitive("grid", …,
+            // Anchor: new GlyphPrimitive("grid", …))` reads naturally and validated clean. Both then
+            // record under "grid" and the flyout's dismiss sink is the one that loses. New vocabulary
+            // is where its own invariants belong, rather than in a sweep later.
+            ValidateKeysUnique(m.View, new HashSet<string>(StringComparer.Ordinal), errors);
+            ValidateView(m.View, errors);
+        }
 
         return new ManifestValidation(errors.Count == 0, errors);
+    }
+
+    /// <summary>
+    /// Walks the whole declared view — children and anchors alike — reporting any key used twice.
+    /// Empty keys are skipped: <see cref="ValidateView"/> already reports those, and counting them
+    /// here would add a confusing "duplicate primitive key ''" beside the real diagnostic.
+    /// </summary>
+    private static void ValidateKeysUnique(
+        IReadOnlyList<ComponentPrimitive> view, HashSet<string> seen, List<string> errors)
+    {
+        foreach (var p in view ?? Array.Empty<ComponentPrimitive>())
+        {
+            if (!string.IsNullOrWhiteSpace(p.Key) && !seen.Add(p.Key))
+                errors.Add($"duplicate primitive key '{p.Key}'");
+
+            if (p is not FlyoutPrimitive f) continue;
+            ValidateKeysUnique(f.Children ?? Array.Empty<ComponentPrimitive>(), seen, errors);
+            if (f.Anchor is { } anchor) ValidateKeysUnique(new[] { anchor }, seen, errors);
+        }
     }
 
     private static void ValidateView(IReadOnlyList<ComponentPrimitive> view, List<string> errors)

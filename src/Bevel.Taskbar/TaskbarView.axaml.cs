@@ -92,13 +92,21 @@ public partial class TaskbarView : UserControl
     /// <summary>
     /// Flyouts already wired into the menu scope, so each is subscribed exactly once.
     ///
-    /// <para>WEAK keys (Task 7 fix round 1). This set used to hold strong references, which was
-    /// harmless while every entry was one of the handful of flyouts built with the view and living
-    /// as long as it. Component slots changed that: <see cref="ScopeComponentFlyouts"/> runs on
-    /// every apply, and every apply REPLACES each slot's controls — so a settings change or a live
-    /// component list edit left the old slot's <c>Flyout</c> pinned here forever, together with the
-    /// whole control tree it anchors. A conditional weak table lets a retired flyout be collected
-    /// while still answering "have I wired this one?" for the live ones.</para>
+    /// <para>WEAK keys (Task 7 fix round 1; justification corrected in fix round 2). This used to be
+    /// a strongly-referencing <see cref="HashSet{T}"/>, which was harmless while every entry was one
+    /// of the handful of flyouts built with the view and living as long as it. Component slots
+    /// changed that: <see cref="ScopeComponentFlyouts"/> runs on every apply, and every apply
+    /// REPLACES each slot's controls, so a settings change or a live component-list edit retires the
+    /// flyout the old slot owned.</para>
+    ///
+    /// <para>The direction of the reference is the whole point, and the first version of this comment
+    /// had it backwards. The <c>Opened</c>/<c>Closed</c> handlers live ON the flyout and capture
+    /// <c>this</c>, so they keep the VIEW alive from the flyout — never the flyout alive from the
+    /// view. Once a retired slot is dropped, therefore, NOTHING pins its flyout except this table,
+    /// which made the strong set the sole leak: it accumulated one dead flyout, and the control tree
+    /// each anchors, per apply for the life of the bar. Weak keys remove that last reference while
+    /// still answering "have I wired this one?" for the live ones. (The value is a shared static
+    /// sentinel for the same reason — a value that referenced its own key would resurrect it.)</para>
     /// </summary>
     private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
         Avalonia.Controls.Primitives.FlyoutBase, object> _scopedFlyouts = new();
@@ -378,9 +386,9 @@ public partial class TaskbarView : UserControl
     ///
     /// <para>Walks the LOGICAL tree, not the visual one: a slot is attached to the host's panel but a
     /// freshly-applied slot may not have been laid out yet, and a visual-tree walk would then find
-    /// nothing. <c>WireFlyoutScope</c> is idempotent (a <see cref="HashSet{T}"/> of already-wired
-    /// flyouts), so re-walking on every apply costs a few reference comparisons and never
-    /// double-subscribes.</para>
+    /// nothing. <c>WireFlyoutScope</c> is idempotent — it dedupes through <see cref="_scopedFlyouts"/>,
+    /// a weak-keyed table of the flyouts already wired — so re-walking on every apply costs a few
+    /// reference comparisons and never double-subscribes.</para>
     /// </summary>
     private void ScopeComponentFlyouts(ComponentBarHost host)
     {

@@ -4,6 +4,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
@@ -262,8 +263,18 @@ public class StacksSwitchoverTests : IDisposable
         var slot = Assert.Single(view.ComponentHost!.Slots);
         await ComposedStackRig.PumpForPaintAsync(view.ComponentHost!, slot.InstanceId, 2000);
 
+        // Everything below goes through the automation PEER, not AutomationProperties: the property
+        // being right while the peer exposes nothing is the exact false positive this repository has
+        // shipped twice (ComponentSlot.Inert and the attention cue both needed a ControlTypeOverride
+        // and an AccessibilityView on top of the name, because the default peer reports
+        // ControlType=None and is filtered out of both UIA views). A property assertion here would
+        // keep passing if SurfaceHost.CreateView stopped setting those.
         var surface = ComposedStackRig.Surface(slot);
-        Assert.Equal("Recent items", AutomationProperties.GetName(surface));
+        var peer = ComposedStackRig.Peer(surface);
+        Assert.Equal(AutomationControlType.List, peer.GetAutomationControlType());
+        Assert.True(peer.IsControlElement(), "the grid is filtered out of UIA's control view");
+        Assert.True(peer.IsContentElement(), "the grid is filtered out of UIA's content view");
+        Assert.Equal("Recent items", peer.GetName());
 
         var first = await ComposedStackRig.PumpForNameChangeAsync(surface, Key.Right, "Recent items");
         Assert.False(string.IsNullOrWhiteSpace(first), "the surface never announced a focused cell");

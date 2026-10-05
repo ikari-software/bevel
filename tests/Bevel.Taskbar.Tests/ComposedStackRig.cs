@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Headless;
@@ -67,18 +68,31 @@ internal static class ComposedStackRig
     }
 
     /// <summary>
-    /// Presses <paramref name="key"/> on the surface and pumps until its automation name moves off
-    /// <paramref name="from"/>, then returns the new one. The focus move is coalesced through the
-    /// component's repaint/publish gates and lands back on the bar a dispatcher turn later, so the
-    /// name cannot be read synchronously after the key.
+    /// The surface's automation PEER — what a screen reader actually talks to.
+    ///
+    /// <para>Read through the peer, never through <c>AutomationProperties.GetName</c>: this
+    /// repository has twice shipped an accessibility defect where the attached property was set
+    /// correctly and the peer still exposed nothing (<c>ComponentSlot.Inert</c> and the attention
+    /// cue both needed <c>ControlTypeOverride</c>/<c>AccessibilityView</c> on top of the name,
+    /// because the default peer reported ControlType=None and filtered the element out of both UIA
+    /// views). A test asserting the property is blind to exactly that failure.</para>
+    /// </summary>
+    public static AutomationPeer Peer(Control control) => ControlAutomationPeer.CreatePeerForElement(control);
+
+    /// <summary>
+    /// Presses <paramref name="key"/> on the surface and pumps until the name its automation PEER
+    /// reports moves off <paramref name="from"/>, then returns the new one. The focus move is
+    /// coalesced through the component's repaint/publish gates and lands back on the bar a dispatcher
+    /// turn later, so the name cannot be read synchronously after the key.
     /// </summary>
     public static async Task<string> PumpForNameChangeAsync(Control surface, Key key, string from)
     {
+        var peer = Peer(surface);
         surface.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key });
         await PumpAsync(
-            () => AutomationProperties.GetName(surface) is { } n && n != from && n.Length > 0,
+            () => peer.GetName() is { Length: > 0 } n && n != from,
             TimeSpan.FromSeconds(5));
-        return AutomationProperties.GetName(surface) ?? "";
+        return peer.GetName() ?? "";
     }
 
     /// <summary>
