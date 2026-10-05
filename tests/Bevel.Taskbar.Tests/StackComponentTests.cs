@@ -1040,20 +1040,16 @@ public class StackComponentTests : IDisposable
         await using var _ = component;
         await component.ConnectAsync(instance, CancellationToken.None);
 
-        var captured = new StringWriter();
-        var previous = Console.Error;
-        try
-        {
-            Console.SetError(captured);
-            await AssignAsync(component, instance, count: 0, revision: 9);
-            await AssignAsync(component, instance, count: 0, revision: 8);   // stale
-        }
-        finally
-        {
-            Console.SetError(previous);
-        }
+        // The report is written from a POOL thread now (fix round 4, finding O: the drop happens on
+        // the UI thread, so the file append must not), so the capture is WAITED FOR before stderr is
+        // restored — see StderrCapture for why neither StringWriter nor TextWriter.Synchronized works.
+        using var captured = new StderrCapture();
 
-        Assert.Contains("stale surface assignment", captured.ToString(), StringComparison.Ordinal);
+        await AssignAsync(component, instance, count: 0, revision: 9);
+        await AssignAsync(component, instance, count: 0, revision: 8);   // stale
+
+        Assert.True(captured.WaitFor("stale surface assignment"),
+            $"the dropped stale assignment was never reported anywhere; captured: {captured.Text}");
     }
 
     /// <summary>

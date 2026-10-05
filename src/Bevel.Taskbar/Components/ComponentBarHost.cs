@@ -755,11 +755,16 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // Costs this surface its pixels, visibly, rather than silently downgrading a guarantee.
         if (!EnsureRegionDirectory())
         {
-            TaskbarLog.Swallowed(
-                $"surface assignment withheld {assignment.InstanceId}:{assignment.PrimitiveKey}",
-                new InvalidOperationException(
-                    $"region directory '{_surfaces.RegionDirectory}' could not be restricted to the "
-                    + "user, and SurfaceAssignment promises a writer that it is"));
+            // Info, not Swallowed (fix round 4, finding O). "Your stack shows no previews and
+            // nothing is wrong anywhere" is precisely a state nobody can explain from the bar
+            // alone — the kind Info exists for — and Swallowed was measured in round 3 to reach
+            // only an attached debugger. OffThread because PushAssignment is reached from
+            // ApplyRequest on the UI thread.
+            TaskbarLog.InfoOffThread(
+                $"surface assignment withheld for {assignment.InstanceId}:{assignment.PrimitiveKey}: "
+                + $"region directory '{_surfaces.RegionDirectory}' could not be restricted to the "
+                + "user, and SurfaceAssignment promises a writer that it is — this surface will "
+                + "show nothing until that is fixed");
             return;
         }
 
@@ -867,22 +872,63 @@ public sealed class ComponentBarHost : IAsyncDisposable
         try
         {
             var directory = _surfaces.RegionDirectory;
+
+            // Nothing to reclaim, and deliberately NOT created just to be swept: an absent
+            // directory is created by EnsureRegionDirectory when the first assignment needs it.
+            // Racing creation between here and the check is harmless — there is nothing in a
+            // just-created directory to reclaim.
             if (!Directory.Exists(directory)) return;
+
+            // FIX ROUND 4 (finding N) — VERIFY BEFORE DELETING, not after. This used to sweep first
+            // and let EnsureRegionDirectory vouch for the directory later, on the first assignment.
+            // That inverts round 3's own finding-I reasoning: the bar withholds a PATH it cannot
+            // vouch for, so it certainly must not DELETE inside a directory it cannot vouch for.
+            // Deletion is the more dangerous of the two operations, so its precondition cannot be
+            // the weaker one — a directory that is not ours, or not restricted to us, is one whose
+            // contents we have no business removing.
+            //
+            // NOT COVERED BY A TEST, deliberately and with the measurements rather than a shrug.
+            // This branch is reachable only when the directory EXISTS and still cannot be prepared,
+            // and (a) on Windows that state does not exist — EnsureDirectory's verdict there is
+            // CreateDirectory followed by Directory.Exists, so existence implies verification; (b)
+            // the real scenario it guards is an existing $TMPDIR/bevel-surfaces owned by ANOTHER
+            // USER, whose chmod fails, which needs a second account to reproduce. Two attempts at a
+            // test were deleted rather than kept green: "nothing was deleted" does not discriminate
+            // (with both guards removed, Directory.GetFiles throws into the catch below and nothing
+            // is deleted anyway), and the deliberate-skip line is unreachable for an absent
+            // directory because the Exists check above returns first. The sibling half — a path the
+            // bar cannot prepare never being SENT — is covered and does discriminate
+            // (No_assignment_is_sent_when_the_region_directory_cannot_be_secured).
+            if (!EnsureRegionDirectory())
+            {
+                TaskbarLog.Info(
+                    $"surface region sweep skipped: '{directory}' could not be restricted to the "
+                    + "user, so its contents are not ours to delete");
+                return;
+            }
+
             foreach (var orphan in Directory.GetFiles(directory, SurfaceRegions.RegionFilePattern))
             {
                 try { File.Delete(orphan); }
                 catch (Exception ex)
                 {
                     // A file another live process still has mapped cannot be deleted on Windows.
-                    // Harmless: the name is derived from the instance and geometry, so the next
-                    // writer re-attaches to a matching region rather than being blocked by it.
-                    TaskbarLog.Swallowed($"surface region sweep {Path.GetFileName(orphan)}", ex);
+                    // Reported through Info, not Swallowed (fix round 4, finding O): a region that
+                    // would not go away is one of the few states nobody can explain from the bar
+                    // alone, and Swallowed reaches only an attached debugger (measured in round 3).
+                    // Harmless in itself — the name is derived from the instance and geometry, so
+                    // the next writer re-attaches to a matching region rather than being blocked.
+                    TaskbarLog.Info(
+                        $"surface region sweep could not delete '{Path.GetFileName(orphan)}': "
+                        + $"{ex.GetType().Name}: {ex.Message}");
                 }
             }
         }
         catch (Exception ex)
         {
-            TaskbarLog.Swallowed($"surface region sweep {_surfaces.RegionDirectory}", ex);
+            TaskbarLog.Info(
+                $"surface region sweep of '{_surfaces.RegionDirectory}' failed: "
+                + $"{ex.GetType().Name}: {ex.Message}");
         }
     }
 

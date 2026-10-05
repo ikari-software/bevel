@@ -258,7 +258,7 @@ public sealed class SurfaceRegionCache : IDisposable
         // lock the posted BLIT takes on the UI thread, and would add a second simultaneously-held
         // monitor pair to a feature whose lock inventory says there is exactly one.
         var report = Apply(key, path, maxBgraBytes, revision);
-        if (report is not null) TaskbarLog.Info(report);
+        if (report is not null) TaskbarLog.InfoOffThread(report);   // UI thread via the blit/apply paths
     }
 
     /// <summary>The locked half of <see cref="Set"/>. Returns a line to report, or null when there is
@@ -338,6 +338,32 @@ public sealed class SurfaceRegionCache : IDisposable
     public SurfaceFrameBuffer? Find(string key)
     {
         if (string.IsNullOrEmpty(key)) return null;
+
+        // Reported AFTER the lock, like Set's (fix round 4, finding O). This method runs on the UI
+        // thread inside the posted blit, and TaskbarLog's always-on sink appends to the process log;
+        // calling a logger under _gate also contradicted the lock inventory this feature now records
+        // in CODEMAP.md. The mapping OPEN stays under the gate deliberately — see the <remarks/>.
+        var region = Attach(key, out var failure);
+        if (failure is not null) TaskbarLog.InfoOffThread(failure);
+        return region;
+    }
+
+    /// <summary>
+    /// The locked half of <see cref="Find"/>: resolves the key to a cached or freshly-attached
+    /// region, and hands back a line to report instead of reporting it under the monitor.
+    /// </summary>
+    /// <remarks>
+    /// <para>The mmap OPEN happens under <c>_gate</c> on purpose, and that is the one piece of I/O
+    /// the inventory's "no I/O under this lock" rule excepts: it is bounded (a single
+    /// <c>MemoryMappedFile</c> open), it is cached, and the alternative — releasing the lock to open
+    /// and re-taking it to store — lets two blits open the same region concurrently and leak one of
+    /// the two mappings. A failed open is deliberately NOT cached, so it is retried on the next
+    /// frame rather than remembered as a permanent miss; that is also why the report below must not
+    /// be a per-frame log line on a hot path, and why it is emitted outside the lock.</para>
+    /// </remarks>
+    private SurfaceFrameBuffer? Attach(string key, out string? failure)
+    {
+        failure = null;
         lock (_gate)
         {
             if (_disposed) return null;
@@ -354,7 +380,8 @@ public sealed class SurfaceRegionCache : IDisposable
             {
                 // CreateOrOpen's reader role is documented not to throw for an absent or foreign
                 // region, but it is still a filesystem call on a path this process does not own.
-                TaskbarLog.Swallowed($"surface region open {key}", ex);
+                failure = $"surface region '{key}' could not be opened at '{location.Path}': "
+                          + $"{ex.GetType().Name}: {ex.Message}";
                 return null;
             }
 

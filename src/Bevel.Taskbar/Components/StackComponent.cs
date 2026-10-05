@@ -295,7 +295,7 @@ public sealed class StackComponent : IComponentChannel
                 // Not an error anywhere: two correct bar-side pushes raced. Logged because the
                 // alternative — dropping it quietly — is how finding 1 stayed invisible until
                 // somebody probed the pixels.
-                TaskbarLog.Info(
+                TaskbarLog.InfoOffThread(   // UI thread: ApplyRequest calls us (round 4, finding O)
                     $"stack component {_instanceId}: dropped a stale surface assignment "
                     + $"(revision {assignment.Revision} is not newer than {current.Revision}); "
                     + "keeping the newer geometry");
