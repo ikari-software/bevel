@@ -149,7 +149,15 @@ git commit -m "feat(components): a component publishes its own accessible name a
 
 **Contract decision 1.** The legacy stack draws a 6px dot on `HasNew` with the accessible name "New items". The vocabulary has no boolean cue.
 
-**Files:** modify `ComponentPrimitive.cs`, `ManifestValidator.cs`, `PrimitiveRenderer.cs`; themes in `Bevel.Themes.Win2000` and `Bevel.Themes.Luna`; tests in `PrimitiveRendererTests.cs`, `ManifestValidatorTests.cs`.
+**Files:** modify `ComponentPrimitive.cs`, `ManifestValidator.cs`, `PrimitiveRenderer.cs`; create `src/Bevel.Taskbar/TaskAttention.axaml` and include it from `TaskbarView.axaml`; tests in `PrimitiveRendererTests.cs`, `ManifestValidatorTests.cs`.
+
+**Where theming actually lives — verified against source, and an earlier draft of this task got it wrong.** This does **not** mean editing `Bevel.Themes.Win2000` and `Bevel.Themes.Luna`. The established idiom for a taskbar-local control is a **single** `ControlTheme` in `src/Bevel.Taskbar/`, bound entirely to theme tokens, included via `ResourceInclude` in `TaskbarView.axaml`. `src/Bevel.Taskbar/TaskBadge.axaml` is the worked example — **read it first and follow it**, including its reasoning:
+
+- *"All colour comes from theme tokens, never a hardcoded macOS red: the fill is the active skin's SELECTION colour and the text its selection foreground, so the pill is the Win2000 scheme's highlight under Win2000, the variant's blue/olive/silver under Luna — and both runtime recolor engines (ColorSchemeService via SchemeAliases, LunaVariantService) already own these two keys, so it follows a live scheme/variant switch with nothing extra to `Clear()`."*
+
+That is why one theme suffices and why it is the *right* answer rather than a shortcut: the token indirection is what makes it correct under both skins and under a live colourway re-hue. Use `Bevel.Brush.Highlight` for the cue's fill for the same reason the badge does — it is already owned by both recolour engines.
+
+Two further details worth copying from `TaskBadge.axaml`: geometry is **code-drawn and antialiased as Avalonia draws it by default** (a 14px shape with AA off would be a mess, and CLAUDE.md forbids disabling it anyway), and it deliberately does **not** set `FontSize`/fixed size so it scales with the bar. The legacy dot this replaces is a 6px `Ellipse` filled `#2E86D8` with a white stroke — a hardcoded blue that must **not** survive into the component path.
 
 **Interfaces:**
 - `public sealed record AttentionPrimitive(string Key, string AccessibleName) : ComponentPrimitive(Key);`
@@ -157,7 +165,7 @@ git commit -m "feat(components): a component publishes its own accessible name a
 
 **It must carry an accessible name**, like `SurfacePrimitive` does, and the validator must reject an empty one. A purely visual cue is invisible to assistive technology, and the legacy dot it replaces *has* a text alternative today — losing that would be an accessibility regression dressed as a feature.
 
-**Both themes get a real interpretation,** per CLAUDE.md: absence of 1999 precedent increases the design work rather than shrinking scope. Win2000: the sunken-bevel idiom. Luna: its gradient/rounded idiom with the authored light direction. Neither may be a literal colour.
+**Both skins get a real interpretation for free, via tokens** — which is the point of the single-ControlTheme idiom above, not an excuse to skip design work. CLAUDE.md is explicit that absence of 1999 precedent increases the design work rather than shrinking scope, so the SHAPE is still yours to design: decide what an attention cue looks like in a bar that already draws a count as a pill, and say why. What you must not do is hardcode a colour or author two divergent themes.
 
 - [ ] **Step 1: Write the failing tests** — renders when truthy; hidden when not; hidden (not thrown) on an unparseable value; carries its accessible name; validator rejects an empty name; renders under **both** themes with its brush resolved from a `DynamicResource`, not a literal.
 - [ ] **Step 2: Run to verify they fail** · **Step 3: Implement** · **Step 4: Run**
