@@ -157,6 +157,13 @@ public sealed class RemoteComponentChannel : IComponentChannel
                 MaxBgraBytes = assignment.MaxBgraBytes,
                 DeviceWidth = assignment.DeviceWidth,
                 DeviceHeight = assignment.DeviceHeight,
+                // Fix round 1, finding 1: dropping this on the wire would silently restore the
+                // permanent stall for REMOTE components only — a third-party component would have
+                // every assignment arrive as revision 0, so after the first one every later push
+                // would look stale and be rejected. Caught by the conformance theory's own
+                // Revision assertion the moment it was added, which is the whole reason that
+                // assertion is there.
+                Revision = assignment.Revision,
             },
         };
         try
@@ -205,10 +212,17 @@ public sealed class RemoteComponentChannel : IComponentChannel
                 // SurfaceAssignment is bar→component ONLY (see AssignSurfaceAsync above and the
                 // .proto). ComponentBusServer already drops an inbound one before MessageReceived
                 // fires, so this arm is unreachable over the real wire — kept explicit, rather than
-                // falling into `default`, for the identical reason the Theme arm below is: an
-                // inbound assignment is refused HERE too instead of relying on the bus never being
-                // wrong about it. A component that could assign its own slot would defeat
-                // SurfaceOwnership entirely.
+                // falling into `default`, for the identical reason the Theme arm below is: a reader
+                // sees the direction rule stated at the site instead of having to infer it from an
+                // absence. A component that could assign its own slot would defeat SurfaceOwnership
+                // entirely.
+                //
+                // THIS ARM IS DOCUMENTATION, NOT BEHAVIOUR, and that is measured rather than
+                // assumed (fix round 1, finding 4): deleting it outright leaves
+                // RemoteComponentChannelTests 10/10 green, because `default:` is equally inert. No
+                // test can distinguish the two, so do not add one that claims to —
+                // OnBusMessage_routes_an_inbound_surface_assignment_to_no_handler is named for what
+                // it does cover (the payload reaching a handler, which is the plausible mistake).
                 break;
 
             case ComponentEnvelope.PayloadOneofCase.Theme:
@@ -267,12 +281,6 @@ public sealed class RemoteComponentChannel : IComponentChannel
     }
 
     /// <summary>
-    /// Re-checks the same binding as <see cref="HandleFrameReady"/>. Recording this against
-    /// <c>ComponentHealth</c>'s watchdog budget is separate wiring (bevel-g7wa's notes track it) —
-    /// this channel only re-validates who may speak for the instance today, which is the seam that
-    /// watchdog wiring will hang off later without having to touch this method's shape again.
-    /// </summary>
-    /// <summary>
     /// Re-checks the SAME per-instance binding every other inbound payload gets, then maps the wire
     /// message onto the closed <see cref="ComponentRequest"/> hierarchy (stacks-switchover Task 6b).
     /// The binding re-check is what stops a peer dismissing ANOTHER instance's flyout or resizing
@@ -305,6 +313,17 @@ public sealed class RemoteComponentChannel : IComponentChannel
         RequestReceived?.Invoke(mapped);
     }
 
+    /// <summary>
+    /// Re-checks the same binding as <see cref="HandleFrameReady"/>. Recording this against
+    /// <c>ComponentHealth</c>'s watchdog budget is separate wiring (bevel-g7wa's notes track it) —
+    /// this channel only re-validates who may speak for the instance today, which is the seam that
+    /// watchdog wiring will hang off later without having to touch this method's shape again.
+    /// </summary>
+    /// <remarks>Fix round 1, finding 5: this comment was orphaned above <see cref="HandleRequest"/>
+    /// when that method was inserted, leaving <c>HandleRequest</c> carrying two
+    /// <c>&lt;summary&gt;</c> blocks — the first of them about watchdogs — and this method with
+    /// none. Restored to the method it describes, because a doc comment on the wrong member is read
+    /// as intent and is therefore worse than no comment at all.</remarks>
     private void HandleHeartbeat(Heartbeat heartbeat)
     {
         lock (_gate)

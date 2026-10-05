@@ -97,10 +97,21 @@ public sealed record SurfaceFrame(
 /// are AUTHORITATIVE: a frame of any other size is refused by design
 /// (<see cref="SurfaceFrameReader.TryReadInto"/>), so a component paints what this names instead of
 /// re-deriving the bar's banker's rounding of <c>intrinsic * scale</c>.</para>
+///
+/// <para><b><paramref name="Revision"/> is not bookkeeping — it is the fix for a permanent stall</b>
+/// (fix round 1, finding 1). The bar pushes assignments from TWO places with no ordering between
+/// them: <c>ComponentBarHost.PushAssignments</c> after the apply's UI-thread hop (on a pool thread)
+/// and <c>ApplyRequest</c>'s re-assignment after an accepted resize (on the UI thread). Measured: a
+/// stale assignment winning that race leaves the component painting at a size the bar's bitmap no
+/// longer has, every frame refused BY DESIGN, and nothing re-triggers the round trip — the component
+/// only reports an intrinsic size it has not already reported — so the surface stops forever with
+/// nothing logged. A component MUST therefore ignore an assignment whose revision is not greater
+/// than the one it is already acting on; that makes the staleness DETECTABLE (it can log the drop)
+/// rather than merely survivable. Monotonic per bar, across all surfaces.</para>
 /// </summary>
 public sealed record SurfaceAssignment(
     string InstanceId, string PrimitiveKey, uint Slot, string RegionPath, int MaxBgraBytes,
-    uint DeviceWidth, uint DeviceHeight);
+    uint DeviceWidth, uint DeviceHeight, uint Revision);
 
 /// <summary>
 /// One component→bar request about its OWN instance (stacks-switchover Task 6b). A closed hierarchy,

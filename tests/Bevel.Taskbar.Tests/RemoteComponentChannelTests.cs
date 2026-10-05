@@ -289,16 +289,25 @@ public class RemoteComponentChannelTests
     }
 
     /// <summary>
-    /// Stacks-switchover Task 6b: an inbound <c>SurfaceAssignment</c> is bar→component only, and the
-    /// channel refuses one travelling upward even with the bus bypassed — the same explicit-arm
-    /// treatment <c>ThemePush</c> gets, and for a sharper reason: a component that could assign
-    /// itself a slot would defeat <c>SurfaceOwnership</c>, which is the only thing stopping one
-    /// component writing into another's pixels. Unreachable over the real wire (the bus drops it by
-    /// PayloadCase — <c>ComponentBusAuthTests</c> covers that half), which is exactly why this drives
-    /// the handler directly.
+    /// Stacks-switchover Task 6b: an inbound <c>SurfaceAssignment</c> is bar→component only, so one
+    /// travelling upward must be ROUTED NOWHERE — not to <c>FrameReady</c>, not to
+    /// <c>RequestReceived</c>. A component that could assign itself a slot would defeat
+    /// <c>SurfaceOwnership</c>, the only thing stopping one component writing into another's pixels.
+    /// Unreachable over the real wire (the bus drops it by PayloadCase — <c>ComponentBusAuthTests</c>
+    /// covers that half), which is why this drives the handler directly.
+    ///
+    /// <para><b>Renamed for what it actually covers (fix round 1, finding 4).</b> It was called
+    /// "…ignores an inbound surface assignment even bypassing the bus", which reads as covering the
+    /// explicit <c>case …Surface:</c> arm in <c>OnBusMessage</c>. It does not, and no test can:
+    /// MEASURED — deleting that entire arm (all 10 lines) leaves this file 10/10 GREEN, because an
+    /// unhandled payload falls into <c>default:</c>, which is equally inert. The arm is therefore
+    /// DOCUMENTATION — it states the direction rule at the site instead of leaving a reader to infer
+    /// it from an absence — and not behaviour. What this test DOES catch is the plausible mistake,
+    /// which is routing the payload somewhere: wiring the Surface case into <c>HandleRequest</c>
+    /// makes it fail (measured, mutation G of the previous round). Named for that.</para>
     /// </summary>
     [Fact]
-    public async Task OnBusMessage_ignores_an_inbound_surface_assignment_even_bypassing_the_bus()
+    public async Task OnBusMessage_routes_an_inbound_surface_assignment_to_no_handler()
     {
         using var bus = new ComponentBusServer(Nonce, Cap);
         bus.BindLoopback();

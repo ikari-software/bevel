@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using Bevel.UI;
 
 namespace Bevel.Taskbar.Components;
@@ -46,7 +49,8 @@ public static class SurfaceRegions
     ///
     /// <para>Both ids are sanitized: an instance id is 12 hex characters by construction
     /// (<c>ComponentInstance.NewId</c>) and a primitive key comes from a manifest, but a hand-edited
-    /// settings.db or a third-party manifest can carry anything, and these become a FILE NAME.</para>
+    /// settings.db or a third-party manifest can carry anything, and these become a FILE NAME. See
+    /// <see cref="Sanitize"/> on why that escaping has to be INJECTIVE rather than merely safe.</para>
     /// </summary>
     public static string PathFor(
         string directory, string instanceId, string primitiveKey, int deviceWidth, int deviceHeight)
@@ -54,13 +58,55 @@ public static class SurfaceRegions
             directory,
             $"surface-{Sanitize(instanceId)}-{Sanitize(primitiveKey)}-{deviceWidth}x{deviceHeight}.sfb");
 
-    private static string Sanitize(string value)
+    /// <summary>
+    /// One id as a file-name segment, escaped <b>INJECTIVELY</b> — distinct inputs always give
+    /// distinct output (fix round 1, finding 7).
+    ///
+    /// <para>The previous version replaced every disallowed character with <c>_</c>, which COLLAPSED
+    /// distinct ids onto one path: <c>"a.b"</c> and <c>"a_b"</c> both became <c>"a_b"</c>, so two
+    /// different primitives of one instance would have shared a region — two writers on a transport
+    /// whose entire correctness argument is SINGLE writer, producing frames neither published. Same
+    /// class as the key-collision gap already filed for an unescaped separator. It also bounded
+    /// nothing, so a long third-party key could push the name past the filesystem's limit and the
+    /// surface would fail at <c>CreateOrOpen</c> with no explanation.</para>
+    ///
+    /// <para><b>Why the escape marker is <c>_</c> and not <c>-</c>:</b> <c>-</c> is
+    /// <see cref="PathFor"/>'s own delimiter between segments, and a segment that can CONTAIN the
+    /// delimiter makes the concatenation ambiguous even when each segment is individually injective
+    /// (<c>S(i)+"-"+S(k)</c> could be re-split elsewhere). Keeping <c>-</c> out of the segment
+    /// alphabet entirely makes the whole file name injective in the pair, not just in each half.
+    /// So: ASCII letters and digits pass through, and EVERY other character — <c>_</c> and <c>-</c>
+    /// included — becomes <c>_</c> plus its four-hex-digit UTF-16 code unit.</para>
+    ///
+    /// <para>Over-length names are truncated with a hash of the WHOLE original appended, because
+    /// truncation on its own would reintroduce exactly the collisions the escaping just removed.
+    /// SHA-256 here is a name discriminator, not a security boundary — unguessability comes from the
+    /// owner-only directory (<see cref="EnsureDirectory"/>), which is why a truncated prefix of it
+    /// is fine.</para>
+    /// </summary>
+    internal static string Sanitize(string value)
     {
-        var chars = (value ?? "").ToCharArray();
-        for (var i = 0; i < chars.Length; i++)
-            if (!char.IsAsciiLetterOrDigit(chars[i]) && chars[i] is not ('-' or '_')) chars[i] = '_';
-        return chars.Length == 0 ? "anon" : new string(chars);
+        var raw = value ?? "";
+        var escaped = new StringBuilder(raw.Length);
+        foreach (var c in raw)
+        {
+            if (char.IsAsciiLetterOrDigit(c)) escaped.Append(c);
+            else escaped.Append('_').Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+        }
+
+        if (escaped.Length == 0) return "anon";
+        if (escaped.Length <= MaxSegmentLength) return escaped.ToString();
+
+        var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(raw)))[..HashLength];
+        return string.Concat(escaped.ToString(0, MaxSegmentLength - HashLength - 1), "_", hash);
     }
+
+    /// <summary>Segment ceiling. Two of these plus the <c>surface-</c> prefix, the dimensions and the
+    /// extension stay well inside the 255-byte component limit every filesystem Bevel targets
+    /// allows.</summary>
+    private const int MaxSegmentLength = 48;
+
+    private const int HashLength = 12;
 
     /// <summary>Creates <paramref name="directory"/> owner-only (0700 off Windows), the same mode and
     /// the same reasoning as <c>FilerControlEndpoint.EnsureDir</c>. Idempotent; does NOT re-harden a
@@ -108,6 +154,10 @@ public sealed class SurfaceRegionCache : IDisposable
     private readonly object _gate = new();
     private readonly Dictionary<string, (string Path, int MaxBgraBytes)> _locations = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SurfaceFrameBuffer> _open = new(StringComparer.Ordinal);
+    /// <summary>Highest <see cref="SurfaceAssignment.Revision"/> ever registered per key — see
+    /// <see cref="Set"/>'s own <c>revision</c> doc. Never cleared on a forget: a later stale push
+    /// must not be able to resurrect a path after a retire either.</summary>
+    private readonly Dictionary<string, uint> _revisions = new(StringComparer.Ordinal);
     private readonly List<SurfaceFrameBuffer> _retired = new();
     private bool _disposed;
 
@@ -116,16 +166,66 @@ public sealed class SurfaceRegionCache : IDisposable
     /// <paramref name="maxBgraBytes"/> must be the value the WRITER created the region with: the
     /// transport refuses a geometry mismatch rather than reinterpreting it.
     /// </summary>
-    public void Set(string key, string? path, int maxBgraBytes)
+    /// <param name="revision">
+    /// The <see cref="SurfaceAssignment.Revision"/> this registration comes from. <b>A LOWER
+    /// revision than the one already recorded is IGNORED</b>, and that is the only thing that makes
+    /// this safe (fix round 1, finding 1, third attempt — the first two were wrong and measured
+    /// wrong). The bar registers from two unordered places, and the obvious guard — ask the
+    /// <c>SurfaceHost</c> whether an assignment is still current, then register — is CHECK-THEN-ACT:
+    /// a pool thread can pass the check, be preempted while the UI thread resizes and registers the
+    /// NEW region, and then complete its own stale <c>Set</c>, overwriting it. MEASURED exactly
+    /// there: the component wrote frames into the 316x102 region while the bar was left reading a
+    /// 316x396 path that never existed, so every blit read nothing — a surface at the right size,
+    /// with the right file on disk, showing zero pixels and logging nothing. Comparing revisions
+    /// INSIDE the same lock that stores them is atomic by construction, which no amount of
+    /// pre-checking is. It is the same monotonic rule the component applies on its own side with a
+    /// CAS; both ends of the message now need agree on nothing but "newer wins".
+    /// </param>
+    public void Set(string key, string? path, int maxBgraBytes, uint revision)
     {
         if (string.IsNullOrEmpty(key)) return;
         lock (_gate)
         {
             if (_disposed) return;
+
+            // Strictly older: a push that lost a race. Equal is allowed through to the idempotency
+            // check below, because the bar legitimately re-pushes the SAME assignment (an apply's
+            // fan-out and a resize can both carry it) and that must stay a no-op rather than a drop
+            // that could skip a first-ever registration.
+            if (_revisions.TryGetValue(key, out var seen) && revision < seen) return;
+            _revisions[key] = revision;
+
+            // Fix round 1, finding 3: a Set that CHANGES NOTHING must not retire a live mapping.
+            // Retired mappings are held until this cache is disposed (see the class doc on why
+            // disposing one mid-session can race a blit), which was a fair trade when the only
+            // trigger was a DPI switch — "a handful of events per session". Stacks-switchover
+            // Task 6b made the bar re-assign on every accepted intrinsic-size change too, and the
+            // bar re-pushes the CURRENT assignment on every apply, so an unconditional retire now
+            // leaks one mapping per re-push: the surface keeps working while the retired list grows
+            // with mappings of the identical file. An idempotent Set is idempotent.
+            if (_locations.TryGetValue(key, out var existing)
+                && string.Equals(existing.Path, path, StringComparison.Ordinal)
+                && existing.MaxBgraBytes == maxBgraBytes)
+                return;
+
             if (_open.Remove(key, out var previous)) _retired.Add(previous);   // see the class doc
             if (string.IsNullOrEmpty(path) || maxBgraBytes <= 0) _locations.Remove(key);
             else _locations[key] = (path, maxBgraBytes);
         }
+    }
+
+    /// <summary>
+    /// Where <paramref name="key"/>'s frames are REGISTERED to live, or null when nothing has been
+    /// announced for it. Diagnostic only, and <c>internal</c> for a reason worth recording: when a
+    /// surface shows zero painted pixels, <see cref="Find"/> returning null cannot distinguish "no
+    /// location registered" from "registered but the region would not attach" — and those have
+    /// completely different causes (a lost or stale registration versus a path/geometry
+    /// disagreement). Fix round 1 spent three rounds inferring between them.
+    /// </summary>
+    internal (string Path, int MaxBgraBytes)? LocationOf(string key)
+    {
+        lock (_gate)
+            return _locations.TryGetValue(key, out var location) ? location : null;
     }
 
     /// <summary>The region holding <paramref name="key"/>'s frames, or null when none has been

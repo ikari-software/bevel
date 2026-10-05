@@ -203,11 +203,28 @@ public class StackComponentTests : IDisposable
     public async Task A_short_folder_shrinks_the_surface_to_its_content_and_still_paints()
     {
         Seed("only.png", 0);
+        using var diag = new SwallowedLog();
         await using var rig = new Rig(_folder, _regions);
         await rig.ApplyAsync();
 
+        // Diagnosed, not assumed: "0 painted pixels" has three very different causes (the slot
+        // failed to start, the surface was never built, or no frame was accepted) and the pixel
+        // count alone cannot tell them apart — which cost a round of guessing when this test failed
+        // only in a full-class run.
+        Assert.False(Assert.Single(rig.Host.Slots).IsInert, "the stack component did not start");
+        Assert.NotNull(rig.Bitmap());
+
+        // The failure message carries the facts, because the pixel count alone sent the first fix
+        // round down two wrong paths: a surface can read 0 painted pixels because no frame was
+        // published, because one was published and refused, or because one was accepted and its
+        // blit found no region. The bitmap size, the blit count and the swallowed log separate them.
         var painted = rig.PumpUntilPainted(minimum: 100);
-        Assert.True(painted > 100, $"a one-file stack painted only {painted} pixels");
+        Assert.True(painted > 100,
+            $"a one-file stack painted only {painted} pixels; bitmap={rig.Bitmap()?.PixelSize}, "
+            + $"blits={rig.Host.BlitJobsPosted}, "
+            + $"regions=[{string.Join(",", Directory.GetFiles(_regions).Select(Path.GetFileName))}], "
+            + $"loc={rig.Host.Regions.LocationOf(SurfaceFrameReader.KeyFor(rig.Instance.InstanceId, StackComponentManifest.PreviewsKey))}, "
+            + $"swallowed=[{string.Join(" | ", diag.Lines)}]");
 
         var oneRow = StackGridPainter.IntrinsicHeightFor(1);
         Assert.True(oneRow < StackGridPainter.IntrinsicHeight, "the premise: one row is shorter");
@@ -756,6 +773,160 @@ public class StackComponentTests : IDisposable
     }
 
     /// <summary>
+    /// Fix round 1, finding 2: <b><c>AssignSurfaceAsync</c> must not take
+    /// <c>StackComponent._publishGate</c>.</b> <c>ComponentBarHost.ApplyRequest</c> calls it ON THE
+    /// UI THREAD (an accepted resize re-assigns synchronously), and that monitor is held by
+    /// <c>PublishFrame</c> across <c>SurfaceFrameBuffer.CreateOrOpen</c> — a file creation — and a
+    /// ~0.5 MB <c>TryPublish</c> memcpy. CLAUDE.md's "never block the Avalonia UI thread" is
+    /// unqualified, and this was a regression introduced by Task 6b itself, not an inheritance.
+    ///
+    /// <para>The gate is reached by reflection because that is the only way to hold it from outside
+    /// while the component is otherwise idle; the alternative (racing a real publish) would assert
+    /// nothing reliably. The call is made from a POOL thread on purpose: a regression then shows up
+    /// as this bounded wait failing, where calling it on the test's own thread would DEADLOCK the
+    /// run instead of reporting.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Assigning_a_surface_never_waits_on_the_publish_gate()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        var gate = typeof(StackComponent)
+            .GetField("_publishGate", System.Reflection.BindingFlags.Instance
+                                      | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(component)!;
+
+        var held = new ManualResetEventSlim(false);
+        var release = new ManualResetEventSlim(false);
+        var holder = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                held.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            }
+        });
+
+        try
+        {
+            Assert.True(held.Wait(TimeSpan.FromSeconds(5)), "the premise: the gate is held");
+
+            var assigned = Task.Run(() => AssignAsync(component, instance, count: 0));
+            Assert.True(
+                assigned.Wait(TimeSpan.FromSeconds(3)),
+                "AssignSurfaceAsync blocked while _publishGate was held — in production that is the "
+                + "UI thread waiting on a file creation and a half-megabyte memcpy");
+            await assigned;
+        }
+        finally
+        {
+            release.Set();
+            await holder;
+        }
+    }
+
+    /// <summary>
+    /// Fix round 1, finding 1 — the PERMANENT STALL, which the reviewer reproduced and my own report
+    /// had wrongly claimed was self-healing. The bar pushes assignments from two places with no
+    /// ordering between them (<c>PushAssignments</c> on a pool thread after the apply's hop,
+    /// <c>ApplyRequest</c>'s re-assignment on the UI thread), so a STALE one can arrive last. Before
+    /// the revision field that latched the component to a geometry the bar's bitmap no longer had:
+    /// every frame refused by design, and nothing re-triggered the round trip because the component
+    /// only reports an intrinsic size it has not already reported. The surface stopped forever, with
+    /// nothing logged.
+    ///
+    /// <para>Asserted on the OUTCOME, not on a log line: after the stale push the component still
+    /// publishes frames at the NEWER geometry. A control arm first (the newer assignment alone
+    /// publishes) so this cannot pass by the component never publishing at all.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_stale_assignment_arriving_last_does_not_stall_the_surface()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+
+        var announced = new List<SurfaceFrame>();
+        component.FrameReady += f => { lock (announced) announced.Add(f); };
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        // The CURRENT geometry, revision 9: an empty folder's one row, which is what the component
+        // paints. Control arm — it publishes.
+        await AssignAsync(component, instance, count: 0, slot: 4, revision: 9);
+        Pump(() => { lock (announced) return announced.Count > 0; });
+        int afterFirst;
+        lock (announced)
+        {
+            afterFirst = announced.Count;
+            Assert.True(afterFirst > 0, "the premise: the current assignment publishes");
+            Assert.All(announced, f => Assert.Equal(4u, f.Slot));
+        }
+
+        // Now a STALE push — an older revision describing the FULL four-row grid, i.e. a geometry
+        // this component is not painting. Latching onto it is the stall.
+        await AssignAsync(
+            component, instance, count: StackViewModel.MaxItems, slot: 4, revision: 8);
+
+        // And the surface is still alive: a focus move repaints, and that frame must still be
+        // published — under the newer geometry, with the newer slot.
+        component.RequestRepaint();
+        Pump(() => { lock (announced) return announced.Count > afterFirst; });
+
+        lock (announced)
+        {
+            Assert.True(announced.Count > afterFirst,
+                "the surface published nothing after a stale assignment — it latched onto the older "
+                + "geometry, which is the permanent silent stall finding 1 reproduced");
+            Assert.All(announced, f =>
+                Assert.Equal((uint)StackGridPainter.IntrinsicHeightFor(0), f.Height));
+        }
+    }
+
+    /// <summary>
+    /// The other recovery path finding 1 needs, and the one the revision check CANNOT cover: the bar
+    /// never answers a size request at all (it declines a size it will not build, or the host went
+    /// away mid-flight). The component's "I already reported this height" latch would then never
+    /// re-ask, so the surface stalls for a different reason. <c>PublishFrame</c>'s mismatch branch
+    /// clears the latch, so the next paint re-reports — asserted by watching the request actually
+    /// come round again.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_size_request_the_bar_never_answers_is_reported_again_on_the_next_paint()
+    {
+        SeedSix();
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+
+        var sizes = new List<IntrinsicSizeRequest>();
+        component.RequestReceived += r =>
+        {
+            if (r is IntrinsicSizeRequest s) { lock (sizes) sizes.Add(s); }
+        };
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        // Deliberately assign a geometry the component will NOT paint (the full grid, against six
+        // files) and never answer its request — exactly the shape of a declined resize.
+        await AssignAsync(component, instance, count: StackViewModel.MaxItems);
+
+        Pump(() => { lock (sizes) return sizes.Count >= 1; });
+        int first;
+        lock (sizes)
+        {
+            first = sizes.Count;
+            Assert.True(first >= 1, "the premise: the component reported its content height once");
+        }
+
+        component.RequestRepaint();
+        Pump(() => { lock (sizes) return sizes.Count > first; });
+
+        lock (sizes)
+            Assert.True(sizes.Count > first,
+                "the component never re-reported its size after the bar ignored the first request — "
+                + "the latch is permanent, so the surface can never recover");
+    }
+
+    /// <summary>
     /// The other half of the same gate: an assignment for a DIFFERENT device size than the component
     /// painted at buys it nothing. This is what makes a resize and a scale change safe without any
     /// cross-process rounding agreement — a frame can only be published against the geometry the bar
@@ -865,10 +1036,16 @@ public class StackComponentTests : IDisposable
     /// computed the same way both real sides compute it, so a frame painted for this many items at
     /// this scale is publishable against it — and a frame painted for any OTHER size is not, which is
     /// the gate that replaced the old 500 ms slot wait.
+    ///
+    /// <para><paramref name="revision"/> defaults to this fixture's own MONOTONIC counter, mirroring
+    /// <c>SurfaceHost</c>'s (fix round 1, finding 1) — a component is required to reject an
+    /// assignment that is not newer than the one it holds, so a rig that reused one number would
+    /// have its second assignment correctly ignored and would look like a component bug. Pass an
+    /// explicit value to play a STALE push deliberately.</para>
     /// </summary>
     private Task AssignAsync(
         StackComponent component, ComponentInstance instance, int count, double scale = 1.0,
-        uint slot = 3)
+        uint slot = 3, uint? revision = null)
     {
         var (width, height) = StackGridPainter.DeviceSizeFor(count, scale);
         return component.AssignSurfaceAsync(
@@ -876,9 +1053,12 @@ public class StackComponentTests : IDisposable
                 instance.InstanceId, StackComponentManifest.PreviewsKey, slot,
                 SurfaceRegions.PathFor(
                     _regions, instance.InstanceId, StackComponentManifest.PreviewsKey, width, height),
-                width * height * 4, (uint)width, (uint)height),
+                width * height * 4, (uint)width, (uint)height,
+                revision ?? ++_assignmentRevision),
             CancellationToken.None);
     }
+
+    private uint _assignmentRevision;
 
     /// <summary>The centre of cell <paramref name="index"/> in the component's painted space at
     /// <paramref name="scale"/> — the same conversion <c>PrimitiveRenderer.MapToPaintedSpace</c> does

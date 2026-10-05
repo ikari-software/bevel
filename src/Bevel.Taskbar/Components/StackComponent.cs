@@ -88,9 +88,23 @@ public sealed class StackComponent : IComponentChannel
     /// is the ordinary start of a surface's life, and the right response is to paint nothing
     /// publishable rather than to wait on a timer (which is what this field replaced).
     ///
-    /// <para>Read and written under <see cref="_publishGate"/>, the same monitor the region swap and
-    /// frame numbering are under — the three have to move together or a frame can be published into
-    /// one geometry and announced under another.</para>
+    /// <para><b>Lock-free, and that is a fix not a flourish</b> (fix round 1, finding 2). This was
+    /// written under <see cref="_publishGate"/> — the monitor <see cref="PublishFrame"/> holds across
+    /// <c>SurfaceFrameBuffer.CreateOrOpen</c> and a ~0.5 MB <c>TryPublish</c> memcpy — while
+    /// <see cref="AssignSurfaceAsync"/> is called from <c>ComponentBarHost.ApplyRequest</c> ON THE UI
+    /// THREAD. So the UI thread could block on file creation and a half-megabyte copy, which
+    /// CLAUDE.md forbids unqualified. A single reference, published with
+    /// <see cref="Interlocked.CompareExchange(ref object, object, object)"/> and read with
+    /// <see cref="Volatile.Read{T}(ref T)"/>, needs no monitor: <see cref="PublishFrame"/> snapshots
+    /// it ONCE and uses that snapshot for the whole publish, so a newer assignment landing mid-copy
+    /// cannot tear the geometry it is working to — it simply triggers the next repaint. The region
+    /// swap, frame numbering and <c>TryPublish</c> stay under the gate, which is what they actually
+    /// needed it for.</para>
+    ///
+    /// <para>A CAS rather than a plain write, because the write also has to REJECT a stale
+    /// assignment (see <see cref="SurfaceAssignment.Revision"/>) and "compare the revision, then
+    /// store" has to be one step — two concurrent pushes, which is exactly the race finding 1 is
+    /// about, could otherwise both pass the comparison and the loser store last.</para>
     /// </summary>
     private SurfaceAssignment? _assignment;
 
@@ -243,9 +257,23 @@ public sealed class StackComponent : IComponentChannel
     /// accepted resize: the geometry moved, so the old pixels are unpublishable and a fresh paint is
     /// the only correct answer.</para>
     ///
+    /// <para><b>A STALE assignment is detected and dropped</b> (fix round 1, finding 1). The bar
+    /// pushes from two unordered places — the apply's post-hop fan-out on a pool thread, and an
+    /// accepted resize on the UI thread — and a stale one winning that race used to be a PERMANENT,
+    /// silent stall: the component kept painting at its content size, the bar's bitmap had the other
+    /// size, every frame was refused by design, and nothing re-triggered the round trip because this
+    /// component only reports an intrinsic size it has not already reported. The revision comparison
+    /// below is what makes that detectable rather than survivable, and the drop is LOGGED, because a
+    /// race that resolves silently is a race nobody will find the next time it matters.</para>
+    ///
     /// <para>Forwarded to <see cref="LocalComponentChannel"/> first so <c>LastAssigned</c> records
     /// it — the conformance suite reads that back as this leg's proof the bar delivered one, and
-    /// wrapping the channel must not hide it.</para>
+    /// wrapping the channel must not hide it. Note it records what the bar SENT, which is correct
+    /// even for an assignment this component then rejects as stale.</para>
+    ///
+    /// <para>Takes NO lock: see <see cref="_assignment"/>'s own doc. This runs on the UI thread in
+    /// production, and the gate it used to take is held across file creation and a half-megabyte
+    /// copy.</para>
     /// </summary>
     public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
     {
@@ -254,14 +282,49 @@ public sealed class StackComponent : IComponentChannel
         // Only this component's own surface: the bar addresses assignments per (instance, primitive),
         // but a wrong key would otherwise have this component painting for a primitive it does not
         // own. Dropped rather than thrown — bar input must not fault a component (spec §6).
-        if (assignment is not null
-            && string.Equals(assignment.InstanceId, _instanceId, StringComparison.Ordinal)
-            && string.Equals(assignment.PrimitiveKey, StackComponentManifest.PreviewsKey, StringComparison.Ordinal))
+        if (assignment is null
+            || !string.Equals(assignment.InstanceId, _instanceId, StringComparison.Ordinal)
+            || !string.Equals(assignment.PrimitiveKey, StackComponentManifest.PreviewsKey, StringComparison.Ordinal))
+            return forwarded;
+
+        while (true)
         {
-            lock (_publishGate) _assignment = assignment;
-            RequestRepaint();   // outside the monitor: RequestRepaint posts to the dispatcher
+            var current = Volatile.Read(ref _assignment);
+            if (current is not null && assignment.Revision <= current.Revision)
+            {
+                // Not an error anywhere: two correct bar-side pushes raced. Logged because the
+                // alternative — dropping it quietly — is how finding 1 stayed invisible until
+                // somebody probed the pixels.
+                TaskbarLog.Swallowed(
+                    $"stack component stale surface assignment {_instanceId}",
+                    new InvalidOperationException(
+                        $"revision {assignment.Revision} is not newer than {current.Revision}; "
+                        + "keeping the newer geometry"));
+                return forwarded;
+            }
+            if (Interlocked.CompareExchange(ref _assignment, assignment, current) == current) break;
         }
 
+        // Fix round 1, finding 1 — the second half, and the one a full-solution run caught that the
+        // per-project run did not. The geometry the bar has just named may DISAGREE with what this
+        // component's content needs, and the commonest way that happens is pure ordering: the
+        // component's first paint reports its height before SurfaceHost.CreateView has run, so
+        // TryResize finds no surface and silently declines, and then the apply's fan-out delivers the
+        // manifest's declared size. Clearing the latch here means the repaint below RE-REPORTS the
+        // height, which restarts the round trip against a bar that now definitely has the surface.
+        //
+        // Clearing it on the publish-side mismatch alone was NOT enough: that path has no repaint of
+        // its own, so it needed some LATER unrelated trigger (a thumbnail landing, a focus move) to
+        // re-ask — and a quiet one-file folder produces none, which is exactly how the stall came
+        // back under load. Doing it here needs no external trigger.
+        //
+        // This cannot loop: a repaint is only ever triggered by an INCOMING assignment, and the bar
+        // only sends one when something actually changed (TryResize returns null for a no-change
+        // request, and PushAssignment is not called for null). So the worst case is one extra
+        // request per assignment, which then settles.
+        Volatile.Write(ref _announcedHeight, 0);
+
+        RequestRepaint();   // the "you may publish now" signal; posts to the dispatcher
         return forwarded;
     }
 
@@ -738,22 +801,36 @@ public sealed class StackComponent : IComponentChannel
     {
         bool published;
         uint slot;
+
+        // Task 6b: the bar's assignment is the ONLY licence to publish, and it is also the size
+        // contract. No assignment yet (the ordinary state of a component's first paint, since the
+        // slot does not exist until after ConnectAsync), or an assignment for a DIFFERENT device
+        // size than this frame was painted at (a scale change, or a resize the bar has not applied
+        // yet) — either way there is nothing legal to write or to announce. This is what replaced a
+        // 500 ms retry loop.
+        //
+        // Snapshot read OUTSIDE the gate (fix round 1, finding 2 — see _assignment's own doc): ONE
+        // read, used for this whole publish, so a newer assignment landing mid-copy cannot tear the
+        // geometry this frame is being written against.
+        if (Volatile.Read(ref _assignment) is not { } assignment) return;
+        if (assignment.DeviceWidth != (uint)image.Width
+            || assignment.DeviceHeight != (uint)image.Height)
+        {
+            // Fix round 1, finding 1 — the RECOVERY half, for a cause the revision check cannot
+            // cover: the bar may simply never answer a size request (it declines one it will not
+            // build, or the host went away mid-flight). Without this, "I already told them this
+            // height" latches and no later paint ever re-asks, so the surface stalls exactly as it
+            // did for the stale-assignment race. Clearing the latch makes the NEXT paint re-report,
+            // and costs at most one extra request per mismatched frame — paints are coalesced.
+            Volatile.Write(ref _announcedHeight, 0);
+            return;
+        }
+
         try
         {
             lock (_publishGate)
             {
                 if (IsDisposed) return;
-
-                // Task 6b: the bar's assignment is the ONLY licence to publish, and it is also the
-                // size contract. No assignment yet (the ordinary state of a component's first paint,
-                // since the slot does not exist until after ConnectAsync), or an assignment for a
-                // DIFFERENT device size than this frame was painted at (a scale change, or a resize
-                // the bar has not applied yet) — either way there is nothing legal to write or to
-                // announce. Dropping is correct and costs nothing: a fresh assignment arrives and
-                // triggers the repaint that lands. This is what replaced a 500 ms retry loop.
-                if (_assignment is not { } assignment) return;
-                if (assignment.DeviceWidth != (uint)image.Width
-                    || assignment.DeviceHeight != (uint)image.Height) return;
 
                 var region = EnsureRegion(assignment);
                 if (region is null) return;
@@ -811,8 +888,12 @@ public sealed class StackComponent : IComponentChannel
 
         try
         {
-            var directory = Path.GetDirectoryName(assignment.RegionPath);
-            if (!string.IsNullOrEmpty(directory)) SurfaceRegions.EnsureDirectory(directory);
+            // The DIRECTORY is not created here (fix round 1, finding 6): the bar creates and hardens
+            // it owner-only before it ever sends a path inside it (ComponentBarHost
+            // .EnsureRegionDirectory), and the .proto states that so a third-party writer does not
+            // have to discover the obligation. A writer creates the FILE and nothing else — these
+            // hold rendered previews of the user's files, so the permissions are the shell's
+            // business, not a component's to get right.
             var region = SurfaceFrameBuffer.CreateOrOpen(
                 assignment.RegionPath, assignment.MaxBgraBytes, isWriter: true);
             _region = region;
@@ -881,8 +962,10 @@ public sealed class StackComponent : IComponentChannel
             _region = null;
             _regionPath = null;
             _regionBytes = 0;
-            _assignment = null;
         }
+
+        // Outside the gate, like every other access to it (fix round 1, finding 2).
+        Volatile.Write(ref _assignment, null);
 
         region?.Dispose();
         // Best-effort, and deliberately not coordinated with the bar any more: the bar NAMES the

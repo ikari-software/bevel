@@ -591,7 +591,7 @@ public class ComponentConformanceTests
 
             var assignment = new Bevel.Taskbar.Components.SurfaceAssignment(
                 inst.InstanceId, "previews", Slot: 4, RegionPath: "/tmp/bevel-previews-320x98.sfb",
-                MaxBgraBytes: 320 * 98 * 4, DeviceWidth: 320, DeviceHeight: 98);
+                MaxBgraBytes: 320 * 98 * 4, DeviceWidth: 320, DeviceHeight: 98, Revision: 6);
             var task = ch.AssignSurfaceAsync(assignment, CancellationToken.None);
             Assert.True(task.IsCompletedSuccessfully);   // never blocks the bar on a component
             await task;
@@ -609,6 +609,9 @@ public class ComponentConformanceTests
                 Assert.Equal(320 * 98 * 4, env.Surface.MaxBgraBytes);
                 Assert.Equal(320u, env.Surface.DeviceWidth);
                 Assert.Equal(98u, env.Surface.DeviceHeight);
+                // Fix round 1, finding 1: the revision is what lets a component reject a stale
+                // assignment, so losing it on the wire would silently restore a permanent stall.
+                Assert.Equal(6u, env.Surface.Revision);
             }
             else
             {

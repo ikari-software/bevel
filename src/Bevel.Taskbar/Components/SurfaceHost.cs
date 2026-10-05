@@ -170,6 +170,13 @@ public sealed class SurfaceHost
     /// truncate a file another process still has mapped, so a resize or a scale change produces a new
     /// name rather than reusing one. <paramref name="deviceSize"/> is read from the bitmap the bar
     /// actually built, never recomputed, so the two can never disagree by a rounding pixel.
+    ///
+    /// <para>Every call bumps <see cref="_assignmentRevision"/> — see
+    /// <see cref="SurfaceAssignment.Revision"/> for why that is load-bearing rather than
+    /// bookkeeping (fix round 1, finding 1: the bar pushes assignments from two unordered places,
+    /// and a stale one winning stalled the surface permanently). Monotonic across all surfaces, not
+    /// per-surface: a component only ever compares revisions for its OWN surface, so one counter is
+    /// enough, and one counter cannot drift the way a dictionary of them could.</para>
     /// </summary>
     private SurfaceAssignment BuildAssignment(
         string instanceId, string primitiveKey, uint slot, Avalonia.PixelSize deviceSize)
@@ -182,8 +189,18 @@ public sealed class SurfaceHost
             instanceId, primitiveKey, slot,
             SurfaceRegions.PathFor(
                 RegionDirectory, instanceId, primitiveKey, deviceSize.Width, deviceSize.Height),
-            bytes, (uint)deviceSize.Width, (uint)deviceSize.Height);
+            bytes, (uint)deviceSize.Width, (uint)deviceSize.Height,
+            (uint)Interlocked.Increment(ref _assignmentRevision));
     }
+
+    // Fix round 1, finding 1. Interlocked rather than a plain field: BuildAssignment is reached from
+    // CreateView and RescaleExistingSurfaces (the UI thread) and from TryResize (also the UI thread
+    // today), but the value's whole job is to be comparable across threads by the COMPONENT, so the
+    // increment has to be a real fence rather than relying on the caller's affinity holding forever.
+    // Starts at 0 and is pre-incremented, so the first assignment any component sees is revision 1
+    // and a component's "nothing yet" state needs no sentinel.
+    private int _assignmentRevision;
+
 
     /// <summary>Every live assignment belonging to one instance — what <c>ComponentBarHost</c> pushes
     /// to that instance's channel after the apply's UI-thread hop, and again after any rebuild.

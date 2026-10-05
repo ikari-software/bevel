@@ -731,16 +731,42 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// </summary>
     private void PushAssignment(IComponentChannel channel, SurfaceAssignment assignment)
     {
+        // Fix round 1, finding 1 (bar-side half). This method is reached from two places with no
+        // ordering between them — PushAssignments on a pool thread after the apply's hop, and
+        // ApplyRequest on the UI thread after an accepted resize — so the assignment in hand may
+        // already be superseded. A stale one is not merely redundant: the registration below is what
+        // points the bar's READ side at a region path, and since the component correctly keeps
+        // writing into the newest one, a stale registration means every blit reads a file that does
+        // not exist. The component's own revision check cannot save this; the damage is on the bar's
+        // side of the same message.
+        //
+        // NOTE WHAT IS *NOT* DONE HERE, because it was and it was wrong: asking the SurfaceHost
+        // whether this assignment is still current and returning early. That is CHECK-THEN-ACT — a
+        // pool thread passes the check, is preempted while the UI thread resizes AND registers, then
+        // completes its own stale Set over the top. Measured doing exactly that. The ordering is
+        // handled where it can be atomic instead: SurfaceRegionCache.Set ignores a lower revision
+        // under the same lock that stores it, and the component CASes on the same number. Neither
+        // end needs to know the order things happened in.
+        EnsureRegionDirectory();
+
         try
         {
             _regions.Set(
                 SurfaceFrameReader.KeyFor(assignment.InstanceId, assignment.PrimitiveKey),
-                assignment.RegionPath, assignment.MaxBgraBytes);
+                assignment.RegionPath, assignment.MaxBgraBytes, assignment.Revision);
         }
         catch (Exception ex)
         {
             TaskbarLog.Swallowed($"surface region register {assignment.InstanceId}", ex);
         }
+
+        // A region just became readable, so re-read it: a frame published BEFORE this registration
+        // was already accepted and had its one blit consumed against a path the bar did not know
+        // yet, and nothing retries a blit that read nothing (fix round 1, finding 1 — see
+        // PostBlitFor's own doc for the measurement). Sound because the transport is double-buffered
+        // rather than a queue: the newest frame is still there. Coalesced like any other blit, and a
+        // no-op when nothing has been published.
+        PostBlitFor(assignment.InstanceId, assignment.PrimitiveKey);
 
         _ = channel.AssignSurfaceAsync(assignment, CancellationToken.None)
               .ContinueWith(t => TaskbarLog.Swallowed(
@@ -748,6 +774,40 @@ public sealed class ComponentBarHost : IAsyncDisposable
                   t.Exception!),
                             TaskContinuationOptions.OnlyOnFaulted);
     }
+
+    /// <summary>
+    /// Creates the surface-region directory OWNER-ONLY (0700 off Windows), before any assignment
+    /// naming a file inside it is sent. Fix round 1, finding 6: <b>this is the BAR's obligation, not
+    /// the component's.</b> A region holds rendered previews of the user's files — the same class of
+    /// data the shell already hardens its control-socket directories for — and the component used to
+    /// be the thing that created the directory, which made the permissions depend on a writer that
+    /// may be third-party, that had no way to know the requirement, and that the proto never told.
+    /// Doing it here means a component only ever OPENS an already-existing, already-correct path, so
+    /// the obligation is discharged by the one process that both names the path and knows the rule.
+    ///
+    /// <para>Once per host (the flag), because this sits on the per-assignment path and a scale
+    /// change or a resize re-assigns: <c>Directory.CreateDirectory</c> is idempotent but still a
+    /// syscall. Failure is swallowed and logged, not thrown — the component's own
+    /// <c>CreateOrOpen</c> then fails and that surface shows nothing, which costs one component
+    /// rather than the apply (spec §6).</para>
+    /// </summary>
+    private void EnsureRegionDirectory()
+    {
+        if (Interlocked.Exchange(ref _regionDirectoryReady, 1) != 0) return;
+        try
+        {
+            SurfaceRegions.EnsureDirectory(_surfaces.RegionDirectory);
+        }
+        catch (Exception ex)
+        {
+            // Cleared, so the NEXT assignment retries rather than this host never having a usable
+            // region directory because one transient failure consumed the only attempt.
+            Interlocked.Exchange(ref _regionDirectoryReady, 0);
+            TaskbarLog.Swallowed($"surface region directory {_surfaces.RegionDirectory}", ex);
+        }
+    }
+
+    private int _regionDirectoryReady;
 
     /// <summary>
     /// The ONE subscriber to <c>IComponentChannel.RequestReceived</c> (stacks-switchover Task 6b).
@@ -992,11 +1052,29 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// rather than a FIFO.</para>
     /// </summary>
     internal void PostBlitFor(SurfaceFrame frame)
+        => PostBlitFor(frame.InstanceId, frame.PrimitiveKey);
+
+    /// <summary>
+    /// As <see cref="PostBlitFor(SurfaceFrame)"/>, by surface identity alone. The frame NUMBER is
+    /// deliberately not a parameter: the posted job always reads the transport's current front
+    /// buffer (see this method's own doc on why coalescing is sound), so "repaint this surface from
+    /// whatever it holds now" is the only thing a blit ever does.
+    ///
+    /// <para>Fix round 1, finding 1 (the last link). <see cref="PushAssignment"/> calls this right
+    /// after registering a region, because a frame published BEFORE the bar knew the path has
+    /// already been accepted and had its one blit CONSUMED reading a region that was not there yet —
+    /// and nothing retries a blit that read nothing. MEASURED, and it took the frame count, the blit
+    /// count and the region-directory listing in a failure message to see: a surface at exactly the
+    /// right size, <c>blits=1</c>, the region file present on disk, zero painted pixels, nothing
+    /// logged. Re-posting on registration is the honest recovery precisely because the transport is
+    /// double-buffered rather than a queue: the newest frame is still sitting there to be read.</para>
+    /// </summary>
+    internal void PostBlitFor(string instanceId, string primitiveKey)
     {
         var reader = FrameReader;
         if (reader is null) return;   // nothing attached a surface region for this bar to read yet
 
-        var surface = (frame.InstanceId, frame.PrimitiveKey);
+        var surface = (instanceId, primitiveKey);
         lock (_pendingGate)
         {
             // Already queued: that job will read the newest front buffer, so a second one would do
@@ -1018,7 +1096,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
         catch (Exception ex)
         {
             lock (_pendingGate) _pendingBlits.Remove(surface);
-            TaskbarLog.Swallowed($"surface frame blit post {frame.InstanceId}:{frame.PrimitiveKey}", ex);
+            TaskbarLog.Swallowed($"surface frame blit post {instanceId}:{primitiveKey}", ex);
         }
 
         void PostBlit() => Dispatcher.UIThread.Post(() =>
@@ -1032,10 +1110,10 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
             try
             {
-                var target = _surfaces.PaintTargetFor(frame.InstanceId, frame.PrimitiveKey);
+                var target = _surfaces.PaintTargetFor(instanceId, primitiveKey);
                 if (target is null) return;   // torn down, or marked inert, since the frame was accepted
 
-                var key = SurfaceFrameReader.KeyFor(frame.InstanceId, frame.PrimitiveKey);
+                var key = SurfaceFrameReader.KeyFor(instanceId, primitiveKey);
                 if (reader.TryReadInto(key, target.Value.Bitmap))
                     target.Value.Image.InvalidateVisual();
             }
@@ -1043,7 +1121,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
             {
                 // Never TaskbarLog.Debug: that is gated on BEVEL_DEBUG_TASKBAR=1 and would make a
                 // real failure invisible by default. Swallowed logs unconditionally.
-                TaskbarLog.Swallowed($"surface frame blit {frame.InstanceId}:{frame.PrimitiveKey}", ex);
+                TaskbarLog.Swallowed($"surface frame blit {instanceId}:{primitiveKey}", ex);
             }
         });
     }

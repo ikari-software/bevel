@@ -1041,10 +1041,16 @@ public class ComponentBarHostTests
 
             uint slot = 0;
             var raisedNested = false;
+            // Fix round 1: ARMED only once this test's own interleaving begins. The bar legitimately
+            // posts a blit of its own when it registers a surface's region (PushAssignment, so that
+            // a frame published before the bar knew the path is not lost) — which reaches this
+            // resolver. Without the arming flag that blit fires the nested frame prematurely and
+            // destroys the very interleaving this test constructs.
+            var armed = false;
             var frameReader = new SurfaceFrameReader(k =>
             {
                 if (k != key) return null;
-                if (!raisedNested)
+                if (armed && !raisedNested)
                 {
                     // We are INSIDE the first blit, on the UI thread. A second frame lands now.
                     raisedNested = true;
@@ -1059,16 +1065,24 @@ public class ComponentBarHostTests
             Assert.NotNull(captured);
             slot = host.Surfaces.SlotOf(inst.InstanceId, "previews");
 
+            // Drain the bar's own registration blit, THEN take a baseline and arm. Counts are
+            // asserted as INCREMENTS from here rather than absolutes (fix round 1): this test is
+            // about one frame getting its own job, not about how many blits the bar posts for its
+            // own reasons during an apply.
+            Dispatcher.UIThread.RunJobs();
+            var baseline = host.BlitJobsPosted;
+            armed = true;
+
             Assert.True(writer.TryPublish(SolidFrame(8, 8, 11, 1, 2), frame: 1));
             captured!.Raise(new SurfaceFrame(inst.InstanceId, "previews", slot, 1, 8, 8));
-            Assert.Equal(1L, host.BlitJobsPosted);
+            Assert.Equal(baseline + 1, host.BlitJobsPosted);
 
             Dispatcher.UIThread.RunJobs();   // runs blit 1, which raises frame 2 from inside itself
             Assert.True(raisedNested, "the nested frame never fired");
 
             // The frame that arrived mid-blit got its own job rather than being swallowed by the
             // mark the running job had not yet cleared.
-            Assert.Equal(2L, host.BlitJobsPosted);
+            Assert.Equal(baseline + 2, host.BlitJobsPosted);
 
             Dispatcher.UIThread.RunJobs();   // runs blit 2
 
@@ -1177,6 +1191,60 @@ public class ComponentBarHostTests
         // The BAR names the region (see SurfaceAssignment's own doc on why a component-named path
         // would be the bar memory-mapping whatever a component chose), in the directory it was given.
         Assert.StartsWith(regions, assignment.RegionPath, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Fix round 1, finding 6: <b>the BAR creates and hardens the region directory</b>, before it
+    /// sends any assignment naming a file inside it — so a component only ever opens an
+    /// already-existing, already-correct path. It used to be the COMPONENT that created it, which
+    /// made the permissions on a directory full of rendered previews of the user's files depend on a
+    /// writer that may be third-party, had no way to know the requirement, and was never told it by
+    /// the proto. An obligation a third party must read about and then remember is one that gets
+    /// missed; this moves it to the process that already names the path.
+    ///
+    /// <para>Owner-only asserted where the platform expresses it: 0700 off Windows, and on Windows
+    /// the inherited user-profile ACL is the equivalent (<c>SurfaceRegions.EnsureDirectory</c>'s own
+    /// note), so only existence is checkable there.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task The_bar_creates_and_hardens_the_region_directory_before_assigning()
+    {
+        var regions = Path.Combine(
+            Path.GetTempPath(), $"bevel-regiondir-{Guid.NewGuid():n}", "surfaces");
+        Assert.False(Directory.Exists(regions), "the premise: nothing has created it yet");
+
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.regiondir"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.regiondir", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        try
+        {
+            await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+            var assignment = Assert.Single(captured!.Pushed);
+            Assert.StartsWith(regions, assignment.RegionPath, StringComparison.Ordinal);
+            // EXISTS BY THE TIME THE COMPONENT WAS TOLD — that ordering is the whole point.
+            Assert.True(Directory.Exists(regions),
+                "the bar sent a region path inside a directory it had not created, so the component "
+                + "is back to creating it — and to owning permissions it cannot know the rule for");
+
+            if (!OperatingSystem.IsWindows())
+            {
+                var mode = File.GetUnixFileMode(regions);
+                Assert.Equal(
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, mode);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(Path.GetDirectoryName(regions)!, recursive: true); }
+            catch { /* best effort */ }
+        }
     }
 
     /// <summary>

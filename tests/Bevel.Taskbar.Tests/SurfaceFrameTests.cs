@@ -332,4 +332,112 @@ public class SurfaceFrameTests : IDisposable
         Marshal.Copy(after.Address, cleared, 0, cleared.Length);
         Assert.All(cleared, b => Assert.Equal(0, b));
     }
+
+    // ── Fix round 1: the region cache and its naming ─────────────────────────────────────────────
+
+    /// <summary>
+    /// Fix round 1, finding 3: <c>SurfaceRegionCache.Set</c> must be IDEMPOTENT. It retires the open
+    /// mapping unconditionally, and retired mappings are held until the cache is disposed (its own
+    /// doc explains why disposing one mid-session can race a blit) — a fair trade when the only
+    /// trigger was a DPI switch, but Task 6b re-assigns on every accepted intrinsic-size change AND
+    /// re-pushes the current assignment on every apply, so an unconditional retire leaks one mapping
+    /// of the identical file per re-push.
+    ///
+    /// <para>Discrimination, not just the no-op: an UNCHANGED Set keeps the same mapping instance,
+    /// and a CHANGED one really does replace it.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void Re_announcing_the_same_region_keeps_the_open_mapping_while_a_real_change_replaces_it()
+    {
+        var first = Path.Combine(_dir, "cache-a.sfb");
+        var second = Path.Combine(_dir, "cache-b.sfb");
+        using var writerA = SurfaceFrameBuffer.CreateOrOpen(first, MaxBytes, isWriter: true);
+        using var writerB = SurfaceFrameBuffer.CreateOrOpen(second, MaxBytes, isWriter: true);
+
+        using var cache = new SurfaceRegionCache();
+        cache.Set("inst:previews", first, MaxBytes, revision: 1);
+        var opened = cache.Find("inst:previews");
+        Assert.NotNull(opened);
+
+        // The same path and the same geometry: nothing changed, so nothing may be retired. Same
+        // revision, because the bar genuinely re-pushes one assignment from two places.
+        cache.Set("inst:previews", first, MaxBytes, revision: 1);
+        Assert.Same(opened, cache.Find("inst:previews"));
+
+        // A genuinely different region: this one MUST replace the mapping.
+        cache.Set("inst:previews", second, MaxBytes, revision: 2);
+        var replaced = cache.Find("inst:previews");
+        Assert.NotNull(replaced);
+        Assert.NotSame(opened, replaced);
+    }
+
+    /// <summary>
+    /// Fix round 1, finding 1 — the bar-side half, and the deterministic guard for the race that
+    /// took three attempts to get right. A LATE registration carrying an OLDER revision must not
+    /// overwrite a newer one: the bar pushes assignments from two unordered places, and in
+    /// production the stale push landed last, leaving the bar reading a region path the component
+    /// had already stopped writing (every blit read nothing — right size, right file on disk, zero
+    /// pixels, nothing logged).
+    ///
+    /// <para>Deterministic HERE, where the ordering can be stated directly, which is the point: the
+    /// end-to-end version of this is a thread race that only reproduced under full-assembly load,
+    /// and the two earlier attempts at it (a <c>SurfaceHost.IsCurrent</c> pre-check, then a
+    /// re-posted blit) both passed in isolation while fixing nothing — a pre-check is
+    /// check-then-act, and no amount of re-blitting helps when the registered path is wrong.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_late_registration_with_an_older_revision_cannot_overwrite_a_newer_one()
+    {
+        var newer = Path.Combine(_dir, "rev2.sfb");
+        var older = Path.Combine(_dir, "rev1.sfb");
+        using var writerNew = SurfaceFrameBuffer.CreateOrOpen(newer, MaxBytes, isWriter: true);
+        using var writerOld = SurfaceFrameBuffer.CreateOrOpen(older, MaxBytes, isWriter: true);
+
+        using var cache = new SurfaceRegionCache();
+        cache.Set("inst:previews", newer, MaxBytes, revision: 7);
+        var current = cache.Find("inst:previews");
+        Assert.NotNull(current);
+
+        // The loser of the race, arriving last.
+        cache.Set("inst:previews", older, MaxBytes, revision: 6);
+        Assert.Same(current, cache.Find("inst:previews"));
+
+        // And it is an ordering rule, not a freeze: a genuinely newer one still lands.
+        cache.Set("inst:previews", older, MaxBytes, revision: 8);
+        Assert.NotSame(current, cache.Find("inst:previews"));
+    }
+
+    /// <summary>
+    /// Fix round 1, finding 7: <c>SurfaceRegions.PathFor</c>'s escaping must be INJECTIVE. It used to
+    /// replace every disallowed character with <c>_</c>, so <c>"a.b"</c> and <c>"a_b"</c> collapsed
+    /// onto ONE region file — two different primitives of one instance sharing a region, i.e. two
+    /// writers on a transport whose whole correctness argument is SINGLE writer, producing frames
+    /// neither published. It also bounded nothing, so a long third-party key pushed the name past the
+    /// filesystem limit and the surface failed at <c>CreateOrOpen</c> with no explanation.
+    ///
+    /// <para>The pairs below include the specific collision the finding named, the delimiter
+    /// character itself (<c>-</c> must not be able to appear inside a segment, or the two-segment
+    /// concatenation is ambiguous even with each half injective), a Unicode homoglyph, and the
+    /// over-length case.</para>
+    /// </summary>
+    [Fact]
+    public void A_region_name_is_distinct_for_every_distinct_instance_and_primitive_pair()
+    {
+        string[] ids = { "a.b", "a_b", "a-b", "a b", "ab", "a/b", "a\\b", "аb", new('k', 400), new('k', 401) };
+
+        var seen = new Dictionary<string, (string Instance, string Key)>(StringComparer.Ordinal);
+        foreach (var instance in ids)
+        foreach (var key in ids)
+        {
+            var path = SurfaceRegions.PathFor("/regions", instance, key, 8, 8);
+            Assert.False(
+                seen.TryGetValue(path, out var clash),
+                $"({instance}, {key}) collides with ({clash.Instance}, {clash.Key}) on {path}");
+            seen[path] = (instance, key);
+
+            // Bounded: one path component must stay inside the 255-byte limit every filesystem Bevel
+            // targets enforces, however long a third party's key is.
+            Assert.True(Path.GetFileName(path).Length <= 255, $"{Path.GetFileName(path).Length} chars");
+        }
+    }
 }

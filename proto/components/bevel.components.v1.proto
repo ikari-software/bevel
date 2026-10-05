@@ -52,7 +52,16 @@ message ComponentEnvelope {
 // better and needs no derivation: the bar names the file, so there is nothing to guess, and the bar
 // never maps a path a component chose for it (a component-supplied path would be an arbitrary-file
 // map, which is a far worse hole than a guessable name). The component is still the only WRITER —
-// it creates the file at this path — and the bar maps it read-only.
+// it creates the FILE at this path — and the bar maps it read-only.
+//
+// THE DIRECTORY IS THE BAR'S, FILE PERMISSIONS INCLUDED (fix round 1, finding 6). A component
+// receiving a `region_path` may assume its parent directory ALREADY EXISTS and is already
+// owner-only, because the bar creates and hardens it before sending this message
+// (ComponentBarHost.EnsureRegionDirectory). A component must NOT create it, and must NOT re-mode
+// it: these files hold rendered previews of the user's own files, so the permissions are the
+// shell's business, and an obligation a third-party writer has to read about and then remember to
+// honour is one that will be missed. Create the file, write frames, delete it when you are done
+// with it; that is the whole of a writer's filesystem contract.
 message SurfaceAssignment {
   string instance_id = 1;
   string primitive_key = 2;
@@ -72,6 +81,18 @@ message SurfaceAssignment {
   // these numbers were reached rather than something a third party must reproduce exactly.
   uint32 device_width = 6;
   uint32 device_height = 7;
+  // Monotonic per bar, bumped every time ANY of the fields above is recomputed for ANY surface.
+  // A component MUST ignore an assignment whose revision is not greater than the one it is already
+  // acting on, and that is not defensive tidiness — it is the fix for a REAL permanent stall (fix
+  // round 1, finding 1), measured: the bar pushes assignments from two places, the apply's
+  // post-hop fan-out (a pool thread) and an accepted resize (the UI thread), and nothing orders
+  // those against each other. A stale assignment winning the race left the component painting at a
+  // size the bar's bitmap no longer had, every frame refused by design, and — because the component
+  // only reports an intrinsic size it has not already reported — nothing ever re-triggered the
+  // round trip. The surface stopped FOREVER, silently. Comparing revisions makes the staleness
+  // DETECTABLE rather than merely survivable: the component drops the older message and keeps the
+  // newer geometry, and can say so.
+  uint32 revision = 8;
 }
 
 // Component→bar. One envelope for every "ask the bar to do something about MY instance" request,
