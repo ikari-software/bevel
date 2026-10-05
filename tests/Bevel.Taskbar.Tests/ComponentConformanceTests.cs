@@ -303,17 +303,30 @@ public class ComponentConformanceTests
     /// <summary>
     /// Task 5 (bevel-me9b): the position half of the conformance pair above — a surface gesture's
     /// <see cref="ComponentInput.Position"/> must reach the remote peer intact, field for field.
-    /// Genuinely discriminating on the remote leg (same reasoning as the test above): remove
+    ///
+    /// <para>Fix round 1, item 3: REMOTE-ONLY on purpose, not a <c>[Theory]</c> over
+    /// <see cref="Channels"/> like every other case in this suite. <c>LocalComponentChannel.SendAsync</c>
+    /// is <c>=&gt; Task.CompletedTask</c> by construction (see its own doc) — it captures nothing, so
+    /// there is no observable effect of <c>Position</c> on that leg today to assert, for a built-in
+    /// that does not exist yet (the stack's actual surface implementation is a later task). A
+    /// <c>[Theory]</c> whose local case runs zero assertions reads as identical coverage to the
+    /// remote case while proving nothing — exactly the "leg that cannot fail" problem spec §7 exists
+    /// to catch — so this is a plain <c>[Fact]</c> against the remote leg specifically, rather than
+    /// repeating that shape silently. (The pre-existing sibling
+    /// <see cref="Input_reaches_a_remote_peer_and_is_accepted_locally"/> has the identical asymmetry
+    /// for the SAME reason, documented on itself; this one makes the asymmetry part of the test's
+    /// own shape instead of an untaken branch inside a Theory.)</para>
+    ///
+    /// <para>Genuinely discriminating on the remote leg: remove
     /// <see cref="RemoteComponentChannel.SendAsync"/>'s <c>if (input.Position is { } p) ...</c> line
     /// and this assertion fails because the position arrives absent — verified by deleting exactly
-    /// that line and re-running this theory.
+    /// that line and re-running this test.</para>
     /// </summary>
-    [Theory]
-    [MemberData(nameof(Channels))]
-    public async Task A_surfaces_input_position_reaches_a_remote_peer_intact(string kind)
+    [Fact]
+    public async Task A_surfaces_input_position_reaches_a_remote_peer_intact()
     {
         var inst = StackInstance("/Downloads");
-        var (ch, scope) = Make(kind, inst);
+        var (ch, scope) = Make("remote", inst);
         using (scope)
         await using (ch)
         {
@@ -322,15 +335,14 @@ public class ComponentConformanceTests
                 new ComponentInput(inst.InstanceId, "previews", "tapped", new SurfacePoint(12, 34)),
                 CancellationToken.None);
 
-            if (scope is RemoteScope remote)
-            {
-                var delivered = remote.TryReceiveInput(TimeSpan.FromSeconds(5));
-                Assert.NotNull(delivered);
-                Assert.Equal("previews", delivered!.PrimitiveKey);
-                Assert.Equal(new SurfacePoint(12, 34), delivered.Position);
-            }
+            var remote = Assert.IsType<RemoteScope>(scope);
+            var delivered = remote.TryReceiveInput(TimeSpan.FromSeconds(5));
+            Assert.NotNull(delivered);
+            Assert.Equal("previews", delivered!.PrimitiveKey);
+            Assert.Equal(new SurfacePoint(12, 34), delivered.Position);
         }
     }
+
 
     // Task 3 (bevel-g7wa): the surface pixel path. Pixels never traverse the bus — only this
     // notification does — so what the conformance suite can assert is the NOTIFICATION reaching

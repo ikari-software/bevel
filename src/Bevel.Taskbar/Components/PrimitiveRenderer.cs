@@ -2,8 +2,11 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
+using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
@@ -462,6 +465,14 @@ public static class PrimitiveRenderer
         Action<string, string, SurfacePoint?> onInput)
     {
         view.Focusable = true;
+        // Fix round 1 (BLOCKING): Focusable alone gives a keyboard user no way to perceive that Tab
+        // landed here at all -- the reviewer measured zero AdornerLayer children after focus without
+        // this. BuildSurfaceFocusAdorner is the period-correct answer AND the accessible one: a
+        // dotted focus rectangle is exactly what a Windows 2000 control shows, bound to the SAME
+        // Bevel.Brush.TrayText token every sibling primitive's text already uses, so it recolours
+        // with the rest of the bar on a theme switch instead of freezing on whatever colour it was
+        // built with.
+        view.FocusAdorner = new FuncTemplate<Control?>(BuildSurfaceFocusAdorner);
 
         Action<SurfacePoint?, string> sink = (position, kind) => onInput(surface.Key, kind, position);
         view.SetValue(SurfaceInputSinkProperty, sink);
@@ -493,6 +504,33 @@ public static class PrimitiveRenderer
             sink(null, kind);
             e.Handled = true;
         });
+    }
+
+    /// <summary>
+    /// A dotted focus rectangle for a surface's view, built fresh each time it is requested (the
+    /// <c>ITemplate&lt;Control?&gt;</c> contract <see cref="AttachSurfaceInput"/> hands <c>FocusAdorner</c>) —
+    /// the SAME visual language <c>ItemView.axaml</c>'s own <c>FocusCue</c> already uses for the
+    /// identical reason (a focused element with nothing selected still needs a perceivable cue),
+    /// and the period-correct answer for a Windows 2000-era control besides: a dashed outline is
+    /// exactly what stock Win32 chrome drew for a focused, unselected control. Stroke is bound via
+    /// <c>DynamicResource</c> to <c>Bevel.Brush.TrayText</c> — never a literal colour — so it
+    /// recolours on a theme or colourway switch the same as every sibling primitive's text.
+    /// Deliberately NOT <c>RenderOptions.SetEdgeMode(..., EdgeMode.Aliased)</c>, unlike
+    /// <c>Classic.Avalonia.Theme</c>'s own <c>ClassicalFocusAdorner</c> for an ordinary <c>Button</c>:
+    /// CLAUDE.md's "never disable antialiasing, even for authenticity" applies to code Bevel itself
+    /// authors, and a crisp dashed line reads identically at any zoom without it.
+    /// </summary>
+    private static Control BuildSurfaceFocusAdorner()
+    {
+        var rect = new Rectangle
+        {
+            IsHitTestVisible = false,
+            Margin = new Thickness(1),
+            StrokeThickness = 1,
+            StrokeDashArray = new AvaloniaList<double> { 1, 2 },
+        };
+        rect[!Shape.StrokeProperty] = new DynamicResourceExtension("Bevel.Brush.TrayText");
+        return rect;
     }
 
     /// <summary>

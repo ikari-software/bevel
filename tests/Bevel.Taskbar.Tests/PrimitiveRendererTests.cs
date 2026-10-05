@@ -1,6 +1,8 @@
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Controls.Shapes;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Markup.Xaml.Styling;
@@ -31,6 +33,40 @@ public class PrimitiveRendererTests
 
     private static Control Render(ComponentPrimitive p, ComponentState? state = null)
         => PrimitiveRenderer.Render(p, state ?? State(), glyphSize: 16, onInput: (_, _, _) => { });
+
+    /// <summary>
+    /// Renders a surface of <paramref name="intrinsicWidth"/>x<paramref name="intrinsicHeight"/> at
+    /// <paramref name="scale"/>, raises a REAL pointer click at <paramref name="logical"/> (relative
+    /// to the Image, in logical/DIP units — the same space <see
+    /// cref="PointerEventArgs.GetPosition"/> reports), and returns the position <see
+    /// cref="ComponentInput"/> would have carried. Drives the production
+    /// <c>PrimitiveRenderer.AttachSurfaceInput</c> path end to end, not the test-only
+    /// <c>TryInvokeSurfaceInput</c> seam, so this actually exercises the mapping under test — shared
+    /// by every scale-mapping theory in this file so each one only states its scale/point/expectation.
+    /// </summary>
+    private static SurfacePoint? ClickOnSurfaceAt(
+        double scale, int intrinsicWidth, int intrinsicHeight, Avalonia.Point logical)
+    {
+        var host = new SurfaceHost(new SurfaceOwnership()) { Scale = scale };
+        var primitive = new SurfacePrimitive("previews", intrinsicWidth, intrinsicHeight, "Recent items", "List");
+        SurfacePoint? reported = null;
+        var c = PrimitiveRenderer.Render(primitive, State(), 16, (_, _, position) => reported = position, host);
+        var image = Assert.IsType<Image>(c);
+
+        var window = new Window { SystemDecorations = SystemDecorations.None, Content = image };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            image.RaiseEvent(new PointerPressedEventArgs(
+                image, new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true),
+                image, logical, 0,
+                new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonPressed),
+                KeyModifiers.None));
+            return reported;
+        }
+        finally { window.Close(); }
+    }
 
     // Fix round 1: every interactive primitive's visual is now the Content of a borderless themed
     // Button wrapper (Finding 1), so these drill through Assert.IsType<Button>(c).Content to reach
@@ -363,6 +399,71 @@ public class PrimitiveRendererTests
     }
 
     /// <summary>
+    /// Fix round 1 (BLOCKING). A focusable control with no perceivable focus indicator is worse
+    /// than a non-focusable one — the same reasoning <see cref="ComponentSlot.Inert"/>'s own doc
+    /// gives for why its placeholder must be visible AND reachable, applied here to the surface:
+    /// Tab must not land somewhere a keyboard user cannot perceive. Interrogates the real
+    /// <see cref="AdornerLayer"/> the way a reviewer would — not <c>Focusable == true</c>, which
+    /// was found passing while the adorner layer had zero children.
+    ///
+    /// <para>Focuses with <see cref="NavigationMethod.Tab"/> explicitly, not the parameterless
+    /// <c>Focus()</c>: confirmed by probe that Avalonia's own focus-adorner machinery only engages
+    /// for keyboard-style navigation — a bare <c>Focus()</c> (NavigationMethod.Unspecified, what a
+    /// pointer click or a direct programmatic call produces) never asks the <see cref="AdornerLayer"/>
+    /// to show anything at all, by design (the same "don't ring the bell for a mouse click" rule
+    /// WPF's FocusVisualStyle follows). <c>NavigationMethod.Tab</c> is what a real Tab keypress
+    /// produces, which is exactly the scenario this test and the keyboard decision are about.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_focused_surface_shows_a_themed_focus_adorner_in_the_bars_text_colour()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var c = PrimitiveRenderer.Render(
+            new SurfacePrimitive("previews", 32, 16, "Recent items", "List"), State(), 16,
+            (_, _, _) => { }, host);
+        var image = Assert.IsType<Image>(c);
+
+        // VisualLayerManager, not a bare Window: a plain Window's content has no AdornerLayer
+        // unless the active theme's own chrome template supplies one (which this bare test host does
+        // not apply) — VisualLayerManager builds its AdornerLayer/OverlayLayer directly, with no
+        // external ControlTheme dependency, which is exactly the real machinery a focused control's
+        // FocusAdorner renders into in production (ClassicWindow's own template wraps its content in
+        // one — see Window.axaml).
+        var layerManager = new VisualLayerManager { Child = image };
+        var window = new Window { SystemDecorations = SystemDecorations.None, Content = layerManager };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            image.Focus(NavigationMethod.Tab);
+            Dispatcher.UIThread.RunJobs();
+            var adornerLayer = Assert.Single(window.GetVisualDescendants().OfType<AdornerLayer>());
+            var adorner = Assert.IsType<Rectangle>(Assert.Single(adornerLayer.Children));
+
+            // Mutation-verified which assertion actually catches the regression: removing
+            // AttachSurfaceInput's FocusAdorner assignment does NOT remove the Rectangle here at
+            // all — AdornerLayer falls back to its own ambient DefaultFocusAdorner (Classic.Avalonia
+            // .Theme's AdornerLayer ControlTheme sets one, bound to SystemColors.ControlTextBrushKey,
+            // which happens to resolve to the SAME colour as Bevel.Brush.TrayText under this theme,
+            // so the colour assertion alone passed against the fallback too). What the fallback does
+            // NOT share is IsHitTestVisible=False — Classic.Avalonia.Theme's own Rectangle leaves it
+            // at the default (true) — so THAT is the assertion that actually fails without the fix
+            // (confirmed by running this exact mutation). Kept the colour assertion anyway: it is
+            // still real coverage that our adorner binds the bar's own text token via
+            // DynamicResource, never a literal, even though it is not the one that discriminates
+            // THIS particular mutation in THIS theme.
+            Assert.True(Avalonia.Application.Current!.TryGetResource(
+                "Bevel.Brush.TrayText", Avalonia.Application.Current.ActualThemeVariant, out var token));
+            var expected = Assert.IsAssignableFrom<ISolidColorBrush>(token);
+            var actual = Assert.IsAssignableFrom<ISolidColorBrush>(adorner.Stroke);
+            Assert.Equal(expected.Color, actual.Color);
+
+            Assert.False(adorner.IsHitTestVisible, "a focus cue must not itself steal pointer input");
+        }
+        finally { window.Close(); }
+    }
+
+    /// <summary>
     /// Task 5 (bevel-me9b), Review Focus 3: a click at the SAME visual spot must resolve the SAME
     /// cell whether the bar is compositing at 1.0 or at 2.0 scale — this is the test that fails if
     /// the mapping is dropped (verified: deleting the `* bitmap.PixelSize... / layoutWidth` ratio in
@@ -372,36 +473,8 @@ public class PrimitiveRendererTests
     [AvaloniaFact]
     public void A_surface_click_resolves_the_same_cell_at_scale_1_and_scale_2()
     {
-        // Renders a surface at the given composite scale, raises a real pointer click at the same
-        // LOGICAL position, and reads back the position ComponentInput would have carried — the
-        // production PointerPressed path (AttachSurfaceInput), not the test-only
-        // TryInvokeSurfaceInput seam, so this actually exercises the mapping under test.
-        SurfacePoint? ClickViaOnInput(double scale, Avalonia.Point logical)
-        {
-            var host = new SurfaceHost(new SurfaceOwnership()) { Scale = scale };
-            var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
-            SurfacePoint? reported = null;
-            var c = PrimitiveRenderer.Render(primitive, State(), 16,
-                (_, _, position) => reported = position, host);
-            var image = Assert.IsType<Image>(c);
-
-            var window = new Window { SystemDecorations = SystemDecorations.None, Content = image };
-            window.Show();
-            Dispatcher.UIThread.RunJobs();
-            try
-            {
-                image.RaiseEvent(new PointerPressedEventArgs(
-                    image, new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true),
-                    image, logical, 0,
-                    new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonPressed),
-                    KeyModifiers.None));
-                return reported;
-            }
-            finally { window.Close(); }
-        }
-
-        var atScale1 = ClickViaOnInput(1.0, new Avalonia.Point(16, 8));
-        var atScale2 = ClickViaOnInput(2.0, new Avalonia.Point(16, 8));
+        var atScale1 = ClickOnSurfaceAt(1.0, 32, 16, new Avalonia.Point(16, 8));
+        var atScale2 = ClickOnSurfaceAt(2.0, 32, 16, new Avalonia.Point(16, 8));
 
         Assert.NotNull(atScale1);
         Assert.NotNull(atScale2);
@@ -418,6 +491,60 @@ public class PrimitiveRendererTests
         Assert.Equal(32, atScale2!.Value.X);
         Assert.Equal(16, atScale2!.Value.Y);
     }
+
+    /// <summary>
+    /// Fix round 1, item 2: the brief named NON-integral scales (1.25, 1.5) by example — the case
+    /// where <see cref="SurfaceHost"/>'s own <c>Math.Round(intrinsic*scale)</c> banker's rounding
+    /// actually bites, since 1.0 and 2.0 both happen to produce an EXACT device size with nothing to
+    /// round. Confirmed correct by probe before this test existed; this pins it so a future refactor
+    /// cannot silently regress a case nothing else here exercises. Same 320x98 surface the Downloads
+    /// stack's own manifest declares (<c>StackComponentManifest</c>), at three scales a real display
+    /// can report.
+    ///
+    /// <para>Device sizes: scale 1.0 → 320x98 (exact); scale 1.25 → 400x122 (320*1.25=400 exact;
+    /// 98*1.25=122.5, Math.Round to-even → 122, the even neighbour); scale 1.5 → 480x147 (both
+    /// exact). The dead-centre logical click (160, 49) lands on Y=49/98=EXACTLY half the surface, so
+    /// its mapped Y is itself a genuine Math.Round midpoint at scale 1.5 (49*147/98 = 73.5 → to-even
+    /// → 74, the even neighbour) — the non-integral-scale case doubles as a second midpoint-rounding
+    /// probe, on the READ side this time, not just <see cref="SurfaceHost"/>'s own WRITE side.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_surface_click_resolves_the_same_cell_at_non_integral_scales_1_25_and_1_5()
+    {
+        var logical = new Avalonia.Point(160, 49);
+        var at1 = ClickOnSurfaceAt(1.0, 320, 98, logical);
+        var at125 = ClickOnSurfaceAt(1.25, 320, 98, logical);
+        var at15 = ClickOnSurfaceAt(1.5, 320, 98, logical);
+
+        Assert.NotNull(at1);
+        Assert.NotNull(at125);
+        Assert.NotNull(at15);
+        Assert.Equal(160, at1!.Value.X);
+        Assert.Equal(49, at1!.Value.Y);
+        Assert.Equal(200, at125!.Value.X);
+        Assert.Equal(61, at125!.Value.Y);
+        Assert.Equal(240, at15!.Value.X);
+        Assert.Equal(74, at15!.Value.Y);
+    }
+
+    /// <summary>
+    /// Fix round 1, item 2 companion: the exact bottom-right corner of the SAME 320x98 surface at
+    /// scale 1.25, where <see cref="Math.Clamp"/> and the rounding both matter at once. Device size
+    /// is 400x122 (400 exact; 122 from 98*1.25=122.5 rounded to-even). A click at the surface's own
+    /// logical bounds (320, 98) maps to (400, 122) before clamping — one pixel PAST the last valid
+    /// device pixel on each axis — and must clamp down to the LAST valid pixel (399, 121), not stay
+    /// at 400/122 (a coordinate no frame buffer of that size has) and not wrap to 0.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_click_at_the_surfaces_exact_bottom_right_corner_clamps_to_the_last_valid_pixel()
+    {
+        var corner = ClickOnSurfaceAt(1.25, 320, 98, new Avalonia.Point(320, 98));
+
+        Assert.NotNull(corner);
+        Assert.Equal(399, corner!.Value.X);
+        Assert.Equal(121, corner!.Value.Y);
+    }
+
 
     // Task 5: Position is populated ONLY for a surface primitive's gesture — every other primitive
     // must report null, so a label's or a glyph's activation never grows a meaningless coordinate.
