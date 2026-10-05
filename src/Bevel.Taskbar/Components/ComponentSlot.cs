@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
@@ -119,14 +120,36 @@ public sealed class ComponentSlot
         // component declaring several unnamed tab stops gets the slot's name on each, which is
         // imprecise but strictly better than several unnamed ones; a per-primitive accessible name
         // is a vocabulary question, not this fix's.
+        //
+        // RENAMES WORK (fix round 3). The first version skipped any child that already had a name,
+        // which meant it could set a name exactly once: a folder renamed while the bar is live kept
+        // its old spoken name on the only element a user can actually reach, while the unreachable
+        // host container updated correctly. The marker below records which controls the SLOT named,
+        // so a later publish can update exactly those and still never touch a name a primitive
+        // supplied for itself.
         foreach (var child in host.GetSelfAndLogicalDescendants().OfType<Control>())
         {
-            if (!child.Focusable || !string.IsNullOrEmpty(AutomationProperties.GetName(child))) continue;
+            if (!child.Focusable) continue;
+            var ours = child.GetValue(IdentityOwnedProperty);
+            if (!ours && !string.IsNullOrEmpty(AutomationProperties.GetName(child))) continue;
+
+            child.SetValue(IdentityOwnedProperty, true);
             AutomationProperties.SetName(child, name);
-            if (!string.IsNullOrEmpty(state.Tooltip) && ToolTip.GetTip(child) is null)
-                ToolTip.SetTip(child, state.Tooltip);
+            // Symmetric with the host above: an absent tooltip is absent, not an empty bubble.
+            if (string.IsNullOrEmpty(state.Tooltip)) ToolTip.SetTip(child, null);
+            else ToolTip.SetTip(child, state.Tooltip);
         }
     }
+
+    /// <summary>
+    /// Marks a control whose accessible name and tooltip belong to the SLOT rather than to the
+    /// primitive that built it — so <see cref="ApplyIdentity"/> can rewrite them on a later publish
+    /// without ever overwriting a name a primitive supplied for itself (the attention cue's
+    /// "New items"). Attached rather than a side table because the controls are rebuilt with the
+    /// slot and must not outlive it in a dictionary.
+    /// </summary>
+    private static readonly AttachedProperty<bool> IdentityOwnedProperty =
+        AvaloniaProperty.RegisterAttached<ComponentSlot, Control, bool>("IdentityOwned");
 
     /// <summary>
     /// A placeholder for an unresolvable, failed or quarantined component. It must be VISIBLE and

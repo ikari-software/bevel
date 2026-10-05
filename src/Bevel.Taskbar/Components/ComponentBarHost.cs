@@ -103,6 +103,15 @@ public sealed class ComponentBarHost : IAsyncDisposable
     // TransitionToInert, which only ever runs from the UI-thread job PostStateApply posts.
     private readonly Dictionary<string, ComponentInstance> _liveInstances = new(StringComparer.Ordinal);
 
+    /// <summary>
+    /// What each live slot was BUILT with, beyond its instance: everything else that, had it been
+    /// different, would have produced a different control. Compared on re-apply to decide whether a
+    /// slot can be kept (<see cref="ReusableSlots"/>). Same thread discipline and lifetime as
+    /// <see cref="_liveInstances"/> — written in the apply's UI-thread hop, cleared with it.
+    /// </summary>
+    private readonly Dictionary<string, (ComponentSizing Sizing, int GlyphSize)> _builtWith =
+        new(StringComparer.Ordinal);
+
     // Task 1, Review Focus 1 — state coalescing. Mirrors _pendingGate/_pendingBlits exactly: a
     // component publishing state faster than the UI thread drains must not queue one apply job per
     // publish, and the one job that does run must read the NEWEST state, not whichever one happened
@@ -319,17 +328,29 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// is the order that matters: a channel may raise a final event from inside its own
     /// <c>DisposeAsync</c>.</para>
     /// </summary>
-    private async Task DisposeChannelsAsync(string logContext)
+    /// <param name="keepInstanceIds">Instances whose channel SURVIVES this teardown (fix round 3) —
+    /// the ones <see cref="ReusableSlots"/> found unchanged. Their channel keeps its subscriptions,
+    /// its component keeps its state, and nothing about them is touched here. Null (the
+    /// <see cref="DisposeAsync"/> case) disposes everything, which is what end-of-life means.</param>
+    private async Task DisposeChannelsAsync(
+        string logContext, IReadOnlyCollection<string>? keepInstanceIds = null)
     {
         IComponentChannel[] toDispose;
         Dictionary<IComponentChannel, Action<ComponentRequest>> handlers;
         lock (_channelsGate)
         {
-            toDispose = _channels.ToArray();
+            var keepChannels = new HashSet<IComponentChannel>();
+            if (keepInstanceIds is { Count: > 0 })
+                foreach (var id in keepInstanceIds)
+                    if (_channelOf.TryGetValue(id, out var keep)) keepChannels.Add(keep);
+
+            toDispose = _channels.Where(c => !keepChannels.Contains(c)).ToArray();
             handlers = new Dictionary<IComponentChannel, Action<ComponentRequest>>(_requestHandlers);
-            _channels.Clear();
-            _channelOf.Clear();
-            _requestHandlers.Clear();
+
+            _channels.RemoveAll(c => !keepChannels.Contains(c));
+            foreach (var id in _channelOf.Keys.ToArray())
+                if (!keepChannels.Contains(_channelOf[id])) _channelOf.Remove(id);
+            foreach (var ch in toDispose) _requestHandlers.Remove(ch);
         }
 
         foreach (var ch in toDispose)
@@ -480,14 +501,31 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
         SweepRegionDirectoryOnce();
 
+        var normalized = ComponentListNormalizer.Normalize(
+            instances, id => _registry.TryResolve(id, out var m) ? m : null);
+
+        // WHAT SURVIVES THIS APPLY (stacks-switchover Task 7, fix round 3). Normalizing BEFORE the
+        // teardown — it used to come after — is what makes the question answerable at all.
+        //
+        // Every settings change calls ApplyComponentRegion, and this method used to dispose every
+        // channel and rebuild every slot unconditionally. MEASURED on an IDENTICAL instance list:
+        // channelsCreated=2, sameBitmap=False, sameSlotControl=False. For a stack that means the grid
+        // blanks, every thumbnail re-decodes, an open flyout is orphaned — and the "New items" cue
+        // CLEARS, because the cue lives in the StackViewModel the discarded channel owned. Losing an
+        // attention cue the user has not seen yet is data loss, not a flicker, and the legacy
+        // StacksViewModel it replaced persisted across settings changes.
+        //
+        // Worth knowing how it got here, because neither change was wrong alone: the unconditional
+        // rebuild was written while this region's filter matched NOTHING, so tearing everything down
+        // cost exactly nothing. Task 7 widened the filter to Stack and made the same line
+        // user-visible.
+        var reusable = ReusableSlots(normalized);
+
         // Fix round 1, F1: snapshot-and-clear under _channelsGate, then dispose OUTSIDE it — see the
         // gate's own doc. Without this, OnThemeChanged's concurrent read (UI thread) of this same
         // list via ToArray() could observe a torn snapshot while this Clear() runs on the thread
         // pool thread ApplyAsync's one caller (TaskbarView's Task.Run) uses.
-        await DisposeChannelsAsync("component re-apply teardown").ConfigureAwait(false);
-
-        var normalized = ComponentListNormalizer.Normalize(
-            instances, id => _registry.TryResolve(id, out var m) ? m : null);
+        await DisposeChannelsAsync("component re-apply teardown", reusable.Keys).ConfigureAwait(false);
 
         // Whole-branch review Fix 3: these used to be computed and discarded. A hand-edited or
         // version-skewed settings.db can repair silently every apply (dropped duplicates,
@@ -507,6 +545,12 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // Func<ComponentSlot> itself, so the UI-thread hop below can populate _liveInstances (needed
         // if a later StateChanged publish marks this slot Inert) without re-deriving it from
         // anywhere else.
+        // One read, used both to BUILD each slot and to record what it was built with, so the
+        // reuse check on the next apply compares against the value this apply actually used. Two
+        // separate _geometry() reads could straddle a live button-size change and record a glyph
+        // size no slot was ever built at, which would make every later apply rebuild forever.
+        var glyphSize = _geometry().TaskIconSize;
+
         var plans = new List<(ComponentInstance Instance, Func<ComponentSlot> Plan)>();
 
         foreach (var inst in normalized.Instances)
@@ -521,6 +565,19 @@ public sealed class ComponentBarHost : IAsyncDisposable
             if (!_registry.TryResolve(inst.TypeId, out var type))
             {
                 plans.Add((inst, () => ComponentSlot.Inert(inst, "This component is not installed.")));
+                continue;
+            }
+
+            // UNCHANGED: keep the slot that is already on the bar, and with it the channel that was
+            // never disposed above, the component's own state (its enumerated items, its unseen
+            // "New items" cue) and the WriteableBitmap its surface has already been painting into.
+            // No CreateChannel, no ConnectAsync, no CreateView — so no new surface assignment either,
+            // which is why PushAssignments below is restricted to the instances this apply actually
+            // connected. Deliberately BEFORE the try: there is nothing here that can throw, and
+            // routing it through the catch would charge the health budget for a no-op.
+            if (reusable.TryGetValue(inst.InstanceId, out var kept))
+            {
+                plans.Add((inst, () => kept));
                 continue;
             }
 
@@ -621,7 +678,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     var sizing = normalized.EffectiveSizing.TryGetValue(inst.InstanceId, out var s)
                         ? s : type.Sizing;
                     plans.Add((inst, () => ComponentSlot.Live(inst, type, state, sizing,
-                        _geometry().TaskIconSize,
+                        glyphSize,
                         input => _ = SendInputAsync(channel, input),
                         _surfaces, _renderTargets)));
                 }
@@ -666,13 +723,24 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // the case where the panel must be left alone.
             if (IsDisposed) return;
 
-            // Task 1: cleared here, at the top of the SAME UI-thread hop that rebuilds _slots and
+            // Task 1: dropped here, in the SAME UI-thread hop that rebuilds _slots and
             // _panel.Children below, so a stale render target or stored instance from the PREVIOUS
             // apply can never survive into this one — a key recorded against a control this apply
             // is about to discard would otherwise let a later StateChanged publish write into a
             // detached control nobody can see.
-            _renderTargets.Clear();
-            _liveInstances.Clear();
+            //
+            // Fix round 3: per-instance rather than Clear(). A REUSED slot keeps the very controls
+            // its targets were recorded against, so clearing them wholesale would leave a live slot
+            // whose published values route nowhere — the surface would stop taking its accessible
+            // name, the attention cue would stop updating, and the flyout's dismiss sink would be
+            // gone, all silently. Only the instances being rebuilt or dropped are forgotten.
+            foreach (var id in _liveInstances.Keys.ToArray())
+            {
+                if (reusable.ContainsKey(id)) continue;
+                _renderTargets.Remove(id);
+                _liveInstances.Remove(id);
+                _builtWith.Remove(id);
+            }
 
             // Whole-branch review Fix 6: build into a LOCAL list first, with each plan guarded by
             // its own try/catch, so one throwing plan cannot leave _slots half-built against a
@@ -687,14 +755,31 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     built.Add(slot);
                     // Task 1: only a LIVE slot can later be told Inert by a publish — an already-
                     // inert slot has nothing for OnStateChanged to transition.
-                    if (!slot.IsInert) _liveInstances[instance.InstanceId] = instance;
+                    if (!slot.IsInert)
+                    {
+                        _liveInstances[instance.InstanceId] = instance;
+                        _builtWith[instance.InstanceId] = (
+                            normalized.EffectiveSizing.TryGetValue(instance.InstanceId, out var es)
+                                ? es
+                                : ComponentSizing.Content,
+                            glyphSize);
+                    }
                 }
                 catch (Exception) { /* one failing control must not blank the whole region */ }
             }
             _slots.Clear();
             _slots.AddRange(built);
-            _panel.Children.Clear();
-            foreach (var slot in _slots) _panel.Children.Add(slot.Content);
+
+            // Only touch the panel when the arrangement ACTUALLY changed (fix round 3). Clearing and
+            // re-adding the identical controls detaches and reattaches every one of them, which on a
+            // reused slot closes an open flyout and throws away the layout pass — the visible half of
+            // "every settings change blanks the stack". Reference comparison is the right test: a
+            // reused slot is literally the same Control object.
+            if (!SameChildren(_panel.Children, built))
+            {
+                _panel.Children.Clear();
+                foreach (var slot in _slots) _panel.Children.Add(slot.Content);
+            }
         });
 
         // Stacks-switchover Task 6b (bevel-gfsi) — AND THE ORDERING IS THE WHOLE POINT. A surface's
@@ -706,7 +791,89 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // The built-in stack papered over the same ordering with a 500 ms bounded retry on an
         // injected slot resolver; this message replaces it, and receiving one is itself the
         // "you may publish now — repaint" signal.
-        if (!IsDisposed) PushAssignments();
+        // Fix round 3: skip the instances this apply REUSED. They already hold a current assignment
+        // from the apply that built them, and re-sending one costs a redundant region registration
+        // and a repaint the component did not need.
+        if (!IsDisposed) PushAssignments(skipInstanceIds: reusable.Keys);
+    }
+
+    /// <summary>
+    /// The slots this apply may KEEP rather than rebuild: an instance whose identity, settings,
+    /// visibility, effective sizing and glyph size are all unchanged, which still has both a live
+    /// slot and a live channel.
+    ///
+    /// <para><b>Why each clause is in the test.</b> Identity and settings because they are what the
+    /// component was constructed from. Visibility because a hidden instance contributes no slot at
+    /// all. Effective sizing because the normalizer can DEMOTE a greedy component when another one
+    /// appears (spec §4.2), and that demotion is baked into the slot's host when it is built. Glyph
+    /// size because the taskbar's button-size tier is baked in the same way — a user changing button
+    /// size must see the icons change, which is exactly the kind of settings change this method must
+    /// NOT short-circuit. Anything not in this list is either immaterial to the control or already
+    /// pushed to the live component by another path (theme and scale go out through
+    /// <see cref="OnThemeChanged"/>).</para>
+    ///
+    /// <para>Runs on the apply thread, before any teardown, and reads <see cref="_slots"/> /
+    /// <see cref="_liveInstances"/> — both UI-thread-owned. Safe here specifically because
+    /// <c>_applyGate</c> is held and the previous apply's UI-thread hop was awaited to completion,
+    /// so no apply is mutating them; the only other writer is <see cref="TransitionToInert"/>, whose
+    /// effect is to REMOVE a live instance, and a race with it can at worst lose a reuse and rebuild,
+    /// never reuse something it has retired.</para>
+    /// </summary>
+    private Dictionary<string, ComponentSlot> ReusableSlots(NormalizedList normalized)
+    {
+        var reusable = new Dictionary<string, ComponentSlot>(StringComparer.Ordinal);
+        if (_liveInstances.Count == 0) return reusable;
+
+        var glyphSize = _geometry().TaskIconSize;
+        foreach (var inst in normalized.Instances)
+        {
+            if (!inst.Visible) continue;
+            if (!_liveInstances.TryGetValue(inst.InstanceId, out var previous)) continue;
+            if (!_builtWith.TryGetValue(inst.InstanceId, out var built)) continue;
+            if (!SameInstance(previous, inst)) continue;
+            if (built.GlyphSize != glyphSize) continue;
+
+            var sizing = normalized.EffectiveSizing.TryGetValue(inst.InstanceId, out var s)
+                ? s : ComponentSizing.Content;
+            if (built.Sizing != sizing) continue;
+
+            // A slot with no channel behind it is not reusable whatever else matches: the slot's
+            // input sink closes over that channel, so keeping the control while disposing the
+            // channel yields a stack that looks right and responds to nothing.
+            bool hasChannel;
+            lock (_channelsGate) hasChannel = _channelOf.ContainsKey(inst.InstanceId);
+            if (!hasChannel) continue;
+
+            if (_slots.Find(sl => sl.InstanceId == inst.InstanceId && !sl.IsInert) is { } slot)
+                reusable[inst.InstanceId] = slot;
+        }
+        return reusable;
+    }
+
+    /// <summary>Value equality for the two things a component is constructed from — settings are a
+    /// mutable dictionary, so the record's own reference-based equality would answer "different"
+    /// for every re-apply.</summary>
+    private static bool SameInstance(ComponentInstance a, ComponentInstance b)
+    {
+        if (!string.Equals(a.TypeId, b.TypeId, StringComparison.Ordinal)) return false;
+        if (a.Visible != b.Visible) return false;
+        var x = a.Settings ?? new Dictionary<string, string>();
+        var y = b.Settings ?? new Dictionary<string, string>();
+        if (x.Count != y.Count) return false;
+        foreach (var (key, value) in x)
+            if (!y.TryGetValue(key, out var other) || !string.Equals(value, other, StringComparison.Ordinal))
+                return false;
+        return true;
+    }
+
+    /// <summary>Whether the panel already holds exactly these slots' controls, in this order — by
+    /// REFERENCE, since a reused slot is the same <see cref="Control"/> object.</summary>
+    private static bool SameChildren(Avalonia.Controls.Controls children, List<ComponentSlot> slots)
+    {
+        if (children.Count != slots.Count) return false;
+        for (var i = 0; i < slots.Count; i++)
+            if (!ReferenceEquals(children[i], slots[i].Content)) return false;
+        return true;
     }
 
     /// <summary>
@@ -715,14 +882,21 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// like the theme fan-out and for the identical reason: a component that refuses this must not
     /// cost anything beyond itself.
     /// </summary>
-    private void PushAssignments()
+    private void PushAssignments(IReadOnlyCollection<string>? skipInstanceIds = null)
     {
         KeyValuePair<string, IComponentChannel>[] snapshot;
         lock (_channelsGate) { snapshot = _channelOf.ToArray(); }
 
+        var skip = skipInstanceIds is { Count: > 0 }
+            ? new HashSet<string>(skipInstanceIds, StringComparer.Ordinal)
+            : null;
+
         foreach (var (instanceId, channel) in snapshot)
+        {
+            if (skip is not null && skip.Contains(instanceId)) continue;
             foreach (var assignment in _surfaces.AssignmentsOf(instanceId))
                 PushAssignment(channel, assignment);
+        }
     }
 
     /// <summary>
@@ -1409,5 +1583,9 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // The old slot's controls are gone from the panel; nothing may publish into them again.
         _renderTargets.Remove(instanceId);
         _liveInstances.Remove(instanceId);
+        // Dropped with the live instance it describes (fix round 3), so a later re-apply cannot
+        // match this id against a build signature whose slot has already been replaced by the inert
+        // placeholder — that would "reuse" a control the user is looking at a failure message in.
+        _builtWith.Remove(instanceId);
     }
 }

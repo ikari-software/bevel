@@ -1157,6 +1157,54 @@ public class StackComponentTests : IDisposable
     }
 
     /// <summary>
+    /// The OTHER latch clear — the one in <c>AssignSurfaceAsync</c>, which the publish-side clear
+    /// cannot stand in for. Both exist; only the publish-side one had a test, and removing the
+    /// assignment-side one passed the whole suite.
+    ///
+    /// <para>The distinction is in the comment on that line and this test is built to match it: the
+    /// publish-side clear happens AFTER the paint that would have used it, so it needs some LATER
+    /// unrelated trigger to carry the re-report — and a QUIET surface produces none. An empty folder
+    /// is the quietest there is: no items means no icon loads, no thumbnail arrivals, no focus moves,
+    /// nothing that would repaint by accident and hide the stall. The bar's first assignment is at
+    /// the manifest's DECLARED full-grid size, which an empty folder will never paint, so without the
+    /// assignment-side clear the sequence is: request height once, latch it, receive the wrong
+    /// geometry, repaint, decline to re-request because the latch still holds, refuse the publish on
+    /// the size mismatch, clear the latch — and then stop forever, with the surface stuck at a size
+    /// the component will not paint.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task An_assignment_the_component_will_not_paint_makes_it_re_report_even_on_a_quiet_surface()
+    {
+        // No SeedSix: an EMPTY folder, deliberately — see the doc above.
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+
+        var sizes = new List<IntrinsicSizeRequest>();
+        component.RequestReceived += r =>
+        {
+            if (r is IntrinsicSizeRequest s) { lock (sizes) sizes.Add(s); }
+        };
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        Pump(() => { lock (sizes) return sizes.Count >= 1; });
+        int first;
+        lock (sizes) first = sizes.Count;
+        Assert.True(first >= 1, "the premise: the component reported its content height before any assignment");
+
+        // The bar's first assignment is for the DECLARED size (the full 4-row grid), which an empty
+        // folder never paints. Nothing else is done to this component afterwards — no repaint is
+        // requested by the test, which is the whole point.
+        await AssignAsync(component, instance, count: StackViewModel.MaxItems);
+
+        Pump(() => { lock (sizes) return sizes.Count > first; });
+        lock (sizes)
+            Assert.True(sizes.Count > first,
+                "the component never re-reported its height after being assigned a geometry it will "
+                + "not paint — on a quiet surface nothing else will ever ask, so it is stuck at a "
+                + "size that can never be published");
+    }
+
+    /// <summary>
     /// The other half of the same gate: an assignment for a DIFFERENT device size than the component
     /// painted at buys it nothing. This is what makes a resize and a scale change safe without any
     /// cross-process rounding agreement — a frame can only be published against the geometry the bar

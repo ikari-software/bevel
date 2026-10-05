@@ -84,9 +84,15 @@ message ComponentEnvelope {
 message SurfaceAssignment {
   string instance_id = 1;
   string primitive_key = 2;
-  // What FrameReady.slot must carry. Bar-private and unguessable (SurfaceOwnership.Assign is a
-  // monotonic counter); TryAcceptFrame refuses any other value, which is what made this message
-  // the difference between "the surface primitive works off-process" and "it does not".
+  // What FrameReady.slot must carry. Bar-ASSIGNED: SurfaceOwnership.Assign hands out a monotonic
+  // counter, and TryAcceptFrame refuses any frame naming a different one — which is what made this
+  // message the difference between "the surface primitive works off-process" and "it does not".
+  //
+  // It is NOT a secret, and an earlier wording here called it "unguessable", which a monotonic
+  // counter is the opposite of. What protects a surface is OWNERSHIP, checked on every frame: the
+  // bar binds this slot to one (instance_id, primitive_key) pair and to the peer identity that owns
+  // that instance, so naming another component's slot number fails the ownership check rather than
+  // succeeding by knowing the number. Do not build anything on this value being hard to guess.
   uint32 slot = 3;
   string region_path = 4;
   // The region's geometry parameter, as SurfaceFrameBuffer.CreateOrOpen takes it. Computed ONCE by

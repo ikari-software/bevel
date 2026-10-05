@@ -909,9 +909,20 @@ public sealed class StackComponent : IComponentChannel
     ///
     /// <para>Task 6b: the PATH and the byte ceiling are the BAR's, carried in the assignment, where
     /// this component used to compose a size-stamped name of its own and announce it back through an
-    /// injected callback. The component is still the only WRITER — it creates the file, which is why
-    /// it also creates the directory owner-only (a region holds rendered previews of the user's
-    /// files) and deletes a region it has finished with.</para>
+    /// injected callback. The component is still the only WRITER of the pixels.</para>
+    ///
+    /// <para><b>It neither creates the parent directory nor deletes any region file</b>, and this
+    /// doc used to say it did both — the exact instruction later rounds removed from the proto
+    /// (<c>SurfaceAssignment</c>'s own comments) because a third-party component reading it would
+    /// inherit two real defects. The directory is the BAR's: it creates and re-hardens it owner-only
+    /// before sending any assignment naming a file inside it, because these files hold rendered
+    /// previews of the user's own files and an obligation a third-party writer must remember to
+    /// honour is one that will be missed. The delete is the bar's for a sharper reason: the bar holds
+    /// a long-lived read-only MAPPING of the file, and a mapping does not follow an unlink, so a
+    /// writer that deleted its own region left the bar reading a file nothing writes to again. A
+    /// stale doc that contradicts the contract is worse than no doc, so: this method opens or
+    /// re-opens a region at the path it is given, and disposes the mapping it is replacing. Nothing
+    /// else.</para>
     /// </summary>
     private SurfaceFrameBuffer? EnsureRegion(SurfaceAssignment assignment)
     {

@@ -9,6 +9,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -314,16 +315,38 @@ public class TaskbarAccessibilityTests
 
         await host.ApplyAsync(new[] { inst }, CancellationToken.None);
         var slot = host.Slots.Single();
+
+        // THE TAB STOP, not only the host container (fix round 3). The host is deliberately not
+        // focusable, so asserting on it alone measured the one element a user can never reach —
+        // measured, a rename updated the host to "Archive" while the button a user actually lands on
+        // still announced "Downloads". Every assertion below is made on BOTH.
+        var tabStop = Assert.Single(
+            slot.Content.GetSelfAndLogicalDescendants().OfType<Control>().Where(c => c.Focusable));
+
         Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(tabStop));
         Assert.Null(ToolTip.GetTip(slot.Content));
+        Assert.Null(ToolTip.GetTip(tabStop));
 
         channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
             AccessibleName: "Downloads", Tooltip: "/Users/x/Downloads"));
         Dispatcher.UIThread.RunJobs();
 
         Assert.Equal("Downloads", AutomationProperties.GetName(slot.Content));
+        Assert.Equal("Downloads", AutomationProperties.GetName(tabStop));
         Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(slot.Content));
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(tabStop));
         Assert.Same(slot, host.Slots.Single());   // still the same ComponentSlot — no rebuild
+
+        // A SECOND rename: the case that actually failed. The first publish could set a name on an
+        // unnamed control; renaming needs the slot to know which names are its own to overwrite.
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Archive", Tooltip: "/Users/x/Archive"));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal("Archive", AutomationProperties.GetName(slot.Content));
+        Assert.Equal("Archive", AutomationProperties.GetName(tabStop));
+        Assert.Equal("/Users/x/Archive", ToolTip.GetTip(tabStop));
 
         // A later publish that stops sending AccessibleName falls back to the manifest DisplayName
         // again, rather than freezing on whatever name was announced first.
@@ -331,7 +354,16 @@ public class TaskbarAccessibilityTests
         Dispatcher.UIThread.RunJobs();
 
         Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(tabStop));
         Assert.Null(ToolTip.GetTip(slot.Content));
+        Assert.Null(ToolTip.GetTip(tabStop));
+
+        // The cue keeps the name its OWN primitive supplied through every one of those renames —
+        // the thing the "only where unnamed" rule was protecting, which the marker must preserve.
+        var cue = Assert.Single(
+            slot.Content.GetSelfAndLogicalDescendants().OfType<ContentControl>()
+                .Where(c => AutomationProperties.GetName(c) == "New items"));
+        Assert.NotNull(cue);
     }
 
     /// <summary>A channel whose only job is to let a test publish an arbitrary ComponentState after

@@ -1475,6 +1475,52 @@ public class ComponentBarHostTests
     }
 
     /// <summary>
+    /// Registering a region REQUESTS A BLIT (<c>PushAssignment</c>'s own
+    /// <c>PostBlitFor(assignment…)</c>). That line was added to fix a real stall — a frame accepted
+    /// before the bar knew the region's path has its one blit consumed reading nothing, and nothing
+    /// retries a blit that read nothing — and then survived the entire suite when deleted, because
+    /// every OTHER path to a blit runs after registration anyway.
+    ///
+    /// <para>Asserted on the bar's own <c>BlitJobsPosted</c> counter rather than on pixels, and that
+    /// is the honest level for it: the race the line defends against cannot be staged deterministically
+    /// from the public API (the ordering inside <c>PushAssignment</c> is Set → PostBlitFor →
+    /// AssignSurfaceAsync, so a cooperating component can never publish into the window), but the
+    /// BEHAVIOUR the fix consists of — "a newly registered region is re-read, unprompted" — is
+    /// exactly what the counter observes. The pending-blit gate is drained first, since a blit
+    /// already queued makes the next request coalesce into it and post nothing.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Registering_a_region_re_reads_it_without_waiting_for_another_frame()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-reblit-{Guid.NewGuid():n}");
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.reblit", 40, 40), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.reblit", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+        // The production wiring (TaskbarView.InitComponentRegion). Without a reader attached,
+        // PostBlitFor returns immediately and this test would read 0 → 0 whatever the code does —
+        // which is exactly what it did on the first run, and is worth leaving recorded: a host with
+        // no FrameReader posts no blits at all.
+        host.FrameReader = new SurfaceFrameReader(host.Regions.Find);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        Dispatcher.UIThread.RunJobs();          // drain the blit the first assignment posted
+        var before = host.BlitJobsPosted;
+
+        // A resize is the production path that registers a NEW region on a live surface.
+        captured!.Raise(new IntrinsicSizeRequest(inst.InstanceId, "previews", 40, 12));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.True(host.BlitJobsPosted > before,
+            $"registering the resized region posted no blit ({before} → {host.BlitJobsPosted}) — a "
+            + "frame already sitting in the transport for it will never be read, and nothing retries");
+    }
+
+    /// <summary>
     /// The bar DECLINES a resize it will not build, silently and without touching the surface: a
     /// non-positive size, and one past <c>SurfaceHost.MaxSurfacePixels</c>. These are numbers a
     /// possibly-third-party component chose, and they size an allocation — so they are bounded rather

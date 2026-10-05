@@ -208,6 +208,100 @@ public class StacksSwitchoverTests : IDisposable
     }
 
     /// <summary>
+    /// A settings change must not tear the stack down. Re-applying an IDENTICAL instance list keeps
+    /// the channel, the slot control, the surface bitmap and the component's own state.
+    ///
+    /// <para>Before this, every settings change disposed every channel and rebuilt every slot —
+    /// measured <c>channelsCreated=2 sameBitmap=False sameSlotControl=False</c> on an unchanged list.
+    /// The user saw the grid blank, every thumbnail re-decode, an open flyout orphaned, and the
+    /// "New items" cue CLEAR, because the cue lives in the view model the discarded channel owned.
+    /// The legacy <c>StacksViewModel</c> persisted across settings changes; losing an unseen
+    /// attention cue is data loss, not a flicker.</para>
+    ///
+    /// <para>The cue is the assertion that matters most here, and it is checked LAST on purpose: the
+    /// other three can be satisfied by an implementation that keeps the controls and still rebuilds
+    /// the component behind them.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Re_applying_an_unchanged_list_keeps_the_stack_alive()
+    {
+        var settings = new BevelSettings { TaskbarStacks = new[] { _dir } };
+        settings.TaskbarComponents = TaskbarComponentsMigration.BuildDefaultList(settings);
+
+        var (view, window) = await ShowBarAsync();
+        var host = view.ComponentHost!;
+        var before = Assert.Single(host.Slots);
+        await ComposedStackRig.PumpForPaintAsync(host, before.InstanceId, 2000);
+
+        var cue = Assert.IsType<ContentControl>(ComposedStackRig.Strip(before).Children[1]);
+        Assert.True(await ComposedStackRig.PumpForCueAsync(cue, _dir),
+            "the premise: the folder has unseen new items before the settings change");
+
+        var bitmapBefore = host.Surfaces.BitmapFor(before.InstanceId, StackComponentManifest.PreviewsKey);
+        var contentBefore = before.Content;
+        Assert.NotNull(bitmapBefore);
+
+        // The SAME list again — exactly what every settings change does (ApplyLiveSettings calls
+        // ApplyComponentRegion unconditionally, whatever the setting was).
+        view.ApplyComponentRegion(settings);
+        await ComposedStackRig.PumpAsync(() => false, TimeSpan.FromMilliseconds(600));   // let it land
+
+        var after = Assert.Single(host.Slots);
+        Assert.Equal(before.InstanceId, after.InstanceId);
+        Assert.Same(contentBefore, after.Content);
+        Assert.Same(bitmapBefore, host.Surfaces.BitmapFor(after.InstanceId, StackComponentManifest.PreviewsKey));
+        Assert.Same(before, after);
+
+        // The painted pixels are still there: a surviving bitmap that got blanked would pass every
+        // reference assertion above.
+        Assert.True(ComposedStackRig.Painted(bitmapBefore!) > 2000,
+            "the grid blanked across the re-apply even though the bitmap survived");
+
+        // And the component behind it was never rebuilt — a fresh StackComponent starts with
+        // HasNew false, so a cleared cue is the signature of a teardown.
+        Assert.True(Assert.IsType<ContentControl>(ComposedStackRig.Strip(after).Children[1]).IsVisible,
+            "the unseen 'New items' cue was cleared by a settings change — the component was rebuilt");
+
+        window.Close();
+    }
+
+    /// <summary>
+    /// The other half: a settings change that REALLY changes this instance still rebuilds it. A
+    /// reuse check that matched everything would pass the test above and silently freeze the bar
+    /// against its own settings.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Re_applying_a_changed_instance_rebuilds_it()
+    {
+        var (view, window) = await ShowBarAsync();
+        var host = view.ComponentHost!;
+        var before = Assert.Single(host.Slots);
+
+        var other = Path.Combine(_dir, "sub");
+        Directory.CreateDirectory(other);
+        var changed = new BevelSettings
+        {
+            TaskbarComponents = host.Slots
+                .Select(s => new ComponentInstance(
+                    s.InstanceId, TaskbarComponentTypes.Stack,
+                    new Dictionary<string, string> { [StackComponentManifest.FolderSetting] = other },
+                    Visible: true))
+                .ToArray(),
+        };
+
+        view.ApplyComponentRegion(changed);
+        await ComposedStackRig.PumpAsync(
+            () => host.Slots.Count == 1 && !ReferenceEquals(host.Slots[0], before),
+            TimeSpan.FromSeconds(10));
+
+        var after = Assert.Single(host.Slots);
+        Assert.NotSame(before, after);
+        Assert.NotSame(before.Content, after.Content);
+
+        window.Close();
+    }
+
+    /// <summary>
     /// CLICKING THE FOLDER ICON OPENS THE STACK. The feature's primary interaction on the legacy
     /// bar, and the one the migration lost: the glyph was declared as a SIBLING of the flyout, so it
     /// hot-tracked under the pointer and did nothing, while an invisible unlabelled 16x16 button
