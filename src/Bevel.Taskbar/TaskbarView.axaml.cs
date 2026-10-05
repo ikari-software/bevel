@@ -302,19 +302,23 @@ public partial class TaskbarView : UserControl
         var host = _componentHost;
         if (host is null) return;
 
-        // FILTER to the types this region's registry actually serves. The renderer now WORKS and is
-        // proven end-to-end through this exact host (bevel-g7wa Task 5, RenderComposedStackTest) — it
-        // is no longer true that no component type has a renderer. This still composes NOTHING,
-        // because the Stack manifest cannot yet express the shipped stacks feature's new-item cue,
-        // per-instance accessible name, painted previews, or the "Open folder" row (bevel-5nx3 tracks
-        // adding all four). Widening this filter to Stack before bevel-5nx3 lands would render the
-        // Downloads stack TWICE on a stock install — once properly via TaskbarView.axaml's hand-built
-        // ItemsControl, once as a bare placeholder glyph here — because BevelSettings.DefaultStacks
-        // always migrates to one Stack ComponentInstance (TaskbarComponentsMigration.BuildDefaultList).
+        // FILTER to the types this region's registry actually serves. STILL EMPTY, but the reason has
+        // changed and the old one is no longer true (stacks-switchover Task 6, fix round 1 — this
+        // comment is the rationale a future reader will trust, so it must not be stale).
+        //
+        // It used to say the Stack manifest "cannot yet express" the shipped stacks feature's
+        // new-item cue, per-instance accessible name, painted previews, or the "Open folder" row.
+        // All four now exist: StackComponentManifest declares the cue, the previews surface and the
+        // row, and StackComponent publishes the per-instance name/tooltip and paints the grid
+        // (bevel-5nx3's four gaps). What is left is purely the SWITCHOVER, deliberately kept as its
+        // own reviewable step so the before/after can be compared: widening this filter also requires
+        // deleting TaskbarView.axaml's hand-built stacks ItemsControl in the same change, or the
+        // Downloads stack renders TWICE on a stock install (BevelSettings.DefaultStacks always
+        // migrates to one Stack ComponentInstance — TaskbarComponentsMigration.BuildDefaultList), and
+        // registering the REAL component here instead of the display-only stub channel below.
         // So the substrate (registry/normalizer/health/ComponentBarHost) still runs end-to-end against
-        // TaskbarComponents, it just never hands the host anything to render. Widen this filter to a
-        // given TypeId only once that type's manifest covers everything the hand-built region does;
-        // delete it when every migrated type does.
+        // TaskbarComponents, it just never hands the host anything to render. Delete this filter when
+        // the hand-built region goes.
         var list = Array.Empty<Bevel.Core.Components.ComponentInstance>();
         // Off the UI thread: ConnectAsync may touch IPC. Only the panel mutation marshals back,
         // which ApplyAsync already does for itself.

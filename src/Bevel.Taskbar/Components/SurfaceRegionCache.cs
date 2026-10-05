@@ -3,6 +3,43 @@ using Bevel.UI;
 namespace Bevel.Taskbar.Components;
 
 /// <summary>
+/// Where surface regions live, and how tightly. A region holds RENDERED FILE PREVIEWS — thumbnails of
+/// whatever is in the user's Downloads folder — so it is exactly the class of file the shell already
+/// hardens its control-socket directories for, and <c>%TEMP%</c> is the wrong home on two counts
+/// (fix round 1): it is world-traversable on Unix, and on Windows it is subject to Storage Sense
+/// cleanup, which can delete a live mapped file mid-session.
+///
+/// <para>Root chosen to match <c>Bevel.App.BevelRuntimeDir</c> — <c>%LOCALAPPDATA%\bevel</c> on
+/// Windows (which inherits the user profile's user-only ACL, the 0700 equivalent, and is exempt from
+/// Storage Sense), the historical temp location elsewhere, where the 0700 mode below is what does the
+/// work. Duplicated rather than referenced because <c>BevelRuntimeDir</c> is internal to
+/// <c>Bevel.App</c> and a feature module must not reference the composition root (ARCH-03); the
+/// shell can still pass its own directory explicitly, which is what production should do.</para>
+/// </summary>
+public static class SurfaceRegions
+{
+    /// <summary>The default region directory. Not created by this property — see
+    /// <see cref="EnsureDirectory"/>.</summary>
+    public static string DefaultDirectory => Path.Combine(
+        OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "bevel")
+            : Path.GetTempPath(),
+        "bevel-surfaces");
+
+    /// <summary>Creates <paramref name="directory"/> owner-only (0700 off Windows), the same mode and
+    /// the same reasoning as <c>FilerControlEndpoint.EnsureDir</c>. Idempotent; does NOT re-harden a
+    /// directory that already exists, matching that precedent.</summary>
+    public static void EnsureDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(directory);
+        else
+            Directory.CreateDirectory(
+                directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+}
+
+/// <summary>
 /// The bar side of surface-region discovery: surface key → a READER-role <see cref="SurfaceFrameBuffer"/>
 /// mapped over the region the owning component created. Hand <see cref="Find"/> to
 /// <see cref="SurfaceFrameReader"/>'s constructor; have whatever owns the components call

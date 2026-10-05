@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -228,6 +229,117 @@ public class StackComponentTests : IDisposable
         Assert.Equal(1, Volatile.Read(ref frames));
     }
 
+    /// <summary>
+    /// Spec §3.3 rule 2, and the <c>bevel-voqo</c> staleness class it exists to prevent. Fix round 1:
+    /// forcing the painter's brush lookup to ignore the pushed map left the whole suite green, so the
+    /// single mechanism a surface HAS for staying in-skin was untested. A surface cannot inherit
+    /// <c>DynamicResource</c> — measured, a detached tree resolves nothing — so a pushed token is not
+    /// one option among several; it is the only one.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_theme_push_changes_the_painted_pixels()
+    {
+        // An EMPTY folder on purpose: the painted pixels are then exactly the empty-state text, whose
+        // colour comes straight from the pushed Bevel.Brush.TrayText — no thumbnails landing
+        // mid-capture, and no other reason for any pixel to move.
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        var bitmap = rig.Bitmap()!;
+        Pump(() => Painted(bitmap) > 0);
+        Assert.True(Painted(bitmap) > 0, "nothing painted, so there is nothing to recolour");
+
+        await PushTextColour(rig, "#FF000000", revision: 2);
+        Pump(() => false, iterations: 20);
+        var black = Snapshot(bitmap);
+
+        await PushTextColour(rig, "#FFFF0000", revision: 3);
+        Pump(() => !Snapshot(bitmap).SequenceEqual(black));
+
+        Assert.False(Snapshot(bitmap).SequenceEqual(black),
+            "a theme push changed not one painted pixel — the surface is ignoring the tokens it is "
+            + "handed, which is the exact staleness spec §3.3 rule 2 exists to prevent");
+    }
+
+    /// <summary>
+    /// WCAG 2.4.7, which the legacy XAML grid handled with a <c>:focus-visible</c> style. Fix round 1:
+    /// stubbing the focus ring out (<c>if (false)</c>) left the whole suite green, so losing it would
+    /// have been an invisible accessibility regression. Painter-level because it is a pure pixel
+    /// question, with the wiring asserted separately by
+    /// <see cref="A_focus_move_repaints_so_the_cue_is_actually_perceivable"/>.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_focused_cell_is_painted_differently_from_an_unfocused_one()
+    {
+        var cells = new[]
+        {
+            new StackCell("a.png", null, false),
+            new StackCell("b.png", null, false),
+        };
+
+        var unfocused = StackGridPainter.Render(cells, -1, 1.0, Tokens("#FF000000"));
+        var focused = StackGridPainter.Render(cells, 0, 1.0, Tokens("#FF000000"));
+        Assert.NotNull(unfocused);
+        Assert.NotNull(focused);
+
+        Assert.False(unfocused!.Bgra.SequenceEqual(focused!.Bgra),
+            "a focused cell paints identically to an unfocused one — a keyboard user has no way to "
+            + "see where they are, which the legacy grid's :focus-visible style did not allow");
+    }
+
+    [AvaloniaFact]
+    public async Task A_focus_move_repaints_so_the_cue_is_actually_perceivable()
+    {
+        SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var component = rig.Component();
+
+        var frames = 0;
+        component.FrameReady += _ => Interlocked.Increment(ref frames);
+
+        // Wait for QUIESCENCE first, and assert it: a thumbnail landing later would otherwise hand
+        // this test a frame it did nothing to earn.
+        Pump(() => false, iterations: 40);
+        var baseline = Volatile.Read(ref frames);
+        Pump(() => false, iterations: 20);
+        Assert.Equal(baseline, Volatile.Read(ref frames));
+
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-right");
+        Pump(() => Volatile.Read(ref frames) > baseline);
+
+        Assert.True(Volatile.Read(ref frames) > baseline,
+            "moving the focus cursor published no new frame, so the ring the painter draws never "
+            + "reaches the screen");
+    }
+
+    /// <summary>
+    /// Fix round 1. <see cref="StackComponent.RequestSync"/>'s doc claimed a coalescing bound its code
+    /// did not keep: it copied the repaint path's single-flag idiom, which clears its mark before an
+    /// <c>await</c> and therefore bounds nothing — 40 interleaved taps measured 40 enumerations at
+    /// peak concurrency 2. The code was changed to match the claim rather than the claim softened,
+    /// because a directory walk per tap is real off-thread work over a folder that may be large or
+    /// network-backed.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_tap_storm_never_runs_more_than_one_enumeration_at_a_time()
+    {
+        SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var component = rig.Component();
+
+        // INTERLEAVED (a dispatcher turn between taps), which is the shape that reproduced peak 2 —
+        // back-to-back taps with no turn between them collapse on the request gate alone and would
+        // pass even against the broken version.
+        for (var i = 0; i < 40; i++)
+            await Send(component, rig, StackComponentManifest.FlyoutKey, "tapped");
+        Pump(() => false, iterations: 40);
+
+        Assert.Equal(1, component.PeakSyncConcurrency);
+    }
+
     // ── Input ────────────────────────────────────────────────────────────────────────────────────
 
     [AvaloniaFact]
@@ -279,9 +391,9 @@ public class StackComponentTests : IDisposable
         // The positionless vocabulary PrimitiveRenderer sends for Tab-then-arrows-then-Enter. The bar
         // supplies no coordinate for any of it; the component resolves every one against its OWN
         // focused-cell notion, which is the whole reason option (a) was chosen in Task 5.
-        await Send(component, rig, "focus-right");   // nothing focused yet → first cell
-        await Send(component, rig, "focus-down");    // one row down → index 0 + Columns
-        await Send(component, rig, "tapped");        // positionless: activate the focused cell
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-right");   // nothing focused yet → first cell
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-down");    // one row down → index 0 + Columns
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "tapped");        // positionless: activate the focused cell
 
         Pump(() => rig.AppEnv.Launched.Count > 0);
         Assert.Equal(seeded[StackGridPainter.Columns], Assert.Single(rig.AppEnv.Launched));
@@ -295,7 +407,7 @@ public class StackComponentTests : IDisposable
         await rig.ApplyAsync();
         rig.PumpUntilPainted(2000);
 
-        await Send(rig.Component(), rig, "tapped");
+        await Send(rig.Component(), rig, StackComponentManifest.PreviewsKey, "tapped");
         Pump(() => false, iterations: 20);
         Assert.Empty(rig.AppEnv.Launched);
     }
@@ -346,43 +458,85 @@ public class StackComponentTests : IDisposable
             + "why the painter draws an explicit empty state instead");
     }
 
+    /// <summary>
+    /// Spec §6: one component's failure must not take the bar down. Fix round 1 rewrote this, because
+    /// the first version COULD NOT FAIL — measured, removing the cell-bounds guard left it green, and
+    /// so did removing the input handler's own catch. Two reasons, both now closed:
+    ///
+    /// <list type="number">
+    /// <item><c>Directory.Delete</c> does not empty <c>StackViewModel.Items</c> — only a refresh
+    /// does — and the refresh-triggering flyout tap came AFTER all five surface kinds. So every input
+    /// ran against a fully populated list and the vanished folder was never actually in play. The
+    /// refresh now happens FIRST, and the test asserts the surface really did repaint to the empty
+    /// state before the barrage starts.</item>
+    /// <item>The only assertion was a slot count that holds by construction. What §6 actually claims
+    /// is that the component ABSORBS its own failure — so both halves are asserted: nothing escapes
+    /// to the dispatcher (an escape surfaces out of <c>RunJobs</c>, failing the test), and nothing is
+    /// quietly absorbed either, which is what <see cref="SwallowedLog"/> watches. A correct component
+    /// does not throw on these inputs AT ALL; a guard removed anywhere in the input path turns up as
+    /// a swallowed-exception line.</item>
+    /// </list>
+    /// </summary>
     [AvaloniaFact]
-    public async Task Every_input_kind_against_a_vanished_folder_is_survivable()
+    public async Task Every_input_kind_against_a_vanished_folder_is_absorbed_by_the_component_alone()
     {
         SeedSix();
         await using var rig = new Rig(_folder, _regions);
         await rig.ApplyAsync();
-        rig.PumpUntilPainted(2000);
+        var full = rig.PumpUntilPainted(2000);
+        Assert.True(full > 2000);
+        var component = rig.Component();
+
+        // Focus a cell WHILE the folder is populated, so the positionless activation below has a
+        // stale index (4) to resolve against a list that by then has nothing in it.
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-right");
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-down");
+
         Directory.Delete(_folder, recursive: true);
 
-        // An exception escaping the component's handler would surface out of RunJobs below (the
-        // handler runs as a posted dispatcher job), which is exactly the failure spec §6 forbids: one
-        // component must not be able to take the bar's dispatcher loop down.
+        // THE STEP THAT MAKES THE REST OF THIS TEST MEAN ANYTHING: reach the state the inputs will
+        // run against. Asserted, not assumed.
+        await Send(component, rig, StackComponentManifest.FlyoutKey, "tapped");
+        var bitmap = rig.Bitmap()!;
+        Pump(() => Painted(bitmap) < full);
+        var empty = Painted(bitmap);
+        Assert.True(empty < full,
+            "the refresh never reached the surface, so the barrage below would have run against the "
+            + "vanished folder's still-populated item list");
+
+        using var swallowed = new SwallowedLog();
+
         foreach (var kind in new[] { "tapped", "focus-left", "focus-right", "focus-up", "focus-down" })
         {
-            await rig.Component().SendAsync(
-                new ComponentInput(rig.Instance.InstanceId, StackComponentManifest.PreviewsKey, kind),
-                CancellationToken.None);
-            await rig.Component().SendAsync(
-                new ComponentInput(
-                    rig.Instance.InstanceId, StackComponentManifest.PreviewsKey, kind, CellCentre(0)),
-                CancellationToken.None);
-            Dispatcher.UIThread.RunJobs();
+            await Send(component, rig, StackComponentManifest.PreviewsKey, kind);
+            await Send(component, rig, StackComponentManifest.PreviewsKey, kind, CellCentre(0));
+            await Send(component, rig, StackComponentManifest.PreviewsKey, kind, CellCentre(15));
         }
 
         foreach (var key in new[]
                  {
-                     StackComponentManifest.FlyoutKey, StackComponentManifest.OpenFolderKey,
-                     StackComponentManifest.GlyphKey, "not-a-primitive",
+                     StackComponentManifest.OpenFolderKey, StackComponentManifest.GlyphKey,
+                     StackComponentManifest.AttentionKey, "not-a-primitive",
                  })
         {
-            await rig.Component().SendAsync(
-                new ComponentInput(rig.Instance.InstanceId, key, "tapped"), CancellationToken.None);
-            Dispatcher.UIThread.RunJobs();
+            await Send(component, rig, key, "tapped");
         }
 
         Pump(() => false, iterations: 20);
+
+        Assert.Empty(swallowed.Lines);
         Assert.Single(rig.Host.Slots);   // still exactly one live slot: nothing took the bar down
+
+        // And still ALIVE, not merely silent: the folder coming back (a remounted volume, or the user
+        // recreating it) must repaint. A component that had quietly wedged itself would stay at the
+        // empty state forever and pass every assertion above.
+        Directory.CreateDirectory(_folder);
+        Seed("returned.png", 0);
+        await Send(component, rig, StackComponentManifest.FlyoutKey, "tapped");
+        Pump(() => Painted(bitmap) > empty);
+        Assert.True(Painted(bitmap) > empty,
+            "the component never repainted after the folder came back — it survived the barrage by "
+            + "going dead, which is not what spec §6 asks for");
     }
 
     [Fact]
@@ -520,15 +674,74 @@ public class StackComponentTests : IDisposable
             (int)(logicalY / StackGridPainter.IntrinsicHeight * height));
     }
 
-    /// <summary>Sends one positionless surface input and lets the component's posted handler run — the
-    /// handler marshals to the UI thread before it touches the item collection, so nothing has
-    /// happened until the dispatcher turns.</summary>
-    private static async Task Send(StackComponent component, Rig rig, string kind)
+    /// <summary>A token map carrying just the text colour the empty state and the cell labels paint
+    /// with — enough for the two properties that turn on "the pushed palette reaches the pixels".</summary>
+    private static Dictionary<string, string> Tokens(string trayText) => new(StringComparer.Ordinal)
+    {
+        ["Bevel.Brush.TrayText"] = trayText,
+        ["Bevel.Brush.ButtonShadow"] = "#FF808080",
+        ["Bevel.Brush.ButtonHighlight"] = "#FFFFFFFF",
+    };
+
+    private static Task PushTextColour(Rig rig, string trayText, int revision)
+        => rig.Component().PushThemeAsync(Tokens(trayText), revision, 1.0, CancellationToken.None);
+
+    private static byte[] Snapshot(WriteableBitmap bitmap)
+    {
+        using var buffer = bitmap.Lock();
+        var bytes = new byte[bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4];
+        var stride = bitmap.PixelSize.Width * 4;
+        for (var y = 0; y < bitmap.PixelSize.Height; y++)
+            Marshal.Copy(buffer.Address + y * buffer.RowBytes, bytes, y * stride, stride);
+        return bytes;
+    }
+
+    /// <summary>Sends one input and lets the component's posted handler run — the handler marshals to
+    /// the UI thread before it touches the item collection, so nothing has happened until the
+    /// dispatcher turns.</summary>
+    private static async Task Send(
+        StackComponent component, Rig rig, string primitiveKey, string kind, SurfacePoint? position = null)
     {
         await component.SendAsync(
-            new ComponentInput(rig.Instance.InstanceId, StackComponentManifest.PreviewsKey, kind),
+            new ComponentInput(rig.Instance.InstanceId, primitiveKey, kind, position),
             CancellationToken.None);
         Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>
+    /// Captures <c>TaskbarLog.Swallowed</c> lines for the duration of a block. The component is
+    /// REQUIRED to absorb its own faults (spec §6), which makes "it did not crash" nearly vacuous on
+    /// its own — the interesting assertion is that there was nothing to absorb, and this is the only
+    /// place that distinction is observable. Filters on the sink's own prefix so unrelated trace
+    /// traffic in the shared test host cannot contribute.
+    /// </summary>
+    private sealed class SwallowedLog : TraceListener
+    {
+        private const string Marker = "[Bevel.Taskbar] swallowed";
+        private readonly List<string> _lines = new();
+
+        public SwallowedLog() => Trace.Listeners.Add(this);
+
+        public override void Write(string? message) => Capture(message);
+
+        public override void WriteLine(string? message) => Capture(message);
+
+        private void Capture(string? message)
+        {
+            if (message is null || !message.Contains(Marker, StringComparison.Ordinal)) return;
+            lock (_lines) _lines.Add(message);
+        }
+
+        public IReadOnlyList<string> Lines
+        {
+            get { lock (_lines) return _lines.ToArray(); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            Trace.Listeners.Remove(this);
+            base.Dispose(disposing);
+        }
     }
 
     private static void Pump(Func<bool> ready, int iterations = 400)

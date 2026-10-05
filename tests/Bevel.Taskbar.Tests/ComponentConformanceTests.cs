@@ -369,27 +369,36 @@ public class ComponentConformanceTests
             var tcs = new TaskCompletionSource<SurfaceFrame>(TaskCreationOptions.RunContinuationsAsynchronously);
             ch.FrameReady += f => tcs.TrySetResult(f);
 
+            // 1. THE NEGATIVE, on both legs: connecting is not publishing. A channel that
+            //    manufactured a frame of its own would be claiming a surface had painted when
+            //    nothing had — and on the remote leg this additionally pins that the StatePublish
+            //    RemoteScope.Start really did send is not mistaken for a frame.
+            await Task.Delay(TimeSpan.FromMilliseconds(200));
+            Assert.False(tcs.Task.IsCompleted);
+
+            // 2. THE POSITIVE, on both legs, with IDENTICAL assertions.
+            //
+            // Stacks-switchover Task 6, fix round 1. This arm used to exist only for the remote leg,
+            // while the local leg asserted the NEGATIVE and nothing else, on the stated grounds that
+            // "FrameReady on this leg is a documented no-op seam". Task 6 then wrote the built-in
+            // surface that seam was reserved for, and gave LocalComponentChannel the internal
+            // RaiseFrame its own doc had predicted — at which point asserting the absence of a
+            // capability that now EXISTS is worse than the original gap: a local leg that dropped,
+            // reordered or mangled a frame notification would have passed. §7's rule is identical
+            // assertions on both legs, and the capability to honour it is now present, so it is used.
             if (scope is RemoteScope remote)
-            {
                 remote.PublishFrame(inst.InstanceId, "previews", slot: 4, frame: 1, width: 320, height: 98);
-                var frame = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Equal(inst.InstanceId, frame.InstanceId);
-                Assert.Equal("previews", frame.PrimitiveKey);
-                Assert.Equal(4u, frame.Slot);
-                Assert.Equal(1ul, frame.Frame);
-                Assert.Equal(320u, frame.Width);
-                Assert.Equal(98u, frame.Height);
-            }
             else
-            {
-                // Local built-ins have no bus peer to publish FOR them — FrameReady on this leg is a
-                // documented no-op seam a future built-in surface would raise itself (see
-                // IComponentChannel's doc), not something LocalComponentChannel manufactures on its
-                // own. The honest assertion for this leg is the negative: nothing fires without an
-                // actual publish, so a built-in never spontaneously claims to have painted a frame.
-                await Task.Delay(TimeSpan.FromMilliseconds(200));
-                Assert.False(tcs.Task.IsCompleted);
-            }
+                Assert.IsType<LocalComponentChannel>(ch).RaiseFrame(
+                    new SurfaceFrame(inst.InstanceId, "previews", Slot: 4, Frame: 1, Width: 320, Height: 98));
+
+            var frame = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(inst.InstanceId, frame.InstanceId);
+            Assert.Equal("previews", frame.PrimitiveKey);
+            Assert.Equal(4u, frame.Slot);
+            Assert.Equal(1ul, frame.Frame);
+            Assert.Equal(320u, frame.Width);
+            Assert.Equal(98u, frame.Height);
         }
     }
 

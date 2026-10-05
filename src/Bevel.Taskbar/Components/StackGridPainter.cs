@@ -80,9 +80,22 @@ internal static class StackGridPainter
     /// files come and go.</summary>
     internal const int Rows = (StackViewModel.MaxItems + Columns - 1) / Columns;
 
-    /// <summary>The surface's declared intrinsic (LOGICAL) size — derived from the cell geometry above
-    /// rather than written out, so a cell-size change cannot leave the manifest declaring a box the
-    /// grid no longer fits in.</summary>
+    /// <summary>
+    /// The surface's declared intrinsic (LOGICAL) size — derived from the cell geometry above rather
+    /// than written out, so a cell-size change cannot leave the manifest declaring a box the grid no
+    /// longer fits in.
+    ///
+    /// <para><b>FIXED, and that is a known regression (bevel-kn5g, a Task 7 blocker).</b> The legacy
+    /// flyout auto-sized to its content, so a two-file stack was a two-cell flyout; this paints the
+    /// full four-row region however few files there are. Assessed and found to have no honest
+    /// in-contract fix rather than accepted: the BAR sizes both the bitmap and the Image's logical
+    /// footprint from this constant, <c>SurfaceFrameReader</c> refuses any frame of a different size
+    /// by design, and the alternatives (centre the short grid; declare one row and page) either move
+    /// the empty space or hide 12 of 16 files behind navigation the bar cannot drive. What is missing
+    /// is a component→bar "my intrinsic size is now WxH" signal — the same absent metadata channel as
+    /// the missing slot assignment (bevel-gfsi) — which is contract surface, not a painter change.
+    /// See the bead for the full reasoning.</para>
+    /// </summary>
     internal const int IntrinsicWidth = (int)(Pad * 2 + Columns * CellWidth);
 
     internal const int IntrinsicHeight = (int)(Pad * 2 + Rows * CellHeight);
@@ -94,10 +107,30 @@ internal static class StackGridPainter
     private static readonly Color FallbackHighlight = Color.FromRgb(0xFF, 0xFF, 0xFF);
 
     /// <summary>
+    /// Per-frame byte ceiling. 64 MiB is far past any real display (a 4x grid is ~2 MB) and exists
+    /// only so an absurd pushed scale fails LOUDLY here instead of silently: <see cref="DeviceSize"/>
+    /// deliberately clamps nothing, because the moment it normalizes a scale differently from
+    /// <c>SurfaceHost.DeviceSize</c> the two disagree and every frame is refused with nothing logged
+    /// (fix round 1). So the scale is honoured verbatim, and the ONE place an impossible one is
+    /// rejected is <see cref="Render"/>, which says so.
+    /// </summary>
+    internal const long MaxFrameBytes = 64L * 1024 * 1024;
+
+    /// <summary>
     /// The device pixel size this surface paints at for <paramref name="scale"/>. Replicates
     /// <c>SurfaceHost.DeviceSize</c> EXACTLY, banker's rounding included — the cross-process contract
     /// stated on <c>ThemePush.scale</c> in the proto: a component whose buffer disagrees with the
     /// bar's bitmap by a single device pixel has every frame refused, silently, forever.
+    ///
+    /// <para>"Exactly" means the identical expression, with no clamping, normalization or
+    /// special-casing of its own — not even for a zero, negative, NaN or infinite scale. Those are
+    /// absurd inputs, but the bar computes its bitmap size from the SAME expression, so whatever it
+    /// does with them the two sides still agree, which is the only property that matters here. An
+    /// earlier version of this component clamped the scale to [0.5, 8.0] before measuring; the bar
+    /// does not, so outside that range the bar's bitmap and this buffer disagreed and every frame
+    /// was refused silently — the exact failure mode this doc warns about, introduced by the guard
+    /// meant to prevent a different one (fix round 1). The overflow that guard was really for is
+    /// handled by <see cref="MaxFrameBytes"/> instead, where it can be loud.</para>
     /// </summary>
     internal static (int Width, int Height) DeviceSize(double scale) => (
         Math.Max(1, (int)Math.Round(IntrinsicWidth * scale)),
@@ -152,6 +185,17 @@ internal static class StackGridPainter
         Dispatcher.UIThread.VerifyAccess();
 
         var (deviceWidth, deviceHeight) = DeviceSize(scale);
+        if ((long)deviceWidth * deviceHeight * 4 > MaxFrameBytes)
+        {
+            // Loud, and the only place a scale is judged: see DeviceSize's own doc on why it refuses
+            // to normalize one. Not an exception — a component must not throw at the bar over bar
+            // input (spec §6) — but not silent either, which is what the removed clamp was.
+            TaskbarLog.Info(
+                $"stack surface refusing a {deviceWidth}x{deviceHeight} frame at scale {scale}: "
+                + $"past the {MaxFrameBytes} byte ceiling");
+            return null;
+        }
+
         var root = BuildTree(cells, focusedIndex, argb);
         root.Measure(new Size(IntrinsicWidth, IntrinsicHeight));
         root.Arrange(new Rect(0, 0, IntrinsicWidth, IntrinsicHeight));

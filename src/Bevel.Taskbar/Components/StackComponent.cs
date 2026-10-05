@@ -113,8 +113,20 @@ public sealed class StackComponent : IComponentChannel
     private long _paintSeq;
     private int _repaintPending;
     private int _statePending;
-    private int _syncPending;
+    private int _syncState;
+    private int _syncConcurrency;
+    private int _peakSyncConcurrency;
     private int _disposed;
+
+    /// <summary>
+    /// The most enumerations this component has ever had running at once. <b>1 is the contract</b>
+    /// (see <see cref="RequestSync"/>); 2 is what the single-flag version measured at, and is the
+    /// value a regression would show. <c>internal</c> rather than private for the same reason
+    /// <c>ComponentBarHost.BlitJobsPosted</c> and <c>StateApplyJobsPosted</c> are — a coalescing
+    /// bound is only an assertion if something can observe it, and every other coalescing gate in
+    /// this feature already exposes exactly such a counter.
+    /// </summary>
+    internal int PeakSyncConcurrency => Volatile.Read(ref _peakSyncConcurrency);
 
     /// <param name="instance">The placement this component serves. Its <c>folder</c> setting is the
     /// stack's folder, and its <c>InstanceId</c> is half of the surface key the bar reads frames
@@ -130,8 +142,10 @@ public sealed class StackComponent : IComponentChannel
     /// when this component creates or replaces its region, and with a null path when it retires it.
     /// A PATH, not the buffer object, so the bar maps the region read-only exactly as it would a
     /// separate process's — see <see cref="SurfaceRegionCache"/>, which is the intended receiver.</param>
-    /// <param name="regionDirectory">Where region files live. Defaults to a <c>bevel-surfaces</c>
-    /// directory under the system temp dir; the shell passes its own runtime dir.</param>
+    /// <param name="regionDirectory">Where region files live. Defaults to
+    /// <see cref="SurfaceRegions.DefaultDirectory"/>, created owner-only — a region holds rendered
+    /// previews of the user's files, so it gets the same treatment as the shell's control-socket
+    /// directories. The shell may pass its own runtime dir instead.</param>
     public StackComponent(
         ComponentInstance instance,
         IAppEnvironment? appEnv,
@@ -156,7 +170,7 @@ public sealed class StackComponent : IComponentChannel
         _resolveSlot = resolveSlot;
         _announceRegion = announceRegion;
         _regionDirectory = string.IsNullOrWhiteSpace(regionDirectory)
-            ? Path.Combine(Path.GetTempPath(), "bevel-surfaces")
+            ? SurfaceRegions.DefaultDirectory
             : regionDirectory!;
 
         // One IconLoader + one PreviewLoader for THIS stack: the per-instance runtime state spec §3.2
@@ -215,14 +229,16 @@ public sealed class StackComponent : IComponentChannel
         var forwarded = _local.PushThemeAsync(argb, revision, scale, ct);
 
         Volatile.Write(ref _tokens, argb ?? NoTokens);
-        // CLAMPED, not merely sign-checked. Every value here is bar input to a component, and the
-        // component is the thing that must not break on it: a non-positive scale collapses
-        // DeviceSize, and a wild one (0 is the obvious case, but so is a garbage 1e6 off a future
-        // wire decoder) makes `width * height * 4` in EnsureRegion overflow a 32-bit int and wrap
-        // POSITIVE, which would get past that method's own `needed <= 0` guard. The ceiling is far
-        // above any real display — Avalonia's RenderScaling is 1 or 2 on macOS and a multiple of
-        // 0.25 up to about 4 on Windows.
-        Volatile.Write(ref _scale, double.IsFinite(scale) ? Math.Clamp(scale, 0.5, 8.0) : 1.0);
+        // VERBATIM — no clamp, no sign check, no NaN substitution (fix round 1). An earlier version
+        // clamped this to [0.5, 8.0] to stop `width * height * 4` overflowing in EnsureRegion, which
+        // traded one silent failure for a worse one: SurfaceHost.DeviceSize clamps nothing, so for
+        // any scale outside that range the bar's bitmap and this component's buffer were sized from
+        // DIFFERENT scales, and SurfaceFrameReader's size-checked read then refused every frame with
+        // nothing logged anywhere. Agreement with the bar is the property that matters, and it only
+        // holds if both sides evaluate the same expression on the same input. The overflow is now
+        // refused where it can be loud (StackGridPainter.MaxFrameBytes) and guarded in 64-bit
+        // arithmetic where it would actually wrap (EnsureRegion).
+        Volatile.Write(ref _scale, scale);
 
         // Repaint on EVERY push, not only on a scale change: a theme or colourway switch changes the
         // tokens the grid paints with, and a surface gets no automatic recolouring (spec §3.3). The
@@ -261,11 +277,61 @@ public sealed class StackComponent : IComponentChannel
         if (e.PropertyName == nameof(StackViewModel.HasNew)) RequestPublishState();
     }
 
+    /// <summary>
+    /// Runs on the UI thread: <see cref="StackViewModel"/> rebuilds Items inside its own InvokeAsync
+    /// hop. Fix round 1: handles the change INCREMENTALLY rather than re-walking the whole list per
+    /// event — a refresh is one Reset plus up to <see cref="StackViewModel.MaxItems"/> Adds, so the
+    /// previous unconditional rewatch did ~17 full passes (unsubscribing and re-subscribing every
+    /// surviving cell each time) for one enumeration. No behaviour change; the subscription set is
+    /// identical either way.
+    /// </summary>
     private void OnItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
-        // Runs on the UI thread: StackViewModel rebuilds Items inside its own InvokeAsync hop.
-        RewatchItems();
+        switch (e.Action)
+        {
+            case NotifyCollectionChangedAction.Add:
+                Watch(e.NewItems);
+                break;
+            case NotifyCollectionChangedAction.Remove:
+                Unwatch(e.OldItems);
+                break;
+            case NotifyCollectionChangedAction.Replace:
+                Unwatch(e.OldItems);
+                Watch(e.NewItems);
+                break;
+            case NotifyCollectionChangedAction.Move:
+                break;   // same objects, same subscriptions
+            default:
+                // Reset carries no item lists, so this is the one action that has to re-derive the
+                // whole set from the collection itself.
+                RewatchItems();
+                break;
+        }
         RequestRepaint();
+    }
+
+    private void Watch(System.Collections.IList? items)
+    {
+        if (items is null) return;
+        lock (_watchGate)
+            foreach (var item in items)
+                if (item is StackFileViewModel cell)
+                {
+                    cell.PropertyChanged += OnItemChanged;
+                    _watchedItems.Add(cell);
+                }
+    }
+
+    private void Unwatch(System.Collections.IList? items)
+    {
+        if (items is null) return;
+        lock (_watchGate)
+            foreach (var item in items)
+                if (item is StackFileViewModel cell)
+                {
+                    cell.PropertyChanged -= OnItemChanged;
+                    _watchedItems.Remove(cell);
+                }
     }
 
     private void OnItemChanged(object? sender, PropertyChangedEventArgs e)
@@ -427,34 +493,95 @@ public sealed class StackComponent : IComponentChannel
     // ── Enumeration ──────────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Queues ONE re-enumeration + repaint. Coalesced for the same reason the repaint is: the
-    /// directory walk is real work off-thread and a storm of taps or folder events must not stack up
-    /// a walk each. Never awaited by a caller — <see cref="StackViewModel.RefreshAsync"/> does its
-    /// enumeration off-thread and marshals only the item rebuild back.
+    /// Requests a re-enumeration + repaint, with AT MOST ONE enumeration in flight and at most one
+    /// more queued behind it.
+    ///
+    /// <para><b>Fix round 1 — the code now does what the comment always claimed.</b> This used to
+    /// copy <see cref="RequestRepaint"/>'s single-flag idiom, clearing the mark at the top of the
+    /// async method; measured, 40 interleaved taps produced 40 <see cref="SyncAsync"/> entries with
+    /// peak concurrency 2, because clearing a flag before an <c>await</c> bounds nothing — the next
+    /// request simply starts a second walk. The repaint path gets away with that shape because its
+    /// work is SYNCHRONOUS inside one dispatcher job; an awaiting method needs a three-state gate
+    /// instead. Of the two ways out (describe the real behaviour, or make the behaviour match), this
+    /// takes the second: a directory enumeration per tap is real off-thread work over a folder that
+    /// may be large or network-backed, and "one walk at a time, with one re-run owed" loses nothing —
+    /// the re-run always re-enumerates, so no request is ever answered with stale data.</para>
+    ///
+    /// <para><b>Folder events deliberately do NOT come here.</b> <see cref="StackViewModel"/>'s
+    /// watcher only sets <c>HasNew</c>; nothing re-enumerates on a filesystem event, so the "folder
+    /// changing rapidly" path flows entirely through the STATE channel (itself coalesced twice: the
+    /// view model only posts while the cue is clear, and <see cref="RequestPublishState"/> keeps one
+    /// job pending). That is intended, and not only for cost: <see cref="StackViewModel.RefreshAsync"/>
+    /// CLEARS <c>HasNew</c>, so a component that re-enumerated on every change would wipe its own
+    /// attention cue before the user ever saw it. Enumeration is tied to the flyout opening, exactly
+    /// as the legacy flyout tied it.</para>
     /// </summary>
     private void RequestSync()
     {
         if (IsDisposed) return;
-        if (Interlocked.Exchange(ref _syncPending, 1) == 1) return;
-        _ = Task.Run(SyncAsync);
+        while (true)
+        {
+            var state = Volatile.Read(ref _syncState);
+            if (state == SyncRunningAgain) return;   // a re-run is already owed; a second adds nothing
+            var next = state == SyncIdle ? SyncRunning : SyncRunningAgain;
+            if (Interlocked.CompareExchange(ref _syncState, next, state) != state) continue;
+            if (state == SyncIdle) _ = Task.Run(SyncAsync);
+            return;
+        }
     }
+
+    private const int SyncIdle = 0;
+    private const int SyncRunning = 1;
+    private const int SyncRunningAgain = 2;
 
     private async Task SyncAsync()
     {
-        Interlocked.Exchange(ref _syncPending, 0);   // cleared BEFORE the work
-        if (IsDisposed) return;
-        try
+        while (true)
         {
-            // Review Focus 5: a deleted folder, or one whose permissions were revoked, comes back from
-            // RecentEntries as an EMPTY list rather than an exception — so this path degrades to an
-            // honest empty grid instead of throwing on whichever thread drove it.
-            await _viewModel.RefreshAsync().ConfigureAwait(false);
+            if (IsDisposed)
+            {
+                Volatile.Write(ref _syncState, SyncIdle);
+                return;
+            }
+
+            var concurrent = Interlocked.Increment(ref _syncConcurrency);
+            InterlockedMax(ref _peakSyncConcurrency, concurrent);
+            try
+            {
+                // Review Focus 5: a deleted folder, or one whose permissions were revoked, comes back
+                // from RecentEntries as an EMPTY list rather than an exception — so this path degrades
+                // to an honest empty grid instead of throwing on whichever thread drove it.
+                await _viewModel.RefreshAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                TaskbarLog.Swallowed($"stack component refresh {_instanceId}", ex);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _syncConcurrency);
+            }
+
+            RequestRepaint();
+
+            // Running -> Idle ends it. Running-again -> Running loops once more, for the request that
+            // arrived while this walk was in flight.
+            if (Interlocked.CompareExchange(ref _syncState, SyncIdle, SyncRunning) == SyncRunning) return;
+            Volatile.Write(ref _syncState, SyncRunning);
         }
-        catch (Exception ex)
+    }
+
+    /// <summary>Monotonic maximum under contention. A plain compare-then-write would lose a peak to a
+    /// racing thread, which for a diagnostic whose whole job is to witness concurrency would be
+    /// precisely the wrong value to lose.</summary>
+    private static void InterlockedMax(ref int target, int candidate)
+    {
+        while (true)
         {
-            TaskbarLog.Swallowed($"stack component refresh {_instanceId}", ex);
+            var current = Volatile.Read(ref target);
+            if (candidate <= current) return;
+            if (Interlocked.CompareExchange(ref target, candidate, current) == current) return;
         }
-        RequestRepaint();
     }
 
     // ── Pixels ───────────────────────────────────────────────────────────────────────────────────
@@ -559,22 +686,33 @@ public sealed class StackComponent : IComponentChannel
     private SurfaceFrameBuffer? EnsureRegion(int width, int height, out bool created)
     {
         created = false;
-        var needed = width * height * 4;
-        if (needed <= 0) return null;
+        // 64-bit, so a pathological device size cannot wrap POSITIVE and slip past this guard. The
+        // painter has already refused anything past its own ceiling; this is the arithmetic half of
+        // the same defence, kept because the int cast below is where a wrap would land.
+        var needed64 = (long)width * height * 4;
+        if (needed64 <= 0 || needed64 > StackGridPainter.MaxFrameBytes) return null;
+        var needed = (int)needed64;
         if (_region is not null && _regionBytes == needed) return _region;
 
         var previous = _region;
+        var previousPath = _regionPath;
         _region = null;
         _regionPath = null;
         _regionBytes = 0;
         previous?.Dispose();
+        // Fix round 1: every scale change used to leave its old region file behind forever — a
+        // 2 MB-class file per DPI switch, accumulating across sessions, because the path is
+        // size-stamped (deliberately: a replacement must never truncate a file other processes still
+        // have mapped). Deleted here, now that OUR mapping is closed; a reader that still holds one
+        // makes this fail on Windows, which is why it is best-effort rather than load-bearing.
+        TryDeleteRegionFile(previousPath);
 
         var path = Path.Combine(
             _regionDirectory,
             $"stack-{Sanitize(_instanceId)}-{StackComponentManifest.PreviewsKey}-{width}x{height}.sfb");
         try
         {
-            Directory.CreateDirectory(_regionDirectory);
+            SurfaceRegions.EnsureDirectory(_regionDirectory);
             var region = SurfaceFrameBuffer.CreateOrOpen(path, needed, isWriter: true);
             _region = region;
             _regionPath = path;
@@ -642,6 +780,16 @@ public sealed class StackComponent : IComponentChannel
                     TaskContinuationOptions.OnlyOnFaulted);
     }
 
+    /// <summary>Best-effort removal of a region file this component is finished with. Never throws:
+    /// on Windows a file another process still has mapped cannot be deleted, and a leftover file is
+    /// harmless (the next writer re-attaches to a matching one, or stamps a fresh name).</summary>
+    private void TryDeleteRegionFile(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return;
+        try { File.Delete(path); }
+        catch (Exception ex) { TaskbarLog.Swallowed($"stack component region delete {_instanceId}", ex); }
+    }
+
     /// <summary>Instance ids are 12 hex characters (<see cref="ComponentInstance.NewId"/>), but a
     /// hand-edited settings.db can carry anything, and this value becomes a FILE NAME.</summary>
     private static string Sanitize(string value)
@@ -677,13 +825,9 @@ public sealed class StackComponent : IComponentChannel
 
         region?.Dispose();
         // Tell the bar to stop reading BEFORE deleting, so the delete is not racing a live mapping
-        // (and, where it still is, the failure below is swallowed rather than thrown).
+        // (and, where it still is, the failure is swallowed rather than thrown).
         AnnounceRegion(null, 0);
-        if (path is not null)
-        {
-            try { File.Delete(path); }
-            catch (Exception ex) { TaskbarLog.Swallowed($"stack component region delete {_instanceId}", ex); }
-        }
+        TryDeleteRegionFile(path);
 
         _viewModel.Dispose();
         await _local.DisposeAsync().ConfigureAwait(false);
