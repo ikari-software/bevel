@@ -68,22 +68,18 @@ public class TaskbarViewModelSubscriptionOrderTests
 
         _ = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
 
-        // The FIRST read is StacksViewModel's one-shot folder seed (settings?.Current.TaskbarStacks) —
-        // whole-branch review Fix 1 restored the stacks region to its pre-component-list hand-built
-        // ItemsControl (TaskbarView.axaml bound to Stacks.Stacks), because ComponentBarHost's
-        // then-generic Button regressed the shipped feature. (Fix-wave item 5, whole-branch review
-        // Finding 8: this used to add "since no component type has a renderer yet" — false since
-        // Task 1; the renderer works and is proven by RenderComposedStackTest. The ItemsControl
-        // stays only until bevel-5nx3 retires it, so the stack is not rendered twice.) That read
-        // is a one-shot startup seed, not a live subscription, so there is nothing to race: Stacks
-        // never changes again from this value.
+        // Exactly one pair, in the right order. There used to be a read BEFORE this one —
+        // StacksViewModel's one-shot folder seed (settings.Current.TaskbarStacks), from the era when
+        // the stacks region was a hand-built ItemsControl bound to Stacks.Stacks. The stacks
+        // switchover made every stack a component composed from BevelSettings.TaskbarComponents, so
+        // that seed is gone (TaskbarViewModel now constructs StacksViewModel over an empty folder
+        // list) and this assertion lost its leading "read".
         //
-        // The guarded property is about the PAIR that follows: "subscribe" must land before the
-        // SECOND read — the one that feeds ApplyConsolidation. If that read came first instead, a
-        // settings snapshot landing in the gap (e.g. the core's on-connect broadcast racing DI
-        // construction) would be lost until some later, unrelated settings edit happens to fire
-        // Changed again.
-        Assert.Equal(new[] { "read", "subscribe", "read" }, settings.CallOrder);
+        // The guarded property is the pair itself: "subscribe" must land before the read that feeds
+        // ApplyConsolidation. If the read came first, a settings snapshot landing in the gap (e.g.
+        // the core's on-connect broadcast racing DI construction) would be lost until some later,
+        // unrelated settings edit happened to fire Changed again.
+        Assert.Equal(new[] { "subscribe", "read" }, settings.CallOrder);
     }
 
     [Fact]

@@ -8,10 +8,11 @@ namespace Bevel.Taskbar.Components;
 /// runtime state (one PreviewLoader per stack, so caches never evict each other), a real flyout, and
 /// decoded content previews as the natural first `surface`.
 ///
-/// <para>Stacks-switchover Task 6 completes the declared tree against what the legacy
-/// <c>TaskbarView.axaml</c> stacks block actually renders (the four gaps bevel-5nx3 enumerates): the
+/// <para>Stacks-switchover Task 6 completed the declared tree against what the legacy
+/// <c>TaskbarView.axaml</c> stacks block used to render (the four gaps bevel-5nx3 enumerated): the
 /// folder glyph, the boolean "New items" attention cue the legacy 6px ellipse became, the preview
-/// surface, and the "Open folder" row. <see cref="StackComponent"/> is the component that fills it;
+/// surface, and the "Open folder" row. Task 7 then deleted that block — this declaration is now the
+/// ONLY description of what a stack looks like on the bar. <see cref="StackComponent"/> is the component that fills it;
 /// the keys below are shared between the two so a published value and the primitive it lands on can
 /// never drift apart.</para>
 /// </summary>

@@ -338,64 +338,22 @@
                     Orientation="Horizontal"
                     VerticalAlignment="Stretch"
                     Margin="0,1,2,1">
-            <!-- Folder stacks (bevel-12g): tray-adjacent buttons LEFT of the notification well (not
-                 inside it) — a folder whose flyout shows recent contents as a preview grid (bevel-9elh).
-                 A blue dot cues new items. Click refreshes + opens the flyout; each cell opens its file.
-                 Restored to the pre-component-list hardcoded binding (whole-branch review Fix 1). The
-                 component renderer now WORKS and is proven end-to-end (bevel-g7wa Task 5,
-                 RenderComposedStackTest) — this block stays only because the Stack manifest cannot yet
-                 express this feature's new-item cue, its per-instance accessible name, painted previews,
-                 or the "Open folder" row (bevel-5nx3 tracks adding all four). Widening
-                 ApplyComponentRegion's filter to Stack before bevel-5nx3 lands would render the
-                 Downloads stack TWICE on a stock install — once here, once as a bare placeholder glyph
-                 via ComponentRegionHost below — since BevelSettings.DefaultStacks always migrates to one
-                 Stack ComponentInstance. So ComponentRegionHost stays mounted but composes nothing. -->
-            <ItemsControl ItemsSource="{Binding Stacks.Stacks}" VerticalAlignment="Center" Margin="0,0,4,0">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <StackPanel Orientation="Horizontal" Spacing="2" />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate x:DataType="tb:StackViewModel">
-                                <Button Padding="1" Background="Transparent" BorderThickness="0"
-                                        Focusable="True" ToolTip.Tip="{Binding Name}"
-                                        AutomationProperties.Name="{Binding Name}"
-                                        Click="OnStackButtonClick">
-                                    <Grid Width="16" Height="16">
-                                        <Image Source="{Binding FolderIcon}" Width="16" Height="16" />
-                                        <!-- New-item cue: a coloured dot for sighted users, with a text alternative
-                                             (AutomationProperties.Name + tooltip) so AT announces "New items" too. -->
-                                        <Ellipse Width="6" Height="6" Fill="#2E86D8" Stroke="White" StrokeThickness="1"
-                                                 HorizontalAlignment="Right" VerticalAlignment="Top"
-                                                 ToolTip.Tip="New items"
-                                                 AutomationProperties.Name="New items"
-                                                 IsVisible="{Binding HasNew}" />
-                                    </Grid>
-                                    <Button.Flyout>
-                                        <!-- The flyout's whole content lives in StackFlyoutView (bevel-9elh):
-                                             a macOS-style grid of content previews + the "Open folder" row. -->
-                                        <Flyout Placement="Top">
-                                            <tb:StackFlyoutView />
-                                        </Flyout>
-                                    </Button.Flyout>
-                                </Button>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+            <!-- Folder stacks (bevel-12g), and from stacks-switchover Task 7 the ONLY thing this
+                 region holds: tray-adjacent buttons LEFT of the notification well (not inside it) —
+                 a folder whose flyout shows recent contents as a preview grid (bevel-9elh), with a
+                 cue for new items. They are no longer hand-built here. The hand-built ItemsControl
+                 that used to sit at this spot (bound to Stacks.Stacks) is gone: every stack is now a
+                 real component, composed from BevelSettings.TaskbarComponents by ApplyComponentRegion
+                 and rendered from StackComponentManifest's declared primitives into the host panel
+                 below (bevel-k3pr, bevel-5nx3). Keeping both would have rendered the Downloads stack
+                 TWICE on a stock install, since DefaultStacks is [~/Downloads] and the migration
+                 always emits one Stack instance for it.
 
-            <!-- Component-list-composed region (bevel-aqr7 Task 14): the substrate (registry/normalizer/
-                 health/ComponentBarHost, spec §9) stays mounted and exercised end-to-end from
-                 BevelSettings.TaskbarComponents, but ApplyComponentRegion currently composes NO slots —
-                 see its filter comment for the real reason. It is NOT that no renderer exists: the
-                 component renderer works and is proven end-to-end (bevel-g7wa Task 5,
-                 RenderComposedStackTest), as the comment 35 lines above already says. The filter is
-                 empty because DefaultStacks is [~/Downloads] and the migration emits one Stack
-                 instance, so widening it would render the stack TWICE — once here and once in the
-                 hand-built ItemsControl above. It widens when bevel-5nx3 retires that ItemsControl. -->
-                 <!-- (fix-wave item 5 (whole-branch review Finding 8): this comment used to claim "no component
-                 type has a renderer yet (ComponentSlot.Live just stringifies settings)", contradicting
-                 both of the comments commit c698df5 corrected and false since Task 1.) -->
+                 Spec §9's first clause — "the bar is composed from a component registry with an
+                 ordered list, multiple instances, per-instance settings and visibility" — is true of
+                 this one region only. Start, the window strip, the tray, the clock and Show Desktop
+                 are in the same persisted list but are still the hand-built XAML above and below;
+                 ApplyComponentRegion's filter is what keeps the migration incremental (spec §1). -->
             <ContentControl x:Name="ComponentRegionHost" VerticalAlignment="Center" Margin="0,0,4,0" />
 
             <classic:ClassicBorderDecorator BorderStyle="Sunken"

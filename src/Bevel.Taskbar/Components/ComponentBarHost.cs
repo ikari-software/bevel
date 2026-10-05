@@ -1083,12 +1083,13 @@ public sealed class ComponentBarHost : IAsyncDisposable
     }
 
     /// <summary>
-    /// The handful of <c>Bevel.Brush.*</c> tokens a surface plausibly needs to paint itself in-skin,
-    /// as ARGB hex. Deliberately small: a surface does not need the whole theme, only enough to
-    /// match the chrome immediately around it in the bar — the same tokens the bar's OWN primitives
-    /// already bind via <c>DynamicResource</c> (<see cref="ComponentSlot"/>, <see
-    /// cref="PrimitiveRenderer"/>): the bar's face colour, its text colour, and the light/shadow
-    /// pair every bevelled edge in this region already borders with.
+    /// The handful of theme tokens a surface plausibly needs to paint itself in-skin: the
+    /// <c>Bevel.Brush.*</c> colours as ARGB hex, plus the shell's UI font family. Deliberately
+    /// small — a surface does not need the whole theme, only enough to match the chrome immediately
+    /// around it in the bar — and exactly the tokens the bar's OWN primitives already bind via
+    /// <c>DynamicResource</c> (<see cref="ComponentSlot"/>, <see cref="PrimitiveRenderer"/>): the
+    /// bar's face colour, its text colour, the light/shadow pair every bevelled edge in this region
+    /// borders with, and the face its labels are set in.
     /// </summary>
     private static IReadOnlyDictionary<string, string> CurrentTokens()
     {
@@ -1114,6 +1115,17 @@ public sealed class ComponentBarHost : IAsyncDisposable
             };
             if (color is { } resolved) tokens[key] = resolved.ToString();
         }
+
+        // The shell's UI FACE, not a colour (stacks-switchover Task 7). A surface paints its own
+        // pixels in a DETACHED control tree, which inherits nothing from the application — so with
+        // no font pushed its text falls back to Avalonia's default face, which on this shell's own
+        // render came out aliased and blocky beside the identical text in a bar-rendered control.
+        // The theme's font belongs in the same pushed map as the theme's colours for exactly the
+        // reason §3.3 puts the colours there: a surface gets no automatic restyling, so anything it
+        // must match has to travel. Carried as the family's string form, which
+        // FontFamily.Parse reads back — including the "avares://...#Name" form of an embedded face.
+        if (app.TryFindResource(ThemeTokens.FontUI, null, out var font) && font is FontFamily family)
+            tokens[ThemeTokens.FontUI] = family.ToString();
         return tokens;
     }
 

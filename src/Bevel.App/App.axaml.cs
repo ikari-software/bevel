@@ -350,6 +350,10 @@ public partial class App : Application
             settings.Current,
             services.GetService<Bevel.Pal.Abstractions.IAppEnvironment>(),
             services.GetService<Bevel.Pal.Abstractions.IIconProvider>(),
+            // Content previews for the stacks region's grid cells (bevel-9elh). Only macOS has a real
+            // engine today; CompositionRoot binds NullThumbnailProvider elsewhere, which degrades the
+            // grid to type icons rather than to blanks.
+            services.GetService<Bevel.Pal.Abstractions.IThumbnailProvider>(),
             quit: RequestExit,
             restart: RequestRestart,
             // Only offered when a launcher is actually there to respawn the core; otherwise the repair

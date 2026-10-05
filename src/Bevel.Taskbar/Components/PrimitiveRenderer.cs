@@ -38,12 +38,17 @@ public static class PrimitiveRenderer
     /// also means the surface stays non-interactive, because there is no painted bitmap to map a
     /// gesture into.
     /// </summary>
+    /// <param name="orientation">How the panel this visual is going into stacks its children. Only
+    /// a <see cref="SeparatorPrimitive"/> reads it — a divider has to run ACROSS the flow, so the
+    /// same declared primitive is a vertical hairline in the bar's strip and a horizontal rule in a
+    /// flyout's column. Nothing else in the vocabulary is direction-dependent.</param>
     public static Control Render(
         ComponentPrimitive primitive, ComponentState state, int glyphSize,
         Action<string, string, SurfacePoint?> onInput,
-        SurfaceHost? surfaces = null, SlotRenderTargets? targets = null)
+        SurfaceHost? surfaces = null, SlotRenderTargets? targets = null,
+        Orientation orientation = Orientation.Horizontal)
     {
-        var visual = Build(primitive, state, glyphSize, onInput, surfaces, targets);
+        var visual = Build(primitive, state, glyphSize, onInput, surfaces, targets, orientation);
 
         // Fix round 1, Finding 1: a separator is never interactive — no sink, no wrapper, no focus,
         // no tab stop. A divider that can be tabbed to and activated is wrong regardless of what the
@@ -85,35 +90,55 @@ public static class PrimitiveRenderer
         // only focusable element in the tree. KeyDown bubbles UP from the focused element — it
         // never descends into children — so Tab-then-Enter/Space reached no sink at all; only
         // pointer taps worked (fix round 1, Finding 1).
+        //
+        // In a VERTICAL strip (a flyout's column) the wrapper is a ROW, not a bar item: full width,
+        // content flush left, with the legacy stacks flyout's own "Open folder" padding — a menu row
+        // centring its label is not what any Win2000-era popup did, and a row narrower than the
+        // popup leaves dead space that is not clickable.
+        var column = orientation == Orientation.Vertical;
         var wrapper = new Button
         {
             Content = visual,
             Background = null,
             BorderThickness = default,
-            Padding = new Avalonia.Thickness(0),
+            Padding = column ? new Avalonia.Thickness(6, 3) : new Avalonia.Thickness(0),
             VerticalAlignment = VerticalAlignment.Center,
             IsVisible = visual.IsVisible,
         };
+        if (column)
+        {
+            wrapper.HorizontalAlignment = HorizontalAlignment.Stretch;
+            wrapper.HorizontalContentAlignment = HorizontalAlignment.Left;
+        }
         Attach(wrapper, primitive.Key, onInput);
         return wrapper;
     }
 
-    /// <summary>Renders a whole tree in declared order into a horizontal strip.</summary>
+    /// <summary>Renders a whole tree in declared order into a strip — horizontal by default (the
+    /// bar's own flow), vertical for a flyout's column (see the <c>FlyoutPrimitive</c> arm).</summary>
     public static Control RenderAll(
         IReadOnlyList<ComponentPrimitive> primitives, ComponentState state, int glyphSize,
         Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces = null,
-        SlotRenderTargets? targets = null)
+        SlotRenderTargets? targets = null, Orientation orientation = Orientation.Horizontal)
     {
-        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3,
-                                     VerticalAlignment = VerticalAlignment.Center };
+        var panel = new StackPanel
+        {
+            Orientation = orientation,
+            Spacing = 3,
+            // A horizontal strip centres on the bar's row; a vertical column must NOT also centre
+            // itself vertically, or a flyout taller than its content floats its rows in the middle.
+            VerticalAlignment = orientation == Orientation.Horizontal
+                ? VerticalAlignment.Center : VerticalAlignment.Top,
+        };
         foreach (var p in primitives ?? Array.Empty<ComponentPrimitive>())
-            panel.Children.Add(Render(p, state, glyphSize, onInput, surfaces, targets));
+            panel.Children.Add(Render(p, state, glyphSize, onInput, surfaces, targets, orientation));
         return panel;
     }
 
     private static Control Build(
         ComponentPrimitive primitive, ComponentState state, int glyphSize,
-        Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces, SlotRenderTargets? targets)
+        Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces, SlotRenderTargets? targets,
+        Orientation orientation)
     {
         switch (primitive)
         {
@@ -224,7 +249,18 @@ public static class PrimitiveRenderer
 
             case SeparatorPrimitive:
             {
-                var d = new Border { Width = 1, Margin = new Avalonia.Thickness(2, 2) };
+                // ACROSS the flow, not along it: a 1px vertical hairline between two bar items, a 1px
+                // horizontal rule between two flyout rows. The legacy stacks flyout drew exactly the
+                // latter above its "Open folder" row, and a divider that runs parallel to the stack
+                // it is dividing separates nothing.
+                var d = orientation == Orientation.Horizontal
+                    ? new Border { Width = 1, Margin = new Avalonia.Thickness(2, 2) }
+                    : new Border
+                    {
+                        Height = 1,
+                        Margin = new Avalonia.Thickness(2, 2),
+                        HorizontalAlignment = HorizontalAlignment.Stretch,
+                    };
                 d[!Border.BackgroundProperty] = new DynamicResourceExtension("Bevel.Brush.ButtonShadow");
                 return d;
             }
@@ -264,9 +300,14 @@ public static class PrimitiveRenderer
                 // case". The content lives in the Flyout's own popup visual tree, not inside this
                 // Button, so a Button rendered among those children (a nested interactive primitive)
                 // is not the nested-button problem the wrapper rule below guards against.
+                // VERTICAL (stacks-switchover Task 7). A flyout is a popup read top to bottom, not a
+                // strip of bar items: the legacy stacks flyout stacked its preview grid, a rule, and
+                // the "Open folder" row in a column, and rendering the same declared children in the
+                // bar's horizontal flow put "Open folder" in a tall empty column BESIDE the grid —
+                // a wider-than-the-screen flyout for any component declaring more than two children.
                 var content = RenderAll(
                     flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput, surfaces,
-                    targets);
+                    targets, Orientation.Vertical);
 
                 // An anchor with nothing published to it and no visible chrome would be a zero-width,
                 // invisible click target — a usability bug on a taskbar, not a cosmetic one. MinWidth/

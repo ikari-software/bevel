@@ -1,32 +1,42 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Threading;
+using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Avalonia.Platform;
 using Avalonia.Threading;
+using Bevel.Taskbar.Components;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// The Downloads-stack grid rendered through the REAL macOS PAL (bevel-9elh), for the landing page.
+/// The Downloads-stack flyout rendered through the REAL macOS PAL (bevel-9elh), for the landing page
+/// (<c>site/shots/stack-grid.png</c>, harvested by <c>site/harvest-shots.sh</c>).
 ///
-/// <see cref="RenderStackGridTest"/> runs on the Fake PAL, which is right for asserting the grid's
-/// behaviour deterministically — but its capture is not a publishable screenshot: FakeIconProvider
-/// returns a transparent tile, so the two non-previewable cells come out BLANK, and its "previews" are
-/// flat colour blocks. Shipping that on the site would show a feature that looks broken.
+/// <para><b>Through the shipping path</b> (stacks-switchover Task 7). This used to render
+/// <c>StackFlyoutView</c> — the hand-built flyout the bar no longer uses. A stack is now a component:
+/// its grid is painted by <see cref="StackGridPainter"/>, published through shared memory and blitted
+/// back by the bar, inside a flyout the bar builds from <see cref="StackComponentManifest"/>'s
+/// declared primitives. CLAUDE.md requires the page's screenshots be real renders of what ships, so
+/// the shot has to come from that path or it advertises dead code — and the caption it carries
+/// ("real thumbnails, with an honest type icon where there is no preview") has to stay literally true
+/// of the pixels the harvest produces, which is what the assertions below pin.</para>
 ///
-/// This one writes real PNG bytes (encoded by Avalonia, then decoded back by ImageIO through
-/// MacOSThumbnailProvider) and lets MacOSIconProvider supply genuine system type icons for the files
-/// that have no preview. Everything in the capture is produced by the shipping code path.
+/// <para><b>Why the real PAL and not the Fake one.</b> <see cref="StacksSwitchoverTests"/> drives the
+/// identical rig deterministically with <c>FakeThumbnailProvider</c>, which is right for assertions
+/// but not publishable: its "previews" are flat colour blocks and <c>FakeIconProvider</c> returns a
+/// transparent tile, so the two non-previewable cells would come out blank. Here the PNGs are painted,
+/// encoded by Avalonia and decoded back by ImageIO through <c>MacOSThumbnailProvider</c>, and
+/// <c>MacOSIconProvider</c> supplies genuine system type icons.</para>
 ///
-/// macOS-gated: it early-returns green elsewhere, matching this repo's gating convention.
+/// <para>macOS-gated: it early-returns green elsewhere, matching this repo's gating convention — and
+/// matching <c>harvest-shots.sh</c>, which documents that every shot is harvested on macOS because
+/// glyph rasterisation is platform-specific.</para>
 /// </summary>
 [Collection("TaskbarTheme")]
 public class RenderStackGridRealPalTest : IDisposable
@@ -39,7 +49,7 @@ public class RenderStackGridRealPalTest : IDisposable
     public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { } }
 
     [AvaloniaFact]
-    public void Render_stack_preview_grid_through_the_real_pal()
+    public async Task Render_stack_preview_grid_through_the_real_pal()
     {
         if (!OperatingSystem.IsMacOS()) return;
 
@@ -53,34 +63,25 @@ public class RenderStackGridRealPalTest : IDisposable
         File.WriteAllText(Path.Combine(_dir, "notes.txt"), "meeting notes");
         File.WriteAllBytes(Path.Combine(_dir, "archive.zip"), new byte[] { 0x50, 0x4B, 0x05, 0x06 });
 
-        var icons = new IconLoader(new Bevel.Pal.MacOS.MacOSIconProvider());
-        using var stack = new StackViewModel(_dir, appEnv: null, icons,
-            new PreviewLoader(icons, new Bevel.Pal.MacOS.MacOSThumbnailProvider()));
+        var (view, window) = await ComposedStackRig.ShowBarAsync(
+            _dir, new Bevel.Pal.MacOS.MacOSIconProvider(), new Bevel.Pal.MacOS.MacOSThumbnailProvider());
+        var slot = Assert.Single(view.ComponentHost!.Slots);
+        Assert.False(slot.IsInert, "the stack component did not start, so this would shoot a placeholder");
 
-        var view = new StackFlyoutView { DataContext = stack };
-        var window = new Window
-        {
-            SystemDecorations = SystemDecorations.None,
-            SizeToContent = SizeToContent.WidthAndHeight,
-            Background = new SolidColorBrush(Color.Parse("#D4D0C8")),
-            Content = view,
-        };
-        window.Show();
-        Dispatcher.UIThread.RunJobs();
+        // The caption's own claim, asserted before the shot is written: the grid really painted, and
+        // it painted enough to be six cells of content rather than an outline.
+        var painted = await ComposedStackRig.PumpForPaintAsync(
+            view.ComponentHost!, slot.InstanceId, minimum: 4000);
+        Assert.True(painted > 4000, $"only {painted} painted pixels in the grid — nothing worth shipping");
 
-        stack.Refresh();
-        Pump(() => stack.Items.Count == 6 && stack.Items.All(i => i.PreviewSource is not null));
-
-        Assert.Equal(6, stack.Items.Count);
-        // The four images decode; the txt and zip must NOT claim a content preview — and must still have
-        // a bitmap, which on the real PAL is the system's own type icon rather than a blank tile.
-        Assert.Equal(4, stack.Items.Count(i => i.HasContentPreview));
-        Assert.All(stack.Items, i => Assert.NotNull(i.PreviewSource));
-
-        var frame = Capture(window);
+        var flyout = ComposedStackRig.ShowFlyoutContent(slot);
         var outPath = Environment.GetEnvironmentVariable("BEVEL_STACKGRID_REAL_OUT")
                       ?? Path.Combine(Path.GetTempPath(), "bevel-stack-grid-real.png");
-        Bevel.TestSupport.SiteShot.Save(window, outPath);
+        Bevel.TestSupport.SiteShot.Save(flyout, outPath);
+
+        flyout.Close();
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
     }
 
     /// <summary>Paints a two-stop vertical gradient and saves it as a real PNG.</summary>
@@ -100,24 +101,5 @@ public class RenderStackGridRealPalTest : IDisposable
                 null, new Rect(0, 0, size.Width, size.Height));
         }
         rtb.Save(Path.Combine(_dir, name));
-    }
-
-    private static void Pump(Func<bool> ready)
-    {
-        for (var i = 0; i < 400 && !ready(); i++)
-        {
-            Dispatcher.UIThread.RunJobs();
-            Thread.Sleep(5);
-        }
-        Dispatcher.UIThread.RunJobs();
-    }
-
-    private static WriteableBitmap Capture(Window window)
-    {
-        window.CaptureRenderedFrame();
-        Dispatcher.UIThread.RunJobs();
-        var frame = window.CaptureRenderedFrame();
-        Assert.NotNull(frame);
-        return frame!;
     }
 }

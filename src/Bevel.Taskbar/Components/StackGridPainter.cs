@@ -296,6 +296,7 @@ internal static class StackGridPainter
         var text = Brush(argb, "Bevel.Brush.TrayText", FallbackText);
         var shadow = Brush(argb, "Bevel.Brush.ButtonShadow", FallbackShadow);
         var highlight = Brush(argb, "Bevel.Brush.ButtonHighlight", FallbackHighlight);
+        var face = Face(argb);
 
         Control content;
         if (cells.Count == 0)
@@ -307,6 +308,7 @@ internal static class StackGridPainter
             content = new TextBlock
             {
                 Text = "No recent items",
+                FontFamily = face,
                 FontSize = 11,
                 Foreground = text,
                 TextAlignment = TextAlignment.Center,
@@ -325,23 +327,34 @@ internal static class StackGridPainter
                 Height = RowsFor(cells.Count) * CellHeight,
             };
             for (var i = 0; i < cells.Count && i < Columns * Rows; i++)
-                grid.Children.Add(BuildCell(cells[i], i == focusedIndex, text, shadow, highlight));
+                grid.Children.Add(BuildCell(cells[i], i == focusedIndex, text, shadow, highlight, face));
             content = grid;
         }
 
         // No background: the surface composites over whatever the bar's own themed flyout chrome
         // painted behind it, so the grid must not re-paint a face colour of its own on top of it.
-        return new Border
+        var root = new Border
         {
             Width = IntrinsicWidth,
             Height = IntrinsicHeightFor(cells.Count),
             Padding = new Thickness(Pad),
             Child = content,
         };
+
+        // ANTIALIAS the text explicitly. CLAUDE.md forbids disabling antialiasing, and this tree
+        // disables it by default without saying so: the unspecified mode resolves against the render
+        // target, and a RenderTargetBitmap with a transparent backdrop rasterizes glyphs ALIASED —
+        // measured against the legacy flyout's identical FontSize="10" labels, which came out
+        // subpixel-antialiased in a real window while these came out hard black blocks.
+        // Antialias (grayscale), not SubpixelAntialias: LCD filtering needs a known opaque
+        // background to tint against, and this surface is published with alpha for the bar's own
+        // chrome to show through.
+        RenderOptions.SetTextRenderingMode(root, TextRenderingMode.Antialias);
+        return root;
     }
 
     private static Control BuildCell(
-        StackCell cell, bool focused, IBrush text, IBrush shadow, IBrush highlight)
+        StackCell cell, bool focused, IBrush text, IBrush shadow, IBrush highlight, FontFamily face)
     {
         // Only a REAL content preview gets the sunken photo frame — the same rule the legacy flyout's
         // `Border.preview.content` style encodes, so a generic type icon never passes itself off as a
@@ -371,6 +384,7 @@ internal static class StackGridPainter
         var label = new TextBlock
         {
             Text = cell.Name,
+            FontFamily = face,
             FontSize = 10,
             Foreground = text,
             TextAlignment = TextAlignment.Center,
@@ -398,6 +412,26 @@ internal static class StackGridPainter
         }
 
         return cellRoot;
+    }
+
+    /// <summary>
+    /// The shell's UI face, from the pushed <c>Bevel.Font.UI</c> token.
+    ///
+    /// <para>It has to be pushed and set EXPLICITLY, because this tree is detached: font family
+    /// inherits down a visual tree from the application's <c>ContentControlThemeFontFamily</c>, and
+    /// a tree with no parent inherits nothing. Left unset, the labels render in Avalonia's default
+    /// fallback face — measured against the legacy flyout's identical <c>FontSize="10"</c> labels,
+    /// that came out heavier, differently spaced and with no antialiasing at all, which CLAUDE.md
+    /// forbids outright. <see cref="FontFamily.Default"/> is the honest fallback for "the bar pushed
+    /// no font", the same role <see cref="FallbackText"/> plays for colour.</para>
+    /// </summary>
+    private static FontFamily Face(IReadOnlyDictionary<string, string>? argb)
+    {
+        if (argb is null || !argb.TryGetValue(Bevel.UI.ThemeTokens.FontUI, out var raw)
+            || string.IsNullOrWhiteSpace(raw))
+            return FontFamily.Default;
+        try { return FontFamily.Parse(raw); }
+        catch { return FontFamily.Default; }   // a token is bar input; never throw at the bar (spec §6)
     }
 
     /// <summary>One pushed token as a brush, falling back to <paramref name="fallback"/> when the bar

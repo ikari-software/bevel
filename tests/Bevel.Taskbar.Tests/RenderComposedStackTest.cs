@@ -16,21 +16,29 @@ using Xunit;
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// bevel-g7wa: proves the renderer (Tasks 1-4) through the path PRODUCTION actually uses —
-/// <see cref="ComponentBarHost.ApplyAsync"/>, with the real registry wiring (mirroring
-/// <c>TaskbarView.axaml.cs</c>'s <c>InitComponentRegion</c>) and the real <see
-/// cref="StackComponentManifest"/>, not a hand-built slot or a bespoke test manifest. Every prior
-/// renderer assertion (<c>PrimitiveRendererFlyoutTests</c>, <c>ComponentBarHostTests</c>) drove
-/// either the renderer alone or the host with synthetic manifests; nothing yet put the two
-/// together for the one component this plan ships against the one entry point the shell starts
-/// with.
+/// bevel-g7wa: proves the renderer (Tasks 1-4) through the host production actually uses —
+/// <see cref="ComponentBarHost.ApplyAsync"/> — against the real <see cref="StackComponentManifest"/>,
+/// not a hand-built slot or a bespoke test manifest. Every prior renderer assertion
+/// (<c>PrimitiveRendererFlyoutTests</c>, <c>ComponentBarHostTests</c>) drove either the renderer alone
+/// or the host with synthetic manifests; nothing yet put the two together for the one component this
+/// plan ships.
 /// </summary>
 [Collection("TaskbarTheme")]   // serialize theme-mutating tests: they share Application.Current (bevel-hd05)
 public class RenderComposedStackTest
 {
-    /// <summary>Builds the registry exactly as <c>TaskbarView.axaml.cs</c>'s <c>InitComponentRegion</c>
-    /// does — the real manifest and the real local-channel factory, not a test stand-in — so a
-    /// passing test here is evidence about the production wiring, not just this file's own fixture.</summary>
+    /// <summary>
+    /// The real <see cref="StackComponentManifest"/> behind a DELIBERATELY minimal channel: this test
+    /// is about the RENDERER — that the host turns that manifest's declared primitives into the right
+    /// control tree, and that the glyph paints — so the channel publishes nothing and the slot shows
+    /// each primitive in its no-value default (the cue hidden, the surface at its declared size).
+    ///
+    /// <para>It is NOT the production wiring any more. Up to the stacks switchover this factory was a
+    /// copy of <c>TaskbarView.InitComponentRegion</c>'s; that view now registers the real
+    /// <see cref="StackComponent"/>, and <c>StacksSwitchoverTests</c> is what asserts the wiring from
+    /// a <c>BevelSettings</c> and a shown <c>TaskbarWindow</c>. Keeping a value-free channel here is
+    /// the point rather than a shortcut — a real component would publish state and paint pixels, and
+    /// the defaults below would never be observed.</para>
+    /// </summary>
     private static ComponentRegistry Registry()
     {
         var caps = new HashSet<string>(StringComparer.Ordinal);

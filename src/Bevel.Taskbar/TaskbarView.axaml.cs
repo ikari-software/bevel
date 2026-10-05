@@ -7,6 +7,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -21,6 +22,7 @@ public partial class TaskbarView : UserControl
     private StartMenu? _startMenu;
     private IAppEnvironment? _appEnv;
     private IIconProvider? _iconProvider;
+    private IThumbnailProvider? _thumbnailProvider;
     private ITabProvider? _tabProvider;
     private Action? _quit;
     private Action? _restart;
@@ -140,6 +142,7 @@ public partial class TaskbarView : UserControl
         Bevel.Core.BevelSettings settings,
         IAppEnvironment? appEnv = null,
         IIconProvider? iconProvider = null,
+        IThumbnailProvider? thumbnailProvider = null,
         Action? quit = null,
         Action? restart = null,
         Action? restartCore = null,
@@ -155,6 +158,11 @@ public partial class TaskbarView : UserControl
         // Non-settings wiring (PAL services + the shell-command callbacks).
         _appEnv = appEnv;
         _iconProvider = iconProvider;
+        // Only the stacks region uses this, and only through StackComponent's PreviewLoader: a cell
+        // with no decodable preview falls back to the file's type icon, so a null provider (every
+        // platform but macOS today — CompositionRoot binds NullThumbnailProvider on Windows) degrades
+        // to an all-type-icon grid rather than to a broken one.
+        _thumbnailProvider = thumbnailProvider;
         _tabProvider = tabProvider;
         _quit = quit;
         _restart = restart;
@@ -238,16 +246,26 @@ public partial class TaskbarView : UserControl
     {
         var caps = new HashSet<string>(StringComparer.Ordinal);   // PAL capability names; empty until wired
         var registry = new ComponentRegistry(caps);
-        registry.Register(StackComponentManifest.Create(), inst => new LocalComponentChannel(
-            i => new ComponentState(i.InstanceId,
-                new Dictionary<string, string> { ["folder"] = i.Settings.GetValueOrDefault("folder", "") },
-                false)));
+        // The REAL component (bevel-k3pr / bevel-5nx3), not the display-only stub that stood here
+        // while the legacy hand-built block still rendered the stacks: it is what publishes the
+        // per-folder accessible name and tooltip, the new-item cue, and the painted preview grid.
+        // A factory that throws (a Stack instance with no `folder` setting) costs only its own slot —
+        // ApplyCoreAsync catches it and gives that instance the inert placeholder.
+        registry.Register(
+            StackComponentManifest.Create(),
+            inst => new StackComponent(inst, _appEnv, _iconProvider, _thumbnailProvider));
 
         // Func<BarGeometry>, not a captured BarGeometry (whole-branch review Fix 4): _window.Geometry
         // reads the LIVE field, which TaskbarWindow.SetRows replaces wholesale on every row-count
         // change — a value captured once here would go stale the moment that happens.
         var window = _window!;
         _componentHost = new ComponentBarHost(registry, new ComponentHealth(), () => window.Geometry);
+        // Without this NOTHING a component publishes is ever painted: FrameReady still runs ownership
+        // and frame ordering through SurfaceHost, but the pixel blit needs a reader, and production
+        // had never attached one — so every surface stayed at its blank declared size. Built over the
+        // HOST's own region cache because the bar is what NAMES each region when it assigns a surface
+        // (SurfaceAssignment); reading through any other cache could disagree with the naming.
+        _componentHost.FrameReader = new SurfaceFrameReader(_componentHost.Regions.Find);
         ComponentRegionHost.Content = _componentHost.View;
 
         // Stacks-switchover Task 4, fix round 1, item 1: the real composite scale at FIRST PAINT,
@@ -302,27 +320,58 @@ public partial class TaskbarView : UserControl
         var host = _componentHost;
         if (host is null) return;
 
-        // FILTER to the types this region's registry actually serves. STILL EMPTY, but the reason has
-        // changed and the old one is no longer true (stacks-switchover Task 6, fix round 1 — this
-        // comment is the rationale a future reader will trust, so it must not be stale).
+        // FILTER to the types this region's registry actually serves — Stack, and only Stack
+        // (stacks-switchover Task 7, the switchover itself: bevel-k3pr / bevel-5nx3). Start, the
+        // window strip, the tray, the clock and Show Desktop are in the SAME persisted list but are
+        // still rendered by this view's hand-built XAML, so handing them to the host would either
+        // render them twice or (having no manifest registered) burn an inert placeholder slot each.
+        // They migrate type by type; this filter is what keeps that incremental (spec §1), and it
+        // shrinks as each type moves — it is not dead weight to delete wholesale.
         //
-        // It used to say the Stack manifest "cannot yet express" the shipped stacks feature's
-        // new-item cue, per-instance accessible name, painted previews, or the "Open folder" row.
-        // All four now exist: StackComponentManifest declares the cue, the previews surface and the
-        // row, and StackComponent publishes the per-instance name/tooltip and paints the grid
-        // (bevel-5nx3's four gaps). What is left is purely the SWITCHOVER, deliberately kept as its
-        // own reviewable step so the before/after can be compared: widening this filter also requires
-        // deleting TaskbarView.axaml's hand-built stacks ItemsControl in the same change, or the
-        // Downloads stack renders TWICE on a stock install (BevelSettings.DefaultStacks always
-        // migrates to one Stack ComponentInstance — TaskbarComponentsMigration.BuildDefaultList), and
-        // registering the REAL component here instead of the display-only stub channel below.
-        // So the substrate (registry/normalizer/health/ComponentBarHost) still runs end-to-end against
-        // TaskbarComponents, it just never hands the host anything to render. Delete this filter when
-        // the hand-built region goes.
-        var list = Array.Empty<Bevel.Core.Components.ComponentInstance>();
+        // The hand-built stacks ItemsControl this replaced is GONE from TaskbarView.axaml, deleted in
+        // the same change: BevelSettings.DefaultStacks is [~/Downloads] and the migration always emits
+        // one Stack instance for it (TaskbarComponentsMigration.BuildDefaultList), so keeping both
+        // would render the Downloads stack twice on a stock install.
+        var list = settings.TaskbarComponents
+            .Where(i => string.Equals(i.TypeId, TaskbarComponentTypes.Stack, StringComparison.Ordinal))
+            .ToArray();
         // Off the UI thread: ConnectAsync may touch IPC. Only the panel mutation marshals back,
         // which ApplyAsync already does for itself.
-        _ = Task.Run(() => host.ApplyAsync(list, CancellationToken.None));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await host.ApplyAsync(list, CancellationToken.None).ConfigureAwait(false);
+                // Slots exist only once the apply has run, so the menu-scope wiring has to follow it
+                // rather than sit beside the other OnLoaded subscriptions.
+                await Dispatcher.UIThread.InvokeAsync(() => ScopeComponentFlyouts(host));
+            }
+            catch (Exception ex)
+            {
+                // Fire-and-forget: an escape here would land on the finalizer thread as an
+                // unobserved task exception. The bar keeps whatever slots it already had.
+                TaskbarLog.Info($"component region apply failed: {ex}");
+            }
+        });
+    }
+
+    /// <summary>
+    /// Binds every flyout a composed component slot owns to the taskbar's menu key-focus scope
+    /// (bevel-vk4n) — the same thing the deleted hand-built stacks button did inline on click, and
+    /// what the Start menu, the task-button menus and the tray overflow popover all do. Without it a
+    /// stack's flyout opens but the bar never becomes key, so nothing inside it takes the keyboard.
+    ///
+    /// <para>Walks the LOGICAL tree, not the visual one: a slot is attached to the host's panel but a
+    /// freshly-applied slot may not have been laid out yet, and a visual-tree walk would then find
+    /// nothing. <c>WireFlyoutScope</c> is idempotent (a <see cref="HashSet{T}"/> of already-wired
+    /// flyouts), so re-walking on every apply costs a few reference comparisons and never
+    /// double-subscribes.</para>
+    /// </summary>
+    private void ScopeComponentFlyouts(ComponentBarHost host)
+    {
+        foreach (var slot in host.Slots)
+            foreach (var button in slot.Content.GetSelfAndLogicalDescendants().OfType<Button>())
+                WireFlyoutScope(button.Flyout);
     }
 
     /// <summary>Fired off the shell-core transport thread (or synchronously for an in-process fake) —
@@ -580,18 +629,12 @@ public partial class TaskbarView : UserControl
 
     private void OnPropertiesClick(object? sender, RoutedEventArgs e) => _openSettings?.Invoke();
 
-    // Stack-flyout cell gestures (click-to-open, keyboard activation, drag-out) moved to
-    // StackFlyoutView with the grid markup they belong to (bevel-9elh).
-
-    private void OnStackButtonClick(object? sender, RoutedEventArgs e)
-    {
-        if (sender is Control c && c.DataContext is StackViewModel stack)
-            stack.Refresh();
-        // Bind this stack's recent-contents flyout to the key-focus scope (idempotent), so its rows are
-        // keyboard-navigable while open (bevel-vk4n).
-        if (sender is Button b)
-            WireFlyoutScope(b.Flyout);
-    }
+    // The stacks region has no click handler here any more (stacks-switchover Task 7). Tapping a
+    // stack is now a ComponentInput the bar forwards to StackComponent, which does its own "mark
+    // seen + refresh" — exactly what OnStackButtonClick used to do with StackViewModel.Refresh() —
+    // and the flyout's key-focus scoping moved to ScopeComponentFlyouts, which runs per apply
+    // instead of per click. Cell gestures already lived in StackFlyoutView (bevel-9elh); the
+    // component's own cells are painted pixels, so their gestures are positions it resolves itself.
 
     protected override void OnLoaded(RoutedEventArgs e)
     {

@@ -8,36 +8,40 @@ using Xunit;
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// bevel-aqr7 Task 14 fix round 2, Finding 1 (as revised by the whole-branch review's Fix 1): proves
-/// <see cref="TaskbarView.ApplyComponentRegion"/> ITSELF — the real production call site, not a
-/// test's own stand-in filter — keeps the stacks region from regressing when handed the FULL
-/// migrated component list (Start, WindowStrip, Stack, Tray, Clock, ShowDesktop).
+/// bevel-aqr7 Task 14 fix round 2, Finding 1: proves <see cref="TaskbarView.ApplyComponentRegion"/>
+/// ITSELF — the real production call site, not a test's own stand-in filter — composes the stacks
+/// region, and ONLY the stacks region, when handed the FULL migrated component list (Start,
+/// WindowStrip, Stack, Tray, Clock, ShowDesktop).
 ///
-/// Before the review, this asserted that the filter let Stack slots through while blocking every
-/// other type. The review found that the "chosen remedy" for the ghost-placeholder/generic-button
-/// regression is NOT a renderer: the stacks region was restored to its pre-component-list
-/// hand-built <c>ItemsControl</c> (bound to <c>Stacks.Stacks</c>, in <c>TaskbarView.axaml</c>), and
-/// <c>ApplyComponentRegion</c>'s filter now composes NOTHING — not because no renderer exists
-/// (Task 5, bevel-g7wa, proved one end-to-end through <see cref="ComponentBarHost.ApplyAsync"/> —
-/// see <c>RenderComposedStackTest</c>), but because the manifest cannot yet express the Downloads
-/// stack's new-item cue, its per-instance accessible name, painted previews, or the "Open folder"
-/// row. Handing the resolved Stack type over today would render it a SECOND time — once correctly
-/// by the legacy block, once as a bare glyph beside an empty placeholder flyout — on every stock
-/// install, since <c>BevelSettings.DefaultStacks</c> is <c>[~/Downloads]</c> and this migration
-/// always emits one Stack instance for it. This test asserts that deliberate empty result — NOT
-/// an accidental one — still driven through the real method via the <c>InternalsVisibleTo</c> seam
-/// <c>Bevel.Taskbar.csproj</c> already grants this assembly (the same one <c>WorkAreaMitigator</c>
-/// and <c>RemoteComponentChannel.OnBusMessage</c> rely on) — not a direct <see
-/// cref="ComponentBarHost.ApplyAsync"/> call, which would pass even if the production filter were
-/// deleted entirely. <b>bevel-5nx3</b> tracks the switchover (manifest support for all four gaps,
-/// then widening this filter to <c>Stack</c> and deleting the legacy block together) — once that
-/// lands, this test's expected result flips from empty to one Stack slot.
+/// <para><b>Both halves matter, and each has been the live bug at some point.</b> Composing NOTHING
+/// was the state this test asserted up to the stacks switchover, while the bar still rendered stacks
+/// from a hand-built <c>ItemsControl</c>; composing EVERYTHING would hand the host five instance
+/// types it has no manifest for, costing an inert placeholder slot each, beside hand-built XAML that
+/// still renders those same five. The filter is what keeps the migration type by type (spec §1), so
+/// it is asserted from the outside: the real method, a realistic list, and a count of what came
+/// out.</para>
+///
+/// <para>Driven through the <c>InternalsVisibleTo</c> seam <c>Bevel.Taskbar.csproj</c> already grants
+/// this assembly (the one <c>WorkAreaMitigator</c> and <c>RemoteComponentChannel.OnBusMessage</c>
+/// also rely on) rather than by calling <see cref="ComponentBarHost.ApplyAsync"/> directly — a test
+/// that filtered the list itself would pass even with the production filter deleted, which is exactly
+/// how the ghost-placeholder Critical got through undetected the first time.</para>
 /// </summary>
 [Collection("TaskbarTheme")]
-public class ComponentRegionFilterTests
+public class ComponentRegionFilterTests : IDisposable
 {
+    // A real folder, so the Stack instance the migration emits resolves to something the component
+    // can enumerate — and NOT the stock ~/Downloads that BevelSettings.DefaultStacks names, because
+    // a unit test must not walk the developer's own home directory.
+    private readonly string _dir = Path.Combine(
+        Path.GetTempPath(), "bevel-regionfilter-" + Guid.NewGuid().ToString("N")[..8]);
+
+    public ComponentRegionFilterTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { } }
+
     [AvaloniaFact]
-    public async Task ApplyComponentRegion_composes_no_slots_from_a_full_migrated_list()
+    public async Task ApplyComponentRegion_composes_the_stacks_and_only_the_stacks()
     {
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
@@ -55,26 +59,29 @@ public class ComponentRegionFilterTests
 
         // The REALISTIC full list a real settings.db produces: Start, WindowStrip, Stack, Tray,
         // Clock and ShowDesktop.
-        var full = TaskbarComponentsMigration.BuildDefaultList(new BevelSettings());
+        var full = TaskbarComponentsMigration.BuildDefaultList(
+            new BevelSettings { TaskbarStacks = new[] { _dir } });
         Assert.True(full.Select(i => i.TypeId).Distinct().Count() > 1,
             "the default migrated list should contain more than one component type");
+        Assert.True(full.Length > 2, "the premise: there is more here than the one type that passes");
 
         view.ApplyComponentRegion(new BevelSettings { TaskbarComponents = full });
 
         // ApplyComponentRegion fires ApplyAsync via Task.Run and returns immediately; pump the
-        // dispatcher for a bounded grace period so the background run's UI-thread hop (if any) has
-        // every chance to land before the final assertion.
-        await PumpFor(TimeSpan.FromMilliseconds(500));
+        // dispatcher until the background run's UI-thread hop lands.
+        await PumpUntil(() => host!.Slots.Count > 0, TimeSpan.FromSeconds(10));
 
-        Assert.Empty(host!.Slots);
+        var slot = Assert.Single(host!.Slots);
+        Assert.Equal(TaskbarComponentTypes.Stack, slot.TypeId);
+        Assert.False(slot.IsInert);
+
+        window.Close();
     }
 
-    /// <summary>Pumps the UI dispatcher for a fixed grace period, so a background apply that WOULD
-    /// mutate <c>Slots</c> has every opportunity to do so before the assertion runs.</summary>
-    private static async Task PumpFor(TimeSpan duration)
+    private static async Task PumpUntil(Func<bool> ready, TimeSpan timeout)
     {
-        var deadline = DateTime.UtcNow + duration;
-        while (DateTime.UtcNow < deadline)
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline && !ready())
         {
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(10);
