@@ -155,12 +155,18 @@ public class ComponentBarHostTests
         var geometry = new BarGeometry(1);
         var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
         host.Scale = 2.0;   // set BEFORE the instance ever connects — the scenario the hole names
+        host.OnThemeChanged();   // seeds a non-empty LastTokens, so the palette half below is real
 
         await host.ApplyAsync(new[] { Stack("/one") }, CancellationToken.None);
 
         Assert.NotNull(created);
         Assert.NotNull(created!.LastPushed);
         Assert.Equal(2.0, created.LastPushed!.Value.Scale);
+        // Fix round 1, item 3: the hole is "a late joiner gets no palette AND no scale" — the
+        // palette half had zero coverage before this. A bug making LastTokens always return empty
+        // (regardless of what OnThemeChanged last cached) would have passed every earlier version
+        // of this test.
+        Assert.Equal(host.LastTokens, created.LastPushed.Value.Argb);
 
         await host.DisposeAsync();
     }
@@ -191,6 +197,9 @@ public class ComponentBarHostTests
         host.OnThemeChanged();
 
         Assert.Equal(2.0, created.LastPushed!.Value.Scale);
+        // Fix round 1, item 3: the palette half of the SAME push — see the connect-time test's own
+        // comment on why this needs its own assertion rather than riding along on the scale one.
+        Assert.Equal(host.LastTokens, created.LastPushed.Value.Argb);
 
         await host.DisposeAsync();
     }

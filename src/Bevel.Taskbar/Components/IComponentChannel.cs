@@ -79,6 +79,22 @@ public interface IComponentChannel : IAsyncDisposable
     /// <see cref="LocalComponentChannel"/> both just forward whatever they are given — the
     /// "on connect too" guarantee is <c>ComponentBarHost.ApplyCoreAsync</c>'s job, not this
     /// method's.</para>
+    ///
+    /// <para><b>Why a method literally named "theme" carries a scale (fix round 1, item 2):</b> the
+    /// wire type is <c>ThemePush</c>, and this method forwards it verbatim — NOT renamed to
+    /// something like <c>PushPresentationAsync</c>/<c>PresentationPush</c> even though a name that
+    /// says "theme" while also carrying scale is, on its face, a small lie that would otherwise
+    /// compound. Kept because both are already documented as the identical class of event from a
+    /// component's point of view — "repaint, the world changed under you" — and because the
+    /// rename's cost is real: <c>ComponentBusServer</c>'s own bar-only security gate on
+    /// <c>ThemePush</c>, both channel implementations, and every conformance/unit test that names
+    /// the wire type would all need touching for a purely cosmetic gain, on top of what the scale
+    /// feature itself already had to touch. The full reasoning — and the one place it is NOT merely
+    /// repeated but normative, since it is the actual contract — lives on the <c>ThemePush</c>
+    /// message in <c>proto/components/bevel.components.v1.proto</c>; this paragraph exists so a
+    /// reader who only opens this C# method (as the reviewer who filed this finding did, correctly,
+    /// since nobody reads generated code to find out why a method is named what it is) finds the
+    /// answer without having to go looking for it.</para>
     /// </summary>
     Task PushThemeAsync(
         IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct);

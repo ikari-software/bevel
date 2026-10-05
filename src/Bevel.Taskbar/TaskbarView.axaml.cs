@@ -249,7 +249,38 @@ public partial class TaskbarView : UserControl
         var window = _window!;
         _componentHost = new ComponentBarHost(registry, new ComponentHealth(), () => window.Geometry);
         ComponentRegionHost.Content = _componentHost.View;
+
+        // Stacks-switchover Task 4, fix round 1, item 1: the real composite scale at FIRST PAINT,
+        // not the host's own 1.0 default. Before this, _componentHost.Scale was never set away from
+        // 1.0 anywhere in production — the host itself was always correct, but nothing fed it a
+        // real value, so the whole feature was inert even on a machine that boots at 150%/200%.
+        // Routed through ApplyScale (below), the SAME method the live ScalingChanged subscription
+        // calls, so construction and a later change share one code path rather than two.
+        ApplyScale(window.RenderScaling);
+
         ApplyComponentRegion(settings);
+    }
+
+    /// <summary>
+    /// Pushes <paramref name="scale"/> to the component host and repaints every live component at
+    /// it — the SAME push a theme or colourway change makes (<see cref="ComponentBarHost.Scale"/>'s
+    /// own doc: "a caller that changes this MUST also call OnThemeChanged"), because from a
+    /// component's point of view a scale change is the identical class of event. Called from two
+    /// places: <see cref="InitComponentRegion"/> (first paint) and the <c>ScalingChanged</c>
+    /// subscription wired below (a live DPI change — e.g. the window moving to a different-DPI
+    /// monitor). <c>internal</c> rather than <c>private</c> — the same <c>InternalsVisibleTo</c>
+    /// seam <see cref="ComponentBarHost.PostBlitFor"/>/<c>PostStateApply</c> already use — so a test
+    /// can drive this directly: no public Avalonia.Headless API exists to simulate a live scaling
+    /// change (checked against the version this repo pins), so a test instead reflects into
+    /// <c>TopLevel</c>'s own <c>_scaling</c> field and fires its <c>ScalingChanged</c> event, which
+    /// reaches this method the same way a real platform-raised change would.
+    /// </summary>
+    internal void ApplyScale(double scale)
+    {
+        var host = _componentHost;
+        if (host is null) return;
+        host.Scale = scale;
+        host.OnThemeChanged();
     }
 
     /// <summary>
@@ -685,6 +716,15 @@ public partial class TaskbarView : UserControl
             // Drag-to-resize the bar in whole button-row steps (bevel-0ml).
             if (_window is not null)
                 _window.RowsChanged += _ => ApplyRowLayout();
+
+            // Stacks-switchover Task 4, fix round 1, item 1: the EXISTING signal — TaskbarWindow's
+            // own ScalingChanged, which already drives its work-area recompute (RecomputeWorkAreaBand,
+            // see TaskbarWindow.cs) and logging — now also reaches the component host, the same way a
+            // theme switch does. Not a second path: ApplyScale is the SAME method InitComponentRegion
+            // calls at first paint. Wired once here (inside the `_wired` guard), same as RowsChanged
+            // immediately above, since _window is stable for this view's life once set.
+            if (_window is not null)
+                _window.ScalingChanged += (_, _) => ApplyScale(_window!.RenderScaling);
 
             // Fix round 1, F2: genuine end-of-life for the component host is the OWNING WINDOW'S
             // Closed event, not this view's OnUnloaded — OnUnloaded fires on every re-attach too

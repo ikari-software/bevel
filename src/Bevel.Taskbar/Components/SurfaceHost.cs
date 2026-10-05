@@ -20,7 +20,10 @@ namespace Bevel.Taskbar.Components;
 /// observe, or the surface paints a stale palette forever (bevel-voqo); and the bitmap a surface
 /// paints into is built at the bar's real composite <see cref="Scale"/>, not a hardcoded 96 dpi, or
 /// a surface is soft on every HiDPI display while the rest of the bar stays crisp (spec §3.3 rule 3,
-/// stacks-switchover Task 4).
+/// stacks-switchover Task 4) — AND is REBUILT at the new size if the scale changes after the surface
+/// already exists (fix round 1, item 1: <see cref="PushTheme"/>'s own
+/// <see cref="RescaleExistingSurfaces"/> call), or every frame the component paints at the new size
+/// is refused by the old bitmap's dimensions, silently, forever.
 /// </summary>
 public sealed class SurfaceHost
 {
@@ -41,6 +44,12 @@ public sealed class SurfaceHost
     // class as an unlocked _slots, just one step further down the pipe.
     private readonly Dictionary<(string Instance, string Key), WriteableBitmap> _bitmaps = new();
     private readonly Dictionary<(string Instance, string Key), Image> _images = new();
+    // Fix round 1, item 1 (the bitmap-rebuild half): remembered so a LATER scale change can rebuild
+    // an ALREADY-CREATED surface's bitmap without the caller having to re-supply the primitive.
+    // Same locking as _bitmaps/_images, for the identical reason (written in CreateView's UI-thread
+    // hop, read from RescaleExistingSurfaces, which PushTheme calls — also required to run on the UI
+    // thread, same contract CreateView already has).
+    private readonly Dictionary<(string Instance, string Key), SurfacePrimitive> _primitives = new();
     private int _revision;
     private double _scale = 1.0;
 
@@ -91,43 +100,7 @@ public sealed class SurfaceHost
     public Control CreateView(SurfacePrimitive primitive, string instanceId)
     {
         uint slot;
-        // Stacks-switchover Task 4: the surface's declared intrinsic size (primitive.IntrinsicWidth/
-        // Height) stays LOGICAL — the bar lays out in logical units, per spec §3.3 rule 3 — but the
-        // BITMAP must be built at the real DEVICE size, or a component paints 1x into a region the
-        // bar then upscales, soft on a 150%/200% display while every other bar element stays crisp
-        // (vector-only, never-disabled-antialiasing is the stated north star). Math.Round with no
-        // explicit MidpointRounding uses banker's/to-even rounding — the exact rule a third-party
-        // component's own device-size calculation must replicate, or its published FrameReady will
-        // disagree with this bitmap's PixelSize by a device pixel and every frame will be refused
-        // (see the .proto's own doc on ThemePush.scale for the cross-process contract this is half
-        // of). Math.Max(1, ...) refuses a degenerate 0x0 bitmap at a pathological scale rather than
-        // throwing out of WriteableBitmap's own constructor.
-        var scale = Scale;
-        var deviceWidth = Math.Max(1, (int)Math.Round(primitive.IntrinsicWidth * scale));
-        var deviceHeight = Math.Max(1, (int)Math.Round(primitive.IntrinsicHeight * scale));
-
-        // Fix round 1, Finding 13: PalImage's documented layout is BGRA, PREMULTIPLIED — confirmed
-        // against Bevel.UI.PalImageBitmap's own doc comment ("Converts a PAL PalImage (BGRA,
-        // premultiplied...) into an Avalonia bitmap") and against both PAL producers:
-        // MacOSIconProvider/MacOSThumbnailProvider comment their native buffers as
-        // "AlphaPremultipliedFirst... matches Avalonia's Bgra8888 + AlphaFormat.Premul", and
-        // WindowsIconBits.Premultiply's own doc says it premultiplies into "the layout PalImage
-        // carries". SurfaceFrameReader copies PalImage.Bgra into this bitmap verbatim (no
-        // conversion), so the target MUST be Bgra8888+Premul or a semi-transparent component
-        // pixel composites wrong (too bright). Pinned explicitly rather than left to the platform
-        // default — which happens to also be Bgra8888+Premul on Skia today, but that is a fact
-        // about the current backend, not a guarantee a future one keeps.
-        //
-        // The DPI vector is 96 * scale, not a bare 96: that is what makes Bitmap.Size (the DIP size
-        // Avalonia derives from PixelSize and this DPI) come back out to the LOGICAL intrinsic size
-        // — PixelSize / (dpi/96) == (intrinsic*scale) / scale == intrinsic — so the Image below,
-        // with Stretch=None, paints this bitmap 1:1 in device pixels while still occupying exactly
-        // the logical footprint the bar's layout (Width/Height, set from the same intrinsic values)
-        // expects. Get this backwards (bare 96 with a scaled PixelSize) and the bitmap renders at
-        // intrinsic*scale LOGICAL units — scale squared on screen — not intrinsic.
-        var bitmap = new WriteableBitmap(
-            new Avalonia.PixelSize(deviceWidth, deviceHeight),
-            new Avalonia.Vector(96 * scale, 96 * scale), PixelFormat.Bgra8888, AlphaFormat.Premul);
+        var bitmap = BuildBitmap(primitive, Scale);
 
         var image = new Image
         {
@@ -147,9 +120,116 @@ public sealed class SurfaceHost
             _slots[(instanceId, primitive.Key)] = slot;
             _bitmaps[(instanceId, primitive.Key)] = bitmap;
             _images[(instanceId, primitive.Key)] = image;
+            // Fix round 1, item 1: remembered so a later scale change (RescaleExistingSurfaces) can
+            // rebuild THIS bitmap without needing the primitive handed back in from outside.
+            _primitives[(instanceId, primitive.Key)] = primitive;
         }
 
         return image;
+    }
+
+    /// <summary>
+    /// The device pixel size one surface's bitmap must be built at: <c>intrinsic * scale</c>,
+    /// per-axis. Shared by <see cref="CreateView"/> (first build) and <see
+    /// cref="RescaleExistingSurfaces"/> (rebuild on a later scale change) so the two can never
+    /// compute this differently. Math.Round with no explicit MidpointRounding uses banker's/to-even
+    /// rounding — the exact rule a third-party component's own device-size calculation must
+    /// replicate, or its published FrameReady will disagree with this bitmap's PixelSize by a device
+    /// pixel and every frame will be refused (see the .proto's own doc on ThemePush.scale for the
+    /// cross-process contract this is half of). Math.Max(1, ...) refuses a degenerate 0x0 bitmap at
+    /// a pathological scale rather than throwing out of WriteableBitmap's own constructor.
+    /// </summary>
+    private static (int Width, int Height) DeviceSize(SurfacePrimitive primitive, double scale) => (
+        Math.Max(1, (int)Math.Round(primitive.IntrinsicWidth * scale)),
+        Math.Max(1, (int)Math.Round(primitive.IntrinsicHeight * scale)));
+
+    /// <summary>
+    /// Builds a fresh <see cref="WriteableBitmap"/> at <paramref name="primitive"/>'s intrinsic size
+    /// times <paramref name="scale"/>, in DEVICE pixels — the surface's declared intrinsic size
+    /// (<see cref="SurfacePrimitive.IntrinsicWidth"/>/<see cref="SurfacePrimitive.IntrinsicHeight"/>)
+    /// stays LOGICAL, matching the Image's own Width/Height (<see cref="CreateView"/>) — or a
+    /// component paints 1x into a region the bar then upscales, soft on a 150%/200% display while
+    /// every other bar element stays crisp (vector-only, never-disabled-antialiasing is the stated
+    /// north star).
+    ///
+    /// <para>Fix round 1, Finding 13: PalImage's documented layout is BGRA, PREMULTIPLIED — confirmed
+    /// against Bevel.UI.PalImageBitmap's own doc comment ("Converts a PAL PalImage (BGRA,
+    /// premultiplied...) into an Avalonia bitmap") and against both PAL producers:
+    /// MacOSIconProvider/MacOSThumbnailProvider comment their native buffers as
+    /// "AlphaPremultipliedFirst... matches Avalonia's Bgra8888 + AlphaFormat.Premul", and
+    /// WindowsIconBits.Premultiply's own doc says it premultiplies into "the layout PalImage
+    /// carries". SurfaceFrameReader copies PalImage.Bgra into this bitmap verbatim (no
+    /// conversion), so the target MUST be Bgra8888+Premul or a semi-transparent component
+    /// pixel composites wrong (too bright). Pinned explicitly rather than left to the platform
+    /// default — which happens to also be Bgra8888+Premul on Skia today, but that is a fact
+    /// about the current backend, not a guarantee a future one keeps.</para>
+    ///
+    /// <para>The DPI vector is <c>96 * scale</c>, not a bare 96: that is what makes Bitmap.Size (the
+    /// DIP size Avalonia derives from PixelSize and this DPI) come back out to the LOGICAL intrinsic
+    /// size — PixelSize / (dpi/96) == (intrinsic*scale) / scale == intrinsic — so the Image, with
+    /// Stretch=None, paints this bitmap 1:1 in device pixels while still occupying exactly the
+    /// logical footprint the bar's layout (Width/Height, set from the same intrinsic values)
+    /// expects. Get this backwards (bare 96 with a scaled PixelSize) and the bitmap renders at
+    /// intrinsic*scale LOGICAL units — scale squared on screen — not intrinsic.</para>
+    /// </summary>
+    private static WriteableBitmap BuildBitmap(SurfacePrimitive primitive, double scale)
+    {
+        var (deviceWidth, deviceHeight) = DeviceSize(primitive, scale);
+        return new WriteableBitmap(
+            new Avalonia.PixelSize(deviceWidth, deviceHeight),
+            new Avalonia.Vector(96 * scale, 96 * scale), PixelFormat.Bgra8888, AlphaFormat.Premul);
+    }
+
+    /// <summary>
+    /// Fix round 1, item 1 — the half of "the bar tells a component the scale it paints at" that a
+    /// signalling-only fix misses: a surface created BEFORE a scale change has a bitmap built at the
+    /// OLD device size. Once the component repaints at the NEW size (it was just told to, via the
+    /// same <c>PushThemeAsync</c> that triggered this), the frame it publishes no longer matches
+    /// that old bitmap's <c>PixelSize</c> — and <see cref="SurfaceFrameReader"/>'s size-checked read
+    /// refuses a mismatched frame BY DESIGN (Task 3b). Without this, that refusal is PERMANENT and
+    /// SILENT: every subsequent frame looks identical to ordinary staleness, with nothing in the
+    /// path ever throwing or logging a refusal as unusual. Called from <see cref="PushTheme"/>,
+    /// which already runs on the UI thread (same contract <see cref="CreateView"/> has) — building a
+    /// replacement <see cref="WriteableBitmap"/> and assigning <c>Image.Source</c> both require it.
+    ///
+    /// <para>Skips a surface whose bitmap is ALREADY the right size — true on every ORDINARY theme
+    /// switch, where scale has not changed — so this costs nothing beyond one PixelSize comparison
+    /// per surface on the common path, and only allocates a new bitmap on an actual scale change.
+    /// <c>Image.Width</c>/<c>Height</c> (logical) are untouched: only the bitmap — and therefore
+    /// <see cref="BitmapFor"/>'s answer — changes, matching <see cref="CreateView"/>'s own
+    /// logical/device split.</para>
+    /// </summary>
+    private void RescaleExistingSurfaces()
+    {
+        var scale = Scale;
+        List<(string Instance, string Key, SurfacePrimitive Primitive, Image Image)>? stale = null;
+
+        lock (_gate)
+        {
+            foreach (var (surface, primitive) in _primitives)
+            {
+                if (!_bitmaps.TryGetValue(surface, out var existing)) continue;
+                var (deviceWidth, deviceHeight) = DeviceSize(primitive, scale);
+                if (existing.PixelSize.Width == deviceWidth && existing.PixelSize.Height == deviceHeight)
+                    continue;   // already built at the current scale — nothing to do
+                if (!_images.TryGetValue(surface, out var image)) continue;
+                stale ??= new();
+                stale.Add((surface.Instance, surface.Key, primitive, image));
+            }
+        }
+
+        if (stale is null) return;
+        foreach (var (instance, key, primitive, image) in stale)
+        {
+            var bitmap = BuildBitmap(primitive, scale);
+            lock (_gate) { _bitmaps[(instance, key)] = bitmap; }
+            // Outside the lock, same discipline CreateView's own `Source = bitmap` already follows
+            // (set before/without holding _gate) — this is a plain property set, not an await or a
+            // Dispatcher call, so nothing here is the kind of UI-thread blocking the "never block
+            // the UI thread" rule targets, but the lock itself still only ever protects the
+            // dictionaries, never a control.
+            image.Source = bitmap;
+        }
     }
 
     /// <summary>
@@ -320,12 +400,20 @@ public sealed class SurfaceHost
 
     /// <summary>
     /// Publishes the active theme's tokens to components and bumps <see cref="Revision"/>. Must be
-    /// called on every theme AND colourway change — the two runtime recolour engines override static
-    /// tokens, so a colourway re-hue is as much a repaint trigger as a theme swap.
+    /// called on every theme, colourway, OR SCALE change (stacks-switchover Task 4 widens this from
+    /// "theme AND colourway") — the two runtime recolour engines override static tokens, so a
+    /// colourway re-hue is as much a repaint trigger as a theme swap, and a scale change is the
+    /// identical class of event from a component's point of view.
+    ///
+    /// <para>Fix round 1, item 1: also rebuilds any ALREADY-CREATED surface's bitmap that no longer
+    /// matches the current <see cref="Scale"/> (see <see cref="RescaleExistingSurfaces"/>) — a
+    /// bug that pushed the new scale to components without doing this would leave every existing
+    /// surface refusing its own component's next frame, silently, forever.</para>
     /// </summary>
     public void PushTheme(IReadOnlyDictionary<string, string> argb)
     {
         _ = argb;
+        RescaleExistingSurfaces();
         Interlocked.Increment(ref _revision);
     }
 }

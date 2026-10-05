@@ -1,3 +1,4 @@
+using System.Reflection;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Bevel.Core;
@@ -325,5 +326,72 @@ public class ComponentThemePushTests
         Dispatcher.UIThread.RunJobs();
 
         Assert.Null(captured);
+    }
+
+    /// <summary>
+    /// Fix round 1, item 1 — the finding that the host's own correctness (Task 4) was never once
+    /// exercised by production: <c>ComponentBarHost.Scale</c> was never set away from its 1.0
+    /// default anywhere in <c>src/</c>, including at <c>TaskbarView.axaml.cs</c>'s own construction
+    /// site, and <c>TaskbarWindow.ScalingChanged</c> fired already but only drove work-area recompute
+    /// and logging. This drives the REAL <c>TaskbarWindow</c>/<c>TaskbarView</c> pair end to end —
+    /// construction AND a live change — rather than calling <c>ComponentBarHost</c> in isolation,
+    /// which is exactly the gap the finding named.
+    ///
+    /// <para>There is no PUBLIC Avalonia.Headless API to simulate a live scaling/DPI change (checked
+    /// against the version this repo pins: <c>IHeadlessWindow</c> exposes no settable scaling).
+    /// <c>TopLevel.RenderScaling</c>'s getter reads its private <c>_scaling</c> field verbatim
+    /// (confirmed via IL — a 7-byte ldarg.0/ldfld/ret body), and <c>ScalingChanged</c> is a plain
+    /// field-like <c>EventHandler</c> — reflecting into both and invoking the field is the only way
+    /// to fire the SAME event every real subscriber receives (this view's own <c>OnLoaded</c> wiring,
+    /// <c>TaskbarWindow</c>'s own work-area recompute), rather than calling this view's handler
+    /// directly and merely assuming the subscription exists.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_live_scaling_change_reaches_the_component_host_through_the_real_window_event()
+    {
+        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(new BevelSettings());
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var host = view.ComponentHost;
+        Assert.NotNull(host);
+
+        // Construction half: SOMETHING ran OnThemeChanged at construction time (ApplyScale, called
+        // from InitComponentRegion), proven by the revision already being non-zero before any theme
+        // invalidation has ever fired. The regression this guards against is "the wiring is never
+        // called at all" — the actual bug fix round 1 found, not merely a wrong scale VALUE (which
+        // headless's fixed 1.0 RenderScaling cannot discriminate numerically either way).
+        var afterConstruction = host!.Surfaces.Revision;
+        Assert.True(afterConstruction > 0);
+
+        SimulateScalingChanged(window, 2.0);
+
+        // The live-change half: the REAL ScalingChanged event (not a direct call to our own handler)
+        // reached ApplyScale, which set Scale and pushed again.
+        Assert.Equal(2.0, host.Scale);
+        Assert.True(host.Surfaces.Revision > afterConstruction);
+
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>Reflects into <see cref="Avalonia.Controls.TopLevel"/>'s private <c>_scaling</c>
+    /// backing field and its field-like <c>ScalingChanged</c> event to simulate what a real platform
+    /// backend does on a DPI change — see the test above for why no public API can do this in
+    /// headless mode.</summary>
+    private static void SimulateScalingChanged(Avalonia.Controls.TopLevel window, double scaling)
+    {
+        var scalingField = typeof(Avalonia.Controls.TopLevel)
+            .GetField("_scaling", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        scalingField.SetValue(window, scaling);
+
+        var eventField = typeof(Avalonia.Controls.TopLevel)
+            .GetField(nameof(Avalonia.Controls.TopLevel.ScalingChanged), BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var handler = (EventHandler?)eventField.GetValue(window);
+        handler?.Invoke(window, EventArgs.Empty);
     }
 }

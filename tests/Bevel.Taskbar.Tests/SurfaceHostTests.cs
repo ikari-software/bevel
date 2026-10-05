@@ -157,6 +157,55 @@ public class SurfaceHostTests
         Assert.Equal(20, bitmap.PixelSize.Height);     // 16 * 1.25 == 20, exact
     }
 
+    /// <summary>
+    /// Fix round 1, item 1 — the bitmap-rebuild half. A surface created at the OLD scale has a
+    /// bitmap built at the OLD device size; a later scale change must REBUILD it, or the component
+    /// — now told the new scale via the same PushThemeAsync a theme switch uses — paints a frame at
+    /// the new size that <see cref="SurfaceFrameReader"/>'s size check refuses forever, silently.
+    /// <see cref="SurfaceHost.PushTheme"/> is the hook: it already runs on the UI thread (the same
+    /// contract <see cref="SurfaceHost.CreateView"/> has) on every theme/colourway/scale change.
+    /// </summary>
+    [AvaloniaFact]
+    public void Pushing_a_theme_after_a_scale_change_rebuilds_an_already_created_surfaces_bitmap()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var view = host.CreateView(Face(), "inst-a");   // Face(): 32x16 intrinsic, built at scale 1.0
+        var before = host.BitmapFor("inst-a", "face")!;
+        Assert.Equal(32, before.PixelSize.Width);
+        Assert.Equal(16, before.PixelSize.Height);
+
+        host.Scale = 2.0;
+        host.PushTheme(new Dictionary<string, string>());   // the call OnThemeChanged already makes
+
+        var after = host.BitmapFor("inst-a", "face")!;
+        Assert.NotSame(before, after);                 // a NEW bitmap, not the old one resized in place
+        Assert.Equal(64, after.PixelSize.Width);
+        Assert.Equal(32, after.PixelSize.Height);
+
+        // The Image control itself stays the SAME instance (rebuilding a slot would discard focus,
+        // close an open flyout — ComponentBarHost's own doc on this) — only its Source changes, and
+        // its logical Width/Height (what the bar's layout measures against) are untouched by scale.
+        Assert.Same(host.ImageFor("inst-a", "face"), view);
+        Assert.Same(after, ((Image)view).Source);
+        Assert.Equal(32, view.Width);
+        Assert.Equal(16, view.Height);
+    }
+
+    // The common-path counterpart: an ORDINARY theme switch (scale unchanged) must NOT replace an
+    // already-correctly-sized bitmap — rebuilding on every push, not just a scale change, would be
+    // wasted allocation on every theme/colourway switch for zero behavioural gain.
+    [AvaloniaFact]
+    public void Pushing_a_theme_with_no_scale_change_leaves_an_existing_bitmap_alone()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        host.CreateView(Face(), "inst-a");
+        var before = host.BitmapFor("inst-a", "face")!;
+
+        host.PushTheme(new Dictionary<string, string>());   // same scale (default 1.0) as CreateView
+
+        Assert.Same(before, host.BitmapFor("inst-a", "face"));
+    }
+
     [AvaloniaFact]
     public void Only_the_owning_instance_may_publish_a_frame()
     {

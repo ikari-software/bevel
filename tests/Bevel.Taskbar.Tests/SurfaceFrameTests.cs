@@ -243,6 +243,43 @@ public class SurfaceFrameTests : IDisposable
         Assert.True(BarReader().TryReadInto(key, bitmap));
     }
 
+    /// <summary>
+    /// Fix round 1, item 1 — the end-to-end regression the bitmap-rebuild fix exists to prevent. A
+    /// surface created at 1x works; the scale then changes WHILE it is already live (the window
+    /// moves to a different-DPI monitor, say); without <see cref="SurfaceHost.PushTheme"/> rebuilding
+    /// the bitmap, every subsequent frame — even one correctly sized for the NEW scale — would be
+    /// refused forever by the OLD bitmap's PixelSize, with nothing distinguishing that from ordinary
+    /// staleness. This drives the bitmap handle ACROSS the rescale (via <see
+    /// cref="SurfaceHost.BitmapFor"/>, read fresh each time, exactly as
+    /// <c>ComponentBarHost.PaintTargetFor</c> does) rather than capturing it once, which is what
+    /// would hide a failure to rebuild: a captured 1x bitmap reference would just go on being a
+    /// valid (if orphaned) target that 1x frames keep satisfying, masking the exact bug this guards.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_surface_already_live_at_1x_keeps_accepting_frames_after_the_bar_rescales_to_2x()
+    {
+        var host = new SurfaceHost(new SurfaceOwnership());
+        var primitive = new SurfacePrimitive("previews", 32, 16, "Recent items", "List");
+        host.CreateView(primitive, "inst-1");
+
+        const string key = "inst-1:previews";
+        var writer = Writer(key, maxBytes: 64 * 32 * 4);
+        _ = Reader(key, maxBytes: 64 * 32 * 4);
+
+        // Works at 1x, before any rescale.
+        Assert.True(writer.TryPublish(Solid(32, 16, 1, 2, 3), frame: 1));
+        Assert.True(BarReader().TryReadInto(key, host.BitmapFor("inst-1", "previews")!));
+
+        // The bar rescales — the SAME call OnThemeChanged makes on a live DPI change.
+        host.Scale = 2.0;
+        host.PushTheme(new Dictionary<string, string>());
+
+        // The component, now told 2.0 via the identical push, re-publishes at the new device size.
+        // Re-reads BitmapFor fresh (see this test's own doc on why a captured handle would lie).
+        Assert.True(writer.TryPublish(Solid(64, 32, 4, 5, 6), frame: 2));
+        Assert.True(BarReader().TryReadInto(key, host.BitmapFor("inst-1", "previews")!));
+    }
+
     // Review Focus 3 — a dead component's last image must not persist.
     [AvaloniaFact]
     public void A_frame_for_an_inert_instance_is_refused_by_the_host()

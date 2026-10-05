@@ -382,7 +382,13 @@ public sealed class ComponentBarHost : IAsyncDisposable
     private static readonly IReadOnlyDictionary<string, string> EmptyTokens =
         new Dictionary<string, string>();
 
-    private IReadOnlyDictionary<string, string> LastTokens
+    // internal, not private (fix round 1, item 3): the two late-joiner tests below only asserted
+    // the SCALE half of this hole, never the palette half — a bug making this always return
+    // EmptyTokens would have passed every pre-fix-round-1 test. internal (Bevel.Taskbar.csproj
+    // already declares <InternalsVisibleTo Include="Bevel.Taskbar.Tests" />, same seam
+    // PostBlitFor/PostStateApply use) so a test can assert the exact tokens a late joiner receives
+    // against the exact tokens this property holds, not merely that SOME dictionary arrived.
+    internal IReadOnlyDictionary<string, string> LastTokens
     {
         get => Volatile.Read(ref _lastTokens);
         set => Volatile.Write(ref _lastTokens, value);
