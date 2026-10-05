@@ -1,4 +1,5 @@
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
@@ -197,6 +198,27 @@ public class PrimitiveRendererTests
     {
         var c = Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true")));
         Assert.Equal("New items", AutomationProperties.GetName(c));
+    }
+
+    // Fix round 1 (BLOCKING): the test above reads back the attached property Build() just set, so
+    // it passes whether or not anything is actually exposed to a screen reader — the exact anti-
+    // pattern TaskbarAccessibilityTests.cs already called out once in this codebase
+    // (Every_component_slot_exposes_an_automation_name_and_role_through_its_peer's own doc). A bare
+    // ContentControl's default peer is NoneAutomationPeer, which reports ControlType=None with
+    // IsControlElement=False and IsContentElement=False — filtered out of BOTH of UIA's control and
+    // content views regardless of what AutomationProperties.GetName returns. This interrogates the
+    // actual peer Avalonia creates, the way a screen reader would reach it.
+    [AvaloniaFact]
+    public void An_attention_cues_name_and_role_are_exposed_through_its_automation_peer()
+    {
+        var c = Render(new AttentionPrimitive("hasNew", "New items"), State(("hasNew", "true")));
+
+        var peer = ControlAutomationPeer.CreatePeerForElement(c);
+        Assert.NotNull(peer);
+        Assert.Equal("New items", peer!.GetName());
+        Assert.NotEqual(AutomationControlType.None, peer.GetAutomationControlType());
+        Assert.True(peer.IsControlElement(), "filtered out of UIA's control view");
+        Assert.True(peer.IsContentElement(), "filtered out of UIA's content view");
     }
 
     [AvaloniaFact]

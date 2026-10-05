@@ -1,6 +1,7 @@
 using System.Globalization;
 using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
@@ -186,6 +187,19 @@ public static class PrimitiveRenderer
                 };
                 host[!ContentControl.ThemeProperty] = new DynamicResourceExtension("Bevel.Theme.TaskAttention");
                 AutomationProperties.SetName(host, attention.AccessibleName);
+                // Fix round 1 (BLOCKING): SetName alone is not enough on a bare ContentControl. Its
+                // default Avalonia peer is NoneAutomationPeer, which reports ControlType=None with
+                // IsControlElement=False and IsContentElement=False — probe confirmed it, matching
+                // the identical defect already diagnosed and fixed in ComponentSlot.Inert (fix-wave
+                // item 4, whole-branch review Finding 4): the name was being SET and then filtered
+                // straight out of both UIA's control and content views, so a screen reader walking
+                // the tree never saw this element at all. Same two attached properties, same remedy:
+                // NoneAutomationPeer already consults both overrides, so the peer Avalonia creates
+                // becomes exposed with no new control type to keep in sync. Text is the honest role —
+                // same choice ComponentSlot.Inert makes — for the same reason: a name-carrying,
+                // non-interactive element with no further structure and no invoke pattern.
+                AutomationProperties.SetControlTypeOverride(host, AutomationControlType.Text);
+                AutomationProperties.SetAccessibilityView(host, AccessibilityView.Content);
                 // Task 1 parity (same obligation BadgePrimitive honours below): a later publish must
                 // re-apply the EXACT same truthy rule a fresh build would, including hiding again
                 // when the flag goes false.
