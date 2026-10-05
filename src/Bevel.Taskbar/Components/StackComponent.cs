@@ -51,44 +51,17 @@ namespace Bevel.Taskbar.Components;
 /// </summary>
 public sealed class StackComponent : IComponentChannel
 {
-    /// <summary>
-    /// How long a published frame keeps waiting for its surface to exist before giving up on
-    /// ANNOUNCING it — 10 attempts, 50 ms apart, so about half a second (the pixels are already in
-    /// the region either way).
-    ///
-    /// <para>The slot a <see cref="SurfaceFrame"/> must name is assigned by
-    /// <c>SurfaceHost.CreateView</c>, which runs in <c>ApplyCoreAsync</c>'s UI-thread hop — strictly
-    /// AFTER this channel's <see cref="ConnectAsync"/> returns. So "no slot yet" is an ordinary
-    /// answer for a component's first frame rather than an error, and retrying is what stops that
-    /// first frame being the one that is silently lost.</para>
-    ///
-    /// <para><b>A timer, not a dispatcher repost.</b> Reposting onto the dispatcher looks tidier —
-    /// the queue is FIFO, so a repost lands behind the hop that creates the view — but it is BOTH
-    /// untestable and ineffective: <c>Dispatcher.RunJobs</c> drains jobs queued while it is draining,
-    /// so a whole repost chain burns through in one turn, and in production the same chain spins the
-    /// UI thread hot for as many attempts as it is given. Waiting in real time off the dispatcher
-    /// covers the actual gap (a window measured in milliseconds of apply work, not in turns) and is
-    /// what makes the wait assertable at all.</para>
-    /// </summary>
-    private const int MaxSlotWaitAttempts = 10;
-
-    private static readonly TimeSpan SlotWaitInterval = TimeSpan.FromMilliseconds(50);
-
     private static readonly IReadOnlyDictionary<string, string> NoTokens =
         new Dictionary<string, string>(StringComparer.Ordinal);
 
     private readonly string _instanceId;
-    private readonly string _surfaceKey;
-    private readonly string _regionDirectory;
     private readonly StackViewModel _viewModel;
     private readonly LocalComponentChannel _local;
-    private readonly Func<string, uint?>? _resolveSlot;
-    private readonly Action<string, string?, int>? _announceRegion;
 
     /// <summary>Serializes the SINGLE-WRITER half of the transport: the region swap, the frame
     /// numbering and <c>TryPublish</c> itself. Never held across an <c>await</c>, a dispatcher call,
-    /// or either callback — <see cref="_announceRegion"/> and <c>RaiseFrame</c> both run outside
-    /// it, because the latter reaches <c>SurfaceHost</c>'s own lock.</summary>
+    /// or any callback — <c>RaiseFrame</c> runs outside it, because it reaches
+    /// <c>SurfaceHost</c>'s own lock.</summary>
     private readonly object _publishGate = new();
 
     /// <summary>Guards <see cref="_watchedItems"/>. Needed, not belt-and-braces: the list is rebuilt
@@ -106,6 +79,25 @@ public sealed class StackComponent : IComponentChannel
     private string? _regionPath;
     private int _regionBytes;
     private ulong _published;
+
+    /// <summary>
+    /// The bar's current <see cref="SurfaceAssignment"/> for this component's one surface — the slot
+    /// every frame must name, the region file the pixels go in, the byte ceiling it was created
+    /// with, and the device size the bar's bitmap really is (stacks-switchover Task 6b). Null until
+    /// the bar sends one, which is strictly AFTER <c>ConnectAsync</c>: that is not an error state, it
+    /// is the ordinary start of a surface's life, and the right response is to paint nothing
+    /// publishable rather than to wait on a timer (which is what this field replaced).
+    ///
+    /// <para>Read and written under <see cref="_publishGate"/>, the same monitor the region swap and
+    /// frame numbering are under — the three have to move together or a frame can be published into
+    /// one geometry and announced under another.</para>
+    /// </summary>
+    private SurfaceAssignment? _assignment;
+
+    /// <summary>The intrinsic HEIGHT this component last told the bar it wanted (bevel-kn5g), or 0
+    /// before the first request. Compared before every request so a repaint storm does not become a
+    /// request storm: the height only changes when the item COUNT crosses a row boundary.</summary>
+    private int _announcedHeight;
 
     private double _scale = 1.0;
     private IReadOnlyDictionary<string, string> _tokens = NoTokens;
@@ -131,29 +123,22 @@ public sealed class StackComponent : IComponentChannel
     /// <param name="instance">The placement this component serves. Its <c>folder</c> setting is the
     /// stack's folder, and its <c>InstanceId</c> is half of the surface key the bar reads frames
     /// under.</param>
-    /// <param name="resolveSlot">Primitive key → the shared-memory slot the bar assigned that
-    /// surface, or null while none exists yet. The LOCAL stand-in for the one fact a surface-painting
-    /// component must be told and the contract has no wire field for yet (see
-    /// <see cref="MaxSlotWaitAttempts"/>); deliberately a one-value delegate rather than a reference to
-    /// the bar's <see cref="SurfaceHost"/>, which would hand a built-in the ability to create views,
-    /// mark instances inert and read other components' bitmaps — the privileged shortcut this whole
-    /// exercise exists to avoid.</param>
-    /// <param name="announceRegion">Called with (surface key, region path, per-buffer byte ceiling)
-    /// when this component creates or replaces its region, and with a null path when it retires it.
-    /// A PATH, not the buffer object, so the bar maps the region read-only exactly as it would a
-    /// separate process's — see <see cref="SurfaceRegionCache"/>, which is the intended receiver.</param>
-    /// <param name="regionDirectory">Where region files live. Defaults to
-    /// <see cref="SurfaceRegions.DefaultDirectory"/>, created owner-only — a region holds rendered
-    /// previews of the user's files, so it gets the same treatment as the shell's control-socket
-    /// directories. The shell may pass its own runtime dir instead.</param>
+    /// <remarks>
+    /// <b>Stacks-switchover Task 6b removed this constructor's last two privileges.</b> It used to
+    /// take an injected <c>Func&lt;string, uint?&gt; resolveSlot</c> over the bar's own
+    /// <see cref="SurfaceHost"/> plus a 500 ms bounded retry, because nothing in the contract carried
+    /// the shared-memory slot back to a component; and an <c>Action announceRegion</c>, because
+    /// nothing carried a region name either. Both were options no third-party process has, which is
+    /// what made the surface primitive built-in-only — the privileged shortcut spec §2.1 forbids.
+    /// Both are now ordinary contract messages (<see cref="SurfaceAssignment"/>), so this component
+    /// is wired exactly as a separate process would be: it is TOLD its slot, its region path and its
+    /// device size, and it tells the bar what it wants (<see cref="ComponentRequest"/>).
+    /// </remarks>
     public StackComponent(
         ComponentInstance instance,
         IAppEnvironment? appEnv,
         IIconProvider? icons,
-        IThumbnailProvider? thumbnails,
-        Func<string, uint?>? resolveSlot = null,
-        Action<string, string?, int>? announceRegion = null,
-        string? regionDirectory = null)
+        IThumbnailProvider? thumbnails)
     {
         ArgumentNullException.ThrowIfNull(instance);
         var folder = instance.Settings.GetValueOrDefault(StackComponentManifest.FolderSetting, "");
@@ -166,12 +151,6 @@ public sealed class StackComponent : IComponentChannel
                 + $"'{StackComponentManifest.FolderSetting}' setting.", nameof(instance));
 
         _instanceId = instance.InstanceId;
-        _surfaceKey = SurfaceFrameReader.KeyFor(_instanceId, StackComponentManifest.PreviewsKey);
-        _resolveSlot = resolveSlot;
-        _announceRegion = announceRegion;
-        _regionDirectory = string.IsNullOrWhiteSpace(regionDirectory)
-            ? SurfaceRegions.DefaultDirectory
-            : regionDirectory!;
 
         // One IconLoader + one PreviewLoader for THIS stack: the per-instance runtime state spec §3.2
         // puts on the instance rather than the type, and the reason two stacks never evict each
@@ -185,11 +164,6 @@ public sealed class StackComponent : IComponentChannel
         _viewModel.PropertyChanged += OnViewModelChanged;
         _viewModel.Items.CollectionChanged += OnItemsChanged;
     }
-
-    /// <summary>The surface key the bar reads this component's frames under — the same value passed to
-    /// <see cref="StackComponent(ComponentInstance, IAppEnvironment?, IIconProvider?, IThumbnailProvider?, Func{string, uint?}?, Action{string, string?, int}?, string?)"/>'s
-    /// <c>announceRegion</c>, exposed so a caller can pre-register or assert against it.</summary>
-    public string SurfaceKey => _surfaceKey;
 
     /// <summary>The folder's display name — what this component publishes as its accessible name and
     /// tooltip, so a stack announces as "Downloads" rather than as the type's "Folder stack"
@@ -206,6 +180,12 @@ public sealed class StackComponent : IComponentChannel
     {
         add => _local.FrameReady += value;
         remove => _local.FrameReady -= value;
+    }
+
+    public event Action<ComponentRequest>? RequestReceived
+    {
+        add => _local.RequestReceived += value;
+        remove => _local.RequestReceived -= value;
     }
 
     private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -246,6 +226,42 @@ public sealed class StackComponent : IComponentChannel
         // repaint, because SurfaceHost has just rebuilt its bitmap at the new device size and the
         // old-size frames it already holds are refused from here on.
         RequestRepaint();
+        return forwarded;
+    }
+
+    /// <summary>
+    /// The bar has told this component which slot, region file and device size its surface has
+    /// (stacks-switchover Task 6b). Everything that used to come from an injected
+    /// <c>Func&lt;string, uint?&gt;</c> over the bar's own <see cref="SurfaceHost"/> — plus a 500 ms
+    /// bounded retry for the fact that the slot does not exist until after <c>ConnectAsync</c> —
+    /// arrives here instead, through the same message a third-party process receives over the bus.
+    ///
+    /// <para><b>Receiving one is a REPAINT signal</b>, and that is what replaces the retry: the
+    /// component's first paint happens before any assignment exists, so its frame is correctly
+    /// dropped (there is no legal slot to name and no region to write), and THIS is the event that
+    /// produces a frame the bar can accept. Same for a re-assignment after a scale change or an
+    /// accepted resize: the geometry moved, so the old pixels are unpublishable and a fresh paint is
+    /// the only correct answer.</para>
+    ///
+    /// <para>Forwarded to <see cref="LocalComponentChannel"/> first so <c>LastAssigned</c> records
+    /// it — the conformance suite reads that back as this leg's proof the bar delivered one, and
+    /// wrapping the channel must not hide it.</para>
+    /// </summary>
+    public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+    {
+        var forwarded = _local.AssignSurfaceAsync(assignment, ct);
+
+        // Only this component's own surface: the bar addresses assignments per (instance, primitive),
+        // but a wrong key would otherwise have this component painting for a primitive it does not
+        // own. Dropped rather than thrown — bar input must not fault a component (spec §6).
+        if (assignment is not null
+            && string.Equals(assignment.InstanceId, _instanceId, StringComparison.Ordinal)
+            && string.Equals(assignment.PrimitiveKey, StackComponentManifest.PreviewsKey, StringComparison.Ordinal))
+        {
+            lock (_publishGate) _assignment = assignment;
+            RequestRepaint();   // outside the monitor: RequestRepaint posts to the dispatcher
+        }
+
         return forwarded;
     }
 
@@ -447,11 +463,12 @@ public sealed class StackComponent : IComponentChannel
                 // The bar handed us a point in OUR painted space and knows nothing else about the
                 // grid; resolving it to a cell is the component's job and the geometry lives in one
                 // place (StackGridPainter.CellIndexAt) with the painter that produced it.
-                var (deviceWidth, deviceHeight) = StackGridPainter.DeviceSize(Volatile.Read(ref _scale));
+                var (deviceWidth, deviceHeight) =
+                    StackGridPainter.DeviceSizeFor(count, Volatile.Read(ref _scale));
                 var index = StackGridPainter.CellIndexAt(position, deviceWidth, deviceHeight, count);
                 if (index < 0) return;
                 SetFocus(index);
-                _viewModel.Items[index].OpenCommand.Execute(null);
+                OpenCell(index);
                 break;
             }
 
@@ -460,14 +477,82 @@ public sealed class StackComponent : IComponentChannel
                 // — the component's own notion, because the bar cannot synthesize a coordinate for
                 // "the third thumbnail" without learning cell geometry (spec §3.3).
                 var focused = Volatile.Read(ref _focusedIndex);
-                if (focused >= 0 && focused < count)
-                    _viewModel.Items[focused].OpenCommand.Execute(null);
+                if (focused >= 0 && focused < count) OpenCell(focused);
                 break;
 
             case "focus-left": MoveFocus(-1, count); break;
             case "focus-right": MoveFocus(+1, count); break;
             case "focus-up": MoveFocus(-StackGridPainter.Columns, count); break;
             case "focus-down": MoveFocus(+StackGridPainter.Columns, count); break;
+        }
+    }
+
+    /// <summary>
+    /// Opens cell <paramref name="index"/>'s file AND asks the bar to dismiss the flyout
+    /// (stacks-switchover Task 6b, bevel-pka3) — the parity behaviour the legacy flyout had, where
+    /// <c>StackFileViewModel.Opened</c> told <c>StackFlyoutView</c>'s host to close the popup. Both
+    /// halves matter: opening the file without the dismissal leaves the flyout hanging over the
+    /// app that just launched, which is WORSE than the behaviour the component path replaces.
+    ///
+    /// <para>The dismissal is a REQUEST, not something this component does: the bar owns the
+    /// <c>Flyout</c> (<c>PrimitiveRenderer</c> builds it), and that is exactly right — a component
+    /// that could reach into bar controls would be a component that can repaint the bar's chrome
+    /// out of skin. It names <c>FlyoutKey</c>, not <c>PreviewsKey</c>: the flyout to close is the
+    /// one this surface lives INSIDE.</para>
+    ///
+    /// <para>The open runs first. A launch that throws is already swallowed inside
+    /// <c>StackFileViewModel.OpenAsync</c>, so the dismissal is not conditional on it — the legacy
+    /// path raised <c>Opened</c> after a failed launch too, and a flyout left open over a file that
+    /// did not open is the worst of both.</para>
+    /// </summary>
+    private void OpenCell(int index)
+    {
+        _viewModel.Items[index].OpenCommand.Execute(null);
+        RequestDismissFlyout();
+    }
+
+    /// <summary>Asks the bar to close the flyout it opened for this instance. Wrapped whole: this
+    /// reaches <c>ComponentBarHost.OnRequest</c> inline on the local leg, and spec §6 does not let
+    /// one component's callback take the bar down.</summary>
+    private void RequestDismissFlyout()
+    {
+        if (IsDisposed) return;
+        try
+        {
+            _local.Request(new DismissFlyoutRequest(_instanceId, StackComponentManifest.FlyoutKey));
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"stack component dismiss request {_instanceId}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Tells the bar this surface's intrinsic height when the item count has changed the number of
+    /// rows it needs (stacks-switchover Task 6b, bevel-kn5g). The legacy flyout auto-sized, so a
+    /// two-file stack was a two-cell flyout; the manifest can only declare ONE intrinsic size, so
+    /// shrinking to the content is necessarily a message rather than a painter change.
+    ///
+    /// <para>Only on an actual change — a repaint storm (16 thumbnails landing) must not become a
+    /// request storm. Called on the UI thread from <see cref="PaintNow"/>, immediately BEFORE the
+    /// paint, so the bar's rebuild (a posted job) and this component's next paint converge: the
+    /// frame painted at the new size cannot be published until the matching assignment arrives, and
+    /// the assignment triggers the repaint that lands.</para>
+    /// </summary>
+    private void RequestIntrinsicSize(int count)
+    {
+        var height = StackGridPainter.IntrinsicHeightFor(count);
+        if (Volatile.Read(ref _announcedHeight) == height) return;
+        Volatile.Write(ref _announcedHeight, height);
+        try
+        {
+            _local.Request(new IntrinsicSizeRequest(
+                _instanceId, StackComponentManifest.PreviewsKey,
+                StackGridPainter.IntrinsicWidth, height));
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"stack component size request {_instanceId}", ex);
         }
     }
 
@@ -623,6 +708,10 @@ public sealed class StackComponent : IComponentChannel
             foreach (var item in _viewModel.Items)
                 cells.Add(new StackCell(item.Name, item.PreviewSource, item.HasContentPreview));
 
+            // Task 6b: the grid is as tall as its content needs, so tell the bar BEFORE painting it.
+            // No-op unless the row count actually moved.
+            RequestIntrinsicSize(cells.Count);
+
             image = StackGridPainter.Render(
                 cells, Volatile.Read(ref _focusedIndex), Volatile.Read(ref _scale),
                 Volatile.Read(ref _tokens));
@@ -647,23 +736,34 @@ public sealed class StackComponent : IComponentChannel
     /// contract <c>IComponentChannel.FrameReady</c> documents and the bar's handler is built for.</summary>
     private void PublishFrame(ulong sequence, PalImage image)
     {
-        string? newRegionPath = null;
-        var newRegionBytes = 0;
         bool published;
+        uint slot;
         try
         {
             lock (_publishGate)
             {
                 if (IsDisposed) return;
-                var region = EnsureRegion(image.Width, image.Height, out var created);
+
+                // Task 6b: the bar's assignment is the ONLY licence to publish, and it is also the
+                // size contract. No assignment yet (the ordinary state of a component's first paint,
+                // since the slot does not exist until after ConnectAsync), or an assignment for a
+                // DIFFERENT device size than this frame was painted at (a scale change, or a resize
+                // the bar has not applied yet) — either way there is nothing legal to write or to
+                // announce. Dropping is correct and costs nothing: a fresh assignment arrives and
+                // triggers the repaint that lands. This is what replaced a 500 ms retry loop.
+                if (_assignment is not { } assignment) return;
+                if (assignment.DeviceWidth != (uint)image.Width
+                    || assignment.DeviceHeight != (uint)image.Height) return;
+
+                var region = EnsureRegion(assignment);
                 if (region is null) return;
-                if (created) { newRegionPath = _regionPath; newRegionBytes = _regionBytes; }
 
                 // A paint that lost the race to a newer one must not overwrite it: the transport
                 // stores whatever frame number it is given and does not enforce monotonicity itself.
                 if (sequence <= _published) return;
                 published = region.TryPublish(image, sequence);
                 if (published) _published = sequence;
+                slot = assignment.Slot;
             }
         }
         catch (Exception ex)
@@ -672,29 +772,28 @@ public sealed class StackComponent : IComponentChannel
             return;
         }
 
-        // Outside the monitor, in this order: the bar must be able to MAP the region before it is
-        // told there are pixels in it, or the first frame after a scale change is dropped.
-        if (newRegionPath is not null) AnnounceRegion(newRegionPath, newRegionBytes);
-        if (published) NotifyFrame(sequence, image.Width, image.Height, attempt: 0);
+        // Outside the monitor: RaiseFrame reaches SurfaceHost's own lock.
+        if (published) NotifyFrame(slot, sequence, image.Width, image.Height);
     }
 
-    /// <summary>The region for a <paramref name="width"/>x<paramref name="height"/> frame, creating a
-    /// fresh one when the device size changed (a DPI switch) — sized EXACTLY for the current frame
-    /// rather than for some assumed maximum scale, and at a size-stamped path so a replacement never
-    /// has to truncate a file other processes still have mapped. Caller holds
-    /// <see cref="_publishGate"/>.</summary>
-    private SurfaceFrameBuffer? EnsureRegion(int width, int height, out bool created)
+    /// <summary>
+    /// The region named by <paramref name="assignment"/>, opening (and creating) it on first use and
+    /// replacing whatever this component had open for a previous assignment. Caller holds
+    /// <see cref="_publishGate"/>.
+    ///
+    /// <para>Task 6b: the PATH and the byte ceiling are the BAR's, carried in the assignment, where
+    /// this component used to compose a size-stamped name of its own and announce it back through an
+    /// injected callback. The component is still the only WRITER — it creates the file, which is why
+    /// it also creates the directory owner-only (a region holds rendered previews of the user's
+    /// files) and deletes a region it has finished with.</para>
+    /// </summary>
+    private SurfaceFrameBuffer? EnsureRegion(SurfaceAssignment assignment)
     {
-        created = false;
-        // Measured in PIXELS, then converted — never `(long)width * height * 4` compared against a
-        // byte ceiling (fix round 2). That form wraps NEGATIVE at int.MaxValue square, and this guard
-        // only failed closed by accident, through its own `<= 0` arm; the painter's identically-shaped
-        // guard had no such arm and was skipped outright. `(long)width * height` cannot overflow for
-        // int operands, and the multiply below is safe because the ceiling has already bounded it.
-        var pixels = (long)width * height;
-        if (pixels <= 0 || pixels > StackGridPainter.MaxFramePixels) return null;
-        var needed = (int)(pixels * StackGridPainter.BytesPerPixel);
-        if (_region is not null && _regionBytes == needed) return _region;
+        if (assignment.MaxBgraBytes <= 0 || string.IsNullOrEmpty(assignment.RegionPath)) return null;
+        if (_region is not null
+            && _regionBytes == assignment.MaxBgraBytes
+            && string.Equals(_regionPath, assignment.RegionPath, StringComparison.Ordinal))
+            return _region;
 
         var previous = _region;
         var previousPath = _regionPath;
@@ -707,21 +806,20 @@ public sealed class StackComponent : IComponentChannel
         // size-stamped (deliberately: a replacement must never truncate a file other processes still
         // have mapped). Deleted here, now that OUR mapping is closed; a reader that still holds one
         // makes this fail on Windows, which is why it is best-effort rather than load-bearing.
-        TryDeleteRegionFile(previousPath);
+        if (!string.Equals(previousPath, assignment.RegionPath, StringComparison.Ordinal))
+            TryDeleteRegionFile(previousPath);
 
-        var path = Path.Combine(
-            _regionDirectory,
-            $"stack-{Sanitize(_instanceId)}-{StackComponentManifest.PreviewsKey}-{width}x{height}.sfb");
         try
         {
-            SurfaceRegions.EnsureDirectory(_regionDirectory);
-            var region = SurfaceFrameBuffer.CreateOrOpen(path, needed, isWriter: true);
+            var directory = Path.GetDirectoryName(assignment.RegionPath);
+            if (!string.IsNullOrEmpty(directory)) SurfaceRegions.EnsureDirectory(directory);
+            var region = SurfaceFrameBuffer.CreateOrOpen(
+                assignment.RegionPath, assignment.MaxBgraBytes, isWriter: true);
             _region = region;
-            _regionPath = path;
-            _regionBytes = needed;
+            _regionPath = assignment.RegionPath;
+            _regionBytes = assignment.MaxBgraBytes;
             // A new region starts with no published frames, so the ordering baseline resets with it.
             _published = 0;
-            created = true;
             return region;
         }
         catch (Exception ex)
@@ -731,55 +829,25 @@ public sealed class StackComponent : IComponentChannel
         }
     }
 
-    private void AnnounceRegion(string? path, int maxBgraBytes)
-    {
-        try { _announceRegion?.Invoke(_surfaceKey, path, maxBgraBytes); }
-        catch (Exception ex) { TaskbarLog.Swallowed($"stack component region announce {_instanceId}", ex); }
-    }
-
     /// <summary>
-    /// Announces frame <paramref name="sequence"/> once the bar has a slot for this surface, waiting
-    /// and retrying while it does not (see <see cref="MaxSlotWaitAttempts"/>). A frame whose
-    /// announcement is overtaken by a newer one is simply refused by
+    /// Announces frame <paramref name="sequence"/>, naming the <paramref name="slot"/> the bar
+    /// assigned. A frame whose announcement is overtaken by a newer one is simply refused by
     /// <c>SurfaceHost.TryAcceptFrame</c>'s ordering check, which is correct: the region holds the
     /// newest pixels either way, and the newer announcement already painted them.
     /// </summary>
-    private void NotifyFrame(ulong sequence, int width, int height, int attempt)
+    private void NotifyFrame(uint slot, ulong sequence, int width, int height)
     {
         if (IsDisposed) return;
-
-        uint? slot;
-        try { slot = _resolveSlot?.Invoke(StackComponentManifest.PreviewsKey); }
+        try
+        {
+            _local.RaiseFrame(new SurfaceFrame(
+                _instanceId, StackComponentManifest.PreviewsKey, slot, sequence,
+                (uint)width, (uint)height));
+        }
         catch (Exception ex)
         {
-            TaskbarLog.Swallowed($"stack component slot {_instanceId}", ex);
-            return;
+            TaskbarLog.Swallowed($"stack component frame {_instanceId}", ex);
         }
-
-        if (slot is { } assigned)
-        {
-            try
-            {
-                _local.RaiseFrame(new SurfaceFrame(
-                    _instanceId, StackComponentManifest.PreviewsKey, assigned, sequence,
-                    (uint)width, (uint)height));
-            }
-            catch (Exception ex)
-            {
-                TaskbarLog.Swallowed($"stack component frame {_instanceId}", ex);
-            }
-            return;
-        }
-
-        if (attempt + 1 >= MaxSlotWaitAttempts) return;
-        _ = Task.Delay(SlotWaitInterval)
-                .ContinueWith(
-                    _ => NotifyFrame(sequence, width, height, attempt + 1),
-                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default)
-                .ContinueWith(
-                    t => TaskbarLog.Swallowed($"stack component frame retry {_instanceId}", t.Exception!),
-                    TaskContinuationOptions.OnlyOnFaulted);
     }
 
     /// <summary>Best-effort removal of a region file this component is finished with. Never throws:
@@ -790,16 +858,6 @@ public sealed class StackComponent : IComponentChannel
         if (string.IsNullOrEmpty(path)) return;
         try { File.Delete(path); }
         catch (Exception ex) { TaskbarLog.Swallowed($"stack component region delete {_instanceId}", ex); }
-    }
-
-    /// <summary>Instance ids are 12 hex characters (<see cref="ComponentInstance.NewId"/>), but a
-    /// hand-edited settings.db can carry anything, and this value becomes a FILE NAME.</summary>
-    private static string Sanitize(string value)
-    {
-        var chars = value.ToCharArray();
-        for (var i = 0; i < chars.Length; i++)
-            if (!char.IsAsciiLetterOrDigit(chars[i]) && chars[i] is not ('-' or '_')) chars[i] = '_';
-        return chars.Length == 0 ? "anon" : new string(chars);
     }
 
     public async ValueTask DisposeAsync()
@@ -823,12 +881,16 @@ public sealed class StackComponent : IComponentChannel
             _region = null;
             _regionPath = null;
             _regionBytes = 0;
+            _assignment = null;
         }
 
         region?.Dispose();
-        // Tell the bar to stop reading BEFORE deleting, so the delete is not racing a live mapping
-        // (and, where it still is, the failure is swallowed rather than thrown).
-        AnnounceRegion(null, 0);
+        // Best-effort, and deliberately not coordinated with the bar any more: the bar NAMES the
+        // region now (Task 6b), so it knows which mapping belongs to a torn-down instance and
+        // retires it on the next assignment or when the host's region cache is disposed. Where it
+        // still holds this file mapped, the delete fails on Windows and is swallowed — a leftover
+        // region is harmless (the next writer re-attaches to a matching one, or the bar stamps a
+        // fresh name).
         TryDeleteRegionFile(path);
 
         _viewModel.Dispose();

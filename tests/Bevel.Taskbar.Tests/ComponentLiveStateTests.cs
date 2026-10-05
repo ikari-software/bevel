@@ -318,6 +318,11 @@ public class ComponentLiveStateTests
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
         public void Raise(ComponentState state) => StateChanged?.Invoke(state);

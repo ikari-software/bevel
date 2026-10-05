@@ -176,6 +176,26 @@ public class ComponentConformanceTests
             _peer.SendFrame(env.ToByteArray());
         }
 
+        /// <summary>
+        /// Sends a <c>ComponentRequest</c> as a real component process would (stacks-switchover
+        /// Task 6b) — the component→bar half of the metadata channel. <paramref name="instanceId"/>
+        /// is a parameter, not <c>inst.InstanceId</c>, specifically so a test can send one naming
+        /// ANOTHER instance and assert the channel refuses it.
+        /// </summary>
+        public void PublishRequest(string instanceId, string primitiveKey, int? width = null, int? height = null)
+        {
+            var request = new Bevel.Components.V1.ComponentRequest
+            {
+                InstanceId = instanceId, PrimitiveKey = primitiveKey,
+            };
+            if (width is { } w && height is { } h)
+                request.IntrinsicSize = new IntrinsicSize { Width = w, Height = h };
+            else
+                request.DismissFlyout = new DismissFlyout();
+
+            _peer.SendFrame(new ComponentEnvelope { Request = request }.ToByteArray());
+        }
+
         /// <summary>Reads one envelope the BAR sent DOWN to this peer (a ThemePush), or null if none
         /// arrives in time — the downstream counterpart of <see cref="TryReceiveInput"/>.</summary>
         public ComponentEnvelope? TryReceiveDownstream(TimeSpan timeout)
@@ -539,6 +559,182 @@ public class ComponentConformanceTests
             var state = await ch.ConnectAsync(inst, CancellationToken.None);
             Assert.Null(state.AccessibleName);
             Assert.Null(state.Tooltip);
+        }
+    }
+
+    /// <summary>
+    /// Stacks-switchover Task 6b (bevel-gfsi), the §2.1 one: a component must be TOLD its surface's
+    /// shared-memory slot, region file and device size, because every one of them is a bar decision
+    /// and <c>SurfaceHost.TryAcceptFrame</c> / <c>SurfaceFrameReader</c> refuse anything else. Before
+    /// this message the only way to learn the slot was an injected delegate over the bar's own
+    /// <c>SurfaceHost</c> — which made the surface primitive built-in-only.
+    ///
+    /// <para>Identical assertions on both legs, per §7, on the observable property that actually
+    /// matters (the assignment ARRIVED, field for field) rather than on "did not throw" — the local
+    /// leg reads it back through <c>LocalComponentChannel.LastAssigned</c>, the same capture pattern
+    /// <c>LastPushed</c>/<c>LastInput</c> established for exactly this problem; the remote leg reads
+    /// the envelope off a real socket. Genuinely discriminating on both, verified by breaking each in
+    /// turn: delete <c>LastAssigned = assignment;</c> and the local leg fails; delete
+    /// <c>RemoteComponentChannel.AssignSurfaceAsync</c>'s <c>_bus.SendTo</c> and the remote leg
+    /// fails.</para>
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_surface_assignment_reaches_a_remote_peer_and_is_observable_locally(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+
+            var assignment = new Bevel.Taskbar.Components.SurfaceAssignment(
+                inst.InstanceId, "previews", Slot: 4, RegionPath: "/tmp/bevel-previews-320x98.sfb",
+                MaxBgraBytes: 320 * 98 * 4, DeviceWidth: 320, DeviceHeight: 98);
+            var task = ch.AssignSurfaceAsync(assignment, CancellationToken.None);
+            Assert.True(task.IsCompletedSuccessfully);   // never blocks the bar on a component
+            await task;
+
+            if (scope is RemoteScope remote)
+            {
+                // The first downstream envelope: nothing else was pushed in this test.
+                var env = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5));
+                Assert.NotNull(env);
+                Assert.Equal(ComponentEnvelope.PayloadOneofCase.Surface, env!.PayloadCase);
+                Assert.Equal(inst.InstanceId, env.Surface.InstanceId);
+                Assert.Equal("previews", env.Surface.PrimitiveKey);
+                Assert.Equal(4u, env.Surface.Slot);
+                Assert.Equal("/tmp/bevel-previews-320x98.sfb", env.Surface.RegionPath);
+                Assert.Equal(320 * 98 * 4, env.Surface.MaxBgraBytes);
+                Assert.Equal(320u, env.Surface.DeviceWidth);
+                Assert.Equal(98u, env.Surface.DeviceHeight);
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                Assert.Equal(assignment, local.LastAssigned);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Stacks-switchover Task 6b (bevel-pka3, bevel-kn5g): the component→bar direction of the same
+    /// channel — one envelope, two request kinds. Both must surface through
+    /// <c>RequestReceived</c> mapped onto the closed <see cref="ComponentRequest"/> hierarchy, on
+    /// BOTH legs, with identical assertions.
+    ///
+    /// <para>Discriminating on both legs: on the remote leg, deleting
+    /// <c>RemoteComponentChannel.HandleRequest</c>'s <c>RequestReceived?.Invoke</c> (or its mapping
+    /// of either oneof case) fails here; on the local leg, deleting
+    /// <c>LocalComponentChannel.Request</c>'s own <c>RequestReceived?.Invoke</c> does.</para>
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task Both_request_kinds_surface_through_RequestReceived_on_either_leg(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+
+            var seen = new List<Bevel.Taskbar.Components.ComponentRequest>();
+            var arrived = new SemaphoreSlim(0);
+            ch.RequestReceived += r =>
+            {
+                lock (seen) seen.Add(r);
+                arrived.Release();
+            };
+
+            if (scope is RemoteScope remote)
+            {
+                remote.PublishRequest(inst.InstanceId, "grid");
+                remote.PublishRequest(inst.InstanceId, "previews", width: 316, height: 102);
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                Assert.True(local.Request(new DismissFlyoutRequest(inst.InstanceId, "grid")));
+                Assert.True(local.Request(
+                    new IntrinsicSizeRequest(inst.InstanceId, "previews", 316, 102)));
+            }
+
+            Assert.True(await arrived.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(await arrived.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            lock (seen)
+            {
+                var dismiss = Assert.IsType<DismissFlyoutRequest>(
+                    seen.Single(r => r is DismissFlyoutRequest));
+                Assert.Equal(inst.InstanceId, dismiss.InstanceId);
+                Assert.Equal("grid", dismiss.PrimitiveKey);
+
+                var resize = Assert.IsType<IntrinsicSizeRequest>(
+                    seen.Single(r => r is IntrinsicSizeRequest));
+                Assert.Equal(inst.InstanceId, resize.InstanceId);
+                Assert.Equal("previews", resize.PrimitiveKey);
+                Assert.Equal(316, resize.Width);
+                Assert.Equal(102, resize.Height);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The SECURITY half, on both legs with identical assertions: a component cannot dismiss another
+    /// instance's flyout. DISCRIMINATION, not a blanket drop — the wrong-instance request is refused
+    /// AND the channel's own identical request still arrives, in the same test, so a channel that
+    /// simply dropped every request would fail here.
+    ///
+    /// <para>Why BOTH legs need it. For a remote peer the bus already refuses this
+    /// (<c>ComponentBusAuthTests</c> covers that independently), and this asserts the channel's own
+    /// re-check — the two run in different processes in some configurations. For a BUILT-IN there is
+    /// no bus at all, so <c>LocalComponentChannel</c>'s check is the ONLY one, and without it a
+    /// built-in would hold a capability no third party has: exactly the privileged shortcut spec
+    /// §2.1 forbids (§5.1 licenses in-process BINDING, not in-process authority).</para>
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_request_naming_another_instance_is_refused_while_its_own_still_arrives(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+
+            var seen = new List<Bevel.Taskbar.Components.ComponentRequest>();
+            var arrived = new SemaphoreSlim(0);
+            ch.RequestReceived += r =>
+            {
+                lock (seen) seen.Add(r);
+                arrived.Release();
+            };
+
+            const string Other = "somebody-elses-instance";
+            if (scope is RemoteScope remote)
+            {
+                remote.PublishRequest(Other, "grid");            // refused
+                remote.PublishRequest(inst.InstanceId, "grid");  // the positive control
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                Assert.False(local.Request(new DismissFlyoutRequest(Other, "grid")));
+                Assert.True(local.Request(new DismissFlyoutRequest(inst.InstanceId, "grid")));
+            }
+
+            // Waiting for the LEGITIMATE one also pins the moment by which the refused one would
+            // have arrived had it been accepted.
+            Assert.True(await arrived.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            lock (seen)
+            {
+                Assert.Single(seen);
+                Assert.Equal(inst.InstanceId, seen[0].InstanceId);
+            }
         }
     }
 

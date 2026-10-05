@@ -248,6 +248,99 @@ public class RemoteComponentChannelTests
     }
 
     /// <summary>
+    /// The <c>ComponentRequest</c> counterpart of the two guards above (stacks-switchover Task 6b),
+    /// and it exists because MEASURED: with the channel's own binding re-check deleted, the
+    /// conformance suite's wrong-instance request theory still PASSED on the remote leg — the bus
+    /// drops the forged request before <c>OnBusMessage</c> is ever reached, exactly as its own
+    /// comment says it does for State and FrameReady. So the channel's re-check needs this
+    /// bus-bypassing test to be covered at all. Discrimination in one test: the forged request is
+    /// refused, the channel's OWN identical request still arrives.
+    /// </summary>
+    [Fact]
+    public async Task OnBusMessage_ignores_a_request_for_a_different_instance_even_bypassing_the_bus()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        bus.BindLoopback();
+        var mine = new ComponentInstance("inst-direct-3", TaskbarComponentTypes.Stack,
+            new Dictionary<string, string>(), true);
+
+        await using var channel = new RemoteComponentChannel(bus, "peer-direct-3", connectTimeoutMs: 600);
+        var connect = channel.ConnectAsync(mine, CancellationToken.None);
+
+        var received = new List<Bevel.Taskbar.Components.ComponentRequest>();
+        channel.RequestReceived += received.Add;
+
+        channel.OnBusMessage("peer-direct-3", Dismiss("someone-else"));
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Empty(received);
+
+        channel.OnBusMessage("peer-direct-3", Dismiss(mine.InstanceId));
+        Assert.Equal(mine.InstanceId, Assert.Single(received).InstanceId);
+
+        await connect.WaitAsync(TimeSpan.FromSeconds(5));   // let the never-answered connect resolve (inert)
+
+        static ComponentEnvelope Dismiss(string instanceId) => new()
+        {
+            Request = new Bevel.Components.V1.ComponentRequest
+            {
+                InstanceId = instanceId, PrimitiveKey = "grid", DismissFlyout = new DismissFlyout(),
+            },
+        };
+    }
+
+    /// <summary>
+    /// Stacks-switchover Task 6b: an inbound <c>SurfaceAssignment</c> is bar→component only, and the
+    /// channel refuses one travelling upward even with the bus bypassed — the same explicit-arm
+    /// treatment <c>ThemePush</c> gets, and for a sharper reason: a component that could assign
+    /// itself a slot would defeat <c>SurfaceOwnership</c>, which is the only thing stopping one
+    /// component writing into another's pixels. Unreachable over the real wire (the bus drops it by
+    /// PayloadCase — <c>ComponentBusAuthTests</c> covers that half), which is exactly why this drives
+    /// the handler directly.
+    /// </summary>
+    [Fact]
+    public async Task OnBusMessage_ignores_an_inbound_surface_assignment_even_bypassing_the_bus()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        bus.BindLoopback();
+        var mine = new ComponentInstance("inst-direct-4", TaskbarComponentTypes.Stack,
+            new Dictionary<string, string>(), true);
+
+        await using var channel = new RemoteComponentChannel(bus, "peer-direct-4", connectTimeoutMs: 600);
+        var connect = channel.ConnectAsync(mine, CancellationToken.None);
+
+        var frames = new List<SurfaceFrame>();
+        var requests = new List<Bevel.Taskbar.Components.ComponentRequest>();
+        channel.FrameReady += frames.Add;
+        channel.RequestReceived += requests.Add;
+
+        // Its OWN instance id, so this is a DIRECTION refusal and not the binding check firing.
+        channel.OnBusMessage("peer-direct-4", new ComponentEnvelope
+        {
+            Surface = new Bevel.Components.V1.SurfaceAssignment
+            {
+                InstanceId = mine.InstanceId, PrimitiveKey = "previews", Slot = 9,
+                RegionPath = "/tmp/anything.sfb", MaxBgraBytes = 1024,
+                DeviceWidth = 16, DeviceHeight = 16,
+            },
+        });
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        Assert.Empty(frames);
+        Assert.Empty(requests);
+
+        // Discrimination: the peer's legitimate upward traffic on the same channel still arrives.
+        channel.OnBusMessage("peer-direct-4", new ComponentEnvelope
+        {
+            Request = new Bevel.Components.V1.ComponentRequest
+            {
+                InstanceId = mine.InstanceId, PrimitiveKey = "grid", DismissFlyout = new DismissFlyout(),
+            },
+        });
+        Assert.Single(requests);
+
+        await connect.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    /// <summary>
     /// Task 3 (bevel-g7wa): the outbound half of the theme seam — <see
     /// cref="RemoteComponentChannel.PushThemeAsync"/> must actually reach the peer as a ThemePush
     /// envelope, with the tokens, revision AND SCALE (stacks-switchover Task 4) intact, not merely

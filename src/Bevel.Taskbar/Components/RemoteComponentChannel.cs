@@ -37,6 +37,11 @@ public sealed class RemoteComponentChannel : IComponentChannel
     /// cref="StateChanged"/>'s case already applies.</summary>
     public event Action<SurfaceFrame>? FrameReady;
 
+    /// <summary>Fires on the bus poller thread — see the interface doc. Raised from <see
+    /// cref="OnBusMessage"/>'s Request case, after the SAME per-instance binding re-check every
+    /// other inbound payload gets.</summary>
+    public event Action<ComponentRequest>? RequestReceived;
+
     public async Task<ComponentState> ConnectAsync(ComponentInstance instance, CancellationToken ct)
     {
         lock (_gate) _instanceId = instance.InstanceId;
@@ -131,6 +136,44 @@ public sealed class RemoteComponentChannel : IComponentChannel
         return Task.CompletedTask;
     }
 
+    /// <summary>
+    /// Sends the bar's <see cref="SurfaceAssignment"/> for one of this component's surfaces down to
+    /// the peer (stacks-switchover Task 6b). Bar→component only — the bus drops an inbound one by
+    /// PayloadCase, exactly as it does <c>ThemePush</c> — and over the SAME outbound queue
+    /// <see cref="SendAsync"/> and <see cref="PushThemeAsync"/> use, so the identical "bus torn down
+    /// mid-send costs this one message, not an exception" handling applies.
+    /// </summary>
+    public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(assignment);
+        var env = new ComponentEnvelope
+        {
+            Surface = new Bevel.Components.V1.SurfaceAssignment
+            {
+                InstanceId = assignment.InstanceId,
+                PrimitiveKey = assignment.PrimitiveKey,
+                Slot = assignment.Slot,
+                RegionPath = assignment.RegionPath ?? "",
+                MaxBgraBytes = assignment.MaxBgraBytes,
+                DeviceWidth = assignment.DeviceWidth,
+                DeviceHeight = assignment.DeviceHeight,
+            },
+        };
+        try
+        {
+            _bus.SendTo(_peerIdentity, env.ToByteArray());
+        }
+        catch (ObjectDisposedException)
+        {
+            // Same race as SendAsync/PushThemeAsync: SendTo enqueues onto the bus's NetMQQueue,
+            // which ComponentBusServer.Dispose() disposes, and that teardown is not guaranteed to
+            // run after this channel's own. A lost assignment costs this one message; the bar
+            // re-sends on the next change, and a component with no assignment simply does not
+            // publish (see SurfaceAssignment's own doc) rather than publishing something wrong.
+        }
+        return Task.CompletedTask;
+    }
+
     // internal (not private): Bevel.Taskbar.csproj already declares
     // <InternalsVisibleTo Include="Bevel.Taskbar.Tests" /> for WorkAreaMitigator. The bus itself
     // binds an authenticated identity to its claimed instance, so a wrong-instance envelope never
@@ -152,6 +195,20 @@ public sealed class RemoteComponentChannel : IComponentChannel
 
             case ComponentEnvelope.PayloadOneofCase.Heartbeat:
                 HandleHeartbeat(env.Heartbeat);
+                break;
+
+            case ComponentEnvelope.PayloadOneofCase.Request:
+                HandleRequest(env.Request);
+                break;
+
+            case ComponentEnvelope.PayloadOneofCase.Surface:
+                // SurfaceAssignment is bar→component ONLY (see AssignSurfaceAsync above and the
+                // .proto). ComponentBusServer already drops an inbound one before MessageReceived
+                // fires, so this arm is unreachable over the real wire — kept explicit, rather than
+                // falling into `default`, for the identical reason the Theme arm below is: an
+                // inbound assignment is refused HERE too instead of relying on the bus never being
+                // wrong about it. A component that could assign its own slot would defeat
+                // SurfaceOwnership entirely.
                 break;
 
             case ComponentEnvelope.PayloadOneofCase.Theme:
@@ -215,6 +272,39 @@ public sealed class RemoteComponentChannel : IComponentChannel
     /// this channel only re-validates who may speak for the instance today, which is the seam that
     /// watchdog wiring will hang off later without having to touch this method's shape again.
     /// </summary>
+    /// <summary>
+    /// Re-checks the SAME per-instance binding every other inbound payload gets, then maps the wire
+    /// message onto the closed <see cref="ComponentRequest"/> hierarchy (stacks-switchover Task 6b).
+    /// The binding re-check is what stops a peer dismissing ANOTHER instance's flyout or resizing
+    /// another instance's surface even if the bus's own check were ever bypassed — and the local leg
+    /// applies the identical one (<c>LocalComponentChannel.Request</c>), so neither leg is
+    /// privileged.
+    ///
+    /// <para>An UNRECOGNISED request kind — a newer contract version's addition, or a peer sending
+    /// the envelope with no inner case set at all — is DROPPED, not forwarded: there is nothing the
+    /// bar could honour, and the alternative (forwarding a request whose kind is unknown) is how a
+    /// gate ends up defaulting to "allowed".</para>
+    /// </summary>
+    private void HandleRequest(Bevel.Components.V1.ComponentRequest request)
+    {
+        lock (_gate)
+            if (_instanceId is not null && request.InstanceId != _instanceId) return;
+
+        ComponentRequest? mapped = request.RequestCase switch
+        {
+            Bevel.Components.V1.ComponentRequest.RequestOneofCase.DismissFlyout =>
+                new DismissFlyoutRequest(request.InstanceId, request.PrimitiveKey),
+            Bevel.Components.V1.ComponentRequest.RequestOneofCase.IntrinsicSize =>
+                new IntrinsicSizeRequest(
+                    request.InstanceId, request.PrimitiveKey,
+                    request.IntrinsicSize.Width, request.IntrinsicSize.Height),
+            _ => null,
+        };
+        if (mapped is null) return;
+
+        RequestReceived?.Invoke(mapped);
+    }
+
     private void HandleHeartbeat(Heartbeat heartbeat)
     {
         lock (_gate)

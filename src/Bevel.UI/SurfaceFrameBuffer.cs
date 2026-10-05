@@ -58,14 +58,22 @@ namespace Bevel.UI;
 /// region, and large enough for the declared dimensions. A failure refuses the read; it never
 /// throws, and it never resizes or re-initializes a region a reader does not own.</para>
 ///
-/// <para><b>Region naming, deliberately deferred.</b> Nothing in production sets a bar's
-/// <c>FrameReader</c> yet, so how a REMOTE component learns which region to write is not settled
-/// here — only the explicit-path constructor the bar and its tests use is implemented. The intended
-/// answer, recorded so it is not re-litigated and needing no new proto message: derive the region's
-/// file name deterministically on both sides from the session secret the component-bus handshake
-/// already establishes, plus <c>instanceId</c> and <c>primitiveKey</c>. The component knows all
-/// three. Including the session secret is what stops an unrelated process from guessing a region
-/// name — the same discipline as the bus's per-session HMAC nonce and the 0700 socket directory.</para>
+/// <para><b>Region naming: SETTLED, and not the way this doc used to intend</b> (stacks-switchover
+/// Task 6b). The question was how a REMOTE component learns which region to write, and the recorded
+/// intention was for both sides to DERIVE the file name from the component-bus session secret plus
+/// <c>instanceId</c>/<c>primitiveKey</c>. The answer shipped instead is simpler and strictly safer:
+/// <b>the BAR names the region and tells the component</b>, in the same message that tells it its
+/// shared-memory slot and device size (<c>SurfaceAssignment</c> in
+/// <c>proto/components/bevel.components.v1.proto</c>; the path is built by
+/// <c>Bevel.Taskbar.Components.SurfaceRegions.PathFor</c>). Both halves of "how does a component
+/// find its own region/slot" are then one message rather than two mechanisms.
+///
+/// <para>Why it is safer, which is the part the derivation scheme would have missed: the alternative
+/// direction — a component telling the bar where its region is — means the bar memory-maps a path a
+/// possibly-hostile component chose for it. Bar-side naming removes that entirely, and there is
+/// nothing left to guess: the directory is owner-only and the bar is the only thing that picks
+/// names. The component remains the single WRITER (it creates the file at the path it was given);
+/// the bar maps it read-only.</para></para>
 /// </summary>
 public sealed class SurfaceFrameBuffer : IDisposable
 {

@@ -30,6 +30,38 @@ public static class SurfaceRegions
             : Path.GetTempPath(),
         "bevel-surfaces");
 
+    /// <summary>
+    /// The region file one surface's frames live in — <b>the BAR's naming, not the component's</b>
+    /// (stacks-switchover Task 6b). This is the answer to the question <c>SurfaceFrameBuffer</c>'s own
+    /// doc deferred: its recorded intention was for both sides to DERIVE the name from the bus session
+    /// secret, and naming it bar-side in <see cref="SurfaceAssignment"/> instead needs no derivation at
+    /// all and closes a hole that scheme would not have — a component that NAMES its own region (what
+    /// the built-in stack's injected <c>announceRegion</c> callback effectively did) is a component
+    /// handing the bar an arbitrary path to memory-map. Unguessability comes for free: the directory is
+    /// owner-only (<see cref="EnsureDirectory"/>) and the bar is the only thing that picks names.
+    ///
+    /// <para>The DEVICE SIZE is in the name deliberately — a replacement region (a scale change, an
+    /// accepted intrinsic-size change) must never truncate a file another process still has mapped, so
+    /// a new geometry gets a new name and the old file is deleted by its writer once it is closed.</para>
+    ///
+    /// <para>Both ids are sanitized: an instance id is 12 hex characters by construction
+    /// (<c>ComponentInstance.NewId</c>) and a primitive key comes from a manifest, but a hand-edited
+    /// settings.db or a third-party manifest can carry anything, and these become a FILE NAME.</para>
+    /// </summary>
+    public static string PathFor(
+        string directory, string instanceId, string primitiveKey, int deviceWidth, int deviceHeight)
+        => Path.Combine(
+            directory,
+            $"surface-{Sanitize(instanceId)}-{Sanitize(primitiveKey)}-{deviceWidth}x{deviceHeight}.sfb");
+
+    private static string Sanitize(string value)
+    {
+        var chars = (value ?? "").ToCharArray();
+        for (var i = 0; i < chars.Length; i++)
+            if (!char.IsAsciiLetterOrDigit(chars[i]) && chars[i] is not ('-' or '_')) chars[i] = '_';
+        return chars.Length == 0 ? "anon" : new string(chars);
+    }
+
     /// <summary>Creates <paramref name="directory"/> owner-only (0700 off Windows), the same mode and
     /// the same reasoning as <c>FilerControlEndpoint.EnsureDir</c>. Idempotent; does NOT re-harden a
     /// directory that already exists, matching that precedent.</summary>

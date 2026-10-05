@@ -50,10 +50,30 @@ public sealed class SurfaceHost
     // hop, read from RescaleExistingSurfaces, which PushTheme calls — also required to run on the UI
     // thread, same contract CreateView already has).
     private readonly Dictionary<(string Instance, string Key), SurfacePrimitive> _primitives = new();
+    // Stacks-switchover Task 6b (bevel-gfsi): the full SurfaceAssignment per surface — slot, region
+    // path, byte ceiling and device size — i.e. everything the bar DECIDED and the component must
+    // therefore be told. Same locking as the dictionaries above, written in CreateView's UI-thread
+    // hop and in the two rebuild paths, read by AssignmentsOf from whichever thread the bar pushes
+    // from. The slot alone already lived in _slots; this keeps the whole decision in one record so a
+    // re-push after a resize or a scale change cannot send a slot with a stale path beside it.
+    private readonly Dictionary<(string Instance, string Key), SurfaceAssignment> _assignments = new();
     private int _revision;
     private double _scale = 1.0;
 
-    public SurfaceHost(SurfaceOwnership ownership) => _ownership = ownership;
+    /// <param name="regionDirectory">Where this bar names surface region files. Defaults to
+    /// <see cref="SurfaceRegions.DefaultDirectory"/>. THE BAR names them, not the component — see
+    /// <see cref="SurfaceAssignment"/>'s own doc on why, and on the deferred question that settles.
+    /// A caller may point this elsewhere (the shell's runtime dir; a test's temp dir).</param>
+    public SurfaceHost(SurfaceOwnership ownership, string? regionDirectory = null)
+    {
+        _ownership = ownership;
+        RegionDirectory = string.IsNullOrWhiteSpace(regionDirectory)
+            ? SurfaceRegions.DefaultDirectory
+            : regionDirectory!;
+    }
+
+    /// <summary>Where this bar names surface region files (see the constructor).</summary>
+    public string RegionDirectory { get; }
 
     /// <summary>Bumped on every theme push. Components repaint when it changes.</summary>
     /// <remarks>Volatile.Read, not a bare field access: _revision is written with
@@ -88,20 +108,14 @@ public sealed class SurfaceHost
         lock (_gate) return _slots[(instanceId, primitiveKey)];
     }
 
-    /// <summary>
-    /// As <see cref="SlotOf"/>, but null instead of a <see cref="KeyNotFoundException"/> for a surface
-    /// that has no slot yet. Stacks-switchover Task 6: a COMPONENT has to name its slot in every
-    /// <see cref="SurfaceFrame"/> it publishes, and the slot is not assigned until
-    /// <see cref="CreateView"/> runs — which happens in <c>ApplyCoreAsync</c>'s UI-thread hop, strictly
-    /// AFTER the channel's <c>ConnectAsync</c>. So "no slot yet" is an ordinary, expected answer on a
-    /// component's first paint, not an error, and the throwing overload would make a component's own
-    /// start-up race the bar's exception.
-    /// </summary>
-    public uint? TrySlotOf(string instanceId, string primitiveKey)
-    {
-        lock (_gate)
-            return _slots.TryGetValue((instanceId, primitiveKey), out var slot) ? slot : null;
-    }
+    // Stacks-switchover Task 6b DELETED TrySlotOf (the null-instead-of-throw overload of SlotOf).
+    // It existed for exactly one caller: the injected `Func<string, uint?> resolveSlot` the built-in
+    // stack used to discover its own slot, because no contract message carried it — i.e. the
+    // privileged shortcut spec §2.1 forbids, and the thing this task replaced with
+    // SurfaceAssignment. Its whole doc was an explanation of the ordering problem ("no slot yet is
+    // an ordinary answer on a component's first paint") that the assignment now answers properly, so
+    // keeping it would leave a public accessor whose only purpose was the route that is gone and
+    // whose documentation describes a solved problem. AssignmentsOf (below) is what the bar uses.
 
     /// <summary>
     /// Builds the control that displays a surface. The accessible name and role come from the
@@ -138,10 +152,142 @@ public sealed class SurfaceHost
             // Fix round 1, item 1: remembered so a later scale change (RescaleExistingSurfaces) can
             // rebuild THIS bitmap without needing the primitive handed back in from outside.
             _primitives[(instanceId, primitive.Key)] = primitive;
+            // Task 6b: the assignment the component has to be TOLD, recorded at the one moment the
+            // slot comes into existence. ComponentBarHost pushes it right after the UI-thread hop
+            // this runs in — which is the ordering half of bevel-gfsi, and why a `slot` field on the
+            // connect-time theme push could never have worked.
+            _assignments[(instanceId, primitive.Key)] =
+                BuildAssignment(instanceId, primitive.Key, slot, bitmap.PixelSize);
         }
 
         return image;
     }
+
+    /// <summary>
+    /// The <see cref="SurfaceAssignment"/> for one surface, as the component must be told it. The
+    /// region's FILE NAME is stamped with the device size on purpose — the same reason the built-in
+    /// stack stamped its own before the bar took naming over: a replacement region must never have to
+    /// truncate a file another process still has mapped, so a resize or a scale change produces a new
+    /// name rather than reusing one. <paramref name="deviceSize"/> is read from the bitmap the bar
+    /// actually built, never recomputed, so the two can never disagree by a rounding pixel.
+    /// </summary>
+    private SurfaceAssignment BuildAssignment(
+        string instanceId, string primitiveKey, uint slot, Avalonia.PixelSize deviceSize)
+    {
+        // (long)w * h cannot overflow for int operands; the * 4 is safe only because the ceiling
+        // above has already bounded it — the exact shape four overflow defects in this codebase got
+        // wrong, so it is measured in PIXELS first and converted after (see RefusesSize).
+        var bytes = (int)((long)deviceSize.Width * deviceSize.Height * 4);
+        return new SurfaceAssignment(
+            instanceId, primitiveKey, slot,
+            SurfaceRegions.PathFor(
+                RegionDirectory, instanceId, primitiveKey, deviceSize.Width, deviceSize.Height),
+            bytes, (uint)deviceSize.Width, (uint)deviceSize.Height);
+    }
+
+    /// <summary>Every live assignment belonging to one instance — what <c>ComponentBarHost</c> pushes
+    /// to that instance's channel after the apply's UI-thread hop, and again after any rebuild.
+    /// Empty for an instance with no surface primitives, which is most of them.</summary>
+    public IReadOnlyList<SurfaceAssignment> AssignmentsOf(string instanceId)
+    {
+        lock (_gate)
+        {
+            List<SurfaceAssignment>? found = null;
+            foreach (var (surface, assignment) in _assignments)
+            {
+                if (!string.Equals(surface.Instance, instanceId, StringComparison.Ordinal)) continue;
+                (found ??= new()).Add(assignment);
+            }
+            return found ?? (IReadOnlyList<SurfaceAssignment>)Array.Empty<SurfaceAssignment>();
+        }
+    }
+
+    /// <summary>
+    /// Stacks-switchover Task 6b (bevel-kn5g): accepts a component's own report that its surface's
+    /// intrinsic (LOGICAL) size has changed, and rebuilds everything that is sized from it. Returns
+    /// the NEW assignment — which the caller must push to the component, because the region's size
+    /// and name changed with the bitmap — or null when nothing changed or the request is refused.
+    ///
+    /// <para><b>BOTH the bitmap AND the Image's logical footprint, or every subsequent frame is
+    /// refused silently forever.</b> That is not a theoretical pairing: it is exactly the failure a
+    /// scale change already had (see <see cref="RescaleExistingSurfaces"/>) — the component repaints
+    /// at the new size, <see cref="SurfaceFrameReader"/>'s size-checked read compares against the old
+    /// bitmap's <c>PixelSize</c>, refuses by design, and nothing in the path ever logs a refusal as
+    /// unusual. The Image's <c>Width</c>/<c>Height</c> matter for the other half of the regression:
+    /// they are the bar's LAYOUT footprint, so leaving them at the manifest's declared size would
+    /// shrink the pixels while keeping the empty space that bevel-kn5g is about. The stored primitive
+    /// is replaced too, so a LATER scale change rebuilds at the new intrinsic size rather than
+    /// resurrecting the manifest's.</para>
+    ///
+    /// <para>UI THREAD, same contract <see cref="CreateView"/> and <see cref="PushTheme"/> have:
+    /// constructing a <see cref="WriteableBitmap"/> and assigning <c>Image.Source</c>/
+    /// <c>Image.Width</c> all require it.</para>
+    ///
+    /// <para>REFUSES a non-positive size, and one whose device pixel count is past
+    /// <see cref="MaxSurfacePixels"/> — this is a number a possibly-hostile component chose, and it
+    /// sizes an allocation. Refusing is a no-op (the surface keeps the size it has), never a throw:
+    /// spec §6 does not let a component's bad input reach the bar as an exception.</para>
+    /// </summary>
+    public SurfaceAssignment? TryResize(
+        string instanceId, string primitiveKey, int logicalWidth, int logicalHeight)
+    {
+        if (RefusesSize(logicalWidth, logicalHeight)) return null;
+
+        var scale = Scale;
+        SurfacePrimitive resized;
+        Image image;
+        uint slot;
+
+        lock (_gate)
+        {
+            var surface = (instanceId, primitiveKey);
+            if (!_primitives.TryGetValue(surface, out var primitive)) return null;
+            if (primitive.IntrinsicWidth == logicalWidth && primitive.IntrinsicHeight == logicalHeight)
+                return null;   // nothing changed; no rebuild, and nothing to re-push
+            if (!_images.TryGetValue(surface, out var existingImage)) return null;
+            if (!_slots.TryGetValue(surface, out slot)) return null;
+
+            resized = primitive with { IntrinsicWidth = logicalWidth, IntrinsicHeight = logicalHeight };
+            var (deviceWidth, deviceHeight) = DeviceSize(resized, scale);
+            if (RefusesSize(deviceWidth, deviceHeight)) return null;
+            image = existingImage;
+            _primitives[surface] = resized;
+        }
+
+        // Built OUTSIDE the monitor, like RescaleExistingSurfaces' own rebuild: a WriteableBitmap
+        // allocation has no business happening under a lock the bus poller thread also takes.
+        var bitmap = BuildBitmap(resized, scale);
+        SurfaceAssignment assignment;
+        lock (_gate)
+        {
+            _bitmaps[(instanceId, primitiveKey)] = bitmap;
+            assignment = BuildAssignment(instanceId, primitiveKey, slot, bitmap.PixelSize);
+            _assignments[(instanceId, primitiveKey)] = assignment;
+        }
+
+        // Plain property sets, never under _gate — same discipline CreateView's own `Source = bitmap`
+        // follows. Width/Height are the LOGICAL footprint; Source is the DEVICE-sized bitmap.
+        image.Source = bitmap;
+        image.Width = resized.IntrinsicWidth;
+        image.Height = resized.IntrinsicHeight;
+        return assignment;
+    }
+
+    /// <summary>
+    /// Per-surface pixel ceiling. A resize request is a number a possibly-third-party component
+    /// chose, and it sizes a <see cref="WriteableBitmap"/> plus a shared-memory region — so it is
+    /// bounded here rather than trusted. 16 Mpx (64 MiB of BGRA) is far past any real surface; the
+    /// stack's whole grid is ~0.5 Mpx at 1x.
+    /// </summary>
+    internal const long MaxSurfacePixels = 16L * 1024 * 1024;
+
+    /// <summary>True when a width/height pair must not be built: non-positive, or past
+    /// <see cref="MaxSurfacePixels"/>. Measured in PIXELS, never as a <c>w * h * 4</c> byte count —
+    /// that form wraps NEGATIVE at <c>int.MaxValue</c> square and skips the very branch it is the
+    /// guard for (this codebase has shipped that bug four times; see
+    /// <c>StackGridPainter.MaxFramePixels</c>).</summary>
+    private static bool RefusesSize(int width, int height)
+        => width <= 0 || height <= 0 || (long)width * height > MaxSurfacePixels;
 
     /// <summary>
     /// The device pixel size one surface's bitmap must be built at: <c>intrinsic * scale</c>,
@@ -214,7 +360,7 @@ public sealed class SurfaceHost
     /// <see cref="BitmapFor"/>'s answer — changes, matching <see cref="CreateView"/>'s own
     /// logical/device split.</para>
     /// </summary>
-    private void RescaleExistingSurfaces()
+    private IReadOnlyList<SurfaceAssignment> RescaleExistingSurfaces()
     {
         var scale = Scale;
         List<(string Instance, string Key, SurfacePrimitive Primitive, Image Image)>? stale = null;
@@ -233,11 +379,26 @@ public sealed class SurfaceHost
             }
         }
 
-        if (stale is null) return;
+        if (stale is null) return Array.Empty<SurfaceAssignment>();
+        var reassigned = new List<SurfaceAssignment>(stale.Count);
         foreach (var (instance, key, primitive, image) in stale)
         {
             var bitmap = BuildBitmap(primitive, scale);
-            lock (_gate) { _bitmaps[(instance, key)] = bitmap; }
+            // Task 6b: the region is sized and NAMED from the device size, so a scale change
+            // re-assigns as well as re-allocating — the caller pushes these, or the component keeps
+            // painting into a region whose geometry no longer matches the bar's bitmap and every
+            // frame is refused silently (the same failure the bitmap rebuild itself exists for).
+            SurfaceAssignment? assignment = null;
+            lock (_gate)
+            {
+                _bitmaps[(instance, key)] = bitmap;
+                if (_slots.TryGetValue((instance, key), out var slot))
+                {
+                    assignment = BuildAssignment(instance, key, slot, bitmap.PixelSize);
+                    _assignments[(instance, key)] = assignment;
+                }
+            }
+            if (assignment is not null) reassigned.Add(assignment);
             // Outside the lock, same discipline CreateView's own `Source = bitmap` already follows
             // (set before/without holding _gate) — this is a plain property set, not an await or a
             // Dispatcher call, so nothing here is the kind of UI-thread blocking the "never block
@@ -245,6 +406,7 @@ public sealed class SurfaceHost
             // dictionaries, never a control.
             image.Source = bitmap;
         }
+        return reassigned;
     }
 
     /// <summary>
@@ -425,10 +587,19 @@ public sealed class SurfaceHost
     /// bug that pushed the new scale to components without doing this would leave every existing
     /// surface refusing its own component's next frame, silently, forever.</para>
     /// </summary>
-    public void PushTheme(IReadOnlyDictionary<string, string> argb)
+    /// <returns>
+    /// The surfaces whose bitmap — and therefore whose REGION, which is sized and named from the
+    /// device size — was rebuilt, as the <see cref="SurfaceAssignment"/>s their components must now
+    /// be re-sent (stacks-switchover Task 6b). Empty on an ordinary theme or colourway switch, where
+    /// the scale has not moved. The caller pushes them: rebuilding the bitmap without re-assigning
+    /// would leave the component writing into a region of the OLD geometry, which is the same
+    /// silent, permanent frame refusal in a different place.
+    /// </returns>
+    public IReadOnlyList<SurfaceAssignment> PushTheme(IReadOnlyDictionary<string, string> argb)
     {
         _ = argb;
-        RescaleExistingSurfaces();
+        var reassigned = RescaleExistingSurfaces();
         Interlocked.Increment(ref _revision);
+        return reassigned;
     }
 }

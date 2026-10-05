@@ -128,6 +128,17 @@ public sealed class ComponentBusServer : IDisposable
         // cannot cover it.
         if (env.PayloadCase == ComponentEnvelope.PayloadOneofCase.Theme) return;
 
+        // SurfaceAssignment is bar→component ONLY, for the same reason and dropped the same way
+        // (stacks-switchover Task 6b). It is the message that tells a component which shared-memory
+        // slot and region its surface owns, so a peer allowed to send one UPWARD would be telling
+        // the bar what it had assigned — i.e. claiming a slot, which is precisely what
+        // SurfaceOwnership exists to keep bar-private. Unlike ThemePush it DOES carry an
+        // instance_id, so the generic binding check below could validate it; it is dropped here
+        // anyway, because "can this payload travel in this direction" is a different question from
+        // "may this peer speak for this instance", and answering it by PayloadCase keeps the gate
+        // structural rather than dependent on what the payload happens to contain.
+        if (env.PayloadCase == ComponentEnvelope.PayloadOneofCase.Surface) return;
+
         // An authenticated peer may only speak for the instance it claimed.
         if (!_authenticated.TryGetValue(identity, out var bound)) return;
         if (InstanceOf(env) is { } claimed && claimed != bound) return;
@@ -157,6 +168,14 @@ public sealed class ComponentBusServer : IDisposable
         ComponentEnvelope.PayloadOneofCase.Input => env.Input.InstanceId,
         ComponentEnvelope.PayloadOneofCase.FrameReady => env.FrameReady.InstanceId,
         ComponentEnvelope.PayloadOneofCase.Heartbeat => env.Heartbeat.InstanceId,
+        // Stacks-switchover Task 6b. ONE arm covers every component→bar request kind — flyout
+        // dismissal, intrinsic-size change, and whatever a later contract version adds — because
+        // they share one envelope with the kind in an inner oneof. That is the whole point of the
+        // direction split: a new request kind is instance-bound by construction, instead of
+        // depending on someone remembering to extend this switch (the omission that shipped for
+        // InputEvent). SurfaceAssignment is the mirror case: it carries an instance_id but is
+        // bar→component, so OnReceiveReady drops it by PayloadCase before this is consulted.
+        ComponentEnvelope.PayloadOneofCase.Request => env.Request.InstanceId,
         _ => null,
     };
 

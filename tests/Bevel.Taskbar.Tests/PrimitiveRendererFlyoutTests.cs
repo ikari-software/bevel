@@ -70,6 +70,56 @@ public class PrimitiveRendererFlyoutTests
         Assert.IsType<Button>(panel.Children[0]);
     }
 
+    /// <summary>
+    /// Stacks-switchover Task 6b (bevel-pka3): the bar owns the <c>Flyout</c>, so a component asking
+    /// to dismiss it has to land on something that can actually close it. A REAL shown window and a
+    /// REAL open flyout, not an assertion about the sink's existence — the legacy behaviour this
+    /// restores was "the popup goes away when a file opens", and <c>FlyoutBase.IsOpen</c> is the only
+    /// thing that says whether it did.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_dismissal_closes_the_flyout_the_bar_opened()
+    {
+        var anchor = Assert.IsType<Button>(
+            Render(new FlyoutPrimitive("grid", new ComponentPrimitive[] { new LabelPrimitive("l", "L") })));
+        var flyout = Assert.IsType<Flyout>(anchor.Flyout);
+
+        var window = new Window { Width = 400, Height = 300, Content = anchor };
+        window.Show();
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+
+        flyout.ShowAt(anchor);
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Assert.True(flyout.IsOpen, "the premise: the flyout really is open before the dismissal");
+
+        Assert.True(PrimitiveRenderer.TryDismissFlyout(anchor));
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Assert.False(flyout.IsOpen);
+
+        window.Close();
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>
+    /// The two ways a dismissal must decline rather than fail (Task 6b). A component can ask for
+    /// anything: a primitive key that names no flyout at all, or a flyout that simply is not open —
+    /// the bar refuses both silently, the same way <c>TryApplyValue</c> silently misses a key with no
+    /// primitive behind it. Returning false for the first is what lets <c>ComponentBarHost</c> stay
+    /// free of a type-switch on primitives.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_dismissal_declines_for_a_non_flyout_primitive_and_is_a_no_op_when_nothing_is_open()
+    {
+        var label = Render(new LabelPrimitive("l", "L"));
+        Assert.False(PrimitiveRenderer.TryDismissFlyout(label));
+
+        var anchor = Assert.IsType<Button>(Render(new FlyoutPrimitive("grid", null!)));
+        var flyout = Assert.IsType<Flyout>(anchor.Flyout);
+        Assert.False(flyout.IsOpen);
+        Assert.True(PrimitiveRenderer.TryDismissFlyout(anchor));   // sink found, nothing to close
+        Assert.False(flyout.IsOpen);
+    }
+
     // The stack's real declared shape: a glyph beside a flyout containing a surface. Strengthened
     // from the brief's version (which only checked Children[1] is a Button): now that every
     // interactive primitive is wrapped in a Button, the glyph at Children[0] is ALSO a Button, so

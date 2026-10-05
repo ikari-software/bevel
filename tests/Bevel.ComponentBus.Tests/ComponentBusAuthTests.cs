@@ -388,6 +388,109 @@ public class ComponentBusAuthTests
         }.ToByteArray());
     }
 
+    // Stacks-switchover Task 6b: ComponentRequest is the NEW component→bar payload — one envelope
+    // carrying every "ask the bar about MY instance" kind (flyout dismissal, intrinsic-size change)
+    // in an inner oneof. It carries an instance_id, so it MUST appear in InstanceOf; an omission
+    // there returns null and silently disables binding for the whole payload type, which is exactly
+    // what shipped once for InputEvent. Mutation-verified: deleting the Request arm from InstanceOf
+    // makes the wrong-instance dismissal below reach the handler and this test fail.
+    //
+    // Both halves on ComponentRequest alone, not mixed with State/Heartbeat: a peer must not be able
+    // to dismiss ANOTHER instance's flyout, and its own request — same kind, same shape — must still
+    // arrive.
+    [Fact]
+    public void An_authenticated_peer_cannot_request_for_another_instance_but_its_own_requests_arrive()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        // (a) "Close inst-2's flyout" — an instance this peer never authenticated as.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Request = new ComponentRequest
+            {
+                InstanceId = "inst-2", PrimitiveKey = "grid", DismissFlyout = new DismissFlyout(),
+            },
+        }.ToByteArray());
+
+        // (b) "Resize inst-2's surface" — the other request kind, through the same envelope, so the
+        // binding is proven to cover the TYPE rather than one of its cases.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Request = new ComponentRequest
+            {
+                InstanceId = "inst-2", PrimitiveKey = "previews",
+                IntrinsicSize = new IntrinsicSize { Width = 316, Height = 102 },
+            },
+        }.ToByteArray());
+
+        // (c) Its OWN request, same kind and shape as (a) — discrimination, not a blanket drop.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Request = new ComponentRequest
+            {
+                InstanceId = "inst-1", PrimitiveKey = "grid", DismissFlyout = new DismissFlyout(),
+            },
+        }.ToByteArray());
+
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Request);
+
+        var requests = received
+            .Where(e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Request)
+            .Select(e => e.Request)
+            .ToList();
+        Assert.Single(requests);
+        Assert.Equal("inst-1", requests[0].InstanceId);
+        Assert.Equal(ComponentRequest.RequestOneofCase.DismissFlyout, requests[0].RequestCase);
+    }
+
+    // Stacks-switchover Task 6b: SurfaceAssignment is bar→component ONLY, and dropped by PayloadCase
+    // before the binding check — like ThemePush, but for a different reason worth stating, since this
+    // one DOES carry an instance_id and so the generic binding check COULD validate it. The slot a
+    // surface may publish into is bar-private (SurfaceOwnership's monotonic counter); a peer allowed
+    // to send an assignment upward would be claiming a slot, which defeats the whole ownership check
+    // that stops one component writing another's pixels. Direction is therefore answered by
+    // PayloadCase, not by what the payload happens to contain. Mutation-verified: removing the
+    // Surface arm from OnReceiveReady lets the assignment below reach the handler.
+    [Fact]
+    public void An_inbound_SurfaceAssignment_from_a_peer_is_refused_while_its_other_payloads_pass()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, "peer-1");
+
+        var received = new ConcurrentBag<ComponentEnvelope>();
+        server.MessageReceived += (_, env) => received.Add(env);
+
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+
+        // A component assigning itself a slot — including one it legitimately claims to own, which
+        // is what makes this a DIRECTION test rather than a binding test.
+        client.SendFrame(new ComponentEnvelope
+        {
+            Surface = new SurfaceAssignment
+            {
+                InstanceId = "inst-1", PrimitiveKey = "previews", Slot = 9,
+                RegionPath = "/tmp/anything.sfb", MaxBgraBytes = 1024,
+                DeviceWidth = 16, DeviceHeight = 16,
+            },
+        }.ToByteArray());
+
+        // Positive control: the SAME authenticated peer's legitimate State still reaches the handler.
+        client.SendFrame(ComponentBusServer.BuildState("inst-1"));
+
+        WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.State);
+        Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Surface);
+    }
+
     // Fix round 1, Finding 3: nothing previously subscribed a throwing handler, so the catch in
     // OnReceiveReady that is supposed to keep the poller alive was unverified.
     [Fact]

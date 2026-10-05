@@ -11,7 +11,104 @@ message ComponentEnvelope {
     FrameReady frame_ready = 4;
     ThemePush theme = 5;
     Heartbeat heartbeat = 6;
+    SurfaceAssignment surface = 7;
+    ComponentRequest request = 8;
   }
+}
+
+// ── The per-instance metadata channel (stacks-switchover Task 6b) ───────────────────────────────
+//
+// Building the Downloads stack as a real component found three things this contract could not say:
+// (A) the bar telling a component which shared-memory slot and region its surface owns, (B) a
+// component asking the bar to dismiss the flyout the bar opened for it, and (C) a component telling
+// the bar its intrinsic size changed. All three are the SAME class of fact — "something about THIS
+// instance that is not state, not input, and not pixels" — so they are deliberately not three
+// ad-hoc messages.
+//
+// TWO messages, split by DIRECTION, not one envelope and not three features. The reason is the bus's
+// own security gate, which is STRUCTURAL: direction is decided by PayloadCase alone (ThemePush is
+// dropped travelling upward that way) and ComponentBusServer.InstanceOf names payload TYPES, never
+// payload contents. One bidirectional envelope would force both decisions to peer inside an inner
+// oneof — and an inner case nobody updated would default to ALLOWED, which is exactly the silent
+// failure mode InstanceOf's InputEvent omission already shipped once. So:
+//   * SurfaceAssignment is bar→component, and the bus drops it travelling upward, like ThemePush.
+//   * ComponentRequest is component→bar, appears in InstanceOf ONCE, and carries a discriminated
+//     payload — so every future request kind (B, C, and whatever comes next) is instance-bound by
+//     construction rather than by remembering to add an arm.
+// Within the component→bar direction B and C genuinely are one envelope with a discriminated
+// payload, which is the "one missing channel, not three features" the task asked for; the direction
+// split is where one envelope would have bought a weaker gate rather than a smaller contract.
+
+// Bar→component. Everything a surface-painting component must be TOLD because the bar decided it:
+// which slot its frames may name, which file its pixels go in, and the exact device size the bar
+// built its bitmap at. Sent after SurfaceHost.CreateView has assigned the slot — NOT at connect
+// time, which is strictly earlier and is why a component's first frame used to be silently lost —
+// and re-sent whenever any of it changes (a scale change, or an accepted IntrinsicSize request).
+// Receiving one is also a REPAINT signal: it is the first moment a component can publish at all.
+//
+// THE REGION PATH IS THE BAR'S, deliberately, which also settles the question SurfaceFrameBuffer's
+// own doc deferred ("how does a remote component learn which region to write"). Its recorded
+// intention was to derive the name on both sides from the bus session secret; this is strictly
+// better and needs no derivation: the bar names the file, so there is nothing to guess, and the bar
+// never maps a path a component chose for it (a component-supplied path would be an arbitrary-file
+// map, which is a far worse hole than a guessable name). The component is still the only WRITER —
+// it creates the file at this path — and the bar maps it read-only.
+message SurfaceAssignment {
+  string instance_id = 1;
+  string primitive_key = 2;
+  // What FrameReady.slot must carry. Bar-private and unguessable (SurfaceOwnership.Assign is a
+  // monotonic counter); TryAcceptFrame refuses any other value, which is what made this message
+  // the difference between "the surface primitive works off-process" and "it does not".
+  uint32 slot = 3;
+  string region_path = 4;
+  // The region's geometry parameter, as SurfaceFrameBuffer.CreateOrOpen takes it. Computed ONCE by
+  // the bar and used verbatim by both sides, rather than each side evaluating width*height*4 — the
+  // shape that has produced four overflow defects in this codebase.
+  int32 max_bgra_bytes = 5;
+  // The device size the bar's WriteableBitmap really is. AUTHORITATIVE: a component may publish a
+  // frame only at exactly this size (SurfaceFrameReader's size-checked read refuses any other, by
+  // design), so this replaces replicating the bar's Math.Round banker's rounding by hand — see
+  // ThemePush.scale's own doc, whose cross-process rounding contract is now a description of how
+  // these numbers were reached rather than something a third party must reproduce exactly.
+  uint32 device_width = 6;
+  uint32 device_height = 7;
+}
+
+// Component→bar. One envelope for every "ask the bar to do something about MY instance" request,
+// with the kind in a oneof. Instance-bound: it appears in ComponentBusServer.InstanceOf, so a peer
+// cannot dismiss another instance's flyout or resize another instance's surface — and both channel
+// implementations re-check the same binding, so the local (built-in) leg is not privileged either.
+// A request the bar cannot honour (a flyout that is not open, an instance that is gone, a size it
+// refuses) is a NO-OP, never an error: the bar stays free to decline.
+message ComponentRequest {
+  string instance_id = 1;
+  // Which of the instance's primitives the request is about. A component may declare more than one
+  // flyout or surface, so "my flyout" is not unambiguous without it.
+  string primitive_key = 2;
+  oneof request {
+    DismissFlyout dismiss_flyout = 3;
+    IntrinsicSize intrinsic_size = 4;
+  }
+}
+
+// "Close the flyout you opened for me." A COMMAND, modelled as one — not a reserved value in
+// StatePublish.values, which would abuse a description of what IS to carry a do-this-once (a
+// re-publish or a late subscriber could re-trigger it) and would need validator rules to stop an
+// author-keyed dictionary colliding with it; and not an implicit "a surface tap dismisses the
+// enclosing flyout" rule in the bar, which would be a policy the BAR invents on the component's
+// behalf — wrong for a palette, a scrubber, or anything you interact with repeatedly, with no way
+// to opt out. The bar does not know which taps are terminal; only the component does.
+message DismissFlyout {}
+
+// "My intrinsic size is now WxH." LOGICAL units, the same space SurfacePrimitive.IntrinsicWidth/
+// Height declares and the bar lays out in — the manifest's declared size is the INITIAL (and
+// maximum sensible) value, this narrows it to the content. Not a §3.3 violation: "never positions
+// itself" governs layout and PLACEMENT, and reporting content size is neither. The bar must rebuild
+// BOTH the WriteableBitmap and the Image's logical footprint on accepting one, or every subsequent
+// frame is refused silently forever — the identical failure a scale change already had.
+message IntrinsicSize {
+  int32 width = 1;
+  int32 height = 2;
 }
 
 // First frame on every connection. `handshake` is the EXACT payload produced by
@@ -65,6 +162,10 @@ message SurfacePosition {
 }
 
 // Pixels NEVER travel on the bus: this only names the shared-memory slot that now holds frame n.
+// `slot`, `width` and `height` must be exactly the values the bar last sent in a SurfaceAssignment
+// for this (instance_id, primitive_key) — the bar refuses anything else (SurfaceHost.TryAcceptFrame
+// on the slot, SurfaceFrameReader's size-checked read on the dimensions), so a component that has
+// not yet received an assignment has nothing it could legally publish and must simply wait for one.
 message FrameReady {
   string instance_id = 1;
   string primitive_key = 2;
@@ -101,9 +202,13 @@ message ThemePush {
   // frame rather than let it tear or blit at the wrong size (SurfaceHost.CreateView builds its
   // WriteableBitmap at that same intrinsic * scale device size, which is what makes the two sides
   // agree). CROSS-PROCESS ROUNDING CONTRACT: intrinsic * scale is not always an integer (e.g.
-  // 98 * 1.25 = 122.5) — the bar rounds with Math.Round's default (banker's/to-even) rounding, and a
-  // third-party component MUST replicate that exact rule, or its buffer's declared dimensions will
-  // disagree with the bar's bitmap by one device pixel and every frame will be refused.
+  // 98 * 1.25 = 122.5) — the bar rounds with Math.Round's default (banker's/to-even) rounding.
+  // STACKS-SWITCHOVER TASK 6b SOFTENS THIS: a component no longer has to replicate that rule from
+  // this field, because SurfaceAssignment.device_width/device_height now carry the size the bar
+  // actually built its bitmap at, and that is authoritative. Replicating the rounding still yields
+  // the same answer (both sides evaluate one expression on one input), so a component may compute
+  // it — but the assignment is what it must AGREE with, and a component that paints the assigned
+  // size cannot be caught out by a rounding rule changing under it.
   double scale = 3;
 }
 

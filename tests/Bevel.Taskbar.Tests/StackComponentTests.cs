@@ -169,17 +169,57 @@ public class StackComponentTests : IDisposable
         var slot = Assert.Single(rig.Host.Slots);
         Assert.False(slot.IsInert, "the stack component must start, not fall back to the placeholder");
 
-        var bitmap = rig.Bitmap();
-        Assert.NotNull(bitmap);
-        Assert.Equal(StackGridPainter.IntrinsicWidth, bitmap!.PixelSize.Width);
-        Assert.Equal(StackGridPainter.IntrinsicHeight, bitmap.PixelSize.Height);
-
         var painted = rig.PumpUntilPainted(minimum: 2000);
         Assert.True(painted > 2000,
             $"the previews surface shows {painted} painted pixels — a blank grid passes every "
-            + "structural assertion above while being completely broken");
+            + "structural assertion below while being completely broken");
+
+        var bitmap = rig.Bitmap();
+        Assert.NotNull(bitmap);
+        Assert.Equal(StackGridPainter.IntrinsicWidth, bitmap!.PixelSize.Width);
+        // SIX files, so two rows — not the manifest's four-row maximum (stacks-switchover Task 6b,
+        // bevel-kn5g). Read AFTER the pump on purpose: the shrink is a round trip (the component
+        // reports its intrinsic size, the bar rebuilds the bitmap and re-assigns, the component
+        // repaints), so the bitmap handed out before any frame lands is still the declared size.
+        Assert.Equal(StackGridPainter.IntrinsicHeightFor(6), bitmap.PixelSize.Height);
+        Assert.NotEqual(StackGridPainter.IntrinsicHeight, bitmap.PixelSize.Height);
         Assert.True(Distinct(bitmap) > 2,
             "the surface is a single flat colour: pixels arrived but nothing was drawn into them");
+    }
+
+    /// <summary>
+    /// bevel-kn5g end to end, through the production path: the legacy flyout auto-sized to its
+    /// content, so a two-file stack was a two-cell flyout, and the component path painted the full
+    /// four-row region however few files there were (~300 logical units of bare flyout face below the
+    /// cells, for every folder under roughly 13 items).
+    ///
+    /// <para>Asserts BOTH halves of the fix, because the bitmap alone is not the regression: the
+    /// <c>Image</c>'s logical Width/Height is the bar's LAYOUT footprint, so shrinking the pixels
+    /// while leaving the footprint at the declared size would move the empty space rather than
+    /// remove it — and leaving the BITMAP would refuse every frame silently instead. Also asserts the
+    /// surface still PAINTS afterwards, which is the thing a half-done resize breaks.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_short_folder_shrinks_the_surface_to_its_content_and_still_paints()
+    {
+        Seed("only.png", 0);
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+
+        var painted = rig.PumpUntilPainted(minimum: 100);
+        Assert.True(painted > 100, $"a one-file stack painted only {painted} pixels");
+
+        var oneRow = StackGridPainter.IntrinsicHeightFor(1);
+        Assert.True(oneRow < StackGridPainter.IntrinsicHeight, "the premise: one row is shorter");
+
+        var bitmap = rig.Bitmap()!;
+        Assert.Equal(oneRow, bitmap.PixelSize.Height);
+
+        var image = rig.Host.Surfaces.ImageFor(
+            rig.Instance.InstanceId, StackComponentManifest.PreviewsKey);
+        Assert.NotNull(image);
+        Assert.Equal(oneRow, image!.Height);
+        Assert.Equal(StackGridPainter.IntrinsicWidth, image.Width);
     }
 
     [AvaloniaFact]
@@ -196,7 +236,8 @@ public class StackComponentTests : IDisposable
         rig.Host.Scale = 2.0;
         rig.Host.OnThemeChanged();
 
-        var (width, height) = StackGridPainter.DeviceSize(2.0);
+        // SIX files, so the two-row intrinsic size the component reported (Task 6b), at 2x.
+        var (width, height) = StackGridPainter.DeviceSizeFor(6, 2.0);
         Pump(() => rig.Bitmap()?.PixelSize.Width == width);
         var bitmap = rig.Bitmap();
         Assert.NotNull(bitmap);
@@ -216,8 +257,13 @@ public class StackComponentTests : IDisposable
         // so "exactly one" is a real count rather than a settling race. (Connecting kicks an
         // enumeration whose own collection-reset and completion each legitimately request a paint,
         // which is correct behaviour and exactly the noise this count must not be measured against.)
-        var (component, _) = NewComponent(slot: 3);
+        var (component, instance) = NewComponent();
         await using var _1 = component;
+
+        // Assigned but NOT connected: the assignment is what licenses publishing (Task 6b), and it
+        // requests one repaint of its own — which the 50 below then coalesce into, so "exactly one"
+        // still means what it says.
+        await AssignAsync(component, instance, count: 0);
 
         var frames = 0;
         component.FrameReady += _ => Interlocked.Increment(ref frames);
@@ -362,6 +408,90 @@ public class StackComponentTests : IDisposable
         Assert.Equal(seeded[5], Assert.Single(rig.AppEnv.Launched));
     }
 
+    /// <summary>
+    /// bevel-pka3's parity behaviour, end to end through the production path: the LEGACY flyout
+    /// closed itself when a file was opened (<c>StackFileViewModel.Opened</c> told
+    /// <c>StackFlyoutView</c>'s host to dismiss the popup), and after Task 7 deletes that UI the
+    /// component path has to do the same — otherwise clicking a thumbnail opens the file and leaves
+    /// the flyout hanging over the app that just launched, which is WORSE than what it replaces and a
+    /// direct violation of bevel-5nx3's "no user-visible regression".
+    ///
+    /// <para>BOTH halves asserted, because asserting only the open leaves the regression uncaught —
+    /// which is exactly how it was missed in Task 6. And asserted against a REAL open
+    /// <c>Flyout</c>, not against the request reaching the bar: the whole chain (component →
+    /// <c>ComponentRequest</c> → <c>ComponentBarHost.ApplyRequest</c> → the renderer's dismiss sink →
+    /// <c>Flyout.Hide</c>) is what the user experiences, and any link of it being wrong looks
+    /// identical from the component's side.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_tap_that_opens_a_file_also_dismisses_the_flyout_the_bar_opened()
+    {
+        var seeded = SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+
+        var window = new Window { Width = 600, Height = 400, Content = rig.Host.View };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var anchor = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window)
+            .OfType<Button>().Single(b => b.Flyout is not null);
+        var flyout = Assert.IsType<Avalonia.Controls.Flyout>(anchor.Flyout);
+        flyout.ShowAt(anchor);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(flyout.IsOpen, "the premise: the stack's flyout really is open before the tap");
+
+        await rig.Component().SendAsync(
+            new ComponentInput(
+                rig.Instance.InstanceId, StackComponentManifest.PreviewsKey, "tapped", CellCentre(2)),
+            CancellationToken.None);
+
+        Pump(() => rig.AppEnv.Launched.Count > 0 && !flyout.IsOpen);
+
+        Assert.Equal(seeded[2], Assert.Single(rig.AppEnv.Launched));   // it opened the file
+        Assert.False(flyout.IsOpen, "the file opened but the flyout stayed up — the legacy stack "
+                                    + "dismissed it, so this is a user-visible regression");
+
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>
+    /// The keyboard route to the same parity behaviour: a positionless activation (Enter/Space on the
+    /// focused cell) opens the file and must dismiss the flyout too. Separate from the pointer case
+    /// because they go through different arms of <c>HandleSurfaceInput</c>, and a fix applied to only
+    /// one of them is exactly the kind of half-done parity this task exists to close.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_keyboard_activation_that_opens_a_file_also_dismisses_the_flyout()
+    {
+        SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var component = rig.Component();
+
+        var dismissals = new List<ComponentRequest>();
+        component.RequestReceived += r => { lock (dismissals) dismissals.Add(r); };
+
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "focus-right");
+        await Send(component, rig, StackComponentManifest.PreviewsKey, "tapped");
+
+        Pump(() => rig.AppEnv.Launched.Count > 0);
+        Assert.Single(rig.AppEnv.Launched);
+
+        lock (dismissals)
+        {
+            var dismiss = Assert.IsType<DismissFlyoutRequest>(
+                dismissals.Single(r => r is DismissFlyoutRequest));
+            // The FLYOUT's key, not the surface's: the flyout to close is the one the surface is
+            // inside.
+            Assert.Equal(StackComponentManifest.FlyoutKey, dismiss.PrimitiveKey);
+            Assert.Equal(rig.Instance.InstanceId, dismiss.InstanceId);
+        }
+    }
+
     [AvaloniaFact]
     public async Task A_tap_in_the_gutter_past_the_last_cell_opens_nothing()
     {
@@ -447,9 +577,10 @@ public class StackComponentTests : IDisposable
             new ComponentInput(rig.Instance.InstanceId, StackComponentManifest.FlyoutKey, "tapped"),
             CancellationToken.None);
 
-        var bitmap = rig.Bitmap()!;
-        Pump(() => Painted(bitmap) < full);
-        var empty = Painted(bitmap);
+        // Re-read per poll, never captured once: the surface SHRINKS to its content now
+        // (stacks-switchover Task 6b), so the empty state's pixels land in a NEW bitmap and a
+        // captured handle would never change again.
+        var empty = rig.PumpUntilPaintedBelow(full);
 
         Assert.True(empty < full,
             $"the surface still shows {empty} painted pixels of the vanished folder's files");
@@ -497,9 +628,9 @@ public class StackComponentTests : IDisposable
         // THE STEP THAT MAKES THE REST OF THIS TEST MEAN ANYTHING: reach the state the inputs will
         // run against. Asserted, not assumed.
         await Send(component, rig, StackComponentManifest.FlyoutKey, "tapped");
-        var bitmap = rig.Bitmap()!;
-        Pump(() => Painted(bitmap) < full);
-        var empty = Painted(bitmap);
+        // Re-read per poll — the surface shrinks to its content (Task 6b), so the empty state lands
+        // in a new bitmap.
+        var empty = rig.PumpUntilPaintedBelow(full);
         Assert.True(empty < full,
             "the refresh never reached the surface, so the barrage below would have run against the "
             + "vanished folder's still-populated item list");
@@ -533,8 +664,10 @@ public class StackComponentTests : IDisposable
         Directory.CreateDirectory(_folder);
         Seed("returned.png", 0);
         await Send(component, rig, StackComponentManifest.FlyoutKey, "tapped");
-        Pump(() => Painted(bitmap) > empty);
-        Assert.True(Painted(bitmap) > empty,
+        // rig.Bitmap() per poll, not a captured handle: one file is still one row, but the surface is
+        // free to be rebuilt at any point now that it resizes (Task 6b).
+        var revived = rig.PumpUntilPainted(empty);
+        Assert.True(revived > empty,
             "the component never repainted after the folder came back — it survived the barrage by "
             + "going dead, which is not what spec §6 asks for");
     }
@@ -569,49 +702,86 @@ public class StackComponentTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// The ordering half of bevel-gfsi, and the test that the Task 6b fix is REAL rather than
+    /// cosmetic. <c>SurfaceHost.CreateView</c> assigns a surface's slot and region inside
+    /// <c>ApplyCoreAsync</c>'s UI-thread hop, STRICTLY after <c>ConnectAsync</c> returns — so a
+    /// component's very first paint genuinely has no slot to name and no region to write.
+    ///
+    /// <para>This component used to paper over exactly that with a 500 ms bounded retry
+    /// (<c>MaxSlotWaitAttempts</c>, 10 attempts 50 ms apart) on an injected
+    /// <c>Func&lt;string, uint?&gt;</c> over the bar's own <c>SurfaceHost</c> — an option no
+    /// third-party process has. THE RETRY IS GONE. The assignment arriving is itself the repaint
+    /// signal, so the held-back frame is not queued behind a timer at all: it is dropped, and the
+    /// assignment produces a fresh one. Both halves are asserted, because asserting only the second
+    /// would pass against a component that published an unslotted frame and got lucky.</para>
+    ///
+    /// <para>Deliberately given MORE real time (~1 s of pumping) before the assignment than the old
+    /// 500 ms wait ever had: if a retry loop were still in there, this is where it would fire.</para>
+    /// </summary>
     [AvaloniaFact]
-    public async Task A_frame_painted_before_the_bar_assigned_a_slot_is_announced_once_one_exists()
+    public async Task A_frame_painted_before_the_bar_assigns_the_surface_waits_for_the_assignment()
     {
-        // The ordering this exists for: SurfaceHost.CreateView assigns the slot in ApplyCoreAsync's
-        // UI-thread hop, STRICTLY after ConnectAsync returns — so a component's very first frame can
-        // legitimately have no slot to name. Without the wait that frame is the one silently lost,
-        // and for a folder with no cells (hence no thumbnail arrivals to trigger a second paint)
-        // there may never be another.
-        var slot = -1L;
-        var instance = new ComponentInstance(
-            ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
-            new Dictionary<string, string> { [StackComponentManifest.FolderSetting] = _folder },
-            Visible: true);
-        await using var component = new StackComponent(
-            instance, new RecordingAppEnv(), new Bevel.Pal.Fake.FakeIconProvider(),
-            new Bevel.Pal.Fake.FakeThumbnailProvider(),
-            resolveSlot: _ => Interlocked.Read(ref slot) is var s and >= 0 ? (uint)s : null,
-            regionDirectory: _regions);
+        var (component, instance) = NewComponent();
+        await using var _ = component;
 
         var announced = new List<SurfaceFrame>();
         component.FrameReady += frame => { lock (announced) announced.Add(frame); };
         await component.ConnectAsync(instance, CancellationToken.None);
 
-        Pump(() => false, iterations: 16);   // ~80ms: the frame is painted, but there is no slot yet
-        lock (announced) Assert.Empty(announced);
+        // ~1s: the grid is painted (the enumeration's reset and completion each request a paint),
+        // but there is no assignment, so there is nothing legal to publish.
+        Pump(() => false, iterations: 200);
+        lock (announced)
+            Assert.Empty(announced);
 
-        Interlocked.Exchange(ref slot, 7);   // the bar has now built the view
+        await AssignAsync(component, instance, count: 0, slot: 7);   // the bar has now built the view
         Pump(() => { lock (announced) return announced.Count > 0; });
 
         lock (announced)
         {
-            // NOT Assert.Single: connecting legitimately produces more than one paint (the
-            // enumeration's collection reset and its completion each request one), and every frame
-            // held back by the missing slot is announced once it appears. What matters is that the
-            // held-back frames reached the bar at all, naming the slot it assigned.
+            // NOT Assert.Single: the assignment requests a repaint, and a coalesced repaint storm can
+            // still legitimately produce more than one frame. What matters is that a frame reached
+            // the bar at all, naming the slot and the device size the bar assigned.
             Assert.NotEmpty(announced);
             Assert.All(announced, frame =>
             {
                 Assert.Equal(7u, frame.Slot);
                 Assert.Equal(StackComponentManifest.PreviewsKey, frame.PrimitiveKey);
                 Assert.Equal((uint)StackGridPainter.IntrinsicWidth, frame.Width);
+                // The EMPTY folder's own height, not the manifest's four-row maximum (bevel-kn5g).
+                Assert.Equal((uint)StackGridPainter.IntrinsicHeightFor(0), frame.Height);
             });
         }
+    }
+
+    /// <summary>
+    /// The other half of the same gate: an assignment for a DIFFERENT device size than the component
+    /// painted at buys it nothing. This is what makes a resize and a scale change safe without any
+    /// cross-process rounding agreement — a frame can only be published against the geometry the bar
+    /// actually built, so the worst case is a dropped frame and a repaint, never a torn or refused
+    /// blit nobody logs.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task An_assignment_for_a_different_device_size_publishes_nothing()
+    {
+        var (component, instance) = NewComponent();
+        await using var _ = component;
+
+        var announced = 0;
+        component.FrameReady += _ => Interlocked.Increment(ref announced);
+        await component.ConnectAsync(instance, CancellationToken.None);
+
+        // An EMPTY folder paints one row; this assignment describes the full four-row grid.
+        await AssignAsync(component, instance, count: StackViewModel.MaxItems);
+        Pump(() => false, iterations: 60);
+        Assert.Equal(0, Volatile.Read(ref announced));
+
+        // The matching one publishes, so this is discrimination rather than a component that simply
+        // never publishes.
+        await AssignAsync(component, instance, count: 0);
+        Pump(() => Volatile.Read(ref announced) > 0);
+        Assert.True(Volatile.Read(ref announced) > 0);
     }
 
     /// <summary>
@@ -673,10 +843,10 @@ public class StackComponentTests : IDisposable
     // ── Helpers ──────────────────────────────────────────────────────────────────────────────────
 
     /// <summary>A bare component with no bar behind it — for the assertions that need neither a bar
-    /// nor a blit, only the component's own published state and frames. <paramref name="slot"/>
-    /// stands in for the slot <c>SurfaceHost.CreateView</c> would have assigned; a negative value
-    /// means "no surface yet", the state a component's first paint really starts in.</summary>
-    private (StackComponent Component, ComponentInstance Instance) NewComponent(int slot = -1)
+    /// nor a blit, only the component's own published state and frames. It starts with NO surface
+    /// assignment, which is the state a real component's first paint genuinely begins in; hand it one
+    /// with <see cref="AssignAsync"/> when a test needs published frames.</summary>
+    private (StackComponent Component, ComponentInstance Instance) NewComponent()
     {
         var instance = new ComponentInstance(
             ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
@@ -684,10 +854,30 @@ public class StackComponentTests : IDisposable
             Visible: true);
         var component = new StackComponent(
             instance, new RecordingAppEnv(), new Bevel.Pal.Fake.FakeIconProvider(),
-            new Bevel.Pal.Fake.FakeThumbnailProvider(),
-            resolveSlot: slot >= 0 ? _ => (uint)slot : null,
-            regionDirectory: _regions);
+            new Bevel.Pal.Fake.FakeThumbnailProvider());
         return (component, instance);
+    }
+
+    /// <summary>
+    /// Plays the BAR for a bare component: builds the <see cref="SurfaceAssignment"/> a real
+    /// <c>SurfaceHost</c> would have produced for <paramref name="count"/> items at
+    /// <paramref name="scale"/> and hands it over (stacks-switchover Task 6b). The device size is
+    /// computed the same way both real sides compute it, so a frame painted for this many items at
+    /// this scale is publishable against it — and a frame painted for any OTHER size is not, which is
+    /// the gate that replaced the old 500 ms slot wait.
+    /// </summary>
+    private Task AssignAsync(
+        StackComponent component, ComponentInstance instance, int count, double scale = 1.0,
+        uint slot = 3)
+    {
+        var (width, height) = StackGridPainter.DeviceSizeFor(count, scale);
+        return component.AssignSurfaceAsync(
+            new SurfaceAssignment(
+                instance.InstanceId, StackComponentManifest.PreviewsKey, slot,
+                SurfaceRegions.PathFor(
+                    _regions, instance.InstanceId, StackComponentManifest.PreviewsKey, width, height),
+                width * height * 4, (uint)width, (uint)height),
+            CancellationToken.None);
     }
 
     /// <summary>The centre of cell <paramref name="index"/> in the component's painted space at
@@ -825,15 +1015,18 @@ public class StackComponentTests : IDisposable
 
     /// <summary>
     /// The production wiring, assembled exactly as a bar must assemble it for a surface-publishing
-    /// component: a registry whose factory builds the real <see cref="StackComponent"/>, a slot
-    /// resolver over the host's own <c>SurfaceHost</c>, a <see cref="SurfaceRegionCache"/> fed by the
-    /// component's region announcements, and a <see cref="SurfaceFrameReader"/> over that cache. The
-    /// component is handed a region PATH, never the buffer it writes through, so the bar maps the
-    /// region read-only the same way it would a separate process's.
+    /// component: a registry whose factory builds the real <see cref="StackComponent"/>, and a
+    /// <see cref="SurfaceFrameReader"/> over the HOST's OWN region cache.
+    ///
+    /// <para>Stacks-switchover Task 6b shrank this rig, which is the point of the task. It used to
+    /// inject a slot resolver over the host's <c>SurfaceHost</c> and feed a test-owned
+    /// <see cref="SurfaceRegionCache"/> from the component's region announcements — two couplings no
+    /// third-party process could have. Both are gone: the bar assigns the slot, names the region and
+    /// tells the component through <see cref="SurfaceAssignment"/>, so the only wiring left is
+    /// pointing a reader at the regions the bar itself registered.</para>
     /// </summary>
     private sealed class Rig : IAsyncDisposable
     {
-        private readonly SurfaceRegionCache _cache = new();
         private readonly BarGeometry _geometry = new(1);
         private readonly object _gate = new();
         private StackComponent? _component;
@@ -846,25 +1039,22 @@ public class StackComponentTests : IDisposable
                 Visible: true);
 
             var registry = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
-            ComponentBarHost? host = null;
             var icons = new Bevel.Pal.Fake.FakeIconProvider();
             var thumbnails = new Bevel.Pal.Fake.FakeThumbnailProvider();
 
             registry.Register(StackComponentManifest.Create(), instance =>
             {
-                var component = new StackComponent(
-                    instance, AppEnv, icons, thumbnails,
-                    resolveSlot: key => host!.Surfaces.TrySlotOf(instance.InstanceId, key),
-                    announceRegion: _cache.Set,
-                    regionDirectory: regionDirectory);
+                var component = new StackComponent(instance, AppEnv, icons, thumbnails);
                 lock (_gate) _component = component;
                 return component;
             });
 
-            host = new ComponentBarHost(registry, new ComponentHealth(), () => _geometry)
-            {
-                FrameReader = new SurfaceFrameReader(_cache.Find),
-            };
+            var host = new ComponentBarHost(
+                registry, new ComponentHealth(), () => _geometry, regionDirectory: regionDirectory);
+            // Over the HOST's own cache: the bar names every region (Task 6b), so the bar is also
+            // what registers the names on the read side. Nothing else is in a position to keep the
+            // naming and the mapping in agreement.
+            host.FrameReader = new SurfaceFrameReader(host.Regions.Find);
             Host = host;
         }
 
@@ -906,11 +1096,26 @@ public class StackComponentTests : IDisposable
             return Bitmap() is { } bitmap ? Painted(bitmap) : 0;
         }
 
-        public async ValueTask DisposeAsync()
+        /// <summary>
+        /// Pumps until the surface's CURRENT bitmap holds SOME painted pixels but fewer than
+        /// <paramref name="below"/> — the shape "it repainted to a smaller state" needs now that a
+        /// surface can shrink (stacks-switchover Task 6b): the bar replaces the bitmap on a resize,
+        /// so a handle captured before the shrink never changes again, and a freshly-built
+        /// replacement is momentarily blank (hence the &gt; 0 half, which is also the assertion the
+        /// empty state must satisfy).
+        /// </summary>
+        public int PumpUntilPaintedBelow(int below)
         {
-            await Host.DisposeAsync();
-            _cache.Dispose();
+            Pump(() =>
+            {
+                if (Bitmap() is not { } b) return false;
+                var painted = Painted(b);
+                return painted > 0 && painted < below;
+            });
+            return Bitmap() is { } bitmap ? Painted(bitmap) : 0;
         }
+
+        public async ValueTask DisposeAsync() => await Host.DisposeAsync();   // disposes its regions
     }
 
     /// <summary>Records what the component asked the platform to open, so "a tap opened THAT file"

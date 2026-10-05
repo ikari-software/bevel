@@ -287,6 +287,12 @@ public static class PrimitiveRenderer
                     VerticalAlignment = VerticalAlignment.Center,
                     Flyout = new Flyout { Content = content, Placement = PlacementMode.Top },
                 };
+                // Stacks-switchover Task 6b (bevel-pka3): HOW to dismiss this flyout, stored on the
+                // control that owns it — the same sink idiom as ValueSinkProperty and
+                // InputSinkProperty, and for the same reason. ComponentBarHost can then honour a
+                // component's DismissFlyoutRequest without type-switching on primitives, which
+                // keeps this renderer the ONLY place the vocabulary is interpreted (spec §3.3).
+                button.SetValue(DismissSinkProperty, MakeDismissSink(() => button.Flyout?.Hide()));
                 // Already interactive on its own (its OWN Click opens the Flyout) — see
                 // NotWrappedProperty's doc. Behaviour identical to before this task: Render() still
                 // calls Attach() on this exact Button because it IS one.
@@ -619,6 +625,33 @@ public static class PrimitiveRenderer
         var sink = control.GetValue(SurfaceInputSinkProperty);
         if (sink is null) return false;
         sink(position, kind);
+        return true;
+    }
+
+    /// <summary>
+    /// Stacks-switchover Task 6b (bevel-pka3): how to dismiss the flyout a
+    /// <see cref="FlyoutPrimitive"/>'s anchor owns, stored on that anchor the same way its value and
+    /// input sinks are. A component asks (<see cref="DismissFlyoutRequest"/>); the BAR still owns the
+    /// <c>Flyout</c> and performs the dismissal, so a component never touches a control.
+    /// </summary>
+    private static readonly AttachedProperty<Action?> DismissSinkProperty =
+        AvaloniaProperty.RegisterAttached<Control, Action?>("DismissSink", typeof(PrimitiveRenderer));
+
+    /// <summary>Boxes a lambda as the attached property's declared delegate type — see
+    /// <see cref="MakeSink"/>'s own note on the overload ambiguity this avoids.</summary>
+    private static Action MakeDismissSink(Action sink) => sink;
+
+    /// <summary>
+    /// Dismisses the flyout <paramref name="control"/> owns, through the sink <see cref="Build"/>
+    /// attached. Returns false when it carries none — every primitive but a flyout anchor — so a
+    /// component's dismissal request for a non-flyout key, or for a flyout that is not open (Avalonia's
+    /// own <c>Flyout.Hide</c> is a no-op then), is a silent, deliberate miss rather than an error.
+    /// </summary>
+    internal static bool TryDismissFlyout(Control control)
+    {
+        var sink = control.GetValue(DismissSinkProperty);
+        if (sink is null) return false;
+        sink();
         return true;
     }
 }

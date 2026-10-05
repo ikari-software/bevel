@@ -43,7 +43,28 @@ public sealed class ComponentBarHost : IAsyncDisposable
     // already call. Exposed via <see cref="Surfaces"/> so the theme services and the bus-message
     // dispatch for FrameReady/ThemePush (both still owned by call sites outside this class) have a
     // single place to reach.
-    private readonly SurfaceHost _surfaces = new(new SurfaceOwnership());
+    private readonly SurfaceHost _surfaces;
+
+    // Stacks-switchover Task 6b: the bar NAMES every surface region (see SurfaceAssignment's own
+    // doc), so the bar is also what registers those names on the reader side. Owned here rather than
+    // handed in, because the naming and the mapping have to agree and nothing else is in a position
+    // to guarantee that. FrameReader stays a settable property — attach a SurfaceFrameReader over
+    // this cache's Find to actually paint (see that property's doc).
+    private readonly SurfaceRegionCache _regions = new();
+
+    // instanceId → its live channel. Needed because a re-push of a SurfaceAssignment is addressed to
+    // ONE instance (a resize request, a scale change), where _channels alone is an unkeyed list.
+    // Maintained under _channelsGate, beside _channels, so the two cannot drift.
+    private readonly Dictionary<string, IComponentChannel> _channelOf = new(StringComparer.Ordinal);
+
+    // Task 6b: each channel's RequestReceived handler, which CLOSES OVER the instance that channel
+    // was created for — so a channel that raises a request naming a DIFFERENT instance is refused by
+    // the bar itself, not merely by whatever check that channel chose to apply. Both shipped channel
+    // implementations do apply one (and for a remote peer the bus applies a third), but a built-in
+    // may implement IComponentChannel directly, and "the bar trusts whatever a channel claims" is
+    // not a property worth having. Kept here because a closure cannot be `-=`'d unless it is stored;
+    // reference-keyed, under _channelsGate with _channels and _channelOf.
+    private readonly Dictionary<IComponentChannel, Action<ComponentRequest>> _requestHandlers = new();
 
     // ApplyAsync is fired from startup AND from every settings push, each on a background thread.
     // Two overlapping runs would concurrently mutate _channels, _slots, and the plain
@@ -110,13 +131,18 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// apply before tearing down anyway. OPTIONAL and defaulted so no existing call site changes;
     /// it exists so a test can force the timeout branch (see
     /// <see cref="DefaultDisposeApplyWait"/>), not as production configuration.</param>
+    /// <param name="regionDirectory">Where this bar names surface region files (stacks-switchover
+    /// Task 6b — the bar names them, not the component; see <see cref="SurfaceAssignment"/>).
+    /// OPTIONAL and defaulted to <see cref="SurfaceRegions.DefaultDirectory"/> so no existing call
+    /// site changes; the shell may pass its own runtime dir, and a test its temp dir.</param>
     public ComponentBarHost(ComponentRegistry registry, ComponentHealth health, Func<BarGeometry> geometry,
-                            TimeSpan? disposeApplyWait = null)
+                            TimeSpan? disposeApplyWait = null, string? regionDirectory = null)
     {
         _registry = registry;
         _health = health;
         _geometry = geometry;
         _disposeApplyWait = disposeApplyWait ?? DefaultDisposeApplyWait;
+        _surfaces = new SurfaceHost(new SurfaceOwnership(), regionDirectory);
     }
 
     private bool _themeListenerAttached;
@@ -262,6 +288,13 @@ public sealed class ComponentBarHost : IAsyncDisposable
         try
         {
             await DisposeChannelsAsync("component bar host dispose").ConfigureAwait(false);
+            // Task 6b: the host owns the region cache now that the bar names the regions, so the
+            // host closes its read-only mappings. AFTER the channels, so nothing is still publishing
+            // into a region whose mapping has just been dropped. Never throws (SurfaceRegionCache's
+            // own Dispose swallows per-region failures), but this runs on the shutdown path, so it
+            // is wrapped anyway rather than being allowed to skip the gate release below.
+            try { _regions.Dispose(); }
+            catch (Exception ex) { TaskbarLog.Swallowed("component bar host regions dispose", ex); }
         }
         finally
         {
@@ -289,10 +322,14 @@ public sealed class ComponentBarHost : IAsyncDisposable
     private async Task DisposeChannelsAsync(string logContext)
     {
         IComponentChannel[] toDispose;
+        Dictionary<IComponentChannel, Action<ComponentRequest>> handlers;
         lock (_channelsGate)
         {
             toDispose = _channels.ToArray();
+            handlers = new Dictionary<IComponentChannel, Action<ComponentRequest>>(_requestHandlers);
             _channels.Clear();
+            _channelOf.Clear();
+            _requestHandlers.Clear();
         }
 
         foreach (var ch in toDispose)
@@ -300,6 +337,11 @@ public sealed class ComponentBarHost : IAsyncDisposable
             try
             {
                 ch.FrameReady -= OnFrameReady;
+                // Task 6b: the RequestReceived counterpart of the two unsubscribes beside it, for
+                // the identical reason — a torn-down channel that keeps asking must not reach a host
+                // that believes it is gone (and a dismissal or resize applied to a rebuilt panel
+                // would touch controls from the previous apply).
+                if (handlers.TryGetValue(ch, out var onRequest)) ch.RequestReceived -= onRequest;
                 // Task 1: the StateChanged counterpart of the FrameReady unsubscribe above, and for
                 // the identical reason — a torn-down channel that keeps publishing must not reach
                 // OnStateChanged on a host that believes it is gone.
@@ -324,6 +366,16 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// the SAME slot table the bar's own teardown (<see cref="ApplyCoreAsync"/>) releases from.
     /// </summary>
     public SurfaceHost Surfaces => _surfaces;
+
+    /// <summary>
+    /// Where this bar's surface regions are registered on the READ side. The bar names a region when
+    /// it assigns a surface (<see cref="SurfaceAssignment"/>) and records the name here, so the
+    /// mapping and the naming cannot disagree. Attach a <see cref="SurfaceFrameReader"/> over
+    /// <see cref="SurfaceRegionCache.Find"/> to <see cref="FrameReader"/> to actually paint; this
+    /// cache is disposed with the host. Mapped READ-ONLY, always — a component is the single writer
+    /// of its own region even when it is a built-in sharing this process.
+    /// </summary>
+    public SurfaceRegionCache Regions => _regions;
 
     // CROSS-THREAD: read from OnFrameReady, which for a remote channel fires on the bus poller
     // thread; written once from wherever constructs this host (the UI thread in production). A
@@ -500,9 +552,20 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 // wired at the identical point so the two can never drift apart, and unsubscribed
                 // together in DisposeChannelsAsync.
                 channel.StateChanged += OnStateChanged;
+                // Task 6b: same subscribe-before-add point as the two above, so all three are
+                // wired and unwired together. The handler closes over THIS instance's id, so this
+                // channel can only ever ask for things about itself (see _requestHandlers).
+                var instanceId = inst.InstanceId;
+                Action<ComponentRequest> onRequest = request => OnRequest(instanceId, request);
+                channel.RequestReceived += onRequest;
                 // Fix round 1, F1: same gate as the teardown loop above and OnThemeChanged's
                 // snapshot — this Add races the UI thread's concurrent read via ToArray().
-                lock (_channelsGate) { _channels.Add(channel); }
+                lock (_channelsGate)
+                {
+                    _channels.Add(channel);
+                    _channelOf[inst.InstanceId] = channel;
+                    _requestHandlers[channel] = onRequest;
+                }
                 var state = await channel.ConnectAsync(inst, ct).ConfigureAwait(false);
 
                 // Finding 1, the checkpoint that actually closes the leak: ConnectAsync is the one
@@ -631,6 +694,143 @@ public sealed class ComponentBarHost : IAsyncDisposable
             _panel.Children.Clear();
             foreach (var slot in _slots) _panel.Children.Add(slot.Content);
         });
+
+        // Stacks-switchover Task 6b (bevel-gfsi) — AND THE ORDERING IS THE WHOLE POINT. A surface's
+        // slot, region and device size only exist once SurfaceHost.CreateView has run, which happens
+        // inside the UI-thread hop immediately above, STRICTLY after every channel's ConnectAsync
+        // returned. So this is the earliest moment a component can be told what it needs to publish a
+        // frame at all, and that is exactly why bolting a `slot` field onto the connect-time theme
+        // push (the obvious shape) could not have worked: at connect time there is nothing to send.
+        // The built-in stack papered over the same ordering with a 500 ms bounded retry on an
+        // injected slot resolver; this message replaces it, and receiving one is itself the
+        // "you may publish now — repaint" signal.
+        if (!IsDisposed) PushAssignments();
+    }
+
+    /// <summary>
+    /// Pushes every live surface assignment to the channel of the instance that owns it, registering
+    /// each region's name on the read side as it goes. Fire-and-forget and fault-swallowed, exactly
+    /// like the theme fan-out and for the identical reason: a component that refuses this must not
+    /// cost anything beyond itself.
+    /// </summary>
+    private void PushAssignments()
+    {
+        KeyValuePair<string, IComponentChannel>[] snapshot;
+        lock (_channelsGate) { snapshot = _channelOf.ToArray(); }
+
+        foreach (var (instanceId, channel) in snapshot)
+            foreach (var assignment in _surfaces.AssignmentsOf(instanceId))
+                PushAssignment(channel, assignment);
+    }
+
+    /// <summary>
+    /// One assignment to one channel. Registers the region on the READ side FIRST: the bar must be
+    /// able to map a region before it is told there are pixels in it, which is the same ordering
+    /// constraint the old component-announced path had (it announced the region before raising
+    /// FrameReady, for exactly this reason) — only now the bar is what knows the name.
+    /// </summary>
+    private void PushAssignment(IComponentChannel channel, SurfaceAssignment assignment)
+    {
+        try
+        {
+            _regions.Set(
+                SurfaceFrameReader.KeyFor(assignment.InstanceId, assignment.PrimitiveKey),
+                assignment.RegionPath, assignment.MaxBgraBytes);
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"surface region register {assignment.InstanceId}", ex);
+        }
+
+        _ = channel.AssignSurfaceAsync(assignment, CancellationToken.None)
+              .ContinueWith(t => TaskbarLog.Swallowed(
+                  $"component surface assignment {assignment.InstanceId}:{assignment.PrimitiveKey}",
+                  t.Exception!),
+                            TaskContinuationOptions.OnlyOnFaulted);
+    }
+
+    /// <summary>
+    /// The ONE subscriber to <c>IComponentChannel.RequestReceived</c> (stacks-switchover Task 6b).
+    /// CROSS-THREAD, same caveat as <see cref="OnFrameReady"/> and <see cref="OnStateChanged"/>: for
+    /// a remote channel this arrives on the bus poller thread, so the work is POSTED to the UI thread
+    /// — dismissing a flyout and rebuilding a surface's bitmap both require it — and this method
+    /// never blocks waiting for it.
+    ///
+    /// <para>NOT coalesced, unlike state and frames: these are rare, discrete commands (a file
+    /// opened; a folder's item count changed) rather than a stream, and coalescing a command would
+    /// mean DROPPING one, where coalescing a state publish only means skipping a redundant render.
+    /// A component that spams them costs itself dispatcher jobs; the bar does bounded work per
+    /// request (a flyout Hide, or one bitmap rebuild that TryResize refuses outright when the size
+    /// has not actually changed).</para>
+    ///
+    /// <para><b>Third and last line of per-instance defence.</b> A remote peer's request is already
+    /// bound at the bus (<c>ComponentBusServer.InstanceOf</c>), and both shipped channel
+    /// implementations re-check it (see <c>LocalComponentChannel.Request</c>) — but a built-in may
+    /// implement <see cref="IComponentChannel"/> DIRECTLY and apply no check at all, and "the bar
+    /// honours whatever a channel claims" is not a property worth having. <paramref name="expected"/>
+    /// is the instance the raising channel was created for, closed over at subscription time, so a
+    /// channel asking about anyone else is refused here regardless. Everything below then addresses
+    /// its work by <c>request.InstanceId</c>, which by that point is proven to be its own.</para>
+    /// </summary>
+    private void OnRequest(string expected, ComponentRequest request)
+    {
+        if (request is null) return;
+        if (!string.Equals(request.InstanceId, expected, StringComparison.Ordinal)) return;
+        try
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsDisposed) return;
+                try { ApplyRequest(request); }
+                catch (Exception ex)
+                {
+                    // A POSTED job, so nothing upstream is on the stack to catch this — the same
+                    // reasoning PostBlitFor's own try/catch carries. An uncaught exception here runs
+                    // on the dispatcher loop and would take the shell down, which spec §6 forbids a
+                    // component from being able to do.
+                    TaskbarLog.Swallowed($"component request {request.InstanceId}", ex);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed($"component request post {request.InstanceId}", ex);
+        }
+    }
+
+    /// <summary>UI thread: honours one request, or declines it silently. Split out so a test can
+    /// drive it without a dispatcher turn, the same seam <see cref="PostBlitFor"/> and
+    /// <see cref="PostStateApply"/> already are.</summary>
+    internal void ApplyRequest(ComponentRequest request)
+    {
+        switch (request)
+        {
+            case DismissFlyoutRequest dismiss:
+                // Through the renderer's own sink, so the bar never type-switches on primitives —
+                // see PrimitiveRenderer.TryDismissFlyout. A key that names no flyout (or no longer
+                // renders anything) is a deliberate silent miss, matching ApplyState's treatment of
+                // a published key with no primitive.
+                if (_renderTargets.TryGet(dismiss.InstanceId, dismiss.PrimitiveKey, out var anchor))
+                    PrimitiveRenderer.TryDismissFlyout(anchor);
+                break;
+
+            case IntrinsicSizeRequest resize:
+            {
+                // Rebuilds the bitmap AND the Image's logical footprint (SurfaceHost.TryResize), then
+                // RE-ASSIGNS: the region is sized and named from the device size, so the component
+                // must be told the new one or it keeps writing into a region whose geometry no longer
+                // matches and every frame is refused silently. Null means refused or unchanged —
+                // nothing to push.
+                var reassigned = _surfaces.TryResize(
+                    resize.InstanceId, resize.PrimitiveKey, resize.Width, resize.Height);
+                if (reassigned is null) return;
+
+                IComponentChannel? channel;
+                lock (_channelsGate) _channelOf.TryGetValue(resize.InstanceId, out channel);
+                if (channel is not null) PushAssignment(channel, reassigned);
+                break;
+            }
+        }
     }
 
     /// <summary>
@@ -660,14 +860,31 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // without recomputing CurrentTokens() off the UI thread. Written here, on the UI thread —
         // see LastTokens' own doc for why that side of the pairing matters.
         LastTokens = tokens;
-        _surfaces.PushTheme(tokens);
+        // Task 6b: a SCALE change rebuilds each surface's bitmap, and the region is sized and NAMED
+        // from that device size — so the surfaces PushTheme rebuilt have to be re-assigned too, or
+        // the component repaints at the new size into a region of the old geometry and every frame is
+        // refused silently (the mirror of the bug the bitmap rebuild itself was added for). Empty on
+        // an ordinary theme or colourway switch, where no scale moved.
+        var reassigned = _surfaces.PushTheme(tokens);
         var revision = _surfaces.Revision;
         var scale = _surfaces.Scale;
 
         // Fix round 1, F1: snapshot under _channelsGate rather than an unguarded ToArray() — see
         // the gate's own doc for why an unsynchronized read here could throw mid-foreach.
         IComponentChannel[] snapshot;
-        lock (_channelsGate) { snapshot = _channels.ToArray(); }
+        Dictionary<string, IComponentChannel> byInstance;
+        lock (_channelsGate)
+        {
+            snapshot = _channels.ToArray();
+            byInstance = new Dictionary<string, IComponentChannel>(_channelOf, StringComparer.Ordinal);
+        }
+
+        // Re-assign BEFORE the theme push below, so a component acting on the repaint signal the
+        // push carries already has the new region and device size to paint into. The reverse order
+        // guarantees one wasted, refused frame per surface per scale change.
+        foreach (var assignment in reassigned)
+            if (byInstance.TryGetValue(assignment.InstanceId, out var owner))
+                PushAssignment(owner, assignment);
 
         foreach (var ch in snapshot)
         {

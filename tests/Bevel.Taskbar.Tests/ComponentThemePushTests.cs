@@ -35,6 +35,14 @@ public class ComponentThemePushTests
             Revisions.Add(revision);
             return Task.CompletedTask;
         }
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        // This manifest declares no surface, so nothing is ever assigned to it. The assignment path
+        // is asserted where it can be: ComponentBarHostTests' RequestChannel, over a manifest that
+        // does declare one.
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 

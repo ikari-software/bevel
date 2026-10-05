@@ -340,6 +340,11 @@ public class ComponentBarHostTests
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -653,6 +658,11 @@ public class ComponentBarHostTests
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
 
         public ValueTask DisposeAsync()
         {
@@ -671,6 +681,11 @@ public class ComponentBarHostTests
             => throw new InvalidOperationException("component blew up on start");
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+            => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
@@ -694,6 +709,11 @@ public class ComponentBarHostTests
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
             => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -713,6 +733,11 @@ public class ComponentBarHostTests
             => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
         public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
         public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+            => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
             => Task.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         public void Raise(SurfaceFrame frame) => FrameReady?.Invoke(frame);
@@ -1059,5 +1084,290 @@ public class ComponentBarHostTests
             reader.Dispose();
             try { File.Delete(path); } catch { /* best effort */ }
         }
+    }
+
+    // ── Stacks-switchover Task 6b: the per-instance metadata channel ─────────────────────────────
+
+    /// <summary>
+    /// A channel double that can raise a <see cref="ComponentRequest"/> on demand and records every
+    /// <see cref="SurfaceAssignment"/> the bar pushed. <see cref="Raise"/> deliberately applies NO
+    /// binding check of its own — both shipped channel implementations do, but a built-in may
+    /// implement <see cref="IComponentChannel"/> directly, and this double is how the BAR's own
+    /// third line of defence (<c>ComponentBarHost.OnRequest</c>'s closed-over instance id) is
+    /// reachable at all.
+    /// </summary>
+    private sealed class RequestChannel : IComponentChannel
+    {
+#pragma warning disable CS0067   // never raised by this double
+        public event Action<ComponentState>? StateChanged;
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
+        public event Action<ComponentRequest>? RequestReceived;
+
+        public readonly List<SurfaceAssignment> Assignments = new();
+
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+            => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+            => Task.CompletedTask;
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+        {
+            lock (Assignments) Assignments.Add(assignment);
+            return Task.CompletedTask;
+        }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public void Raise(ComponentRequest request) => RequestReceived?.Invoke(request);
+
+        public SurfaceAssignment[] Pushed
+        {
+            get { lock (Assignments) return Assignments.ToArray(); }
+        }
+    }
+
+    /// <summary>A manifest whose view is a flyout wrapping a surface — the stack's own shape, and the
+    /// minimum needed to exercise both request kinds and the assignment push.</summary>
+    private static ComponentManifest SurfaceInFlyoutManifest(string id, int w = 8, int h = 8) => new(
+        Id: id, ContractVersion: 1, DisplayName: "Surface widget", Description: "",
+        MultiInstance: true, Sizing: ComponentSizing.Content, RequiresCapability: null,
+        SettingsSchema: Array.Empty<ComponentSettingsField>(),
+        View: new ComponentPrimitive[]
+        {
+            new FlyoutPrimitive("grid", new ComponentPrimitive[]
+            {
+                new SurfacePrimitive("previews", w, h, "Previews", "Image"),
+            }),
+        });
+
+    /// <summary>
+    /// bevel-gfsi, through the production entry point: after <c>ApplyAsync</c> the component has been
+    /// TOLD its slot, its region file and the exact device size of the bitmap the bar built. Before
+    /// Task 6b nothing carried any of it, so the only way to learn the slot was an injected delegate
+    /// over the bar's own <c>SurfaceHost</c> — which made the surface primitive built-in-only.
+    ///
+    /// <para>Asserted against the bar's OWN state (<c>SlotOf</c>, the real bitmap's PixelSize), not
+    /// against restated constants: an assignment that merely looked plausible would otherwise pass
+    /// while naming a slot <c>TryAcceptFrame</c> refuses.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task The_bar_tells_a_component_its_surface_slot_region_and_device_size()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-assign-{Guid.NewGuid():n}");
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.assign"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.assign", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+        var assignment = Assert.Single(captured!.Pushed);
+        Assert.Equal(inst.InstanceId, assignment.InstanceId);
+        Assert.Equal("previews", assignment.PrimitiveKey);
+        Assert.Equal(host.Surfaces.SlotOf(inst.InstanceId, "previews"), assignment.Slot);
+
+        var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+        Assert.Equal((uint)bitmap.PixelSize.Width, assignment.DeviceWidth);
+        Assert.Equal((uint)bitmap.PixelSize.Height, assignment.DeviceHeight);
+        Assert.Equal(bitmap.PixelSize.Width * bitmap.PixelSize.Height * 4, assignment.MaxBgraBytes);
+        // The BAR names the region (see SurfaceAssignment's own doc on why a component-named path
+        // would be the bar memory-mapping whatever a component chose), in the directory it was given.
+        Assert.StartsWith(regions, assignment.RegionPath, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The scale half: <c>SurfaceHost.PushTheme</c> rebuilds a surface's bitmap at the new device
+    /// size, and the region is SIZED AND NAMED from that size — so the component has to be re-assigned
+    /// or it keeps writing into a region of the old geometry and every frame is refused silently,
+    /// which is the mirror of the bug the bitmap rebuild itself was added for.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_scale_change_re_assigns_the_surface_so_the_region_matches_the_new_bitmap()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-reassign-{Guid.NewGuid():n}");
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.rescale"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.rescale", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        var first = Assert.Single(captured!.Pushed);
+
+        host.Scale = 2.0;
+        host.OnThemeChanged();
+
+        var pushed = captured.Pushed;
+        Assert.Equal(2, pushed.Length);
+        var second = pushed[1];
+        Assert.Equal(first.Slot, second.Slot);                    // the slot is stable; the region is not
+        Assert.Equal(first.DeviceWidth * 2, second.DeviceWidth);
+        Assert.Equal(first.DeviceHeight * 2, second.DeviceHeight);
+        Assert.NotEqual(first.RegionPath, second.RegionPath);
+        Assert.Equal(
+            (uint)host.Surfaces.BitmapFor(inst.InstanceId, "previews")!.PixelSize.Width,
+            second.DeviceWidth);
+    }
+
+    /// <summary>
+    /// bevel-kn5g at the bar: an accepted <c>IntrinsicSizeRequest</c> must rebuild the
+    /// <c>WriteableBitmap</c> AND the <c>Image</c>'s logical footprint AND re-assign the region.
+    /// Rebuilding only the bitmap moves the empty space instead of removing it; rebuilding only the
+    /// footprint refuses every subsequent frame silently; forgetting the re-assignment leaves the
+    /// component writing into a region of the old geometry. All three asserted here.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task An_intrinsic_size_request_rebuilds_the_bitmap_the_footprint_and_the_region()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-resize-{Guid.NewGuid():n}");
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.resize", 40, 40), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.resize", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        var first = Assert.Single(captured!.Pushed);
+        Assert.Equal(40u, first.DeviceHeight);
+
+        captured.Raise(new IntrinsicSizeRequest(inst.InstanceId, "previews", 40, 12));
+        Dispatcher.UIThread.RunJobs();
+
+        var bitmap = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+        Assert.Equal(12, bitmap.PixelSize.Height);
+        var image = host.Surfaces.ImageFor(inst.InstanceId, "previews")!;
+        Assert.Equal(12, image.Height);                  // the LAYOUT footprint, not just the pixels
+        Assert.Equal(40, image.Width);
+
+        var pushed = captured.Pushed;
+        Assert.Equal(2, pushed.Length);
+        Assert.Equal(12u, pushed[1].DeviceHeight);
+        Assert.Equal(40 * 12 * 4, pushed[1].MaxBgraBytes);
+        Assert.NotEqual(first.RegionPath, pushed[1].RegionPath);
+    }
+
+    /// <summary>
+    /// The bar DECLINES a resize it will not build, silently and without touching the surface: a
+    /// non-positive size, and one past <c>SurfaceHost.MaxSurfacePixels</c>. These are numbers a
+    /// possibly-third-party component chose, and they size an allocation — so they are bounded rather
+    /// than trusted, and refusing is a no-op (the surface keeps the size it has), never a throw,
+    /// because spec §6 does not let a component's bad input reach the bar as an exception. A
+    /// no-change request is declined too, so a repainting component cannot make the bar rebuild a
+    /// bitmap per frame.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_resize_the_bar_refuses_leaves_the_surface_exactly_as_it_was()
+    {
+        var regions = Path.Combine(Path.GetTempPath(), $"bevel-badresize-{Guid.NewGuid():n}");
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.badresize", 40, 40), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.badresize", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(
+            r, new ComponentHealth(), () => geometry, regionDirectory: regions);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        var before = host.Surfaces.BitmapFor(inst.InstanceId, "previews")!;
+
+        foreach (var (w, h) in new[] { (0, 10), (40, -1), (40, 40), (1 << 16, 1 << 16) })
+        {
+            captured!.Raise(new IntrinsicSizeRequest(inst.InstanceId, "previews", w, h));
+            Dispatcher.UIThread.RunJobs();
+            Assert.Same(before, host.Surfaces.BitmapFor(inst.InstanceId, "previews"));
+        }
+
+        Assert.Single(captured!.Pushed);   // nothing was re-assigned, because nothing was rebuilt
+    }
+
+    /// <summary>
+    /// bevel-pka3 at the bar, through the production path AND with discrimination in the same test:
+    /// instance A's own dismissal request closes the flyout the bar opened for it, and instance B's
+    /// request NAMING A does not. B's channel double applies no binding check of its own (see
+    /// <see cref="RequestChannel"/>), so what refuses it is <c>ComponentBarHost.OnRequest</c>'s
+    /// closed-over instance id — the bar's own guard, which exists because a built-in may implement
+    /// <see cref="IComponentChannel"/> directly and "the bar honours whatever a channel claims" is
+    /// not a property worth having.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_components_dismissal_closes_its_own_flyout_and_never_another_instances()
+    {
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        var channels = new Dictionary<string, RequestChannel>(StringComparer.Ordinal);
+        r.Register(SurfaceInFlyoutManifest("test.dismiss"), i => channels[i.InstanceId] = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var a = new ComponentInstance(
+            ComponentInstance.NewId(), "test.dismiss", new Dictionary<string, string>(), true);
+        var b = new ComponentInstance(
+            ComponentInstance.NewId(), "test.dismiss", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        await host.ApplyAsync(new[] { a, b }, CancellationToken.None);
+
+        var window = new Window { Width = 600, Height = 400, Content = host.View };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        // A's flyout anchor: the first slot's own Button-with-a-Flyout, found through the real visual
+        // tree rather than by reaching into ComponentSlot's internals.
+        var anchors = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window)
+            .OfType<Button>().Where(x => x.Flyout is not null).ToList();
+        Assert.Equal(2, anchors.Count);
+        var flyout = (Avalonia.Controls.Flyout)anchors[0].Flyout!;
+
+        flyout.ShowAt(anchors[0]);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(flyout.IsOpen, "the premise: A's flyout really is open");
+
+        // B asks for A's flyout to close. Refused.
+        channels[b.InstanceId].Raise(new DismissFlyoutRequest(a.InstanceId, "grid"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(flyout.IsOpen, "another instance's component closed this instance's flyout");
+
+        // A asks for its own. Honoured — discrimination, not a blanket drop.
+        channels[a.InstanceId].Raise(new DismissFlyoutRequest(a.InstanceId, "grid"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(flyout.IsOpen);
+
+        window.Close();
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>
+    /// The bar is free to DECLINE a dismissal, and declining is a no-op rather than an error: a
+    /// flyout that is not open, and a primitive key that owns no flyout at all. Neither may throw —
+    /// this runs on a posted dispatcher job, where an escape would take the shell down (spec §6).
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_dismissal_the_bar_cannot_honour_is_a_no_op_rather_than_a_throw()
+    {
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        RequestChannel? captured = null;
+        r.Register(SurfaceInFlyoutManifest("test.nodismiss"), _ => captured = new RequestChannel());
+        var geometry = new BarGeometry(1);
+        var inst = new ComponentInstance(
+            ComponentInstance.NewId(), "test.nodismiss", new Dictionary<string, string>(), true);
+        await using var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+
+        captured!.Raise(new DismissFlyoutRequest(inst.InstanceId, "grid"));        // not open
+        captured.Raise(new DismissFlyoutRequest(inst.InstanceId, "previews"));     // owns no flyout
+        captured.Raise(new DismissFlyoutRequest(inst.InstanceId, "not-a-key"));    // renders nothing
+        Dispatcher.UIThread.RunJobs();   // an escape from the posted job surfaces here
+
+        Assert.Single(host.Slots);
+        Assert.False(host.Slots[0].IsInert);
     }
 }

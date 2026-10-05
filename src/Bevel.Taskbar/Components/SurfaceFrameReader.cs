@@ -20,10 +20,12 @@ namespace Bevel.Taskbar.Components;
 /// </summary>
 /// <param name="regions">Resolves a surface key (see <see cref="KeyFor"/>) to the region holding
 /// that surface's frames, or null when nothing has published one. A delegate rather than a
-/// dictionary so the bar can attach regions lazily — in production a region's file name is derived
-/// from the bus session secret plus the instance and primitive ids, so it is not known until the
-/// component has handshaked. Called on the UI thread from inside the posted blit, so it must not
-/// block; opening a region is cheap, but cache the result rather than re-mapping per frame.</param>
+/// dictionary so the bar can attach regions lazily — a region's file is created by its component,
+/// at the path the BAR named for it in its <see cref="SurfaceAssignment"/> (stacks-switchover Task
+/// 6b), so it does not exist until that component first paints. Point this at
+/// <see cref="SurfaceRegionCache.Find"/> on the host's own <c>Regions</c>, which is where those
+/// names are registered. Called on the UI thread from inside the posted blit, so it must not block;
+/// opening a region is cheap, but cache the result rather than re-mapping per frame.</param>
 public sealed class SurfaceFrameReader(Func<string, SurfaceFrameBuffer?> regions)
 {
     /// <summary>

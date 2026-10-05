@@ -40,8 +40,20 @@ public sealed class LocalComponentChannel : IComponentChannel
     // suppression is gone because FrameReady is genuinely invoked now.
     public event Action<SurfaceFrame>? FrameReady;
 
+    public event Action<ComponentRequest>? RequestReceived;
+
+    /// <summary>The instance this channel was connected for, or null before <see cref="ConnectAsync"/>.
+    /// Stacks-switchover Task 6b: recorded so <see cref="Request"/> can apply the SAME per-instance
+    /// binding check <c>RemoteComponentChannel</c> applies to an inbound <c>ComponentRequest</c> — a
+    /// built-in runs in the bar's process, so without this it could ask the bar to dismiss ANOTHER
+    /// instance's flyout or resize another instance's surface, which a third-party peer cannot (the
+    /// bus refuses it). Volatile: <see cref="Request"/> may be called from any thread, while
+    /// <see cref="ConnectAsync"/> runs on <c>ApplyCoreAsync</c>'s thread.</summary>
+    private string? _instanceId;
+
     public Task<ComponentState> ConnectAsync(ComponentInstance instance, CancellationToken ct)
     {
+        Volatile.Write(ref _instanceId, instance.InstanceId);
         var state = _project(instance);
         StateChanged?.Invoke(state);
         return Task.FromResult(state);
@@ -70,6 +82,33 @@ public sealed class LocalComponentChannel : IComponentChannel
     /// <c>SurfaceHost</c>'s lock, and posts the blit — so never call this holding a monitor.
     /// </summary>
     internal void RaiseFrame(SurfaceFrame frame) => FrameReady?.Invoke(frame);
+
+    /// <summary>
+    /// Raises <see cref="RequestReceived"/> for a built-in asking the bar for something about its own
+    /// instance (stacks-switchover Task 6b) — the local leg's counterpart of
+    /// <c>RemoteComponentChannel</c> raising it from a <c>ComponentRequest</c> envelope off the bus,
+    /// and the same "a built-in cannot raise a public event itself" seam as <see cref="Publish"/> and
+    /// <see cref="RaiseFrame"/>.
+    ///
+    /// <para>REFUSES a request naming any instance but the one <see cref="ConnectAsync"/> bound, and
+    /// refuses every request before connect. That is not belt-and-braces: it is the local leg's half
+    /// of the identical guard the bus enforces for a remote peer, and without it a built-in could
+    /// dismiss another component's flyout or resize another component's surface — a capability no
+    /// third-party process has, i.e. the privileged shortcut spec §2.1 forbids. Returns false when
+    /// refused so a caller (and a test) can tell a drop from a delivery.</para>
+    ///
+    /// <para>Same thread caveat as its siblings: the subscriber runs inline on the calling thread, so
+    /// never call this holding a monitor.</para>
+    /// </summary>
+    internal bool Request(ComponentRequest request)
+    {
+        if (request is null) return false;
+        var bound = Volatile.Read(ref _instanceId);
+        if (bound is null || !string.Equals(request.InstanceId, bound, StringComparison.Ordinal))
+            return false;
+        RequestReceived?.Invoke(request);
+        return true;
+    }
 
     /// <summary>The most recent <see cref="ComponentInput"/> this channel was asked to forward, or
     /// null before the first <see cref="SendAsync"/>. Stacks-switchover Task 5, Fix round 2: the
@@ -119,6 +158,24 @@ public sealed class LocalComponentChannel : IComponentChannel
         IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
     {
         LastPushed = (argb, revision, scale);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>The most recent <see cref="SurfaceAssignment"/> this channel was handed, or null
+    /// before the first <see cref="AssignSurfaceAsync"/>. The SAME pattern <see cref="LastPushed"/>
+    /// and <see cref="LastInput"/> established, for the same reason: without something observable
+    /// here, "the local leg received the slot it must name in every frame" is not a checkable claim
+    /// on this leg, and §7 requires the conformance suite to assert it identically on both.</summary>
+    public SurfaceAssignment? LastAssigned { get; private set; }
+
+    /// <summary>
+    /// Records the assignment. A built-in that WRAPS this channel (<c>StackComponent</c>) implements
+    /// the interface method itself and forwards here first, so the capture still happens even though
+    /// the acting on it is the component's — the same shape <see cref="PushThemeAsync"/> already has.
+    /// </summary>
+    public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+    {
+        LastAssigned = assignment;
         return Task.CompletedTask;
     }
 

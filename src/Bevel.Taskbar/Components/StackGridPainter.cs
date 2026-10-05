@@ -74,31 +74,50 @@ internal static class StackGridPainter
     /// <summary>Inset around the grid, matching the legacy flyout's <c>Margin="2"</c>.</summary>
     internal const double Pad = 2;
 
-    /// <summary>Rows needed for a full stack. <see cref="StackViewModel.MaxItems"/> is the cap on what
-    /// a stack ever enumerates, so this is a constant rather than a function of the current item
-    /// count: a surface declares ONE intrinsic size (spec §3.3 rule 3) and must not resize itself as
-    /// files come and go.</summary>
+    /// <summary>Rows needed for a FULL stack. <see cref="StackViewModel.MaxItems"/> is the cap on
+    /// what a stack ever enumerates, so this is the maximum — the manifest declares the intrinsic
+    /// size built from it, and <see cref="RowsFor"/> narrows it to the content.</summary>
     internal const int Rows = (StackViewModel.MaxItems + Columns - 1) / Columns;
+
+    /// <summary>
+    /// Rows actually needed for <paramref name="count"/> items — 1 at minimum, because an EMPTY
+    /// folder still paints "No recent items" and a zero-height surface is not a thing the bar can
+    /// build (stacks-switchover Task 6b, bevel-kn5g).
+    ///
+    /// <para>This is the half of auto-sizing the painter can own. The other half could not exist
+    /// until Task 6b: the BAR sizes both the bitmap and the Image's logical footprint, and
+    /// <c>SurfaceFrameReader</c> refuses a frame of any other size by design — so painting fewer
+    /// rows without telling the bar would have every frame refused, silently. The component reports
+    /// <see cref="IntrinsicHeightFor"/> through an <c>IntrinsicSizeRequest</c> and paints this many
+    /// rows once the matching assignment comes back.</para>
+    /// </summary>
+    internal static int RowsFor(int count)
+        => Math.Clamp((count + Columns - 1) / Columns, 1, Rows);
 
     /// <summary>
     /// The surface's declared intrinsic (LOGICAL) size — derived from the cell geometry above rather
     /// than written out, so a cell-size change cannot leave the manifest declaring a box the grid no
     /// longer fits in.
     ///
-    /// <para><b>FIXED, and that is a known regression (bevel-kn5g, a Task 7 blocker).</b> The legacy
-    /// flyout auto-sized to its content, so a two-file stack was a two-cell flyout; this paints the
-    /// full four-row region however few files there are. Assessed and found to have no honest
-    /// in-contract fix rather than accepted: the BAR sizes both the bitmap and the Image's logical
-    /// footprint from this constant, <c>SurfaceFrameReader</c> refuses any frame of a different size
-    /// by design, and the alternatives (centre the short grid; declare one row and page) either move
-    /// the empty space or hide 12 of 16 files behind navigation the bar cannot drive. What is missing
-    /// is a component→bar "my intrinsic size is now WxH" signal — the same absent metadata channel as
-    /// the missing slot assignment (bevel-gfsi) — which is contract surface, not a painter change.
-    /// See the bead for the full reasoning.</para>
+    /// <para><b>The MANIFEST's declared size, i.e. the maximum</b> — not what every frame is painted
+    /// at. bevel-kn5g was filed because it WAS: the legacy flyout auto-sized to its content, so a
+    /// two-file stack was a two-cell flyout, while this painted the full four-row region however few
+    /// files there were, for every folder under roughly 13 items. There was no honest in-contract fix
+    /// at the time (the bar sizes both the bitmap and the Image's logical footprint from this, and
+    /// <c>SurfaceFrameReader</c> refuses any other size by design), so what was missing was a
+    /// component→bar "my intrinsic size is now WxH" signal. Task 6b added it
+    /// (<c>IntrinsicSizeRequest</c>), and <see cref="IntrinsicHeightFor"/> is what the component
+    /// reports through it.</para>
     /// </summary>
     internal const int IntrinsicWidth = (int)(Pad * 2 + Columns * CellWidth);
 
     internal const int IntrinsicHeight = (int)(Pad * 2 + Rows * CellHeight);
+
+    /// <summary>The intrinsic (LOGICAL) height for <paramref name="count"/> items — what the
+    /// component reports to the bar, and what it then paints at. Equals
+    /// <see cref="IntrinsicHeight"/> for a full stack.</summary>
+    internal static int IntrinsicHeightFor(int count)
+        => (int)(Pad * 2 + RowsFor(count) * CellHeight);
 
     // Last-resort colours for a component the bar has pushed NO tokens to (see the class doc). The
     // Win2000 defaults, so the grid is legible rather than invisible in that window.
@@ -153,9 +172,19 @@ internal static class StackGridPainter
     /// meant to prevent a different one (fix round 1). The overflow that guard was really for is
     /// handled by <see cref="MaxFrameBytes"/> instead, where it can be loud.</para>
     /// </summary>
-    internal static (int Width, int Height) DeviceSize(double scale) => (
+    internal static (int Width, int Height) DeviceSize(double scale) => DeviceSizeFor(
+        StackViewModel.MaxItems, scale);
+
+    /// <summary>
+    /// As <see cref="DeviceSize"/>, for the intrinsic size <paramref name="count"/> items need
+    /// (stacks-switchover Task 6b) — the size the component actually paints, and the size its
+    /// <c>IntrinsicSizeRequest</c> made the bar rebuild its bitmap at. The rounding rule is
+    /// unchanged and still exactly <c>SurfaceHost.DeviceSize</c>'s; what changed is which intrinsic
+    /// height goes into it.
+    /// </summary>
+    internal static (int Width, int Height) DeviceSizeFor(int count, double scale) => (
         Math.Max(1, (int)Math.Round(IntrinsicWidth * scale)),
-        Math.Max(1, (int)Math.Round(IntrinsicHeight * scale)));
+        Math.Max(1, (int)Math.Round(IntrinsicHeightFor(count) * scale)));
 
     /// <summary>
     /// The cell a tap landed on, or -1 for the gaps between cells, outside the grid, or past the last
@@ -170,12 +199,16 @@ internal static class StackGridPainter
     {
         if (count <= 0 || deviceWidth <= 0 || deviceHeight <= 0) return -1;
 
+        // Task 6b: the logical box is the one THIS many items produced, not the manifest's maximum —
+        // the same value the component reported and the bar rebuilt its bitmap at. Using the maximum
+        // here against a shrunken bitmap would scale every tap's row by up to 4x.
+        var rows = RowsFor(count);
         var logicalX = point.X * (double)IntrinsicWidth / deviceWidth;
-        var logicalY = point.Y * (double)IntrinsicHeight / deviceHeight;
+        var logicalY = point.Y * (double)IntrinsicHeightFor(count) / deviceHeight;
 
         var column = (int)Math.Floor((logicalX - Pad) / CellWidth);
         var row = (int)Math.Floor((logicalY - Pad) / CellHeight);
-        if (column < 0 || column >= Columns || row < 0 || row >= Rows) return -1;
+        if (column < 0 || column >= Columns || row < 0 || row >= rows) return -1;
 
         var index = row * Columns + column;
         return index < count ? index : -1;
@@ -205,7 +238,12 @@ internal static class StackGridPainter
         // but it does so with a message that says nothing about surfaces.
         Dispatcher.UIThread.VerifyAccess();
 
-        var (deviceWidth, deviceHeight) = DeviceSize(scale);
+        // Task 6b: as tall as the content needs. The bar was told this height through an
+        // IntrinsicSizeRequest and rebuilt its bitmap at it; a frame painted before that round trip
+        // completes is simply not published (StackComponent.PublishFrame gates on the assignment's
+        // device size), so the two can never blit at mismatched sizes.
+        var logicalHeight = IntrinsicHeightFor(cells.Count);
+        var (deviceWidth, deviceHeight) = DeviceSizeFor(cells.Count, scale);
         // Compared in PIXELS: (long)w * h cannot overflow for int operands, where the byte form
         // (`* 4`) wraps negative at int.MaxValue square and skipped this branch entirely — see
         // MaxFramePixels' own doc, and the three sibling instances it names.
@@ -222,14 +260,14 @@ internal static class StackGridPainter
         }
 
         var root = BuildTree(cells, focusedIndex, argb);
-        root.Measure(new Size(IntrinsicWidth, IntrinsicHeight));
-        root.Arrange(new Rect(0, 0, IntrinsicWidth, IntrinsicHeight));
+        root.Measure(new Size(IntrinsicWidth, logicalHeight));
+        root.Arrange(new Rect(0, 0, IntrinsicWidth, logicalHeight));
 
         // The dpi vector is derived from the ACTUAL device size rather than from `scale`, so the
         // arranged logical tree fills the bitmap exactly even where Math.Round moved the device size
         // off intrinsic*scale (98 * 1.25 = 122.5 → 122, i.e. an effective 1.2449).
         var dpi = new Vector(
-            96.0 * deviceWidth / IntrinsicWidth, 96.0 * deviceHeight / IntrinsicHeight);
+            96.0 * deviceWidth / IntrinsicWidth, 96.0 * deviceHeight / logicalHeight);
 
         using var target = new RenderTargetBitmap(new PixelSize(deviceWidth, deviceHeight), dpi);
         target.Render(root);
@@ -284,7 +322,7 @@ internal static class StackGridPainter
                 ItemWidth = CellWidth,
                 ItemHeight = CellHeight,
                 Width = Columns * CellWidth,
-                Height = Rows * CellHeight,
+                Height = RowsFor(cells.Count) * CellHeight,
             };
             for (var i = 0; i < cells.Count && i < Columns * Rows; i++)
                 grid.Children.Add(BuildCell(cells[i], i == focusedIndex, text, shadow, highlight));
@@ -296,7 +334,7 @@ internal static class StackGridPainter
         return new Border
         {
             Width = IntrinsicWidth,
-            Height = IntrinsicHeight,
+            Height = IntrinsicHeightFor(cells.Count),
             Padding = new Thickness(Pad),
             Child = content,
         };
