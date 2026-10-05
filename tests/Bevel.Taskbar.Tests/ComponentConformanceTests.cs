@@ -50,13 +50,24 @@ public class ComponentConformanceTests
     /// <c>ConnectAsync</c>'s return value, which the cache already makes order-independent by design
     /// (ambiguity #3 in the original brief — the one-shot publish deliberately races ahead of connect).
     /// </param>
+    /// <param name="publish">Task 2 (bevel-k3pr): the exact <see cref="ComponentState"/> each leg
+    /// should produce on connect, when a test cares about more than the default folder-settings
+    /// state — e.g. a published <see cref="ComponentState.AccessibleName"/>/<see
+    /// cref="ComponentState.Tooltip"/>. Null (the default) keeps every existing caller's behaviour:
+    /// the folder-settings state the local projection and the remote peer's publish already built.
+    /// Threading the SAME <paramref name="publish"/> through both legs (rather than two separate
+    /// per-kind constructions) is what lets a test written once assert identically on both — the
+    /// local leg returns it verbatim from its projection function; the remote leg round-trips it
+    /// through a real <c>StatePublish</c> envelope over the wire.</param>
     private static (IComponentChannel Channel, IDisposable Scope) Make(
-        string kind, ComponentInstance inst, Action<IComponentChannel>? beforeStart = null)
+        string kind, ComponentInstance inst, Action<IComponentChannel>? beforeStart = null,
+        ComponentState? publish = null)
     {
         if (kind == "local")
         {
-            var local = new LocalComponentChannel(
-                i => new ComponentState(i.InstanceId,
+            var local = new LocalComponentChannel(i => publish is { } p && p.InstanceId == i.InstanceId
+                ? p
+                : new ComponentState(i.InstanceId,
                     new Dictionary<string, string> { ["folder"] = i.Settings.GetValueOrDefault("folder", "") },
                     false));
             beforeStart?.Invoke(local);
@@ -66,7 +77,7 @@ public class ComponentConformanceTests
         // Start() is separate from the constructor on purpose: an assertion thrown inside a ctor
         // leaves the half-built scope unreachable by `using`, so the bus is never disposed and the
         // test host hangs on NetMQ's threads.
-        var scope = new RemoteScope(inst);
+        var scope = new RemoteScope(inst, publish);
         beforeStart?.Invoke(scope.Channel);
         try { scope.Start(inst); }
         catch { scope.Dispose(); throw; }
@@ -84,17 +95,24 @@ public class ComponentConformanceTests
         private readonly ComponentBusServer _bus;
         private readonly DealerSocket _peer = new();
         private readonly int _port;
+        private readonly ComponentState? _publish;
         public RemoteComponentChannel Channel { get; }
 
         /// <summary>Allocates only. Anything that can throw belongs in <see cref="Start"/>.</summary>
-        public RemoteScope(ComponentInstance inst)
+        public RemoteScope(ComponentInstance inst, ComponentState? publish = null)
         {
             _bus = new ComponentBusServer(Nonce, Cap);
             _port = _bus.BindLoopback();
             Channel = new RemoteComponentChannel(_bus, "peer-" + inst.InstanceId, connectTimeoutMs: 4000);
+            _publish = publish;
         }
 
-        /// <summary>Handshakes and publishes the instance's state, as a real component process would.</summary>
+        /// <summary>Handshakes and publishes the instance's state, as a real component process would.
+        /// With no <see cref="_publish"/> override, sends the default folder-settings state every
+        /// pre-existing caller already relied on; otherwise round-trips the GIVEN
+        /// <see cref="ComponentState"/> through a real <c>StatePublish</c> envelope, AccessibleName
+        /// and Tooltip included — see <see cref="Make"/>'s own doc on why this is the same object
+        /// the local leg returns verbatim.</summary>
         public void Start(ComponentInstance inst)
         {
             var identity = "peer-" + inst.InstanceId;
@@ -103,8 +121,24 @@ public class ComponentConformanceTests
             _peer.SendFrame(ComponentBusServer.BuildHello(inst.InstanceId, Nonce, Cap, 1));
             Assert.True(_bus.WaitForPeer(identity, TimeSpan.FromSeconds(5)));
 
-            var env = new ComponentEnvelope { State = new StatePublish { InstanceId = inst.InstanceId } };
-            env.State.Values.Add("folder", inst.Settings.GetValueOrDefault("folder", ""));
+            StatePublish statePublish;
+            if (_publish is { } p)
+            {
+                statePublish = new StatePublish { InstanceId = p.InstanceId, Inert = p.Inert };
+                foreach (var (key, value) in p.Values) statePublish.Values.Add(key, value);
+                // proto3 `optional`: only SET the field when the given state actually published one,
+                // so a null AccessibleName/Tooltip round-trips as "not published" (HasX false) rather
+                // than as an empty string.
+                if (p.AccessibleName is not null) statePublish.AccessibleName = p.AccessibleName;
+                if (p.Tooltip is not null) statePublish.Tooltip = p.Tooltip;
+            }
+            else
+            {
+                statePublish = new StatePublish { InstanceId = inst.InstanceId };
+                statePublish.Values.Add("folder", inst.Settings.GetValueOrDefault("folder", ""));
+            }
+
+            var env = new ComponentEnvelope { State = statePublish };
             _peer.SendFrame(env.ToByteArray());
         }
 
@@ -364,6 +398,64 @@ public class ComponentConformanceTests
                 Assert.Equal(ComponentEnvelope.PayloadOneofCase.Theme, second!.PayloadCase);
                 Assert.Equal(5u, second.Theme.Revision);
             }
+        }
+    }
+
+    /// <summary>
+    /// Task 2 (bevel-k3pr), Step 1.5: a component publishing its OWN accessible name must have it
+    /// observable through <c>ConnectAsync</c>'s returned state on BOTH the local and the remote leg
+    /// — the defect this task closes is <c>ComponentSlot.Live</c> always announcing
+    /// <c>type.DisplayName</c> regardless of what the instance itself published.
+    ///
+    /// <para>This discriminates genuinely on both legs, not trivially (see this class's own
+    /// <see cref="Pushing_a_theme_reaches_a_remote_peer_as_a_ThemePush_envelope"/> doc on why that
+    /// matters): on the LOCAL leg, breaking <c>Make</c>'s forwarding of <paramref name="kind"/>'s
+    /// published <c>ComponentState</c> — e.g. reverting to the unconditional folder-only
+    /// construction — makes <c>state.AccessibleName</c> null and this assertion fails. On the
+    /// REMOTE leg, removing <c>RemoteComponentChannel.HandleState</c>'s mapping of
+    /// <c>StatePublish.AccessibleName</c> onto <c>ComponentState.AccessibleName</c> has the
+    /// identical effect — verified by temporarily deleting each path in turn and watching this
+    /// theory fail on exactly the leg whose path was removed, and only that leg.</para>
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_components_published_accessible_name_is_observable_on_either_channel_leg(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var published = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Downloads", Tooltip: "/Users/x/Downloads");
+        var (ch, scope) = Make(kind, inst, publish: published);
+        using (scope)
+        await using (ch)
+        {
+            var state = await ch.ConnectAsync(inst, CancellationToken.None);
+            Assert.Equal("Downloads", state.AccessibleName);
+            Assert.Equal("/Users/x/Downloads", state.Tooltip);
+        }
+    }
+
+    /// <summary>
+    /// The negative half of the conformance pair above, on the SAME two legs: a component that
+    /// publishes NEITHER field must round-trip as null (not empty string) on both — which is what
+    /// lets <c>ComponentSlot.ApplyIdentity</c> fall back to the manifest DisplayName (Review Focus
+    /// 4) rather than seeing a published-but-empty name. Genuinely discriminating on the remote leg
+    /// specifically: proto3 `optional` presence (<c>HasAccessibleName</c>/<c>HasTooltip</c>) is what
+    /// RemoteComponentChannel.HandleState must check — mapping the plain field unconditionally would
+    /// still read back as <c>""</c>, not null, and this assertion is what would catch that.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_component_publishing_neither_field_round_trips_as_null_not_empty_on_either_leg(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var published = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false);
+        var (ch, scope) = Make(kind, inst, publish: published);
+        using (scope)
+        await using (ch)
+        {
+            var state = await ch.ConnectAsync(inst, CancellationToken.None);
+            Assert.Null(state.AccessibleName);
+            Assert.Null(state.Tooltip);
         }
     }
 

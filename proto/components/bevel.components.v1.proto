@@ -26,6 +26,14 @@ message StatePublish {
   string instance_id = 1;
   map<string, string> values = 2;
   bool inert = 3;
+  // Per-instance accessible name and tooltip (stacks-switchover contract decision 2): explicit,
+  // optional, additive fields — not reserved keys inside `values` — so a folder stack can announce
+  // its own folder's name instead of the generic manifest DisplayName, and can republish either one
+  // when it changes. `optional` (proto3 presence) lets the bar tell "not published" from "published
+  // empty", which is what lets ComponentSlot.Live and the bar's live-update path fall back to the
+  // manifest's DisplayName instead of announcing nothing.
+  optional string accessible_name = 4;
+  optional string tooltip = 5;
 }
 
 message InputEvent {

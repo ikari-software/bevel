@@ -843,6 +843,18 @@ public sealed class ComponentBarHost : IAsyncDisposable
             return;
         }
 
+        // Task 2 (bevel-k3pr): a LATER publish can rename or re-tooltip a live slot — the case a
+        // folder stack actually relies on when the user renames its folder. Updates the already-
+        // built host in place, through the SAME fallback ComponentSlot.Live itself uses at build
+        // time, so a publish that stops sending AccessibleName falls back to the manifest
+        // DisplayName again rather than freezing on whatever name was announced first.
+        if (_slots.Find(s => s.InstanceId == state.InstanceId && !s.IsInert) is { } liveSlot &&
+            _liveInstances.TryGetValue(state.InstanceId, out var instance) &&
+            _registry.TryResolve(instance.TypeId, out var type))
+        {
+            ComponentSlot.ApplyIdentity(liveSlot.Content, state, type);
+        }
+
         // A hand-built ComponentState can have a null Values (see ComponentState's own doc, and the
         // one other place the renderer already guards this) — nothing to apply, and nothing to
         // throw over.

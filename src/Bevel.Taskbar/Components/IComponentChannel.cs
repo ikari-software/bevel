@@ -5,8 +5,21 @@ namespace Bevel.Taskbar.Components;
 /// <summary>
 /// One instance's live state: current values for its view's primitive keys. <paramref name="Inert"/>
 /// marks a failed or quarantined component, whose slot renders a placeholder rather than stale content.
+///
+/// <para><paramref name="AccessibleName"/> and <paramref name="Tooltip"/> are explicit optional
+/// members, not reserved keys inside <paramref name="Values"/> (stacks-switchover contract decision
+/// 2) — they are per-instance (a folder stack's name is its folder's name) and dynamic (a rename
+/// republishes them), which rules out a manifest field; but a `$name`-style reserved prefix inside a
+/// dictionary whose keys are otherwise author-chosen is implicit magic that would need its own
+/// validator rule to stop a component from colliding with it. Both default to null so every existing
+/// construction site (tests included) keeps compiling. Null means "nothing published yet/this
+/// publish" — <see cref="ComponentSlot.Live"/> and <c>ComponentBarHost.ApplyState</c> fall back to the
+/// manifest's <c>DisplayName</c> for the name, and show no tooltip at all, rather than announcing or
+/// displaying empty.</para>
 /// </summary>
-public sealed record ComponentState(string InstanceId, IReadOnlyDictionary<string, string> Values, bool Inert);
+public sealed record ComponentState(
+    string InstanceId, IReadOnlyDictionary<string, string> Values, bool Inert,
+    string? AccessibleName = null, string? Tooltip = null);
 
 /// <summary>A semantic input event the bar forwards to a component. The bar handled the gesture.</summary>
 public sealed record ComponentInput(string InstanceId, string PrimitiveKey, string Kind);

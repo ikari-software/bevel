@@ -171,7 +171,12 @@ public sealed class RemoteComponentChannel : IComponentChannel
         var state = new ComponentState(
             statePublish.InstanceId,
             new Dictionary<string, string>(statePublish.Values),
-            statePublish.Inert);
+            statePublish.Inert,
+            // proto3 `optional` gives these HasX presence: a peer that never sets the field maps to
+            // null (not published), not empty string — which is what lets ComponentSlot.Live and the
+            // bar's live-update path fall back to the manifest DisplayName (Review Focus 4).
+            statePublish.HasAccessibleName ? statePublish.AccessibleName : null,
+            statePublish.HasTooltip ? statePublish.Tooltip : null);
 
         lock (_gate)
         {

@@ -234,6 +234,123 @@ public class TaskbarAccessibilityTests
         Assert.DoesNotContain(type.Id, name);
     }
 
+    // ── A component's own accessible name and tooltip (Task 2, bevel-k3pr) ──
+    // ComponentSlot.Live used to set the automation name to type.DisplayName unconditionally, so
+    // every stack instance announced as "Folder stack" regardless of which folder it showed — the
+    // exact P0 defect bevel-k3pr named. ComponentState.AccessibleName/Tooltip are explicit optional
+    // members (stacks-switchover contract decision 2), not reserved keys inside Values.
+
+    [AvaloniaFact]
+    public void A_live_slot_announces_the_components_own_published_accessible_name()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+        var state = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Downloads");
+
+        var slot = ComponentSlot.Live(inst, type, state, ComponentSizing.Content, glyphSize: 16, _ => { });
+
+        Assert.Equal("Downloads", AutomationProperties.GetName(slot.Content));
+    }
+
+    /// <summary>
+    /// Review Focus 4: with no AccessibleName published, the slot must fall back to the manifest's
+    /// DisplayName — never empty, never the raw reverse-DNS TypeId, for the identical reason
+    /// <see cref="ComponentSlot.Inert"/>'s own fallback does (a screen reader should not read
+    /// <c>run.bevel.stack</c> aloud). Unlike Inert's case, the manifest here is ALWAYS resolved
+    /// (Live is only ever called with one), so there is no further fallback to the raw id.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_live_slot_falls_back_to_the_manifest_display_name_when_no_accessible_name_is_published()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+        var state = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false);
+
+        var slot = ComponentSlot.Live(inst, type, state, ComponentSizing.Content, glyphSize: 16, _ => { });
+
+        var name = AutomationProperties.GetName(slot.Content);
+        Assert.False(string.IsNullOrEmpty(name));
+        Assert.Equal(type.DisplayName, name);
+        Assert.DoesNotContain(type.Id, name);
+    }
+
+    [AvaloniaFact]
+    public void A_live_slots_tooltip_follows_the_published_tooltip_and_is_absent_when_unpublished()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+
+        var published = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            Tooltip: "/Users/x/Downloads");
+        var withTooltip = ComponentSlot.Live(inst, type, published, ComponentSizing.Content, 16, _ => { });
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(withTooltip.Content));
+
+        // Absent, not an empty bubble: no Tooltip property was ever set.
+        var unpublished = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false);
+        var withoutTooltip = ComponentSlot.Live(inst, type, unpublished, ComponentSizing.Content, 16, _ => { });
+        Assert.Null(ToolTip.GetTip(withoutTooltip.Content));
+    }
+
+    /// <summary>
+    /// Depends on Task 1's live-state plumbing. A LATER publish must be able to rename an
+    /// already-live slot and change its tooltip — the case a folder stack actually relies on when
+    /// the user renames its folder while the bar is running. Driven through
+    /// <see cref="ComponentBarHost"/>'s production entry point (ApplyAsync + a real StateChanged
+    /// publish from a channel double), not by calling ComponentSlot.ApplyIdentity directly — mirrors
+    /// ComponentLiveStateTests' pattern for the same reason: it proves the host's routing, not just
+    /// the helper method.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_later_publish_renames_an_already_live_slot_and_updates_its_tooltip()
+    {
+        var type = StackComponentManifest.Create();
+        var registry = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        IdentityChannel? channel = null;
+        registry.Register(type, _ => channel = new IdentityChannel());
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(registry, new ComponentHealth(), () => geometry);
+        var inst = new ComponentInstance(ComponentInstance.NewId(), type.Id, new Dictionary<string, string>(), true);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        var slot = host.Slots.Single();
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Null(ToolTip.GetTip(slot.Content));
+
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Downloads", Tooltip: "/Users/x/Downloads"));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal("Downloads", AutomationProperties.GetName(slot.Content));
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(slot.Content));
+        Assert.Same(slot, host.Slots.Single());   // still the same ComponentSlot — no rebuild
+
+        // A later publish that stops sending AccessibleName falls back to the manifest DisplayName
+        // again, rather than freezing on whatever name was announced first.
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Null(ToolTip.GetTip(slot.Content));
+    }
+
+    /// <summary>A channel whose only job is to let a test publish an arbitrary ComponentState after
+    /// connect — mirrors ComponentLiveStateTests.StateChannel, kept local to this file's own test.</summary>
+    private sealed class IdentityChannel : IComponentChannel
+    {
+        public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+            => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), Inert: false));
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, CancellationToken ct)
+            => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Raise(ComponentState state) => StateChanged?.Invoke(state);
+    }
+
     // ── Test doubles ─────────────────────────────────────────────────────
 
     /// <summary>Tray host exposing a single item, so the view realizes exactly one tray Image.</summary>

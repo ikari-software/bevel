@@ -72,9 +72,35 @@ public sealed class ComponentSlot
             // component two tab stops — one that does nothing (the host had no KeyDown/Tapped handler
             // of its own) and one that works. The host is a layout/automation-name container only.
         };
-        AutomationProperties.SetName(host, type.DisplayName);
+        ApplyIdentity(host, state, type);
         TaskbarComponentsPanel.SetSizing(host, effectiveSizing);
         return new ComponentSlot(inst.InstanceId, inst.TypeId, inert: false, host);
+    }
+
+    /// <summary>
+    /// Sets a live slot host's accessible name and tooltip from <paramref name="state"/> — shared by
+    /// <see cref="Live"/> (build time) and <c>ComponentBarHost.ApplyState</c> (a later publish, Task
+    /// 1/Review Focus 4: a component may rename itself, e.g. a stack whose folder was renamed).
+    ///
+    /// <para>Review Focus 4: when <see cref="ComponentState.AccessibleName"/> is null or empty, the
+    /// name falls back to <paramref name="type"/>'s <c>DisplayName</c> — never empty, never the raw
+    /// reverse-DNS <c>TypeId</c>, for the identical reason <see cref="Inert"/>'s own fallback prefers
+    /// a display name over a string like <c>run.bevel.stack</c> a screen reader should not read
+    /// aloud. Unlike <see cref="Inert"/>, <paramref name="type"/> here is never null — <see
+    /// cref="Live"/> is only ever called with an already-resolved manifest — so there is no further
+    /// fallback to a raw id.</para>
+    ///
+    /// <para>The tooltip is set only when <see cref="ComponentState.Tooltip"/> is non-empty — absent
+    /// rather than present-but-empty when nothing was published, so a slot with no tooltip shows
+    /// none at all instead of an empty bubble.</para>
+    /// </summary>
+    internal static void ApplyIdentity(Control host, ComponentState state, ComponentManifest type)
+    {
+        var name = string.IsNullOrEmpty(state.AccessibleName) ? type.DisplayName : state.AccessibleName;
+        AutomationProperties.SetName(host, name);
+
+        if (string.IsNullOrEmpty(state.Tooltip)) ToolTip.SetTip(host, null);
+        else ToolTip.SetTip(host, state.Tooltip);
     }
 
     /// <summary>
