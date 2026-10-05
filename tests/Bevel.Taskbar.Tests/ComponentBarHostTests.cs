@@ -624,6 +624,85 @@ public class ComponentBarHostTests
     /// <summary>A channel whose <c>ConnectAsync</c> parks until the test releases it, so a dispose can
     /// be interleaved at exactly the point Finding 1 names — inside the one genuinely long await the
     /// apply holds <c>_applyGate</c> across.</summary>
+    /// <summary>
+    /// Fix round 4, finding F1: a component that retires itself WHILE an apply is in flight must not
+    /// be resurrected by that apply's reuse path.
+    ///
+    /// <para><c>ReusableSlots</c> runs on the apply thread and captures the live slot; between then
+    /// and the UI-thread hop that installs it, a published <c>Inert: true</c> can retire that slot —
+    /// swapping in the placeholder and dropping the render targets. Reinstating the captured control
+    /// then put a slot on the bar that LOOKS live, is reattached to the panel, and is permanently
+    /// deaf to every later publish, because nothing re-records what the retirement removed.</para>
+    ///
+    /// <para>Staged deterministically rather than raced: a second instance's <c>ConnectAsync</c> is
+    /// gated open, which is the window, and the retirement is published and pumped inside it.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_component_that_retires_itself_during_an_apply_is_not_resurrected_by_reuse()
+    {
+        using var connectEntered = new ManualResetEventSlim(false);
+        using var releaseConnect = new ManualResetEventSlim(false);
+
+        var r = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        PublishChannel? reused = null;
+        r.Register(GreedyManifest("test.reused"), _ => reused = new PublishChannel());
+        r.Register(GreedyManifest("test.gated"), _ => new GatedChannel(connectEntered, releaseConnect));
+
+        var geometry = new BarGeometry(1);
+        await using var host = new ComponentBarHost(r, new ComponentHealth(), () => geometry);
+
+        var a = new ComponentInstance("a", "test.reused", new Dictionary<string, string>(), true);
+        var b = new ComponentInstance("b", "test.gated", new Dictionary<string, string>(), true);
+
+        // First apply: only A, so it is live and reusable when the second apply starts.
+        await host.ApplyAsync(new[] { a }, CancellationToken.None);
+        Assert.False(Assert.Single(host.Slots).IsInert);
+
+        // Second apply with A UNCHANGED (so the reuse path takes it) plus B, whose ConnectAsync
+        // blocks — that block is the window ReusableSlots' result sits in.
+        releaseConnect.Reset();
+        var apply = Task.Run(() => host.ApplyAsync(new[] { a, b }, CancellationToken.None));
+        Assert.True(connectEntered.Wait(TimeSpan.FromSeconds(10)), "the apply never reached the gated connect");
+
+        // A retires itself INSIDE that window, and the retirement is applied on this (UI) thread.
+        reused!.Raise(new ComponentState(a.InstanceId, new Dictionary<string, string>(), Inert: true));
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(host.Slots.Single(s => s.InstanceId == a.InstanceId).IsInert,
+            "the premise: the publish really did retire A before the apply finished");
+
+        releaseConnect.Set();
+        for (var i = 0; i < 400 && !apply.IsCompleted; i++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            await Task.Delay(5);
+        }
+        Dispatcher.UIThread.RunJobs();
+        await apply;
+
+        Assert.True(host.Slots.Single(s => s.InstanceId == a.InstanceId).IsInert,
+            "the apply resurrected a component that had retired itself mid-flight — the slot looks "
+            + "live and is deaf to every publish, because its render targets were dropped with the "
+            + "retirement and the reuse path never re-records them");
+    }
+
+    /// <summary>A channel the test can publish arbitrary state through after connect.</summary>
+    private sealed class PublishChannel : IComponentChannel
+    {
+        public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double
+        public event Action<SurfaceFrame>? FrameReady;
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public void Raise(ComponentState state) => StateChanged?.Invoke(state);
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+            => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), false));
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+            => Task.CompletedTask;
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     private sealed class GatedChannel : IComponentChannel
     {
         private readonly ManualResetEventSlim _entered;

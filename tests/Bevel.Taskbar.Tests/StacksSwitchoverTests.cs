@@ -266,6 +266,41 @@ public class StacksSwitchoverTests : IDisposable
     }
 
     /// <summary>
+    /// The half of the no-teardown fix a user actually NOTICES: an open flyout survives a settings
+    /// change. Every other assertion about reuse (same slot, same control, same bitmap, cue intact)
+    /// passed while the panel still cleared and re-added its children — measured, mutating the panel
+    /// to always rebuild passed 780/780 — because detaching and reattaching the identical control is
+    /// invisible to a reference comparison and fatal to an open popup.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_settings_change_does_not_close_an_open_stack_flyout()
+    {
+        var settings = new BevelSettings { TaskbarStacks = new[] { _dir } };
+        settings.TaskbarComponents = TaskbarComponentsMigration.BuildDefaultList(settings);
+
+        var (view, window) = await ShowBarAsync();
+        var host = view.ComponentHost!;
+        var slot = Assert.Single(host.Slots);
+        var anchor = Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[0]);
+        var flyout = Assert.IsType<Flyout>(anchor.Flyout);
+
+        flyout.ShowAt(anchor);
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(flyout.IsOpen, "the premise: the flyout really is open before the settings change");
+
+        view.ApplyComponentRegion(settings);
+        await ComposedStackRig.PumpAsync(() => false, TimeSpan.FromMilliseconds(600));
+
+        Assert.True(flyout.IsOpen,
+            "a settings change closed the open stack flyout — the panel rebuilt its children, which "
+            + "detaches and reattaches even a slot that was reused unchanged");
+
+        flyout.Hide();
+        Dispatcher.UIThread.RunJobs();
+        window.Close();
+    }
+
+    /// <summary>
     /// The other half: a settings change that REALLY changes this instance still rebuilds it. A
     /// reuse check that matched everything would pass the test above and silently freeze the bar
     /// against its own settings.

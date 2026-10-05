@@ -577,7 +577,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // routing it through the catch would charge the health budget for a no-op.
             if (reusable.TryGetValue(inst.InstanceId, out var kept))
             {
-                plans.Add((inst, () => kept));
+                plans.Add((inst, () => ReuseIfStillLive(inst, kept, type)));
                 continue;
             }
 
@@ -806,18 +806,35 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// component was constructed from. Visibility because a hidden instance contributes no slot at
     /// all. Effective sizing because the normalizer can DEMOTE a greedy component when another one
     /// appears (spec §4.2), and that demotion is baked into the slot's host when it is built. Glyph
-    /// size because the taskbar's button-size tier is baked in the same way — a user changing button
-    /// size must see the icons change, which is exactly the kind of settings change this method must
-    /// NOT short-circuit. Anything not in this list is either immaterial to the control or already
-    /// pushed to the live component by another path (theme and scale go out through
-    /// <see cref="OnThemeChanged"/>).</para>
+    /// size is FORWARD-LOOKING, and says so because the reason first given for it was wrong: the
+    /// tier is baked into the slot the same way, so a user changing button size would have to see the
+    /// icons change — except that today it cannot move. <c>Geometry.TaskIconSize</c> is a constant 16
+    /// in production: <c>TaskbarWindow.ContributeHeight</c> has no caller, and
+    /// <c>TaskbarTheme.Configure</c> writes only the static default. The clause stays because it is
+    /// correct and costs one integer compare, not because it currently fires.
+    ///
+    /// <para>TWO TRAPS for whoever wires the button-size tier up. (1) <c>ApplyLiveSettings</c> calls
+    /// <c>ApplyComponentRegion</c> BEFORE its button-size branch, so on the apply that changes the
+    /// tier this method still reads the OLD glyph size and reuses — the region needs re-applying
+    /// after the tier is configured, or the icons lag one settings change behind. (2) Small and
+    /// Normal both map to 16, so a test that toggles between those two proves nothing; use Large.</para>
+    ///
+    /// <para>Anything not in this list is either immaterial to the control or already pushed to the
+    /// live component by another path (theme and scale go out through <see cref="OnThemeChanged"/>).</para>
     ///
     /// <para>Runs on the apply thread, before any teardown, and reads <see cref="_slots"/> /
-    /// <see cref="_liveInstances"/> — both UI-thread-owned. Safe here specifically because
-    /// <c>_applyGate</c> is held and the previous apply's UI-thread hop was awaited to completion,
-    /// so no apply is mutating them; the only other writer is <see cref="TransitionToInert"/>, whose
-    /// effect is to REMOVE a live instance, and a race with it can at worst lose a reuse and rebuild,
-    /// never reuse something it has retired.</para>
+    /// <see cref="_liveInstances"/> / <see cref="_builtWith"/> — all three UI-thread-owned. No apply
+    /// is mutating them (<c>_applyGate</c> is held and the previous apply's UI-thread hop was awaited
+    /// to completion), but <see cref="TransitionToInert"/> is a second writer that can run at ANY
+    /// point after this method returns, so what comes back is a CANDIDATE set and nothing more.
+    ///
+    /// <para>An earlier version of this paragraph claimed a race here "can at worst lose a reuse and
+    /// rebuild, never reuse something it has retired". That was false, and worse than false: it was a
+    /// sentence standing in for synchronisation on three cross-thread collections. The guarantee now
+    /// lives in <see cref="ReuseIfStillLive"/>, which re-asks on the UI thread at the moment each
+    /// slot is installed — serialized against <see cref="TransitionToInert"/> by the dispatcher —
+    /// and a retirement there wins. Read this method as "which slots are worth trying to keep", never
+    /// as a decision.</para></para>
     /// </summary>
     private Dictionary<string, ComponentSlot> ReusableSlots(NormalizedList normalized)
     {
@@ -848,6 +865,45 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 reusable[inst.InstanceId] = slot;
         }
         return reusable;
+    }
+
+    /// <summary>
+    /// The reuse decision, RE-TAKEN on the UI thread at the moment the slot is installed.
+    ///
+    /// <para><b>This is the synchronisation, not a comment</b> (Task 7 fix round 4, finding F1).
+    /// <see cref="ReusableSlots"/> runs on the apply thread and can only ever produce a CANDIDATE
+    /// set: between it and this call the apply does real work (teardown, a factory, a ConnectAsync
+    /// per new instance), and <see cref="TransitionToInert"/> can land in that window — a component
+    /// publishing <c>Inert: true</c> retires its slot, swaps the inert placeholder into
+    /// <see cref="_slots"/> and drops its render targets. Installing the captured slot regardless
+    /// resurrected a retired component as a control that LOOKS live, is reattached to the panel, and
+    /// is permanently deaf to every publish, because nothing re-records the targets
+    /// <see cref="TransitionToInert"/> removed. Staged and measured:
+    /// <c>inertAfterTransition=True inertAfterApply=False resurrectedOldControl=True</c>.
+    ///
+    /// <para>Both this method and <see cref="TransitionToInert"/> run on the UI thread, so the check
+    /// and the retirement are serialized by the dispatcher — which is what makes re-asking here an
+    /// actual guarantee rather than a narrower race. Unreachable today (no registered component
+    /// publishes <c>Inert: true</c>) and live the moment one that can report a hang is registered,
+    /// which is precisely the kind of thing that must not be left to a comment asserting it cannot
+    /// happen.</para>
+    ///
+    /// <para>A retirement WINS: the component said it is inert, and this apply carries no newer
+    /// information about it — it never reconnected, by construction.</para>
+    /// </summary>
+    private ComponentSlot ReuseIfStillLive(ComponentInstance inst, ComponentSlot kept, ComponentManifest type)
+    {
+        // Still live AND still the very slot we captured: a slot replaced by anything else in the
+        // meantime is not ours to reinstate either.
+        if (_liveInstances.ContainsKey(inst.InstanceId)
+            && _slots.Find(s => s.InstanceId == inst.InstanceId) is { } current
+            && ReferenceEquals(current, kept))
+            return kept;
+
+        // Retired mid-apply. Prefer the placeholder TransitionToInert already built — it is the one
+        // the user is looking at — and fall back to an equivalent one if the slot has gone entirely.
+        return _slots.Find(s => s.InstanceId == inst.InstanceId && s.IsInert)
+               ?? ComponentSlot.Inert(inst, "This component stopped responding.", type);
     }
 
     /// <summary>Value equality for the two things a component is constructed from — settings are a
