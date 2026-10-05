@@ -89,7 +89,22 @@ public partial class TaskbarView : UserControl
     // open. A depth counter lets nested/overlapping menus (Start menu + a task menu) coexist without one
     // closing dropping key focus the other still needs. Flyouts are wired once each (deduped).
     private int _menuScopeDepth;
-    private readonly HashSet<Avalonia.Controls.Primitives.FlyoutBase> _scopedFlyouts = new();
+    /// <summary>
+    /// Flyouts already wired into the menu scope, so each is subscribed exactly once.
+    ///
+    /// <para>WEAK keys (Task 7 fix round 1). This set used to hold strong references, which was
+    /// harmless while every entry was one of the handful of flyouts built with the view and living
+    /// as long as it. Component slots changed that: <see cref="ScopeComponentFlyouts"/> runs on
+    /// every apply, and every apply REPLACES each slot's controls — so a settings change or a live
+    /// component list edit left the old slot's <c>Flyout</c> pinned here forever, together with the
+    /// whole control tree it anchors. A conditional weak table lets a retired flyout be collected
+    /// while still answering "have I wired this one?" for the live ones.</para>
+    /// </summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        Avalonia.Controls.Primitives.FlyoutBase, object> _scopedFlyouts = new();
+    /// <summary>The value for every <see cref="_scopedFlyouts"/> entry — the table is a set, and
+    /// only its keys carry meaning.</summary>
+    private static readonly object Sentinel = new();
     private IntPtr _startHotkeyMonitor;   // native global Ctrl+Esc / Option+Esc monitor token (macOS)
 
     public TaskbarView()
@@ -1474,7 +1489,11 @@ public partial class TaskbarView : UserControl
     /// popover drives the become-key flip just like the Start menu does.</summary>
     private void WireFlyoutScope(Avalonia.Controls.Primitives.FlyoutBase? flyout)
     {
-        if (flyout is null || !_scopedFlyouts.Add(flyout)) return;
+        if (flyout is null) return;
+        // TryAdd is the dedupe: false means this flyout is already wired. The handlers below keep
+        // the flyout alive through their closures either way, so the weak key buys nothing until
+        // the flyout itself is dropped — which is exactly the case that used to leak.
+        if (!_scopedFlyouts.TryAdd(flyout, Sentinel)) return;
         flyout.Opened += (_, _) => EnterMenuScope();
         flyout.Closed += (_, _) => ExitMenuScope();
     }

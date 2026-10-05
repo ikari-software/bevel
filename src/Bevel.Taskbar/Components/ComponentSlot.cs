@@ -2,6 +2,7 @@ using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Layout;
+using Avalonia.LogicalTree;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Bevel.Core.Components;
 
@@ -106,6 +107,25 @@ public sealed class ComponentSlot
 
         if (string.IsNullOrEmpty(state.Tooltip)) ToolTip.SetTip(host, null);
         else ToolTip.SetTip(host, state.Tooltip);
+
+        // ... and onto the thing a user actually LANDS on (Task 7 fix round 1). The host is not
+        // focusable by design (see Live), so a name here alone names a container nobody can reach:
+        // probed, the slot's tab stops reported an automation name of "" while the invisible
+        // container held "Downloads". The legacy stacks block had no such split — the one button was
+        // the one named thing, carrying both the name and the tooltip.
+        //
+        // Applied only where the primitive supplied no name of its own, so a self-describing
+        // primitive keeps its own (the "New items" cue must not be renamed to the folder). A
+        // component declaring several unnamed tab stops gets the slot's name on each, which is
+        // imprecise but strictly better than several unnamed ones; a per-primitive accessible name
+        // is a vocabulary question, not this fix's.
+        foreach (var child in host.GetSelfAndLogicalDescendants().OfType<Control>())
+        {
+            if (!child.Focusable || !string.IsNullOrEmpty(AutomationProperties.GetName(child))) continue;
+            AutomationProperties.SetName(child, name);
+            if (!string.IsNullOrEmpty(state.Tooltip) && ToolTip.GetTip(child) is null)
+                ToolTip.SetTip(child, state.Tooltip);
+        }
     }
 
     /// <summary>

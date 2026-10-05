@@ -37,7 +37,24 @@ public sealed record SeparatorPrimitive(string Key) : ComponentPrimitive(Key);
 public sealed record AttentionPrimitive(string Key, string AccessibleName) : ComponentPrimitive(Key);
 
 /// <summary>A popup whose children are themselves primitives.</summary>
-public sealed record FlyoutPrimitive(string Key, IReadOnlyList<ComponentPrimitive> Children)
+/// <param name="Anchor">
+/// What the bar draws ON the button that opens this popup — a <see cref="GlyphPrimitive"/> for the
+/// folder stack, for instance. Optional; with none, the anchor shows whatever value the component
+/// publishes for <see cref="ComponentPrimitive.Key"/>, and nothing at all until it publishes one.
+///
+/// <para><b>Why this exists</b> (stacks-switchover Task 7, fix round 1). Without it a component had
+/// to declare its icon as a SIBLING of the flyout, which is how the migrated folder stack shipped —
+/// and clicking that icon then did nothing, because the thing that opens a popup is the popup's own
+/// anchor and the sibling is a different control. On the legacy bar, clicking the folder icon IS how
+/// you open a stack, so the sibling arrangement silently removed the feature's primary interaction
+/// and left an invisible, unlabelled button beside it as the only way in. Declaring the anchor's
+/// presentation is the honest fix: it reproduces the legacy structure — one button, the icon inside
+/// it, the popup hanging off it — rather than simulating it with a rule that a glyph next to a
+/// flyout secretly opens it. The anchor is rendered as the button's CONTENT, so it is never wrapped
+/// in a button of its own and never becomes a second tab stop.</para>
+/// </param>
+public sealed record FlyoutPrimitive(
+    string Key, IReadOnlyList<ComponentPrimitive> Children, ComponentPrimitive? Anchor = null)
     : ComponentPrimitive(Key);
 
 /// <summary>

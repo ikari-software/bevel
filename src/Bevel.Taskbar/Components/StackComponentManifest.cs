@@ -55,10 +55,12 @@ public static class StackComponentManifest
         },
         View: new ComponentPrimitive[]
         {
-            new GlyphPrimitive(GlyphKey, "folder"),
-            // The legacy cue's text alternative, verbatim: AT users hear "New items" today and the
-            // migration must not take that away (ManifestValidator enforces a non-empty name here).
-            new AttentionPrimitive(AttentionKey, "New items"),
+            // The folder glyph is the flyout's ANCHOR, not a sibling of it (Task 7 fix round 1):
+            // clicking the folder icon is how you open a stack, and that only works if the icon is
+            // the popup's own button. Declared as a sibling — which is how the migration first
+            // shipped — the icon hot-tracked and did nothing, while an invisible unlabelled 16x16
+            // button beside it was the only way in. One button, the icon inside it, the popup
+            // hanging off it: the legacy arrangement exactly.
             new FlyoutPrimitive(FlyoutKey, new ComponentPrimitive[]
             {
                 // Intrinsic size comes from the painter's own cell geometry, not a literal: the grid
@@ -72,6 +74,12 @@ public static class StackComponentManifest
                 // gets the active skin's hover, focus adorner and Space/Enter activation for free,
                 // rather than the component shipping a second button treatment of its own.
                 new LabelPrimitive(OpenFolderKey, "Open folder"),
-            }),
+            },
+            Anchor: new GlyphPrimitive(GlyphKey, "folder")),
+            // The legacy cue's text alternative, verbatim: AT users hear "New items" today and the
+            // migration must not take that away (ManifestValidator enforces a non-empty name here).
+            // Still a sibling, as the legacy dot was a sibling of the icon inside the button — it is
+            // a passive indicator, never a click target, so it must not be the thing a click lands on.
+            new AttentionPrimitive(AttentionKey, "New items"),
         });
 }

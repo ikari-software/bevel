@@ -226,6 +226,10 @@ public static class PrimitiveRenderer
                 };
                 host[!ContentControl.ThemeProperty] = new DynamicResourceExtension("Bevel.Theme.TaskAttention");
                 AutomationProperties.SetName(host, attention.AccessibleName);
+                // The legacy dot carried ToolTip.Tip="New items" BESIDE its automation name, and the
+                // migration kept only the name — so a sighted mouse user lost the one explanation of
+                // what the dot means. Same string, both channels, as the legacy ellipse had it.
+                ToolTip.SetTip(host, attention.AccessibleName);
                 // Fix round 1 (BLOCKING): SetName alone is not enough on a bare ContentControl. Its
                 // default Avalonia peer is NoneAutomationPeer, which reports ControlType=None with
                 // IsControlElement=False and IsContentElement=False — probe confirmed it, matching
@@ -290,6 +294,25 @@ public static class PrimitiveRenderer
                 // it was before this task — a region that looks clickable but reports an
                 // uninterpretable gesture is worse than one that plainly is not.
                 if (surfaces is not null) AttachSurfaceInput(view, surface, state.InstanceId, surfaces, onInput);
+
+                // The surface's accessible name is LIVE (bevel-km83, Task 7 fix round 1). Everything
+                // inside a surface is painted pixels, so the cells a keyboard user arrows between
+                // expose no elements of their own — and with a name fixed at the manifest's literal,
+                // a blind user could move the focus cursor across the grid and launch a file with no
+                // idea which one, while "Recent items" made the hole look filled. A control that
+                // silently does the wrong thing is worse than one that is plainly unavailable.
+                //
+                // No contract addition was needed: every other primitive already takes its live value
+                // from ComponentState.Values, and this arm was the ONLY one that registered neither a
+                // render target nor a sink. The component publishes the focused cell's name under the
+                // surface's own key; an empty or missing value falls back to the declared name, so a
+                // component that publishes nothing is exactly as it was.
+                view.SetValue(ValueSinkProperty, MakeSink(v =>
+                    AutomationProperties.SetName(
+                        view, string.IsNullOrWhiteSpace(v) ? surface.AccessibleName : v)));
+                targets?.Record(state.InstanceId, surface.Key, view);
+                if (Value(state, surface.Key) is { Length: > 0 } published)
+                    AutomationProperties.SetName(view, published);
                 return view;
             }
 
@@ -309,17 +332,26 @@ public static class PrimitiveRenderer
                     flyout.Children ?? Array.Empty<ComponentPrimitive>(), state, glyphSize, onInput, surfaces,
                     targets, Orientation.Vertical);
 
-                // An anchor with nothing published to it and no visible chrome would be a zero-width,
-                // invisible click target — a usability bug on a taskbar, not a cosmetic one. MinWidth/
-                // MinHeight pinned to glyphSize (the same size every sibling primitive in this tree
-                // renders at — not a literal) keep the anchor a real, always-present hit target even
-                // when Value() is null, rather than collapsing to nothing. The Downloads stack's own
-                // manifest pairs this primitive with a GlyphPrimitive sibling that supplies the
-                // visible affordance, so staying content-empty there is a deliberate choice, not an
-                // oversight: the fallback is "stay a real hit target", never conjured text or colour.
+                // The anchor's own presentation (stacks-switchover Task 7, fix round 1): a declared
+                // Anchor primitive is BUILT, not Render()ed, so it becomes this button's content
+                // rather than being wrapped in a second button — one control, one tab stop, and a
+                // click on the icon opens the popup because the icon IS the popup's button. That is
+                // the legacy stacks arrangement exactly; declaring the glyph as a SIBLING instead
+                // produced an icon that hot-tracked and did nothing. Build() still records the
+                // anchor's own value sink and render target, so a published value for the anchor's
+                // key updates it in place like any other primitive.
+                //
+                // With no declared anchor the content falls back to the component's published value
+                // for the flyout's own key. An anchor with neither — nothing published and no
+                // declared presentation — would be a zero-width invisible click target, a usability
+                // bug on a taskbar rather than a cosmetic one, so MinWidth/MinHeight stay pinned to
+                // glyphSize (the size every sibling primitive renders at, not a literal).
+                var anchorContent = flyout.Anchor is { } anchor
+                    ? Build(anchor, state, glyphSize, onInput, surfaces, targets, orientation)
+                    : (object?)Value(state, flyout.Key);
                 var button = new Button
                 {
-                    Content = Value(state, flyout.Key),
+                    Content = anchorContent,
                     MinWidth = glyphSize,
                     MinHeight = glyphSize,
                     Padding = new Avalonia.Thickness(1),
@@ -338,10 +370,17 @@ public static class PrimitiveRenderer
                 // NotWrappedProperty's doc. Behaviour identical to before this task: Render() still
                 // calls Attach() on this exact Button because it IS one.
                 SetNotWrapped(button, true);
-                // Task 1: the anchor's own published label (Value(state, flyout.Key) above) can
-                // change live too — e.g. the stack's "N new" cue — same sink mechanism as every
-                // other value-bearing primitive.
-                button.SetValue(ValueSinkProperty, MakeSink(v => button.Content = v));
+                // Task 1: the anchor's own published label can change live too — e.g. the stack's
+                // "N new" cue — same sink mechanism as every other value-bearing primitive. ONLY
+                // when the anchor has no declared presentation: with one, this key's sink belongs to
+                // the anchor primitive (Build already installed it), and a second sink here would
+                // replace the drawn glyph with a string on the next publish.
+                if (flyout.Anchor is null)
+                    button.SetValue(ValueSinkProperty, MakeSink(v => button.Content = v));
+                // Recorded UNCONDITIONALLY, sink or no sink: this is also how ComponentBarHost
+                // resolves a DismissFlyoutRequest back to the control that owns the popup
+                // (ApplyRequest → _renderTargets.TryGet → TryDismissFlyout). Dropping the record for
+                // an anchored flyout would silently break "opening a file closes the flyout".
                 targets?.Record(state.InstanceId, flyout.Key, button);
                 return button;
             }

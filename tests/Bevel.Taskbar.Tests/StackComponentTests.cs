@@ -72,16 +72,21 @@ public class StackComponentTests : IDisposable
         var manifest = StackComponentManifest.Create();
         Assert.True(ManifestValidator.Validate(manifest).IsValid);
 
-        var glyph = Assert.IsType<GlyphPrimitive>(manifest.View[0]);
+        var flyout = Assert.IsType<FlyoutPrimitive>(manifest.View[0]);
+        Assert.Equal(StackComponentManifest.FlyoutKey, flyout.Key);
+
+        // The folder glyph is the flyout's ANCHOR, not a sibling (Task 7 fix round 1). Declared as a
+        // sibling — which is how the migration first shipped — the icon could not open the popup,
+        // and clicking the folder icon is how a stack is opened. This assertion is the structural
+        // guard for that; StacksSwitchoverTests.Clicking_the_folder_glyph_opens_the_stack is the
+        // behavioural one.
+        var glyph = Assert.IsType<GlyphPrimitive>(flyout.Anchor);
         Assert.Equal(StackComponentManifest.GlyphKey, glyph.Key);
 
         var cue = Assert.IsType<AttentionPrimitive>(manifest.View[1]);
         Assert.Equal(StackComponentManifest.AttentionKey, cue.Key);
         // The legacy ellipse's text alternative. AT users hear this today; the migration keeps it.
         Assert.Equal("New items", cue.AccessibleName);
-
-        var flyout = Assert.IsType<FlyoutPrimitive>(manifest.View[2]);
-        Assert.Equal(StackComponentManifest.FlyoutKey, flyout.Key);
 
         var surface = Assert.Single(flyout.Children.OfType<SurfacePrimitive>());
         Assert.Equal(StackComponentManifest.PreviewsKey, surface.Key);
@@ -1222,7 +1227,7 @@ public class StackComponentTests : IDisposable
         // the grid's own geometry is divisible by 4, so every quarter scale happens to be exact and
         // a truncating component would look correct at all of them.
         var surfaces = new SurfaceHost(new SurfaceOwnership());
-        var flyout = Assert.IsType<FlyoutPrimitive>(StackComponentManifest.Create().View[2]);
+        var flyout = Assert.IsType<FlyoutPrimitive>(StackComponentManifest.Create().View[0]);
         var primitive = Assert.Single(flyout.Children.OfType<SurfacePrimitive>());
 
         foreach (var scale in new[] { 1.0, 1.1, 1.25, 1.5, 1.75, 2.0 })

@@ -4,7 +4,9 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Headless;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -52,10 +54,32 @@ internal static class ComposedStackRig
         return (view, window);
     }
 
-    /// <summary>The slot's own strip: glyph, attention cue, flyout anchor (see
-    /// <see cref="StackComponentManifest"/>'s declared view).</summary>
+    /// <summary>The slot's own strip: the flyout anchor (which draws the folder glyph) then the
+    /// attention cue — see <see cref="StackComponentManifest"/>'s declared view.</summary>
     public static StackPanel Strip(ComponentSlot slot) =>
         Assert.IsType<StackPanel>(Assert.IsType<Border>(slot.Content).Child);
+
+    /// <summary>The preview surface's control, inside the flyout the anchor owns.</summary>
+    public static Control Surface(ComponentSlot slot)
+    {
+        var flyout = Assert.IsType<Flyout>(Assert.IsType<Button>(Strip(slot).Children[0]).Flyout);
+        return Assert.Single(Assert.IsType<StackPanel>(flyout.Content).Children.OfType<Image>());
+    }
+
+    /// <summary>
+    /// Presses <paramref name="key"/> on the surface and pumps until its automation name moves off
+    /// <paramref name="from"/>, then returns the new one. The focus move is coalesced through the
+    /// component's repaint/publish gates and lands back on the bar a dispatcher turn later, so the
+    /// name cannot be read synchronously after the key.
+    /// </summary>
+    public static async Task<string> PumpForNameChangeAsync(Control surface, Key key, string from)
+    {
+        surface.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key });
+        await PumpAsync(
+            () => AutomationProperties.GetName(surface) is { } n && n != from && n.Length > 0,
+            TimeSpan.FromSeconds(5));
+        return AutomationProperties.GetName(surface) ?? "";
+    }
 
     /// <summary>
     /// Re-hosts the flyout's content in a window of its own and shows it — the same treatment the
@@ -66,7 +90,7 @@ internal static class ComposedStackRig
     /// </summary>
     public static Window ShowFlyoutContent(ComponentSlot slot)
     {
-        var flyout = Assert.IsType<Flyout>(Assert.IsType<Button>(Strip(slot).Children[2]).Flyout);
+        var flyout = Assert.IsType<Flyout>(Assert.IsType<Button>(Strip(slot).Children[0]).Flyout);
         var panel = Assert.IsType<StackPanel>(flyout.Content);
         flyout.Content = null;   // a control has one parent; detach before re-hosting
         var window = new Window

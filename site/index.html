@@ -306,7 +306,7 @@
       <div class="sechead">
         <span class="eyebrow">Screenshots</span>
         <h2>See it running.</h2>
-        <p>Every frame here is rendered by the shell itself — captured straight from Bevel, not drawn for the page.</p>
+        <p>Every frame here is rendered by the shell itself — captured straight from Bevel, not drawn for the page. Where a capture predates a rebuild of what it shows, it says so.</p>
       </div>
       <div class="screens-grid">
         <figure class="shot">
@@ -319,7 +319,13 @@
         </figure>
         <figure class="shot">
           <div class="frame"><img src="shots/stack-grid.png" width="316" height="228" loading="lazy" alt="The Downloads stack open as a grid: four image thumbnails in sunken photo frames, and two files with no preview showing their system type icons."></div>
-          <figcaption><span class="tag">Downloads stack</span> real thumbnails, with an honest type icon where there is no preview</figcaption>
+          <!-- bevel-xmfj: this capture is a real render, but of the stacks flyout as it was BEFORE the
+               rebuild that made every stack a bar component. The flyout still shows real thumbnails and
+               a real type icon where there is no preview, so the caption's claim holds; what is stale is
+               the exact chrome. The re-capture has to happen on macOS (harvest-shots.sh), and the note
+               comes off then. Do NOT substitute a render from another platform: Windows has no thumbnail
+               engine at all, so such a capture would make the caption false. -->
+          <figcaption><span class="tag">Downloads stack</span> real thumbnails, with an honest type icon where there is no preview <small>— captured before the stacks rebuild; re-capture pending</small></figcaption>
         </figure>
         <figure class="shot">
           <div class="frame trip">

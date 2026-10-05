@@ -120,32 +120,67 @@ public class PrimitiveRendererFlyoutTests
         Assert.False(flyout.IsOpen);
     }
 
-    // The stack's real declared shape: a glyph beside a flyout containing a surface. Strengthened
-    // from the brief's version (which only checked Children[1] is a Button): now that every
-    // interactive primitive is wrapped in a Button, the glyph at Children[0] is ALSO a Button, so
-    // "Children[1] is a Button" alone no longer distinguishes a glyph from a flyout — it would pass
-    // even if the two arms were swapped. Pinning the glyph's wrapper to have a null Flyout and a
-    // Viewbox Content (the shape Task 1's glyph tests assert), and the flyout's own Button to have
-    // a non-null Flyout, is what actually proves each arm renders the primitive it was given.
+    // The stack's real declared shape: ONE button carrying the folder glyph and owning the flyout,
+    // plus the attention cue beside it. Stacks-switchover Task 7 moved the glyph from a sibling of
+    // the flyout to its ANCHOR — as a sibling it was a second, unrelated control, so clicking the
+    // folder icon (the way a stack is opened) did nothing and an invisible unlabelled button next to
+    // it was the only way in. The assertions below are written to fail if that is ever undone: the
+    // glyph and the Flyout must be on the SAME control, and there must be no second button.
     [AvaloniaFact]
-    public void The_stack_manifests_declared_tree_renders_a_glyph_and_a_flyout()
+    public void The_stack_manifests_declared_tree_renders_the_glyph_as_the_flyouts_own_anchor()
     {
         var manifest = StackComponentManifest.Create();
         var strip = Assert.IsType<StackPanel>(
             PrimitiveRenderer.RenderAll(manifest.View, Empty(), 16, (_, _, _) => { }));
-        // Three arms as of stacks-switchover Task 6, which completed the declared tree: the glyph,
-        // the boolean attention cue the legacy "New items" dot became, and the flyout.
-        Assert.Equal(3, strip.Children.Count);
+        // Two arms: the anchored flyout, and the boolean attention cue the legacy "New items" dot
+        // became. There is no third — the glyph is not a control of its own any more.
+        Assert.Equal(2, strip.Children.Count);
 
-        var glyphButton = Assert.IsType<Button>(strip.Children[0]);
-        Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
-        Assert.Null(glyphButton.Flyout);
+        var anchor = Assert.IsType<Button>(strip.Children[0]);
+        Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(anchor.Content).Child);
+        Assert.NotNull(anchor.Flyout);
 
         // The cue is NOT a Button: PrimitiveRenderer excludes an AttentionPrimitive from the
         // interactive wrapper by primitive type, so "tapped the dot" is a gesture that cannot exist.
         Assert.IsType<ContentControl>(strip.Children[1]);
 
-        var flyoutButton = Assert.IsType<Button>(strip.Children[2]);
-        Assert.NotNull(flyoutButton.Flyout);
+        // Exactly one tab stop on the bar, as the legacy block had exactly one button.
+        Assert.Single(strip.Children.OfType<Button>());
+    }
+
+    /// <summary>
+    /// A declared anchor is rendered as the button's CONTENT, never wrapped in a button of its own —
+    /// a nested button would be a second tab stop inside the first and would swallow the click that
+    /// is supposed to open the popup.
+    /// </summary>
+    [AvaloniaFact]
+    public void An_anchored_flyout_renders_its_anchor_as_content_not_as_a_nested_button()
+    {
+        var c = Render(new FlyoutPrimitive(
+            "grid",
+            new ComponentPrimitive[] { new LabelPrimitive("l", "L") },
+            Anchor: new LabelPrimitive("a", "A")));
+
+        var button = Assert.IsType<Button>(c);
+        Assert.NotNull(button.Flyout);
+        Assert.Equal("A", Assert.IsType<TextBlock>(button.Content).Text);
+    }
+
+    /// <summary>
+    /// With no declared anchor the behaviour is exactly as before: the anchor shows the component's
+    /// published value for the flyout's own key, and keeps the sink that lets a later publish change
+    /// it. Pinned so the anchor feature cannot quietly break the unanchored case.
+    /// </summary>
+    [AvaloniaFact]
+    public void An_unanchored_flyout_still_shows_its_published_value()
+    {
+        var state = new ComponentState(
+            "inst", new Dictionary<string, string> { ["grid"] = "7 new" }, Inert: false);
+        var button = Assert.IsType<Button>(PrimitiveRenderer.Render(
+            new FlyoutPrimitive("grid", new ComponentPrimitive[] { new LabelPrimitive("l", "L") }),
+            state, 16, (_, _, _) => { }));
+
+        Assert.Equal("7 new", button.Content);
+        Assert.NotNull(button.Flyout);
     }
 }

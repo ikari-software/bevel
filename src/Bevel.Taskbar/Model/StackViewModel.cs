@@ -268,7 +268,17 @@ public sealed class StackFileViewModel : ObservableObject
     }
 }
 
-/// <summary>The set of configured taskbar stacks (bevel-12g), built from the folder paths in settings.</summary>
+/// <summary>
+/// The set of taskbar stacks (bevel-12g), built from whatever folder paths it is handed.
+///
+/// <para><b>Nothing on the bar uses this any more</b> (stacks-switchover Task 7). It used to be
+/// constructed from <c>BevelSettings.TaskbarStacks</c> and bound by <c>TaskbarView.axaml</c>'s
+/// hand-built stacks block; a stack is a component now, so <c>TaskbarViewModel</c> constructs this
+/// over an EMPTY folder list and the block is gone. Kept only until bevel-3yf7 retires the legacy
+/// machinery as its own purely-subtractive change — do not wire anything new to it. Note that the
+/// per-stack <see cref="StackViewModel"/> below is NOT legacy: <c>StackComponent</c> builds one per
+/// instance and it is where enumeration, the new-item watcher and preview loading still live.</para>
+/// </summary>
 public sealed class StacksViewModel : IDisposable
 {
     public StacksViewModel(IEnumerable<string> folders, IAppEnvironment? appEnv, IIconProvider? icons,

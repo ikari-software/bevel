@@ -343,10 +343,31 @@ public sealed class StackComponent : IComponentChannel
             // truthy in the vocabulary. Anything else would hide the cue rather than throw, which is
             // a silent bug — so the literal spelling matters.
             [StackComponentManifest.AttentionKey] = _viewModel.HasNew ? "true" : "false",
+            // The focused cell's name, for the surface's accessible name (bevel-km83). Everything in
+            // the grid is painted pixels, so this string is the ONLY thing assistive technology can
+            // learn about where the focus cursor is — without it a blind user arrows across the grid
+            // and launches a file with no idea which one. Position included because a painted grid
+            // offers no other way to tell how far through it you are.
+            [StackComponentManifest.PreviewsKey] = FocusedCellName(),
         },
         Inert: false,
         AccessibleName: _viewModel.Name,
         Tooltip: _viewModel.Name);
+
+    /// <summary>
+    /// What the surface should announce right now: the focused cell's filename and its position, or
+    /// an empty string when nothing is focused — empty rather than a substitute, because the bar's
+    /// own fallback is the manifest's declared name ("Recent items"), which is the honest thing to
+    /// say when the cursor is not on a cell. An empty folder likewise announces the declared name
+    /// rather than inventing a cell.
+    /// </summary>
+    private string FocusedCellName()
+    {
+        var items = _viewModel.Items;
+        var index = Volatile.Read(ref _focusedIndex);
+        if (index < 0 || index >= items.Count) return "";
+        return $"{items[index].Name} ({index + 1} of {items.Count})";
+    }
 
     private void OnViewModelChanged(object? sender, PropertyChangedEventArgs e)
     {
@@ -635,6 +656,11 @@ public sealed class StackComponent : IComponentChannel
         if (Volatile.Read(ref _focusedIndex) == index) return;
         Volatile.Write(ref _focusedIndex, index);
         RequestRepaint();
+        // The SIGHTED cue and the SPOKEN one move together (bevel-km83). The repaint redraws the
+        // dotted focus rectangle; this republishes the focused cell's name as the surface's
+        // accessible name, which is the only thing a screen reader can learn about a painted grid.
+        // Both are coalesced, so arrowing across 16 cells costs 16 of each at most.
+        RequestPublishState();
     }
 
     // ── Enumeration ──────────────────────────────────────────────────────────────────────────────

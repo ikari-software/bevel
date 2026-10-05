@@ -349,6 +349,28 @@ internal static class StackGridPainter
         // Antialias (grayscale), not SubpixelAntialias: LCD filtering needs a known opaque
         // background to tint against, and this surface is published with alpha for the bar's own
         // chrome to show through.
+        //
+        // ── EVERY rendering-quality default in this painter, swept (Task 7 fix round 1) ──
+        // A detached tree inherits NOTHING, so each of these resolves from the render target rather
+        // than from the shell, and two of the five were resolving wrong. The five are the whole of
+        // Avalonia's RenderOptions surface; this list is the record so the next reader does not have
+        // to re-derive it.
+        //
+        //   TextRenderingMode       WRONG by default here (Alias). Set, right here. Measured.
+        //   BitmapInterpolationMode WRONG by default here (cheap). Set per preview Image in
+        //                           BuildCell — same defect, same cause, nine lines apart, and the
+        //                           reason this list exists at all.
+        //   EdgeMode                correct by default. MEASURED, not assumed — a focused two-cell
+        //                           grid carries 371 partial-alpha pixels as it stands and 144 with
+        //                           EdgeMode.Aliased forced, so Unspecified really does resolve to
+        //                           antialiased geometry here even though Unspecified text did not.
+        //                           Deliberately left unset rather than pinned: the same call
+        //                           PrimitiveRenderer.BuildSurfaceFocusAdorner documents NOT making,
+        //                           for the same CLAUDE.md rule.
+        //   BitmapBlendingMode      correct by default (SourceOver). The grid composites over the
+        //                           bar's flyout chrome, which is exactly SourceOver's job.
+        //   RequiresFullOpacityHandling  not applicable: nothing here uses a non-trivial opacity
+        //                           group, and forcing it would cost an offscreen buffer per paint.
         RenderOptions.SetTextRenderingMode(root, TextRenderingMode.Antialias);
         return root;
     }
@@ -362,6 +384,24 @@ internal static class StackGridPainter
         // the tile outline plus the filename below reads as "loading", where a bare empty cell would
         // read as a broken one.
         var pending = cell.Preview is null;
+
+        // HIGH-QUALITY downscaling, explicitly (Task 7 fix round 1). A thumbnail arrives far larger
+        // than the 68x64 frame it is drawn into, and the unspecified interpolation mode resolves to
+        // the cheap one — the legacy flyout's own Image carried
+        // RenderOptions.BitmapInterpolationMode="HighQuality" for exactly this reason, and dropping
+        // it in the migration was a silent quality regression. This is the SAME class of defect as
+        // the aliased text above: a rendering-quality default that is wrong for this tree and says
+        // nothing about itself. See Face()/the TextRenderingMode note for the swept list.
+        var preview = new Image
+        {
+            Source = cell.Preview,
+            Stretch = Stretch.Uniform,
+            StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        RenderOptions.SetBitmapInterpolationMode(preview, BitmapInterpolationMode.HighQuality);
+
         var frame = new Border
         {
             Width = 68,
@@ -371,14 +411,7 @@ internal static class StackGridPainter
             BorderThickness = new Thickness(cell.IsContentPreview || pending ? 1 : 0),
             BorderBrush = shadow,
             Background = cell.IsContentPreview ? highlight : null,
-            Child = new Image
-            {
-                Source = cell.Preview,
-                Stretch = Stretch.Uniform,
-                StretchDirection = StretchDirection.DownOnly,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-            },
+            Child = preview,
         };
 
         var label = new TextBlock

@@ -56,6 +56,14 @@ public static class ManifestValidator
                     break;
                 case FlyoutPrimitive f:
                     ValidateView(f.Children ?? Array.Empty<ComponentPrimitive>(), errors);
+                    // The anchor is an ordinary primitive in every respect but where it is drawn, so
+                    // it carries every obligation its type carries anywhere else — an anchor that is
+                    // an unnamed attention cue is exactly as inaccessible as a sibling one.
+                    if (f.Anchor is { } anchor) ValidateView(new[] { anchor }, errors);
+                    // A flyout cannot anchor itself on another popup: the bar would have to decide
+                    // which of the two a click opens, and there is no honest answer.
+                    if (f.Anchor is FlyoutPrimitive)
+                        errors.Add($"flyout '{f.Key}' must not use another flyout as its anchor");
                     break;
                 case AttentionPrimitive a:
                     // Same obligation as SurfacePrimitive's accessible name, and for the same

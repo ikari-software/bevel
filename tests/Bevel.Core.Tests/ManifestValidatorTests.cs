@@ -73,6 +73,43 @@ public class ManifestValidatorTests
     public void An_attention_cue_with_an_accessible_name_validates()
         => Assert.True(ManifestValidator.Validate(Clock(new AttentionPrimitive("hasNew", "New items"))).IsValid);
 
+    // Stacks-switchover Task 7: a flyout may declare the presentation of its own anchor, so that
+    // clicking the icon opens the popup rather than a separate invisible button beside it.
+    [Fact]
+    public void A_flyout_anchor_carries_its_own_types_obligations()
+    {
+        // An unnamed attention cue is exactly as inaccessible as an anchor as it is as a sibling —
+        // a validator that only walked Children would wave this through.
+        var m = Clock(new FlyoutPrimitive(
+            "grid",
+            new ComponentPrimitive[] { new LabelPrimitive("l", "L") },
+            Anchor: new AttentionPrimitive("cue", AccessibleName: "")));
+
+        var r = ManifestValidator.Validate(m);
+        Assert.False(r.IsValid);
+        Assert.Contains(r.Errors, e => e.Contains("accessible name"));
+    }
+
+    [Fact]
+    public void A_flyout_cannot_anchor_itself_on_another_flyout()
+    {
+        var m = Clock(new FlyoutPrimitive(
+            "outer",
+            new ComponentPrimitive[] { new LabelPrimitive("l", "L") },
+            Anchor: new FlyoutPrimitive("inner", new ComponentPrimitive[] { new LabelPrimitive("m", "M") })));
+
+        var r = ManifestValidator.Validate(m);
+        Assert.False(r.IsValid);
+        Assert.Contains(r.Errors, e => e.Contains("anchor"));
+    }
+
+    [Fact]
+    public void A_flyout_with_a_well_formed_anchor_validates()
+        => Assert.True(ManifestValidator.Validate(Clock(new FlyoutPrimitive(
+            "grid",
+            new ComponentPrimitive[] { new LabelPrimitive("l", "L") },
+            Anchor: new GlyphPrimitive("icon", "folder")))).IsValid);
+
     [Fact]
     public void An_empty_id_is_rejected()
         => Assert.False(ManifestValidator.Validate(Clock() with { Id = "" }).IsValid);

@@ -5,7 +5,9 @@ using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Core;
@@ -103,23 +105,29 @@ public class StacksSwitchoverTests : IDisposable
         var slot = Assert.Single(view.ComponentHost!.Slots);
         var strip = ComposedStackRig.Strip(slot);
 
-        // 1. A folder glyph on the bar — and one that actually paints, not an empty Canvas.
+        // 1. A folder glyph on the bar — one that actually paints, not an empty Canvas — and it is
+        //    the FLYOUT'S OWN BUTTON, not a decoration beside one. An earlier version of this test
+        //    asserted the opposite (`Assert.Null(glyph.Flyout)`) and so pinned the defect in place:
+        //    clicking the folder icon did nothing, which is the feature's primary interaction.
         var glyph = Assert.IsType<Button>(strip.Children[0]);
-        Assert.Null(glyph.Flyout);
         Assert.NotEmpty(Assert.IsType<Canvas>(
             Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyph.Content).Child).Child).Children);
 
-        // 3. A PER-FOLDER accessible name and tooltip. The folder is a GUID-suffixed temp directory,
-        //    so this cannot pass by accident on a name the manifest could have supplied.
+        // 3. A PER-FOLDER accessible name and tooltip, ON THE THING A USER LANDS ON. The folder is a
+        //    GUID-suffixed temp directory, so this cannot pass by accident on a name the manifest
+        //    could have supplied. The slot's host carries it for the automation tree; the focusable
+        //    button carries it because an unreachable container's name is not an accessible name.
         var folderName = new DirectoryInfo(_dir).Name;
         Assert.Equal(folderName, AutomationProperties.GetName(slot.Content));
         Assert.Equal(folderName, ToolTip.GetTip(slot.Content));
         Assert.NotEqual(StackComponentManifest.Create().DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.True(glyph.Focusable, "the premise: the anchor is the slot's tab stop");
+        Assert.Equal(folderName, AutomationProperties.GetName(glyph));
+        Assert.Equal(folderName, ToolTip.GetTip(glyph));
 
         // 4 + 5. The flyout, the preview surface inside it at the painter's own declared width, and
         //        the "Open folder" row — stacked in a COLUMN, as the legacy flyout stacked them.
-        var flyoutButton = Assert.IsType<Button>(strip.Children[2]);
-        var flyout = Assert.IsType<Flyout>(flyoutButton.Flyout);
+        var flyout = Assert.IsType<Flyout>(glyph.Flyout);
         var panel = Assert.IsType<StackPanel>(flyout.Content);
         Assert.Equal(Avalonia.Layout.Orientation.Vertical, panel.Orientation);
         var image = Assert.Single(panel.Children.OfType<Image>());
@@ -127,10 +135,13 @@ public class StacksSwitchoverTests : IDisposable
         Assert.Equal("Open folder",
             Assert.IsType<TextBlock>(Assert.Single(panel.Children.OfType<Button>()).Content).Text);
 
-        // 2. The new-item cue, with its text alternative. Flipped the way the shipped feature flips
-        //    it — a real filesystem event through the component's own watcher.
+        // 2. The new-item cue, with BOTH halves of its text alternative — the legacy ellipse carried
+        //    an automation name and a tooltip, and a sighted mouse user only ever got the tooltip.
+        //    Flipped the way the shipped feature flips it: a real filesystem event through the
+        //    component's own watcher.
         var cue = Assert.IsType<ContentControl>(strip.Children[1]);
         Assert.Equal("New items", AutomationProperties.GetName(cue));
+        Assert.Equal("New items", ToolTip.GetTip(cue));
         Assert.False(cue.IsVisible, "the premise: the cue is hidden until the folder changes");
         Assert.True(await ComposedStackRig.PumpForCueAsync(cue, _dir),
             "the new-item cue never became visible");
@@ -196,6 +207,107 @@ public class StacksSwitchoverTests : IDisposable
     }
 
     /// <summary>
+    /// CLICKING THE FOLDER ICON OPENS THE STACK. The feature's primary interaction on the legacy
+    /// bar, and the one the migration lost: the glyph was declared as a SIBLING of the flyout, so it
+    /// hot-tracked under the pointer and did nothing, while an invisible unlabelled 16x16 button
+    /// beside it was the only way in.
+    ///
+    /// <para>Driven through a real <c>Click</c> on the real control, not by calling
+    /// <c>Flyout.ShowAt</c> — the latter passes with the glyph wired to nothing at all, which is
+    /// precisely how the defect survived a full suite.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Clicking_the_folder_glyph_opens_the_stack()
+    {
+        var (view, window) = await ShowBarAsync();
+        var slot = Assert.Single(view.ComponentHost!.Slots);
+        var glyph = Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[0]);
+        Assert.IsType<GlyphIcon>(glyph.Content);   // the premise: this IS the folder icon
+
+        var flyout = Assert.IsType<Flyout>(glyph.Flyout);
+        Assert.False(flyout.IsOpen, "the premise: nothing is open yet");
+
+        // A REAL pointer press and release on the icon's own pixels, through the headless input
+        // stack — not a raised ClickEvent, which bypasses Button's own click handling and so would
+        // never open a flyout no matter how the manifest is wired, and not Flyout.ShowAt, which
+        // passes with the icon connected to nothing at all.
+        var topLeft = glyph.TranslatePoint(default, window)!.Value;
+        var centre = topLeft + new Avalonia.Point(glyph.Bounds.Width / 2, glyph.Bounds.Height / 2);
+        Assert.True(glyph.Bounds.Width > 0, "the premise: the icon has realized bounds to click on");
+        window.MouseDown(centre, Avalonia.Input.MouseButton.Left);
+        window.MouseUp(centre, Avalonia.Input.MouseButton.Left);
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.True(flyout.IsOpen,
+            "clicking the folder icon did not open the stack — the icon is not the flyout's anchor");
+
+        window.Close();
+    }
+
+    /// <summary>
+    /// A keyboard user moving the focus cursor across the painted grid is ANNOUNCED, not silent
+    /// (bevel-km83). The cells are pixels, so the surface's own accessible name is the only thing a
+    /// screen reader can read — and with it fixed at the manifest's "Recent items" literal, a blind
+    /// user could arrow across the grid and launch a file with no idea which one, while the static
+    /// name made the hole look filled.
+    ///
+    /// <para>Asserted end to end — a real <c>focus-right</c> through the bar's own key handling, out
+    /// to the automation name on the control — and asserted to CHANGE between two cells, because a
+    /// name that is merely non-empty would pass while naming the wrong file forever.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public async Task Arrowing_across_the_painted_grid_announces_which_cell_is_focused()
+    {
+        var (view, window) = await ShowBarAsync();
+        var slot = Assert.Single(view.ComponentHost!.Slots);
+        await ComposedStackRig.PumpForPaintAsync(view.ComponentHost!, slot.InstanceId, 2000);
+
+        var surface = ComposedStackRig.Surface(slot);
+        Assert.Equal("Recent items", AutomationProperties.GetName(surface));
+
+        var first = await ComposedStackRig.PumpForNameChangeAsync(surface, Key.Right, "Recent items");
+        Assert.False(string.IsNullOrWhiteSpace(first), "the surface never announced a focused cell");
+        Assert.Contains(".png", first);                 // a real filename, not a placeholder
+        Assert.Contains("1 of 6", first);               // and where in the grid it sits
+
+        var second = await ComposedStackRig.PumpForNameChangeAsync(surface, Key.Right, first);
+        Assert.NotEqual(first, second);
+        Assert.Contains("2 of 6", second);
+
+        window.Close();
+    }
+
+    /// <summary>
+    /// The two layout fixes the by-eye comparison found, which nothing asserted: a flyout is a
+    /// COLUMN (its children rendered in the bar's horizontal flow put "Open folder" in a tall empty
+    /// column beside the grid), and a separator in that column is a horizontal RULE (a divider
+    /// running parallel to the stack it divides separates nothing).
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_flyouts_rows_stack_downward_and_its_divider_runs_across_them()
+    {
+        var (view, window) = await ShowBarAsync();
+        var slot = Assert.Single(view.ComponentHost!.Slots);
+        var panel = Assert.IsType<StackPanel>(
+            Assert.IsType<Flyout>(Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[0]).Flyout).Content);
+
+        Assert.Equal(Avalonia.Layout.Orientation.Vertical, panel.Orientation);
+
+        // The divider: a 1px-TALL rule that stretches across, not a 1px-wide hairline running down.
+        var rule = Assert.Single(panel.Children.OfType<Border>());
+        Assert.Equal(1, rule.Height);
+        Assert.True(double.IsNaN(rule.Width), $"the divider is {rule.Width}px wide — it is a vertical hairline");
+        Assert.Equal(Avalonia.Layout.HorizontalAlignment.Stretch, rule.HorizontalAlignment);
+
+        // The rows: full width and flush left, as a Win2000-era popup row is — not centred chips.
+        var row = Assert.Single(panel.Children.OfType<Button>());
+        Assert.Equal(Avalonia.Layout.HorizontalAlignment.Stretch, row.HorizontalAlignment);
+        Assert.Equal(Avalonia.Layout.HorizontalAlignment.Left, row.HorizontalContentAlignment);
+
+        window.Close();
+    }
+
+    /// <summary>
     /// Opening a composed stack's flyout makes the taskbar key, and closing it gives focus back
     /// (bevel-vk4n). The hand-built stacks button did this inline in its Click handler; a component
     /// slot has no such handler, so the wiring moved to <c>TaskbarView.ScopeComponentFlyouts</c>,
@@ -209,7 +321,7 @@ public class StacksSwitchoverTests : IDisposable
         var (view, window) = await ShowBarAsync();
         var slot = Assert.Single(view.ComponentHost!.Slots);
         var flyout = Assert.IsType<Flyout>(
-            Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[2]).Flyout);
+            Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[0]).Flyout);
 
         Assert.False(window.IsKeyFocusAllowed, "the premise: the bar is not key before the flyout opens");
         flyout.ShowAt(ComposedStackRig.Strip(slot));
@@ -261,6 +373,61 @@ public class StacksSwitchoverTests : IDisposable
         Assert.False(withShellFace!.Bgra.AsSpan().SequenceEqual(withAnother!.Bgra),
             "the painted grid is byte-identical under two different font families — the painter is "
             + "not using the pushed face at all");
+    }
+
+    /// <summary>
+    /// A thumbnail is downscaled with the GOOD filter. The legacy flyout's preview Image carried
+    /// <c>RenderOptions.BitmapInterpolationMode="HighQuality"</c>; the migrated painter inherited
+    /// nothing (a detached tree inherits no render options either) and so got the cheap default —
+    /// the same class of defect as the aliased text, nine lines away in the same method, which is
+    /// why both now have a test.
+    ///
+    /// <para>Measured on PIXELS, not on the attached property: a property assertion passes if the
+    /// value is set on a control the painter never renders. A fine checkerboard downscaled by
+    /// averaging produces intermediate greys; nearest-neighbour can only ever emit the two source
+    /// colours, so counting distinct greys separates the two filters outright.</para>
+    /// </summary>
+    [AvaloniaFact]
+    public void A_thumbnail_is_downscaled_with_the_good_filter()
+    {
+        // 256x256 of 1px checks — far above the 68x64 cell, so the frame really is a downscale.
+        var source = new WriteableBitmap(
+            new PixelSize(256, 256), new Vector(96, 96),
+            Avalonia.Platform.PixelFormat.Bgra8888, Avalonia.Platform.AlphaFormat.Premul);
+        using (var buffer = source.Lock())
+        {
+            var row = new byte[buffer.RowBytes];
+            for (var y = 0; y < 256; y++)
+            {
+                for (var x = 0; x < 256; x++)
+                {
+                    var on = ((x + y) & 1) == 0;
+                    row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = on ? (byte)255 : (byte)0;
+                    row[x * 4 + 3] = 255;
+                }
+                System.Runtime.InteropServices.Marshal.Copy(row, 0, buffer.Address + y * buffer.RowBytes, row.Length);
+            }
+        }
+
+        var painted = StackGridPainter.Render(
+            new[] { new StackCell("check.png", source, IsContentPreview: true) }, -1, 1.0, null);
+        Assert.NotNull(painted);
+
+        // Counted as PIXELS, not as distinct levels: a regular checkerboard averages to a nearly
+        // constant mid-grey, so a good filter produces very FEW distinct values — measured, two —
+        // while covering thousands of pixels with them. Nearest neighbour can only ever emit the two
+        // source colours, so its intermediate-pixel count is essentially zero. (The first version of
+        // this test counted levels and failed against correct code for exactly that reason.)
+        var middling = 0;
+        for (var i = 0; i < painted!.Bgra.Length; i += 4)
+        {
+            var b = painted.Bgra[i];
+            if (b is > 24 and < 231 && painted.Bgra[i + 3] == 255) middling++;
+        }
+
+        Assert.True(middling > 1000,
+            $"only {middling} resampled pixels in the downscaled thumbnail — it is being resampled "
+            + "with the cheap filter, which the legacy flyout explicitly opted out of");
     }
 
     /// <summary>Pixels whose alpha is strictly between fully transparent and fully opaque.</summary>
@@ -327,6 +494,9 @@ public class StacksSwitchoverTests : IDisposable
         var frame = ComposedStackRig.Capture(flyoutWindow);
         frame.Save(Out("after-flyout.png"));
         Console.WriteLine($"[after] flyout size={frame.PixelSize} painted={painted}");
+        Console.WriteLine($"[after] slot footprint={slot.Content.Bounds.Width}x{slot.Content.Bounds.Height} logical px; "
+            + $"children={strip.Children.Count}, tab stops="
+            + strip.Children.OfType<Control>().Count(c => c.Focusable));
         Console.WriteLine("[after] tokens=" + string.Join(", ", host.LastTokens.Select(kv => $"{kv.Key}={kv.Value}")));
 
         flyoutWindow.Close();
