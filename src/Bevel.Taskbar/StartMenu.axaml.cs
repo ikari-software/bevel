@@ -100,7 +100,8 @@ public partial class StartMenu : UserControl
             restoreProgramsPlaceholder: UpdateProgramsPlaceholder,
             runningTabBundleIds: runningTabBundleIds,
             warmTabs: warmTabs,
-            tabProvider: tabProvider);
+            tabProvider: tabProvider,
+            refocusMenu: () => FocusFirstItem(NavigationMethod.Tab));
         _quit = quit ?? RequestQuit;
         _restart = restart ?? (() => { });
         _queryUpdate = queryUpdate;

@@ -101,7 +101,7 @@ public class StartMenuSearchTests
         Assert.True(h.Menu.FindControl<Control>("ClassicSearchStrip")!.IsVisible);
         Assert.False(h.Menu.FindControl<Control>("Blue2001SearchStrip")!.IsVisible);
         // bevel-pr4l: the strip markup lives in StartSearchStrip, so its text blocks are reached through it.
-        Assert.Equal("cal", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBlock>("ClassicSearchText")!.Text);
+        Assert.Equal("cal", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!.Text);
         Assert.Equal("2 matches", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBlock>("ClassicSearchCount")!.Text);
     }
 
@@ -303,7 +303,7 @@ public class StartMenuSearchTests
             Assert.Equal(["Calculator", "Calendar"], h.Menu.SearchResults.Select(p => p.DisplayName));
             Assert.True(h.Menu.FindControl<Control>("Blue2001SearchStrip")!.IsVisible);
             Assert.False(h.Menu.FindControl<Control>("ClassicSearchStrip")!.IsVisible);
-            Assert.Equal("cal", Strip(h.Menu, "Blue2001SearchStrip").FindControl<TextBlock>("Blue2001SearchText")!.Text);
+            Assert.Equal("cal", Strip(h.Menu, "Blue2001SearchStrip").FindControl<TextBox>("Blue2001SearchText")!.Text);
             Assert.Equal("2 matches", Strip(h.Menu, "Blue2001SearchStrip").FindControl<TextBlock>("Blue2001SearchCount")!.Text);
 
             Press(h.Menu, Key.Escape);
@@ -337,6 +337,85 @@ public class StartMenuSearchTests
     }
 
     // ── Plumbing ───────────────────────────────────────────────────────
+
+    // ── Real keyboard routing (bevel-vzku) ─────────────────────────────
+
+    /// <summary>Delivers typed text the way the platform does: to whatever element holds keyboard focus
+    /// right now (inside the popup's own TopLevel), bubbling from there — NOT pre-aimed at the popup root,
+    /// which is what <see cref="Type"/> does and why it can never see a focus loss.</summary>
+    private static void TypeAtFocus(StartMenu menu, string text)
+    {
+        // Headless popups render in the host window's overlay layer, so focus is resolved from the menu's
+        // own TopLevel; a real popup has its own — either way it is "whatever holds focus now".
+        var top = TopLevel.GetTopLevel(PopupRoot(menu)) ?? TopLevel.GetTopLevel(menu)
+            ?? throw new Xunit.Sdk.XunitException("Start menu is not in a TopLevel");
+        var target = top.FocusManager?.GetFocusedElement() as Interactive
+            ?? throw new Xunit.Sdk.XunitException(
+                $"keyboard focus left the Start menu popup — typing '{text}' is lost (query so far: '{menu.SearchQuery}')");
+        target.RaiseEvent(new TextInputEventArgs
+        {
+            RoutedEvent = InputElement.TextInputEvent,
+            Text = text,
+            Source = target,
+        });
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>bevel-vzku: the other tests raise text input straight on the popup root, which never
+    /// exercises FOCUS. On device, keystrokes go to the focused element — the first menu row — and the first
+    /// letter hid that row's whole column, so focus fell out of the popup and every later letter was lost.</summary>
+    [AvaloniaFact]
+    public async Task Every_typed_letter_reaches_the_search_not_just_the_first()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();   // OpenAsync posts the first-row focus at Loaded
+
+        foreach (var c in "cal")
+            TypeAtFocus(h.Menu, c.ToString());
+
+        Assert.Equal("cal", h.Menu.SearchQuery);
+        Assert.Equal(["Calculator", "Calendar"], h.Menu.SearchResults.Select(p => p.DisplayName));
+    }
+
+    /// <summary>bevel-vzku: once a search is running, keyboard focus lives in the search field itself, so
+    /// it can be edited (and clicked back into) like any text box.</summary>
+    [AvaloniaFact]
+    public async Task The_search_field_takes_focus_and_its_edits_drive_the_query()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();
+
+        TypeAtFocus(h.Menu, "n");
+
+        var box = Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!;
+        Assert.True(box.IsFocused);
+        Assert.Equal("n", box.Text);
+        Assert.Equal(1, box.CaretIndex);   // caret after the typed letter, ready for the next
+
+        box.Text = "note";                 // an edit inside the field (paste, IME, mid-text typing)
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("note", h.Menu.SearchQuery);
+        Assert.Equal(["Notepad"], h.Menu.SearchResults.Select(p => p.DisplayName));
+    }
+
+    /// <summary>bevel-vzku: emptying the field ends the search and hands focus back to the menu, rather than
+    /// leaving it on a now-hidden strip.</summary>
+    [AvaloniaFact]
+    public async Task Emptying_the_field_restores_the_menu_and_its_focus()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();
+
+        TypeAtFocus(h.Menu, "c");
+        var box = Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!;
+        box.Text = "";
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.False(h.Menu.IsSearchActive);
+        var menu = h.Menu.FindControl<Menu>("ItemsMenu")!;
+        Assert.True(menu.IsVisible);
+        Assert.True(menu.IsKeyboardFocusWithin);
+    }
 
     private static Control PopupRoot(StartMenu menu) => menu.FindControl<Panel>("PopupRoot")!;
 
@@ -373,7 +452,10 @@ public class StartMenuSearchTests
         public required Button Button { get; init; }
         public Window? Host { get; init; }
 
-        public static async Task<Harness> OpenAsync()
+        /// <param name="inTree">bevel-vzku: host the StartMenu INSIDE the window, so its popup really opens
+        /// and real focus exists to be lost. The older tests raise events straight on the popup root and
+        /// don't need it.</param>
+        public static async Task<Harness> OpenAsync(bool inTree = false)
         {
             var appEnv = new StubAppEnvironment(
                 new InstalledApp("com.calc", "Calculator", null),
@@ -389,7 +471,12 @@ public class StartMenuSearchTests
 
             var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
-            var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
+            var host = new Window
+            {
+                SystemDecorations = SystemDecorations.None,
+                Width = 500, Height = 400,
+                Content = inTree ? new StackPanel { Children = { button, menu } } : button,
+            };
             host.Show();
             Dispatcher.UIThread.RunJobs();
             await menu.OpenAsync(button);

@@ -27,6 +27,27 @@
         <Style Selector="tb|StartSearchStrip.luna Border#LunaFrame">
             <Setter Property="IsVisible" Value="True" />
         </Style>
+        <!-- bevel-vzku: the query fields are real TextBoxes (focusable, clickable, caret, paste, IME) but
+             chromeless — the nested Borders around them ARE the field frame, so the TextBox theme's own
+             border/background/focus adorner must not draw a second one inside it. -->
+        <Style Selector="tb|StartSearchStrip TextBox.query">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="MinWidth" Value="60" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="AcceptsReturn" Value="False" />
+            <Setter Property="FocusAdorner" Value="{x:Null}" />
+        </Style>
+        <Style Selector="tb|StartSearchStrip TextBox.query:focus /template/ Border#PART_BorderElement">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
+        <Style Selector="tb|StartSearchStrip TextBox.query:pointerover /template/ Border#PART_BorderElement">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+        </Style>
     </UserControl.Styles>
     <Panel>
         <!-- ══════════════════ Win2000 sunken field ══════════════════ -->
@@ -51,11 +72,14 @@
                                       Stroke="{DynamicResource Bevel.Brush.WindowText}"
                                       StrokeThickness="1.6" StrokeLineCap="Round" />
                             </Canvas>
-                            <TextBlock x:Name="ClassicSearchText"
-                                       FontFamily="{DynamicResource Bevel.Font.UI}"
-                                       FontSize="11"
-                                       Foreground="{DynamicResource Bevel.Brush.WindowText}"
-                                       VerticalAlignment="Center" />
+                            <TextBox x:Name="ClassicSearchText"
+                                     Classes="query"
+                                     FontFamily="{DynamicResource Bevel.Font.UI}"
+                                     FontSize="11"
+                                     Foreground="{DynamicResource Bevel.Brush.WindowText}"
+                                     CaretBrush="{DynamicResource Bevel.Brush.WindowText}"
+                                     AutomationProperties.Name="Search programs"
+                                     VerticalAlignment="Center" />
                             <TextBlock x:Name="ClassicSearchCount"
                                        FontFamily="{DynamicResource Bevel.Font.UI}"
                                        FontSize="11"
@@ -82,9 +106,12 @@
                         <Path Data="M9.5,9.5 L13,13" Stroke="#2F6FD0"
                               StrokeThickness="1.8" StrokeLineCap="Round" />
                     </Canvas>
-                    <TextBlock x:Name="Blue2001SearchText" FontSize="13"
-                               Foreground="{DynamicResource Bevel.Brush.StartMenuPlaceText}"
-                               VerticalAlignment="Center" />
+                    <TextBox x:Name="Blue2001SearchText" FontSize="13"
+                             Classes="query"
+                             Foreground="{DynamicResource Bevel.Brush.StartMenuPlaceText}"
+                             CaretBrush="{DynamicResource Bevel.Brush.StartMenuPlaceText}"
+                             AutomationProperties.Name="Search programs"
+                             VerticalAlignment="Center" />
                     <TextBlock x:Name="Blue2001SearchCount" FontSize="11" Opacity="0.65"
                                Foreground="{DynamicResource Bevel.Brush.StartMenuPlaceText}"
                                VerticalAlignment="Center" />
