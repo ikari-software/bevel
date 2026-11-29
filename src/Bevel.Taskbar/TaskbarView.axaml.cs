@@ -44,6 +44,8 @@ public partial class TaskbarView : UserControl
     // bevel-14yw: hover-preview size (logical px), live-applied from settings.
     private int _previewWidth = 248;
     private int _previewHeight = 168;
+    private const int MinPreviewPx = 32;
+    private const int MaxPreviewPx = 1024;
     private TaskbarButtonSize _buttonSize = TaskbarButtonSize.Normal;
     private TaskbarGroupingMode _grouping = TaskbarGroupingMode.Never;
     private TaskbarWindowSort _sort = TaskbarWindowSort.OpenOrder;
@@ -494,8 +496,8 @@ public partial class TaskbarView : UserControl
             s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight;
         if (previewSizeChanged)
         {
-            _previewWidth = s.TaskbarPreviewWidth > 0 ? s.TaskbarPreviewWidth : _previewWidth;
-            _previewHeight = s.TaskbarPreviewHeight > 0 ? s.TaskbarPreviewHeight : _previewHeight;
+            _previewWidth = s.TaskbarPreviewWidth > 0 ? Math.Clamp(s.TaskbarPreviewWidth, MinPreviewPx, MaxPreviewPx) : _previewWidth;
+            _previewHeight = s.TaskbarPreviewHeight > 0 ? Math.Clamp(s.TaskbarPreviewHeight, MinPreviewPx, MaxPreviewPx) : _previewHeight;
             PreviewImage.MaxWidth = _previewWidth;
             PreviewImage.MaxHeight = _previewHeight;
             // tooltip card width must fit the (possibly larger) preview
