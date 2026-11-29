@@ -150,7 +150,19 @@ internal sealed class RoleProcessSupervisor : IAsyncDisposable
             _alerted.Clear();
             _health?.Reset();
             if (_health is not null) RoleHeartbeatStore.ClearAll();
-            await StartAllInOrderLocked(ct).ConfigureAwait(false);
+            // bevel-fy9z: a mid-fan-out respawn failure must NOT escape RestartAllAsync. Every child
+            // has already been killed at this point; letting the throw reach the caller (and, before
+            // this, an unguarded handler, the launcher itself) left the whole shell dead with nothing
+            // coming back. StartAllInOrderLocked already kills partial respawns; the crash-monitor
+            // backstop respawns anything still down. Restart is best-effort — the launcher stays up.
+            try
+            {
+                await StartAllInOrderLocked(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"supervisor: restart respawn failed ({ex.Message}); launcher stays up, monitor will retry");
+            }
             return false;
         }
         finally { _gate.Release(); }

@@ -147,6 +147,27 @@ public sealed class RoleProcessSupervisorTests
     }
 
     [Fact]
+    public async Task RestartAll_survives_a_throwing_respawn_and_keeps_supervising()
+    {
+        // bevel-fy9z: a restart kills every child FIRST, then respawns. If a respawn Start() throws,
+        // RestartAllAsync must NOT let it escape (that is what took the launcher down with nothing
+        // coming back). The launcher stays up and the crash-monitor backstop respawns the dead child.
+        var log = new List<string>();
+        var core = new FakeRoleProcess(ShellRole.Core, log);
+        var taskbar = new FakeRoleProcess(ShellRole.Taskbar, log);
+        await using var sup = new RoleProcessSupervisor(new IRoleProcess[] { core, taskbar }, Poll);
+        await sup.StartAsync();
+
+        core.FailOnStart = true;   // respawn of core throws
+        var relaunching = await sup.RestartAllAsync();  // must not throw
+        core.FailOnStart = false;  // let the monitor retry cleanly
+
+        Assert.False(relaunching);
+        await WaitFor(() => core.IsAlive, "the crash-monitor should respawn the core that failed to restart");
+        Assert.True(taskbar.IsAlive);
+    }
+
+    [Fact]
     public async Task RestartCore_swaps_only_the_core()
     {
         var log = new List<string>();

@@ -41,6 +41,9 @@ public partial class TaskbarView : UserControl
     private int _maxButtonWidth = 160;
     private int _minButtonWidth = 80;
     private TaskbarButtonWidthMode _widthMode = TaskbarButtonWidthMode.ShrinkToFit;
+    // bevel-14yw: hover-preview size (logical px), live-applied from settings.
+    private int _previewWidth = 248;
+    private int _previewHeight = 168;
     private TaskbarButtonSize _buttonSize = TaskbarButtonSize.Normal;
     private TaskbarGroupingMode _grouping = TaskbarGroupingMode.Never;
     private TaskbarWindowSort _sort = TaskbarWindowSort.OpenOrder;
@@ -87,6 +90,10 @@ public partial class TaskbarView : UserControl
     private Bevel.Core.BevelSettings? _initialSettings;
     private bool _resizing;
     private DispatcherTimer? _tooltipTimer;
+    // bevel-14yw: previews must be reachable + clickable. Moving the pointer from the button onto
+    // the preview must NOT dismiss it; hide only when the pointer leaves BOTH (deferred + cancellable).
+    private DispatcherTimer? _hideTooltipTimer;
+    private bool _pointerOverPreview;
     private Control? _tooltipAnchor;
     private int _previewGeneration;   // tags each hover-preview capture so a superseded/late one is discarded
     private bool _wired;
@@ -121,6 +128,9 @@ public partial class TaskbarView : UserControl
     public TaskbarView()
     {
         InitializeComponent();
+        PreviewFrame.PointerPressed += OnPreviewPointerPressed;   // bevel-14yw
+        PreviewFrame.PointerEntered += OnPreviewPointerEntered;  // bevel-14yw: keep open over preview
+        PreviewFrame.PointerExited += OnPreviewPointerExited;
         ApplyTaskIconMetric();   // seed the glyph token from the tier App already Configure()d
     }
 
@@ -476,6 +486,21 @@ public partial class TaskbarView : UserControl
             _buttonLabels = s.TaskbarButtonLabels;
             _middleClickCloses = s.TaskbarMiddleClickCloses;
             TaskButtonClickPolicy.Shared.Mode = s.TaskbarReclickMinimize;   // bevel-au94: live, no restart
+        }
+
+        // bevel-14yw: hover-preview size is a taskbar setting, live-applied.
+        var previewSizeChanged = applied is null ||
+            s.TaskbarPreviewWidth != applied.TaskbarPreviewWidth ||
+            s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight;
+        if (previewSizeChanged)
+        {
+            _previewWidth = s.TaskbarPreviewWidth > 0 ? s.TaskbarPreviewWidth : _previewWidth;
+            _previewHeight = s.TaskbarPreviewHeight > 0 ? s.TaskbarPreviewHeight : _previewHeight;
+            PreviewImage.MaxWidth = _previewWidth;
+            PreviewImage.MaxHeight = _previewHeight;
+            // tooltip card width must fit the (possibly larger) preview
+            if (PreviewFrame.Parent is Border previewCard)
+                previewCard.MaxWidth = Math.Max(280, _previewWidth + 32);
         }
 
         // Attention display (bevel-qb19): animation + duration from settings. Live — re-resolve
@@ -946,6 +971,7 @@ public partial class TaskbarView : UserControl
 
     /// <summary>Win2000 hover delay (SPI_GETMOUSEHOVERTIME default).</summary>
     private static readonly TimeSpan TooltipShowDelay = TimeSpan.FromMilliseconds(150);
+    private static readonly TimeSpan TooltipHideDelay = TimeSpan.FromMilliseconds(200);
     /// <summary>Stale-then-refresh hover previews (bevel-c04q). Shared across buttons — capacity-bounded.</summary>
     private readonly WindowPreviewCache _previewCache = new();
 
@@ -1047,6 +1073,7 @@ public partial class TaskbarView : UserControl
             return;
 
         _tooltipAnchor = anchor;
+        _hideTooltipTimer?.Stop();   // re-entering a button cancels a pending hide (bevel-14yw)
         _tooltipTimer?.Stop();
         _tooltipTimer = new DispatcherTimer { Interval = TooltipShowDelay };
         _tooltipTimer.Tick += (_, _) =>
@@ -1064,8 +1091,32 @@ public partial class TaskbarView : UserControl
                      ?? sender as ToggleButton;
         _tooltipTimer?.Stop();
         if (anchor is null || !ReferenceEquals(_tooltipAnchor, anchor)) return;
-        _tooltipAnchor = null;
-        HideTaskbarTooltip();
+        ScheduleHideTooltip();   // bevel-14yw: defer; don't dismiss if the pointer moves onto the preview
+    }
+
+    private void ScheduleHideTooltip()
+    {
+        _hideTooltipTimer?.Stop();
+        _hideTooltipTimer = new DispatcherTimer { Interval = TooltipHideDelay };
+        _hideTooltipTimer.Tick += (_, _) =>
+        {
+            _hideTooltipTimer?.Stop();
+            if (_pointerOverPreview) return;   // moved onto the preview — keep it open + clickable
+            HideTaskbarTooltip();
+        };
+        _hideTooltipTimer.Start();
+    }
+
+    private void OnPreviewPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _pointerOverPreview = true;
+        _hideTooltipTimer?.Stop();   // reaching the preview cancels the pending hide (bevel-14yw)
+    }
+
+    private void OnPreviewPointerExited(object? sender, PointerEventArgs e)
+    {
+        _pointerOverPreview = false;
+        ScheduleHideTooltip();       // leaving the preview (and not re-entering a button) hides it
     }
 
     private async void ShowTaskbarTooltip(Control anchor, TaskItemViewModel vm)
@@ -1074,7 +1125,13 @@ public partial class TaskbarView : UserControl
         TaskbarTooltipText.Text = vm.StatusText;
         PreviewFrame.IsVisible = false;
         PreviewImage.Source = null;
+        PreviewImage.MaxWidth = _previewWidth;     // bevel-14yw: live-applied size
+        PreviewImage.MaxHeight = _previewHeight;
+        PreviewFrame.Cursor = new Avalonia.Input.Cursor(Avalonia.Input.StandardCursorType.Hand);  // bevel-14yw: clickable
         TooltipPopup.PlacementTarget = button;
+        // bevel-n41t: re-read live screen geometry so the popup above the bar isn't slid up
+        // against a stale WorkingArea (e.g. macOS Dock hidden after a cached read).
+        ScreenRefresh.Invalidate(TopLevel.GetTopLevel(this)?.Screens);
         TooltipPopup.IsOpen = true;
 
         // App-presence entries (running apps with no window) have no window to preview (bevel-ma6f).
@@ -1092,7 +1149,7 @@ public partial class TaskbarView : UserControl
         if (_vm?.Model is { } model)
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            try { png = await model.CaptureWindowAsync(vm.Id, 240, 160, cts.Token); }
+            try { png = await model.CaptureWindowAsync(vm.Id, _previewWidth, _previewHeight, cts.Token); }
             catch { png = null; }   // timeout / transport / capture failure → keep stale (if any)
         }
         if (gen != _previewGeneration) return;
@@ -1118,10 +1175,23 @@ public partial class TaskbarView : UserControl
         catch { /* undecodable png → title only */ }
     }
 
+    /// <summary>bevel-14yw: clicking the hover preview activates its window, same as clicking the taskbar button.</summary>
+    private void OnPreviewPointerPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
+    {
+        if (!PreviewFrame.IsVisible) return;   // title-only tooltip: nothing to activate
+        if (!e.GetCurrentPoint(PreviewFrame).Properties.IsLeftButtonPressed) return;
+        var vm = _tooltipAnchor?.DataContext as TaskItemViewModel;
+        e.Handled = true;
+        HideTaskbarTooltip();
+        vm?.ActivateCommand.Execute(null);
+    }
+
     private void HideTaskbarTooltip()
     {
         if (TooltipPopup.IsOpen)
             TaskbarLog.Debug("TOOLTIP hide (open=true->false)");
+        _hideTooltipTimer?.Stop();
+        _pointerOverPreview = false;
         _tooltipTimer?.Stop();
         _tooltipAnchor = null;
         TooltipPopup.IsOpen = false;
@@ -1560,6 +1630,9 @@ public partial class TaskbarView : UserControl
         else
         {
             RefreshRunningTabBundleIds();   // the Tabs search reads the cached snapshot — refresh it on open
+            // bevel-n41t: re-read live screen geometry so the bar-anchored menu isn't laid out
+            // against a stale WorkingArea (Dock shown/hidden changes it with no Screens.Changed).
+            ScreenRefresh.Invalidate(TopLevel.GetTopLevel(this)?.Screens);
             _ = _startMenu.OpenAsync(StartButton, fromKeyboard);
         }
     }

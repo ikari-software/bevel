@@ -351,7 +351,10 @@ internal static class Program
             processes,
             pollInterval: ShellHealthMonitor.SupervisorTick,   // the tick the ready timeout counts in
             coreReadyProbe: ct => CoreSocketProbe.WaitUntilServingAsync(coreSocket, coreNonce, TimeSpan.FromSeconds(5), ct),
-            log: msg => Console.Error.WriteLine($"[launcher] {msg}"),
+            // bevel-fy9z: supervisor steps go to BOTH stderr AND the durable restart trace —
+            // on an installed (/Applications) build stderr goes nowhere, which is exactly how a
+            // launcher dying inside RestartAllAsync left no trace.
+            log: msg => { Console.Error.WriteLine($"[launcher] {msg}"); RestartDiag.Log(msg); },
             onLauncherStale: () =>
             {
                 launcherStale = true;
@@ -410,6 +413,8 @@ internal static class Program
         var filerSupervisor = new FilerSupervisor(args, childEnv, log: msg => RestartDiag.Log(msg));
         filerSupervisor.Start();
 
+        const int RestartAckFlushMs = 50;
+
         // Control server: the taskbar's quit/restart buttons arrive here and fan out to the whole shell.
         var control = new UdsMessageServer(controlSocket, controlNonce, async (_, payload, ct) =>
         {
@@ -418,17 +423,38 @@ internal static class Program
                 switch ((LauncherControl.Command)payload.Span[0])
                 {
                     case LauncherControl.Command.RestartAll:
-                        RestartDiag.Log("launcher: received RestartAll → supervisor.RestartAllAsync");
-                        var relaunching = await supervisor.RestartAllAsync(ct).ConfigureAwait(false);
-                        if (relaunching)
-                            // bevel-hprc: stale launcher — the whole-shell relaunch hook fired; skip the
-                            // filer restart too, the relaunch teardown owns all child teardown.
-                            RestartDiag.Log("launcher: RestartAll escalated to whole-shell relaunch");
-                        else
+                        // bevel-fy9z: NEVER run the restart inside the control request. The REQUESTER is
+                        // itself a supervised child this restart tears down, so an ack sent after killing
+                        // can never be delivered (the sender then times out and shuts itself down,
+                        // racing the respawn); and any throw inside this handler would, on the installed
+                        // build, kill the launcher after every child was already killed — nothing comes
+                        // back and, with only stderr logging, nothing is recorded. Reply first, restart
+                        // on a background task, swallow EVERYTHING: the launcher must survive RestartAll.
+                        RestartDiag.Log("launcher: received RestartAll → ack + scheduling restart");
+                        Task.Run(async () =>
                         {
-                            await filerSupervisor.RestartAllAsync(ct).ConfigureAwait(false);
-                            RestartDiag.Log("launcher: RestartAllAsync completed (children respawned in-place)");
-                        }
+                            try
+                            {
+                                // Give the ack frame time to flush to the sender before it is killed.
+                                await Task.Delay(RestartAckFlushMs, CancellationToken.None).ConfigureAwait(false);
+                                var relaunching = await supervisor.RestartAllAsync(CancellationToken.None).ConfigureAwait(false);
+                                if (relaunching)
+                                    // bevel-hprc: stale launcher — the whole-shell relaunch hook fired; skip the
+                                    // filer restart too, the relaunch teardown owns all child teardown.
+                                    RestartDiag.Log("launcher: RestartAll escalated to whole-shell relaunch");
+                                else
+                                {
+                                    await filerSupervisor.RestartAllAsync(CancellationToken.None).ConfigureAwait(false);
+                                    RestartDiag.Log("launcher: RestartAllAsync completed (children respawned in-place)");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                // Restart is best-effort; the crash-monitor backstop respawns anything left
+                                // down. The launcher itself must NEVER exit from a restart request.
+                                RestartDiag.Log($"launcher: RestartAllAsync failed ({ex.GetType().Name}: {ex.Message}); launcher stays up, monitor will respawn");
+                            }
+                        });
                         break;
                     case LauncherControl.Command.RestartCore:
                         await supervisor.RestartCoreAsync(ct).ConfigureAwait(false); break;

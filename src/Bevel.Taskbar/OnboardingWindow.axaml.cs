@@ -143,6 +143,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         ExcludeOpenCheck.IsCheckedChanged += OnExcludeOpenChanged;   // bevel-xrx6
         ButtonSizeCombo.SelectionChanged += OnButtonSizeChanged;
         RowsSlider.ValueChanged += OnRowsChanged;
+        PreviewWidthSlider.ValueChanged += OnPreviewWidthChanged;     // bevel-14yw
+        PreviewHeightSlider.ValueChanged += OnPreviewHeightChanged;
         CrispBevelsCheck.IsCheckedChanged += OnCrispBevelsChanged;
         StartBadgeDetailCheck.IsCheckedChanged += OnStartBadgeDetailChanged;
         ShowClockCheck.IsCheckedChanged += OnClockChanged;
@@ -235,6 +237,10 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         ButtonSizeCombo.SelectedIndex = (int)s.TaskbarButtonSize;   // Small=0, Normal=1, Large=2, Big=3
         RowsSlider.Value = s.TaskbarRows;
         RowsValue.Text = $"{s.TaskbarRows} row{(s.TaskbarRows == 1 ? "" : "s")}";
+        PreviewWidthSlider.Value = s.TaskbarPreviewWidth;                 // bevel-14yw
+        PreviewWidthValue.Text = $"{s.TaskbarPreviewWidth}px";
+        PreviewHeightSlider.Value = s.TaskbarPreviewHeight;
+        PreviewHeightValue.Text = $"{s.TaskbarPreviewHeight}px";
         RefreshCrispBevels();
         StartBadgeDetailCheck.IsChecked = s.StartBadgeFullDetail;
 
@@ -488,6 +494,22 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         await PersistAndApply(s => s.TaskbarStacks = next);
         RefreshStacksList();
         StacksList.SelectedIndex = i + delta;
+    }
+
+    private async void OnPreviewWidthChanged(object? sender, Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        var value = (int)Math.Round(e.NewValue);
+        PreviewWidthValue.Text = $"{value}px";
+        if (value == _settings.Current.TaskbarPreviewWidth) return;
+        await PersistAndApply(s => s.TaskbarPreviewWidth = value);   // bevel-14yw: live-applied
+    }
+
+    private async void OnPreviewHeightChanged(object? sender, Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e)
+    {
+        var value = (int)Math.Round(e.NewValue);
+        PreviewHeightValue.Text = $"{value}px";
+        if (value == _settings.Current.TaskbarPreviewHeight) return;
+        await PersistAndApply(s => s.TaskbarPreviewHeight = value);
     }
 
     private async System.Threading.Tasks.Task PersistAndApply(Action<BevelSettings> mutate)
