@@ -31,6 +31,9 @@ public sealed class TaskbarPreviewTests
 
         Assert.Equal(320, image.MaxWidth);
         Assert.Equal(200, image.MaxHeight);
+        // the outer tooltip card must widen too, or a larger preview is clipped (review finding)
+        var card = view.FindControl<Avalonia.Controls.Border>("TooltipCard")!;
+        Assert.True(card.MaxWidth >= 320, $"TooltipCard.MaxWidth={card.MaxWidth} must fit the preview");
         Assert.NotEqual(before, (image.MaxWidth, image.MaxHeight));
     }
 

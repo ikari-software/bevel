@@ -570,7 +570,8 @@
                  black text) — the authentic look in BOTH Win2000 and Luna (styleguide). Via Bevel.Brush.*
                  tokens that actually resolve; the classic System*Brush keys are undefined in this app, so
                  they resolved to null and left the whole card transparent (content floated over desktop). -->
-            <Border Background="{DynamicResource Bevel.Brush.InfoWindow}"
+            <Border x:Name="TooltipCard"
+                    Background="{DynamicResource Bevel.Brush.InfoWindow}"
                     BorderBrush="{DynamicResource Bevel.Brush.InfoText}"
                     BorderThickness="1" Padding="4" MaxWidth="280">
                 <StackPanel Spacing="4">

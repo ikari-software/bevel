@@ -499,8 +499,7 @@ public partial class TaskbarView : UserControl
             PreviewImage.MaxWidth = _previewWidth;
             PreviewImage.MaxHeight = _previewHeight;
             // tooltip card width must fit the (possibly larger) preview
-            if (PreviewFrame.Parent is Border previewCard)
-                previewCard.MaxWidth = Math.Max(280, _previewWidth + 32);
+            TooltipCard.MaxWidth = Math.Max(280, _previewWidth + 32);
         }
 
         // Attention display (bevel-qb19): animation + duration from settings. Live — re-resolve
