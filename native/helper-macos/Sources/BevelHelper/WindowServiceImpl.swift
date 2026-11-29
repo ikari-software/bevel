@@ -103,6 +103,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Changes stream exactly like windows. Guarded by `stateLock` alongside `windowStore`.
     private var appStore: [String: Bevel_Helper_V1_TaskbarWindow] = [:]
 
+    /// True once `appStore` holds a real computation — by the first reconcile, or seeded by an
+    /// `enumerateWindows` call that beat it (bevel-p7ia). Guarded by `stateLock`.
+    private var appStorePrimed = false
+
     /// False until the first reconcile pass has populated `windowStore`/`appStore` (bevel-qb19):
     /// the initial fill must not count as "every window newly appeared", or every background app
     /// would raise attention the moment the helper starts. Guarded by `stateLock`.
@@ -629,6 +633,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         /// True once the first reconcile has primed the stores — before that, "not in the store"
         /// just means "initial fill", not "newly appeared" (bevel-qb19).
         let primed: Bool
+        /// PIDs whose AX tree answered the window query this pass (bevel-rozb) — see
+        /// `correlateAXElementsReportingAnswered`.
+        let axAnsweredPIDs: Set<pid_t>
         /// Unix-ms clock read ONCE per pass (bevel-qb19 review: one read per pass, not per window,
         /// so every stamp in a pass shares one timestamp).
         let nowMs: UInt64
@@ -643,7 +650,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let entries = layer0Entries(options: .optionAll)
         let pids = Set(entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
         if forReconcile { ensureObservers(for: pids) }
-        let axMap = correlateAXElements(forPIDs: pids, entries: entries)
+        let correlation = correlateAXElementsReportingAnswered(forPIDs: pids, entries: entries)
+        let axMap = correlation.map
         let ids = entries.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
         let onScreen = Set(entries.compactMap { entry -> CGWindowID? in
             (entry[kCGWindowIsOnscreen as String] as? Bool) == true ? entry[kCGWindowNumber as String] as? CGWindowID : nil
@@ -656,6 +664,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             onScreen: onScreen,
             zRank: trueZOrder(),
             primed: stateLock.withLock { storePrimed },
+            axAnsweredPIDs: correlation.answered,
             nowMs: AttentionPolicy.nowUnixMs()
         )
         if forReconcile {
@@ -926,7 +935,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                                  isOnScreen: (entry[kCGWindowIsOnscreen as String] as? Bool) == true) },
             // Costly (a WindowServer round-trip per off-screen window), so it runs AFTER the cheap gates
             // above have already dropped the flood of title-less / zero-area ghosts.
-            { self.offscreenGhostReason(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces) },
+            { self.offscreenGhostReason(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces,
+                                        appAXAnswered: pass.axAnsweredPIDs.contains(pid)) },
             // Bevel hosts shell chrome AND ordinary apps (Filer) in the parent process: drop only
             // the reserved chrome surfaces and transient Avalonia popups, never the whole PID.
             { self.isShellChrome(pid: pid, title: win.title) ? "shell-chrome title='\(win.title)'" : nil },
@@ -970,12 +980,18 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     ///    CURRENT Space, so gate 2 no longer catches it (bevel-j48j). A Cmd-H hidden window keeps
     ///    alpha=1 (measured 2026-11-24), and an opacity-hidden window was once seen alpha>0, so
     ///    neither hits this gate. A missing alpha key (older macOS) reads as nil and fails open.
-    /// 6. Otherwise live only once `OffscreenWindowTracker` has watched it survive long enough
-    ///    (hidden AX-less apps); until then treat it as a tombstone.
+    /// 6. Off-screen, on the current Space, and the app's AX ANSWERED without listing it → closed
+    ///    (bevel-rozb). An answering app lists its minimized and Cmd-H hidden windows too (measured:
+    ///    HideTest cg=9848 hidden → still in AX), so absence is proof. Device 2026-11-28: Calendar
+    ///    cg=7348 — app AX answered with zero windows — passed the tracker after ~4s and lived for
+    ///    HOURS as a button whose preview was its last-drawn frame and whose Activate always failed.
+    /// 7. Otherwise (the app's AX could not answer) live only once `OffscreenWindowTracker` has watched
+    ///    it survive long enough; until then treat it as a tombstone.
     ///
     /// Internal for focused unit coverage via `@testable import BevelHelper`.
     func offscreenGhostReason(
-        cgID: CGWindowID, hasAX: Bool, entry: [String: Any], spaces: SpaceContext
+        cgID: CGWindowID, hasAX: Bool, entry: [String: Any], spaces: SpaceContext,
+        appAXAnswered: Bool = false
     ) -> String? {
         // Gate 0: record alpha before any early return, so a window seen opaque on-screen in an
         // earlier pass is never mistaken for ordered-out later.
@@ -1006,6 +1022,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
            offscreenTracker.maxObservedAlpha(cgID) == 0 {
             return "offscreen-no-ax alpha=0 (ordered out)"
         }
+
+        // Gate 6: the app's AX answered and does not list this window → it was closed (bevel-rozb).
+        if appAXAnswered { return "offscreen-no-ax (app AX lists no such window: closed)" }
+
         return offscreenTracker.isConfirmedLive(cgID) ? nil : "offscreen-no-ax (unconfirmed tombstone)"
     }
 
@@ -1089,9 +1109,30 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// AX-correlated descriptor. Backs ListWindows and the Changes snapshot.
     func enumerateWindows(skipIcons: Bool = false) -> [Bevel_Helper_V1_TaskbarWindow] {
         var windows = listWindows(beginPass(forReconcile: false), skipIcons: skipIcons)
-        // Append the last-computed app-presence entries (bevel-ww71) so ListWindows + the Changes snapshot
-        // carry windowless-running apps too. The 500ms reconcile keeps `appStore` current.
-        var appWindows = stateLock.withLock { Array(appStore.values) }
+        // Append the app-presence entries (bevel-ww71) so ListWindows + the Changes snapshot carry
+        // windowless-running apps too. The 500ms reconcile keeps `appStore` current — but the FIRST
+        // reconcile runs in a Task started at init, and the core's seed ListWindows routinely beats it
+        // (AX correlation across every app is slow at boot). Reading the still-empty store then shipped a
+        // snapshot with NO windowless apps, and the first reconcile diffed them against that empty store
+        // as OPENED — so every one of them grew in on the taskbar as "new", seconds after boot (bevel-p7ia).
+        // Compute them here instead and seed the store, so the snapshot is complete and the first
+        // reconcile sees them as already present.
+        let primedApps: [Bevel_Helper_V1_TaskbarWindow]? = stateLock.withLock {
+            appStorePrimed ? Array(appStore.values) : nil
+        }
+        var appWindows: [Bevel_Helper_V1_TaskbarWindow]
+        if let primedApps {
+            appWindows = primedApps
+        } else {
+            let fresh = computeAppPresence(windowPIDs: Set(windows.map { $0.pid }))
+            stateLock.withLock {
+                if !appStorePrimed {
+                    appStore = fresh
+                    appStorePrimed = true
+                }
+            }
+            appWindows = Array(fresh.values)
+        }
         if skipIcons {
             for i in 0..<appWindows.count {
                 appWindows[i].appIconPng = Data()
@@ -1179,7 +1220,20 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         forPIDs pids: Set<pid_t>,
         entries: [[String: Any]]
     ) -> [CGWindowID: AXUIElement] {
+        correlateAXElementsReportingAnswered(forPIDs: pids, entries: entries).map
+    }
+
+    /// As `correlateAXElements`, plus the PIDs whose AX tree ANSWERED the window query (bevel-rozb).
+    /// An answering app lists every window it owns on the current Space — including minimized and
+    /// Cmd-H hidden ones — so an off-screen window of that app missing from its list is closed, not
+    /// hidden. Only apps whose AX cannot answer (Electron with the AX API off, a wedged app) leave
+    /// that question to the time-based `OffscreenWindowTracker`.
+    private func correlateAXElementsReportingAnswered(
+        forPIDs pids: Set<pid_t>,
+        entries: [[String: Any]]
+    ) -> (map: [CGWindowID: AXUIElement], answered: Set<pid_t>) {
         var map: [CGWindowID: AXUIElement] = [:]
+        var answered = Set<pid_t>()
 
         // Group CG candidates by owner PID for the frame-comparison fallback. Only same-PID
         // windows are compared so identical frames across different apps can't cross-correlate.
@@ -1211,6 +1265,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 dbg("correlate pid=\(pid) AXWindows unavailable (\(result.rawValue)) — \(cgByPID[pid]?.count ?? 0) CG window(s) stay AX-less")
                 continue
             }
+            answered.insert(pid)
 
             var mapped = 0
             var viaFrame = 0
@@ -1248,7 +1303,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
         }
 
-        return map
+        return (map, answered)
     }
 
     /// Read an AX window's on-screen frame (top-left origin, global screen coordinates —
@@ -2228,6 +2283,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
             broadcast(change)
         }
-        stateLock.withLock { appStore = newApps }
+        stateLock.withLock {
+            appStore = newApps
+            appStorePrimed = true
+        }
     }
 }
