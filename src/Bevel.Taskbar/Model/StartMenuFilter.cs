@@ -55,6 +55,24 @@ public sealed class StartMenuFilter
     /// <summary>Forgets the query entirely (Escape, or the menu closing).</summary>
     public void Clear() => _query = "";
 
+    /// <summary>bevel-vzku: replaces the query with the search field's own text (an edit made inside the
+    /// field — mid-text typing, paste, IME). Same normalisation as <see cref="Append"/>: control characters
+    /// dropped, leading whitespace never starts a search. Returns true when the query actually changed.</summary>
+    public bool Set(string? text)
+    {
+        var kept = new System.Text.StringBuilder(text?.Length ?? 0);
+        foreach (var c in text ?? "")
+        {
+            if (char.IsControl(c)) continue;
+            if (char.IsWhiteSpace(c) && kept.Length == 0) continue;
+            kept.Append(c);
+        }
+        var next = kept.ToString();
+        if (next == _query) return false;
+        _query = next;
+        return true;
+    }
+
     /// <summary>
     /// Ranks <paramref name="items"/> against <paramref name="query"/> — delegates to
     /// <see cref="Bevel.Core.Search.SearchRanker"/> (bevel-6sk6), the single home of ranking, so search

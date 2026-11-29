@@ -52,6 +52,7 @@ internal sealed class StartMenuSearchInput
     private readonly Action _close;
     private readonly Func<bool> _lunaWired;
     private readonly Action _restoreProgramsPlaceholder;
+    private readonly Action _refocusMenu;
     private readonly StartMenuViewModel? _vm;
     private readonly StartMenuSearchBody _body;
     private readonly StartMenuFilter _filter = new();
@@ -78,7 +79,8 @@ internal sealed class StartMenuSearchInput
         Action restoreProgramsPlaceholder,
         Func<IReadOnlyList<string>>? runningTabBundleIds = null,
         Func<string, Task<IReadOnlyList<TaskButtonMenu.TabMenuRow>>?>? warmTabs = null,
-        ITabProvider? tabProvider = null)
+        ITabProvider? tabProvider = null,
+        Action? refocusMenu = null)
     {
         _vm = vm;
         _body = body;
@@ -86,13 +88,27 @@ internal sealed class StartMenuSearchInput
         _close = close;
         _lunaWired = lunaWired;
         _restoreProgramsPlaceholder = restoreProgramsPlaceholder;
+        _refocusMenu = refocusMenu ?? (() => { });
         _runningTabBundleIds = runningTabBundleIds;
         _warmTabs = warmTabs;
         _tabProvider = tabProvider;
         QueryChanged += ApplySearch;
         Cleared += ClearSearch;
         EnterPressed += source => TryLaunchTopMatch(source);
+        // bevel-vzku: edits made INSIDE the field (once it holds focus) are the query too.
+        body.ClassicStrip.QueryEdited += OnFieldEdited;
+        body.LunaStrip.QueryEdited += OnFieldEdited;
         WireSearchSession();
+    }
+
+    /// <summary>bevel-vzku: the field was edited directly — typing after it took focus, paste, IME, or a
+    /// click-in-and-delete. Adopt its text as the query; emptying it ends the search like Escape does.</summary>
+    private void OnFieldEdited(string text)
+    {
+        if (!Enabled || text == _filter.Query) return;
+        if (!_filter.Set(text)) return;
+        if (_filter.IsActive) QueryChanged?.Invoke();
+        else Cleared?.Invoke();
     }
 
     /// <summary>True while a typed query is narrowing the menu.</summary>
@@ -147,6 +163,9 @@ internal sealed class StartMenuSearchInput
     {
         if (!Enabled) return;
         if (AlreadySeen(e)) return;
+        // bevel-vzku: once the field holds focus it owns its own typing (caret, selection, IME) and reports
+        // the result through QueryEdited — appending here too would apply every letter twice.
+        if (e.Source is TextBox) return;
         if (!_filter.Append(e.Text)) return;
         QueryChanged?.Invoke();
         e.Handled = true;
@@ -156,9 +175,10 @@ internal sealed class StartMenuSearchInput
     {
         if (!Enabled) return;
         if (AlreadySeen(e)) return;
+        var inField = e.Source is TextBox;
         switch (e.Key)
         {
-            case Key.Back when _filter.IsActive:
+            case Key.Back when _filter.IsActive && !inField:   // in the field, Backspace edits at the caret
                 _filter.Backspace();
                 QueryChanged?.Invoke();
                 e.Handled = true;
@@ -256,11 +276,17 @@ internal sealed class StartMenuSearchInput
         _searchSession?.SetQuery(_filter.Query);
 
         var luna = _body.LunaLayout.IsVisible;
+        // bevel-vzku: the first letter is about to hide the column that holds keyboard focus (the first menu
+        // row / pinned row). Capture that BEFORE hiding it, and hand focus to the field after — otherwise
+        // focus falls out of the popup with the hidden row and every later keystroke is lost.
+        var strip = luna ? _body.LunaStrip : _body.ClassicStrip;
+        var takeFocus = !strip.IsKeyboardFocusWithin;
         _body.Items.IsVisible = !(_filter.IsActive && !luna);
         _body.ClassicResults.IsVisible = _filter.IsActive && !luna;
         _body.PinnedScroll.IsVisible = !(_filter.IsActive && luna);
         _body.LunaResults.IsVisible = _filter.IsActive && luna;
         UpdateSearchStrip();
+        if (takeFocus) strip.FocusField();
     }
 
     /// <summary>A section's hits arrived (marshaled to the UI thread): feed both results views and keep
@@ -296,6 +322,8 @@ internal sealed class StartMenuSearchInput
     /// item column / pinned column show again (Luna's pinned column returns to the curated frequent list).</summary>
     public void ClearSearch()
     {
+        // bevel-vzku: if the field held focus, it is about to be hidden — give focus back to the menu.
+        var hadFocus = _body.ClassicStrip.IsKeyboardFocusWithin || _body.LunaStrip.IsKeyboardFocusWithin;
         _filter.Clear();
         _searchSession?.Clear();
         _searchResults.Clear();
@@ -309,6 +337,7 @@ internal sealed class StartMenuSearchInput
         _body.LunaResults.ClearSections();
         _body.Items.IsVisible = true;
         _body.PinnedScroll.IsVisible = true;
+        if (hadFocus && _isOpen()) _refocusMenu();
         if (_vm is null) return;
         if (_lunaWired()) _body.Pinned.ItemsSource = _vm.FrequentPrograms;
         _body.ProgramsItem.IsSubMenuOpen = false;
