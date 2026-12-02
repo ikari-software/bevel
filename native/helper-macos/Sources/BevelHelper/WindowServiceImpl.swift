@@ -98,6 +98,11 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     let offscreenTracker = OffscreenWindowTracker()   // internal for @testable unit coverage
     private var windowStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
 
+    /// Last successfully resolved Dock app per window-owning PID — the third rung of
+    /// `RunningAppResolver`, so a one-pass LaunchServices glitch can't read as "the app quit".
+    /// Pruned each reconcile to the PIDs CG still lists. Guarded by `stateLock`.
+    private var resolvedAppCache: [pid_t: NSRunningApplication] = [:]
+
     /// Running-but-windowless regular apps (bevel-ww71), keyed by bundle id. Each is a synthetic
     /// TaskbarWindow (windowID "app:<bundle>", isAppPresence=true, no frame) diffed + emitted on the
     /// Changes stream exactly like windows. Guarded by `stateLock` alongside `windowStore`.
@@ -639,8 +644,20 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         /// Unix-ms clock read ONCE per pass (bevel-qb19 review: one read per pass, not per window,
         /// so every stamp in a pass shares one timestamp).
         let nowMs: UInt64
+        /// `NSWorkspace.runningApplications` read ONCE per pass, keyed by PID. Window admission falls
+        /// back to it and app presence reads it, so the two can never disagree within a pass.
+        let runningApps: [pid_t: NSRunningApplication]
+        /// Which windows needed a fallback rung this pass — reported by `reportResolution`, always on.
+        let resolution = ResolutionTally()
 
         func isOnScreen(_ id: CGWindowID) -> Bool { onScreen.contains(id) }
+    }
+
+    /// Per-pass record of owner lookups the per-PID call missed. A reference type so the value-type
+    /// pass can carry it through `describe()`; a pass runs on one thread.
+    final class ResolutionTally {
+        var rescued: [(pid: pid_t, name: String, source: AppResolutionSource)] = []
+        var lostAlive: [(pid: pid_t, name: String)] = []
     }
 
     /// Capture one pass. `forReconcile` marks the 500ms poll, the only caller that has side effects:
@@ -665,7 +682,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             zRank: trueZOrder(),
             primed: stateLock.withLock { storePrimed },
             axAnsweredPIDs: correlation.answered,
-            nowMs: AttentionPolicy.nowUnixMs()
+            nowMs: AttentionPolicy.nowUnixMs(),
+            runningApps: Dictionary(
+                NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) },
+                uniquingKeysWith: { first, _ in first })
         )
         if forReconcile {
             offscreenTracker.advance(
@@ -776,7 +796,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     private func describe(entry: [String: Any], pass: SnapshotPass, skipIcons: Bool = false) -> Bevel_Helper_V1_TaskbarWindow? {
         guard let cgID = entry[kCGWindowNumber as String] as? CGWindowID else { return nil }
         let pid = entry[kCGWindowOwnerPID as String] as? pid_t ?? 0
-        guard let app = dockApp(pid: pid, cgID: cgID, ownerName: entry[kCGWindowOwnerName as String] as? String ?? "?")
+        guard let app = dockApp(pid: pid, cgID: cgID, ownerName: entry[kCGWindowOwnerName as String] as? String ?? "?", pass: pass)
         else { return nil }
 
         var win = baseDescriptor(entry: entry, cgID: cgID, pid: pid, app: app, skipIcons: skipIcons)
@@ -829,8 +849,22 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     /// Only apps that appear in the Dock (regular activation policy) belong on the taskbar — this
     /// drops menu-bar-only agents (.accessory) and background daemons (.prohibited).
-    private func dockApp(pid: pid_t, cgID: CGWindowID, ownerName: String) -> NSRunningApplication? {
-        guard let app = NSRunningApplication(processIdentifier: pid) else {
+    /// The owner is resolved through `RunningAppResolver` (per-PID lookup → pass snapshot → cached
+    /// answer for a still-alive process) — a single nil from the per-PID call is not proof of exit.
+    private func dockApp(pid: pid_t, cgID: CGWindowID, ownerName: String, pass: SnapshotPass) -> NSRunningApplication? {
+        let cached = stateLock.withLock { resolvedAppCache[pid] }
+        guard let (app, source) = RunningAppResolver.resolve(
+            pid: pid,
+            lookup: { NSRunningApplication(processIdentifier: $0) },
+            snapshot: pass.runningApps,
+            cached: cached,
+            isAlive: RunningAppResolver.isAlive,
+            sameProcess: { app, pid in
+                guard let expected = app.executableURL?.path else { return false }
+                return RunningAppResolver.executablePath(of: pid) == expected
+            })
+        else {
+            if cached != nil, RunningAppResolver.isAlive(pid) { pass.resolution.lostAlive.append((pid, ownerName)) }
             dbg("drop cg=\(cgID) '\(ownerName)' pid=\(pid) reason=no-running-app")
             return nil
         }
@@ -838,6 +872,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             dbg("drop cg=\(cgID) '\(app.localizedName ?? ownerName)' pid=\(pid) reason=activationPolicy=\(app.activationPolicy.rawValue)")
             return nil
         }
+        if source != .lookup { pass.resolution.rescued.append((pid, app.localizedName ?? ownerName, source)) }
+        if source != .cache { stateLock.withLock { resolvedAppCache[pid] = app } }
         return app
     }
 
@@ -1108,7 +1144,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Enumerate all layer-0 windows (including minimized), each with a full
     /// AX-correlated descriptor. Backs ListWindows and the Changes snapshot.
     func enumerateWindows(skipIcons: Bool = false) -> [Bevel_Helper_V1_TaskbarWindow] {
-        var windows = listWindows(beginPass(forReconcile: false), skipIcons: skipIcons)
+        let pass = beginPass(forReconcile: false)
+        var windows = listWindows(pass, skipIcons: skipIcons)
+        reportResolution(pass, forReconcile: false)
         // Append the app-presence entries (bevel-ww71) so ListWindows + the Changes snapshot carry
         // windowless-running apps too. The 500ms reconcile keeps `appStore` current — but the FIRST
         // reconcile runs in a Task started at init, and the core's seed ListWindows routinely beats it
@@ -1124,7 +1162,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         if let primedApps {
             appWindows = primedApps
         } else {
-            let fresh = computeAppPresence(windowPIDs: Set(windows.map { $0.pid }))
+            let fresh = computeAppPresence(windowPIDs: Set(windows.map { $0.pid }), runningApps: pass.runningApps)
             stateLock.withLock {
                 if !appStorePrimed {
                     appStore = fresh
@@ -2115,10 +2153,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// already surfaced via the systray mirror, aren't double-represented), minus Bevel's own processes.
     /// Keyed by bundle id — stable across the app's window lifecycle. `windowPIDs` is the set of PIDs that
     /// own a real kept window this poll.
-    private func computeAppPresence(windowPIDs: Set<pid_t>) -> [String: Bevel_Helper_V1_TaskbarWindow] {
+    private func computeAppPresence(windowPIDs: Set<pid_t>, runningApps: [pid_t: NSRunningApplication]) -> [String: Bevel_Helper_V1_TaskbarWindow] {
         let ownPID = getpid()
         var result: [String: Bevel_Helper_V1_TaskbarWindow] = [:]
-        for app in NSWorkspace.shared.runningApplications {
+        for app in runningApps.values {
             guard app.activationPolicy == .regular else { continue }
             let pid = app.processIdentifier
             if pid == ownPID || pid == parentPID { continue }
@@ -2137,12 +2175,54 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return result
     }
 
+    /// Always-on, at most one line per pass and only when something needed a fallback: the witness for
+    /// the one-pass LaunchServices glitch. Called by reconcile AND ListWindows/Changes-snapshot passes;
+    /// only reconcile prunes the owner cache and re-arms the dedupe. `[BEVEL-WIN]` lines reach
+    /// bevel-restart.log even without BEVEL_DEBUG_WINDOWS (HelperProcessHost).
+    private func reportResolution(_ pass: SnapshotPass, forReconcile: Bool) {
+        // One entry per PID (an app may own several windows), in PID order so a z-order change alone
+        // doesn't look like a new picture.
+        var seen = Set<pid_t>()
+        let rescued = pass.resolution.rescued.filter { seen.insert($0.pid).inserted }
+            .sorted { $0.pid < $1.pid }
+            .map { "\($0.name)/\($0.pid)(\($0.source))" }
+        seen.removeAll()
+        let lost = pass.resolution.lostAlive.filter { seen.insert($0.pid).inserted }
+            .sorted { $0.pid < $1.pid }
+            .map { "\($0.name)/\($0.pid)" }
+        let key = rescued.isEmpty && lost.isEmpty
+            ? "" : "kept=[\(rescued.joined(separator: ", "))] LOST-while-cached=[\(lost.joined(separator: ", "))]"
+        let listedPIDs = Set(pass.entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+
+        // Passes can overlap (poll task, post-Space-switch queue, gRPC calls): decide under the lock,
+        // write outside it.
+        let shouldWrite: Bool = stateLock.withLock {
+            if forReconcile { resolvedAppCache = resolvedAppCache.filter { listedPIDs.contains($0.key) } }
+            if key.isEmpty {
+                if forReconcile { lastResolutionKey = "" }
+                return false
+            }
+            // A PID that misses EVERY pass would repeat at 2 Hz; once per distinct picture is enough.
+            guard key != lastResolutionKey else { return false }
+            lastResolutionKey = key
+            return true
+        }
+        guard shouldWrite else { return }
+        let line = "[BEVEL-WIN] owner-lookup glitch: per-pid lookup missed \(rescued.count + lost.count) app(s); "
+            + "runningApplications=\(pass.runningApps.count); \(key)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
+    /// Last owner-lookup glitch picture written; consecutive repeats are suppressed. Guarded by `stateLock`.
+    private var lastResolutionKey = ""
+
     private func reconcile() {
         // One pass = one consistent picture. `.optionAll` inside `beginPass` keeps minimized windows in
         // the set (else they'd be diffed as CLOSED every poll, bevel-m2.3); the SAME builder ListWindows
         // uses means the poll path carries icons + minimized state (bevel-m2.1 / bevel-m2.3).
         let pass = beginPass(forReconcile: true)
         let kept = listWindows(pass)
+        reportResolution(pass, forReconcile: true)
         var newStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
         for win in kept {
             if let id = CGWindowID(win.windowID) { newStore[id] = win }
@@ -2241,7 +2321,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // entry drops (CLOSED) while the real window arrives (OPENED); the C# projector suppresses the
         // presence entry for that bundle in the overlap frame so there's never a visible duplicate.
         let windowPIDs = Set(newStore.values.map { $0.pid })
-        var newApps = computeAppPresence(windowPIDs: windowPIDs)
+        var newApps = computeAppPresence(windowPIDs: windowPIDs, runningApps: pass.runningApps)
         let prevApps: [String: Bevel_Helper_V1_TaskbarWindow] = stateLock.withLock { appStore }
         let prevAppKeys = Set(prevApps.keys)
         let curAppKeys = Set(newApps.keys)
