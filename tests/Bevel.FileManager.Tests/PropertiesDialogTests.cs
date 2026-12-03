@@ -1,3 +1,4 @@
+using System.Globalization;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
@@ -17,9 +18,19 @@ public sealed class PropertiesDialogTests : IDisposable
 {
     private readonly string _dir;
     private readonly VfsRoot _vfsRoot = new();
+    private readonly CultureInfo _previousCulture = CultureInfo.CurrentCulture;
+    private readonly CultureInfo? _previousDefaultCulture = CultureInfo.DefaultThreadCurrentCulture;
 
     public PropertiesDialogTests()
     {
+        // The dialog formats sizes with the current culture (by design), so pin one: the literals
+        // below ("12.1 KB (12,345 bytes)") would otherwise fail on e.g. a pl-PL machine.
+        // The default is pinned too because the folder scans finish in a Dispatcher.InvokeAsync
+        // callback, which does not inherit this flow's CurrentCulture.
+        var culture = new CultureInfo("en-US");
+        CultureInfo.CurrentCulture = culture;
+        CultureInfo.DefaultThreadCurrentCulture = culture;
+
         _dir = Path.Combine(Path.GetTempPath(), $"bevel-properties-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_dir);
         _vfsRoot.Register(new LocalFsProvider());
@@ -27,6 +38,8 @@ public sealed class PropertiesDialogTests : IDisposable
 
     public void Dispose()
     {
+        CultureInfo.CurrentCulture = _previousCulture;
+        CultureInfo.DefaultThreadCurrentCulture = _previousDefaultCulture;
         try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
     }
 
@@ -76,6 +89,20 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("-", dialog.CreatedValue.Text);   // not exposed by IVfsNode
         Assert.Equal("-", dialog.AccessedValue.Text);  // not exposed by IVfsNode
         Assert.Null(dialog.ContainsScanTask);           // only folders scan
+    }
+
+    [AvaloniaFact]
+    public void Sizes_follow_the_current_culture()
+    {
+        var polish = new CultureInfo("pl-PL");
+        CultureInfo.CurrentCulture = polish; // Dispose restores the original
+        var node = new FakeFileNode { Path = new VfsPath("file", "/x/a.txt"), DisplayName = "a.txt", Size = 12345 };
+
+        var dialog = new PropertiesDialog(_vfsRoot, node);
+
+        // The group separator is a no-break space whose exact code point varies by ICU/NLS version.
+        var group = polish.NumberFormat.NumberGroupSeparator;
+        Assert.Equal($"12,1 KB (12{group}345 bytes)", dialog.SizeValue.Text);
     }
 
     [AvaloniaFact]
