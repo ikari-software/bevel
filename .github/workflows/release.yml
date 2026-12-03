@@ -205,7 +205,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tools/sh/bump-site.sh "$VERSION"
-          cp dist/releases.*.json site/updates/
+          # Artifacts are downloaded with their upload roots: the mac/Linux Velopack outputs live
+          # under dist/velopack*/ because their upload path globs shared a directory with the DMG/
+          # tarball. Search recursively so feeds, AppImages and nupkgs are not silently skipped.
+          find dist -name 'releases.*.json' -type f -exec cp {} site/updates/ \;
           git config user.name "bevel-release-bot"
           git config user.email "release@bevel.run"
           git add site
@@ -223,7 +226,7 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
         run: |
           shopt -s nullglob
-          mapfile -t assets < <(find dist -maxdepth 1 -type f | sort)
+          mapfile -t assets < <(find dist -type f | sort)
           if [ ${#assets[@]} -eq 0 ]; then echo '::error::no release assets downloaded'; exit 1; fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
