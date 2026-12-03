@@ -416,14 +416,18 @@
           <div class="body">
             <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Self-contained publish for experimentation. The Linux PAL is incomplete — use <code>--pal=fake</code> for the UI demo.</p>
             <div class="dl-actions">
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/BevelDesktop-linux-x64-stable.AppImage">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
+                Download AppImage
+              </a>
               <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/Bevel-0.2.1-linux-x64.tar.gz">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
-                Download .tar.gz
+                .tar.gz
               </a>
             </div>
-            <p class="dl-meta">Bevel-0.2.1-linux-x64.tar.gz · AppImage in the release · unsigned</p>
+            <p class="dl-meta">BevelDesktop-linux-x64-stable.AppImage · tar.gz · unsigned</p>
             <dl class="kv">
-              <dt>launch</dt><dd><code>./Bevel.App --pal=fake</code></dd>
+              <dt>launch</dt><dd><code>chmod +x BevelDesktop-linux-x64-stable.AppImage &amp;&amp; ./BevelDesktop-linux-x64-stable.AppImage --pal=fake</code></dd>
               <dt>note</dt><dd>no native window/tray PAL yet</dd>
             </dl>
             <p class="note">Tux the penguin by Larry Ewing. Linux is a trademark of Linus Torvalds.</p>
