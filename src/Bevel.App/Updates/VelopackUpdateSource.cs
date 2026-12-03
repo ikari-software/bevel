@@ -23,7 +23,18 @@ namespace Bevel.App.Updates;
 /// </summary>
 internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
 {
-    private const string AppId = "pl.ikari.bevel";
+    // packId in packaging/windows/velopack.sh and packaging/macos/make-velopack.sh.
+    private const string AppId = "BevelDesktop";
+
+    /// <summary>Velopack channels are per OS/RID + feature (see Velopack's channel guide): a
+    /// Windows feed must never be offered an osx package. The installed release carries the same
+    /// channel; stable is the only one v0.2.0 publishes.</summary>
+    private static string CurrentChannel =>
+        OperatingSystem.IsWindows() ? "win-x64-stable"
+        : OperatingSystem.IsMacOS()
+            ? (System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64
+                ? "osx-arm64-stable" : "osx-x64-stable")
+            : "linux-x64-stable";
 
     public async ValueTask<UpdateAvailability> CheckAsync(string feedUrl, string currentVersion, CancellationToken ct)
     {
@@ -32,9 +43,17 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
 
         try
         {
+            // The stamp is "x.y.z+sha" (or a dev "0.0.0-dev"); System.Version cannot parse either,
+            // so compare the numeric core and let Velopack order the feed.
+            var currentText = currentVersion;
+            var cut = currentText.IndexOfAny(new[] { '+', '-' });
+            if (cut >= 0) currentText = currentText[..cut];
+            if (!Version.TryParse(currentText, out var currentVer))
+                return UpdateAvailability.None;
+
             VelopackSource source = CreateSource(feedUrl);
             var feed = await source.GetReleaseFeed(
-                NullVelopackLogger.Instance, AppId, channel: null, stagingId: null, latestLocalRelease: null)
+                NullVelopackLogger.Instance, AppId, CurrentChannel, stagingId: null, latestLocalRelease: null)
                 .ConfigureAwait(false);
             if (feed?.Assets is not { Length: > 0 } assets)
                 return UpdateAvailability.None;
@@ -42,7 +61,7 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
             // The feed is ordered newest-first; the first asset is the latest release.
             var latest = assets[0];
             var feedVer = latest.Version?.Version;
-            if (feedVer is not null && new Version(currentVersion) < feedVer)
+            if (feedVer is not null && currentVer < feedVer)
             {
                 return new UpdateAvailability(
                     Available: true,

@@ -5,8 +5,16 @@ usable desktop, recover this way — **Ctrl+Alt+Del still works even when the sh
 
 1. Press **Ctrl+Alt+Del → Task Manager**.
 2. **File ▸ Run new task**.
-3. To get a normal desktop immediately: run **`explorer.exe`**.
-4. To make it permanent, run **`regedit`** and **delete** the value:
+3. To clear the registration without regedit, run:
+
+   ```
+   "%LOCALAPPDATA%\Programs\Bevel\Bevel.App.exe" --restore-shell
+   ```
+
+   Installed copies also have a Start-menu shortcut, **Restore Windows Explorer shell**, that runs
+   this. The verb is registry-only (no DI, no IPC, no Avalonia), so it works from the broken session.
+4. To get a normal desktop immediately: run **`explorer.exe`**.
+5. To fix it by hand instead, run **`regedit`** and **delete** the value:
    - Key: `HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\Winlogon`
    - Value: **`Shell`** — delete it (do *not* set it to `explorer.exe`).
    - Deleting it makes Winlogon fall back to the machine default (`HKLM\…\Winlogon\Shell` = `explorer.exe`).
@@ -17,3 +25,4 @@ Notes:
 - A machine policy `HKLM\…\Policies\System\Shell` overrides the per-user value; on a managed box the
   per-user set-as-shell may be ignored (by design).
 - `UnregisterAsync()` performs the same safe restore (deletes the `HKCU` value) from within Bevel.
+  The `--restore-shell` verb also removes the `Run` value, so Bevel does not relaunch at next login.

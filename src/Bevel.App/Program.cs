@@ -25,12 +25,13 @@ internal static class Program
         App.Role = role;
         RestartDiag.Log($"boot: role={role} pal={pal}");
 
-        // bevel-ym0 (UPD-01): Velopack startup hook — first statement of Main, before anything else,
-        // so an update downloaded by a previous session is applied on launch. Only runs from an
-        // installed .app bundle; dev builds (dotnet run) skip it entirely.
-        if (AppContext.BaseDirectory.Contains(".app/Contents/MacOS/", StringComparison.Ordinal))
+        // bevel-vy3i: `--version` prints the stamped assembly version and exits. Packaging gates use
+        // it to prove the artifact matches the tag; it must run before the Velopack hook so a query
+        // never applies a pending update.
+        if (args.Contains("--version"))
         {
-            try { VelopackApp.Build().Run(); } catch { /* update apply failure must never block launch */ }
+            Console.WriteLine(Supervision.BuildStamp.VersionString());
+            Environment.Exit(0);
         }
 
         // bevel-aqr7 Task 1: a reachable NetMQ round-trip shipped IN the app (not just a test
@@ -52,6 +53,43 @@ internal static class Program
             var plan = Uninstall.UninstallPlan.Build(env);
             Uninstall.Uninstaller.RunAsync(plan, dryRun: args.Contains("--dry-run")).GetAwaiter().GetResult();
             Environment.Exit(0);
+        }
+
+        // bevel-9oyd (spec REQ-W3): `Bevel.App.exe --restore-shell` — the Windows escape hatch.
+        // Registry-only: no DI, PAL, Avalonia, IPC or settings, so it works from Task Manager's Run
+        // box when the shell is broken. Deletes HKCU Winlogon\Shell (never writes explorer.exe back
+        // — that pins the fallback) and the HKCU Run value. WindowsShellSession guards every call on
+        // OperatingSystem.IsWindows.
+        if (args.Contains("--restore-shell"))
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Console.Error.WriteLine("--restore-shell is Windows-only.");
+                Environment.Exit(2);
+            }
+
+            var session = new Bevel.Pal.Windows.WindowsShellSession();
+            session.UnregisterAsync().GetAwaiter().GetResult();
+            session.SetRunAtLoginAsync(false).GetAwaiter().GetResult();
+            Console.WriteLine(
+                "Bevel shell registration cleared (HKCU Winlogon\\Shell + Run). " +
+                "Run explorer.exe to restore the desktop now, or log off.");
+            Environment.Exit(0);
+        }
+
+        // bevel-ym0 / bevel-4b2v (UPD-01): Velopack startup hook. It applies a pending update and
+        // installs the locator; in a dev/portable run it is a no-op. Every role process calls Main,
+        // so this covers launcher/core/taskbar/filer here (the fast paths above deliberately skip it).
+        try { VelopackApp.Build().Run(); }
+        catch { /* an update-apply failure must never block launch; the next launch retries */ }
+
+        // bevel-4b2v: Velopack shortcuts cannot pass arguments, so the installed app creates the
+        // Start-menu 'Restore Windows Explorer shell' entry (Bevel.App.exe --restore-shell) itself.
+        // Launcher only, idempotent, and a no-op outside a Velopack install.
+        if (role == ShellRole.Launcher && OperatingSystem.IsWindows())
+        {
+            try { Bevel.Pal.Windows.WindowsRestoreShortcut.Ensure(); }
+            catch { /* a shortcut failure must never block the shell */ }
         }
 
         // Last-ditch crash forensics. An unhandled exception in a peer process abandons the managed stack

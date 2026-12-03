@@ -2,19 +2,21 @@
 
 | Script | What it makes |
 |---|---|
-| `publish.sh [out]` | Package-ready self-contained `win-x64` build: ONE `Bevel.App.exe` (single-file, native libs self-extract, R2R, no PDBs). Defaults to `dist/win-x64`. Cleans `Release` intermediates first; `CLEAN=0` skips. |
-| `package.sh <version> [publish-dir]` | Portable release asset: stages `dist/Bevel-<version>-win-x64/` with `Bevel.App.exe`, `LICENSE`, `NOTICE`, `README.txt`, `RESTORE-SHELL.md`, then zips that one folder to `dist/Bevel-<version>-win-x64.zip`. |
-| `deploy-ssh.sh`, `deploy-to-nucbox.sh` | Dev LAN deploy of the publish output (not a release artifact). |
-| `RESTORE-SHELL.md` | Escape hatch if a session loses its desktop after setting Bevel as the shell. |
+| `publish.sh [out]` | Self-contained `win-x64` publish: one `Bevel.App.exe` + one `bevelctl.exe` (single-file, native libs self-extract, R2R, no PDBs), stamped with `-p:Version`. Defaults to `dist/win-x64`. Cleans Release intermediates first; `CLEAN=0` skips. |
+| `package.sh <version> [publish-dir]` | Staged payload `dist/Bevel-<version>-win-x64/`: app + cli + LICENSE + NOTICE + README + RESTORE-SHELL + build-info. This is the `--packDir` for Velopack. |
+| `velopack.sh <version> [staged-dir] [out-dir]` | Velopack release: `BevelDesktop-win-x64-stable-Setup.exe`, `BevelDesktop-win-x64-stable-Portable.zip`, `BevelDesktop-<v>-win-x64-stable-full.nupkg`, the MSI (`--instLocation Either`) and `releases.win-x64-stable.json`. |
+| `README.txt.in` | User-facing readme template, filled with the version by `package.sh`. |
 
-Both scripts share the Avalonia payload gate at `packaging/verify-bundle.py` (also used by the macOS
-build). It fails the build if a UI assembly in the bundle lost its compiled XAML — the
-`XamlLoadException` class of failure (bevel-9pgv).
+The public ZIP is Velopack's `BevelDesktop-win-x64-stable-Portable.zip`; there is no hand-staged zip. The old custom
+per-user WiX MSI and its `installer/` were removed (bevel-4b2v) — Velopack owns the install and
+update layout, including the machine-wide MSI.
 
-The artifact is deliberately a single file because the previous release was a raw `dotnet publish`
-dump: 291 loose files (270 DLLs, 17 PDBs, `mscordbi.dll`, `createdump.exe`) in one directory
-(bevel-rixx). The launcher's `--role=` children re-exec `Environment.ProcessPath`, so a single-file
-apphost is fully supported.
+Payload gate: `packaging/verify-bundle.py` (shared with macOS) fails the publish if any Avalonia UI
+assembly lost its compiled XAML (bevel-9pgv).
 
-The *installed* product is the per-user WiX MSI under `installer/` (bevel-9oyd), not this zip. Keep
-the zip as the portable/no-install option.
+Single-file is a supported launch mode in `Program.cs`: `EntryAssemblyLocation()` is empty and the
+role spawn/relaunch paths fall back to `Environment.ProcessPath`, so the launcher re-execs the same
+exe for `--role=core/taskbar/filer/desktop`.
+
+Signing is deferred (bevel-80h8). `velopack.sh` forwards `VPK_SIGN_PARAMS` or
+`VPK_AZURE_TRUSTED_SIGN_FILE` when they are set; otherwise the release is documented as unsigned.

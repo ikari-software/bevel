@@ -11,6 +11,9 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest</AnalysisLevel>
+    <!-- Packaging stamps the real tag version with -p:Version; a plain dev build must never claim
+         the SDK default 1.0.0 (it did, while the artifact said 0.1.0 — bevel-vy3i). -->
+    <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
     <!-- Compile all XAML bindings by default (bevel-gww.7): reflection bindings pull in the
          reflection-binding machinery that NativeAOT trims, so compiled bindings are the AOT-safe
          posture. Non-Avalonia projects ignore this. Every bound view needs an x:DataType. -->

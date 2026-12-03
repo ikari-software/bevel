@@ -10,12 +10,13 @@ set -euo pipefail
 
 RID="${RID:-osx-arm64}"
 CONFIG="${CONFIG:-Release}"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-}"
 BUILD="${BUILD:-1}"
 CLEAN="${CLEAN:-1}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT/tools/sh/pinned-dotnet.sh"  # use the SDK global.json pins, not whatever dotnet is first on PATH
+[ -n "$VERSION" ] || VERSION="$("$ROOT/packaging/version.sh")"
 
 # Portability gate, up front (bevel-ka6c): the single-file apphost is stamped from the SDK's host pack,
 # and a Homebrew SDK's singlefilehost links /opt/homebrew/opt/brotli — the shipped binary would then
@@ -49,7 +50,8 @@ PKG="$ROOT/packaging/macos"
 PUBLISH_ARGS=(-c "$CONFIG" -r "$RID" --self-contained true -p:BevelPackaging=true
 	-p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 	-p:PublishReadyToRun=true
-	-p:DebugType=none -p:DebugSymbols=false -v quiet)
+	-p:DebugType=none -p:DebugSymbols=false
+	-p:Version="$VERSION" -v quiet)
 
 # Clean-by-default (bevel-9pgv). A dist build once crash-looped the taskbar on
 # `XamlLoadException: No precompiled XAML found for Bevel.Taskbar.TaskbarView` and shipped a 0-byte
@@ -126,7 +128,7 @@ cp "$ROOT/src/Bevel.App/Bevel.sdef" "$APP/Contents/Resources/Bevel.sdef"
 # real path for installed users (bevel-9790). Resources are sealed by the bundle signature; keep it +x.
 cp "$PKG/bevel-recover.sh" "$APP/Contents/Resources/bevel-recover.sh"
 chmod +x "$APP/Contents/Resources/bevel-recover.sh"
-[ -f "$PKG/Bevel.icns" ] && cp "$PKG/Bevel.icns" "$APP/Contents/Resources/Bevel.icns" || true
+[ -f "$ROOT/branding/bevel.icns" ] && cp "$ROOT/branding/bevel.icns" "$APP/Contents/Resources/Bevel.icns" || true
 
 echo "==> Validating bundle"
 plutil -lint "$APP/Contents/Info.plist"

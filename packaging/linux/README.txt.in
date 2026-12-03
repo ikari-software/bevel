@@ -1,0 +1,15 @@
+Bevel Desktop @VERSION@ — Linux x64
+================================================================
+
+Bevel is a themable desktop shell in the Windows 2000/XP visual language. The
+Linux PAL is still incomplete: the taskbar/tray/window integration is not there
+yet, so use --pal=fake for the UI demo.
+
+RUN
+  ./Bevel.App --pal=fake                 UI-only demo (safe)
+  ./Bevel.App --role=filer --open-path ~/Documents
+  ./bevelctl query version
+
+The AppImage is self-updating; the tarball is the plain portable copy.
+
+This tech-preview binary is not code-signed.
