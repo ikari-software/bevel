@@ -56,6 +56,10 @@ public partial class FileManagerWindow : BevelWindow
     private long _infoTotalSize;
     private CancellationTokenSource? _treeCts;
     private IDirectoryWatcher? _directoryWatcher;
+    // Captured on the UI thread (the window is constructed there). The watcher callbacks below run on pool
+    // threads and can outlive the window; resolving the lazy Dispatcher.UIThread from there could build a
+    // dispatcher in the middle of the next headless test's setup (bevel-2nn2).
+    private readonly Dispatcher _uiDispatcher = Dispatcher.UIThread;
     private IDisposable? _watcherSubscription;
     private CancellationTokenSource? _watcherDebounceCts;
 
@@ -965,7 +969,7 @@ public partial class FileManagerWindow : BevelWindow
             {
                 try { return vfsRoot.CreateWatcher(path); } catch { return null; }
             }).ContinueWith(
-                t => Dispatcher.UIThread.Post(() => AttachWatcher(t.Result, ct)),
+                t => _uiDispatcher.Post(() => AttachWatcher(t.Result, ct)),
                 TaskScheduler.Default);
 
             // Stream the listing in batches — read on the pool by VfsBatchReader, painted here as each
@@ -1577,7 +1581,7 @@ public partial class FileManagerWindow : BevelWindow
         // Coalesce bursts of FileSystemWatcher events into a single reload — a git checkout
         // or bulk file operation otherwise triggers a full re-enumeration per raw event
         // (review #7). The debounce CTS is only touched on the UI thread to stay race-free.
-        Dispatcher.UIThread.Post(() =>
+        _uiDispatcher.Post(() =>
         {
             _watcherDebounceCts?.Cancel();
             _watcherDebounceCts?.Dispose();
