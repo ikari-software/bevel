@@ -33,6 +33,10 @@ public sealed class ItemViewScrollTests
         return (win, view, scroller);
     }
 
+    /// <summary>The inputs of ScrollToIndex, for a failure message that says why nothing animated.</summary>
+    private static string Geometry(ItemView view, ScrollViewer scroller)
+        => $"layout={view.CurrentLayout()} viewport={scroller.Viewport} offset={scroller.Offset} extent={scroller.Extent}";
+
     private static void PumpFrames(int frames)
     {
         for (int i = 0; i < frames; i++)
@@ -51,7 +55,7 @@ public sealed class ItemViewScrollTests
         Dispatcher.UIThread.RunJobs();
 
         Assert.Equal("n040.txt", view.SelectedItems.Single().DisplayName);
-        Assert.True(view.ScrollAnimationRunning, "a nearby match must take the animated path, not jump");
+        Assert.True(view.ScrollAnimationRunning, $"a nearby match must take the animated path, not jump; {Geometry(view, scroller)}");
 
         PumpFrames(12);                                // drive the render loop past the 120 ms ease-out
         double endY = scroller.Offset.Y;
@@ -99,7 +103,7 @@ public sealed class ItemViewScrollTests
         Dispatcher.UIThread.RunJobs();
 
         Assert.Equal("n040.txt", view.SelectedItems.Single().DisplayName);
-        Assert.True(view.ScrollAnimationRunning, "List type-ahead within three viewports must animate on X");
+        Assert.True(view.ScrollAnimationRunning, $"List type-ahead within three viewports must animate on X; {Geometry(view, scroller)}");
 
         PumpFrames(12);
         double endX = scroller.Offset.X;
