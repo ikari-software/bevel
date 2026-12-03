@@ -110,6 +110,40 @@ final class WindowServiceTests: XCTestCase {
                        "alpha=1 off-screen window must reach the tracker, not the alpha drop (got: \(reason ?? "nil"))")
     }
 
+    /// bevel-rozb: Calendar's closed window (cg=7348) stayed in CGWindowList off-screen with
+    /// alpha=1 for hours. Calendar's AX ANSWERED with no windows, so the window is provably closed —
+    /// it must be dropped even after the time-based tracker would have confirmed it.
+    func testOffscreenGhostDropsWindowItsAnsweringAppNoLongerLists() {
+        let svc = WindowServiceImpl(expectedKey: "test-key")
+        let spaces = SpaceContext(current: [1], spacesOf: { [7348: [1]][$0] })
+        let entry: [String: Any] = [
+            kCGWindowIsOnscreen as String: false,
+            kCGWindowAlpha as String: CGFloat(1),
+        ]
+        // Age it past the tracker's confirmation window first — the old behaviour then kept it.
+        for _ in 0..<OffscreenWindowTracker.confirmationTicks {
+            svc.offscreenTracker.advance(candidates: [7348], listed: [7348])
+        }
+        XCTAssertNil(svc.offscreenGhostReason(cgID: 7348, hasAX: false, entry: entry, spaces: spaces),
+                     "precondition: an unanswered app's aged window is trusted by the tracker")
+        let reason = svc.offscreenGhostReason(cgID: 7348, hasAX: false, entry: entry, spaces: spaces,
+                                              appAXAnswered: true)
+        XCTAssertEqual(reason, "offscreen-no-ax (app AX lists no such window: closed)")
+    }
+
+    /// The new gate must not touch other-Space windows: AX never lists those, so an answering app's
+    /// window on Space 2 is still live (activation switches to it).
+    func testOffscreenGhostKeepsOtherSpaceWindowOfAnsweringApp() {
+        let svc = WindowServiceImpl(expectedKey: "test-key")
+        let spaces = SpaceContext(current: [1], spacesOf: { [4717: [2]][$0] })
+        let entry: [String: Any] = [
+            kCGWindowIsOnscreen as String: false,
+            kCGWindowAlpha as String: CGFloat(1),
+        ]
+        XCTAssertNil(svc.offscreenGhostReason(cgID: 4717, hasAX: false, entry: entry, spaces: spaces,
+                                              appAXAnswered: true))
+    }
+
     // MARK: - tinyNoAXReason (bevel-2hk9)
 
     /// bevel-2hk9: Beeper's 10x10 titled shadow window has no AX element and is on-screen, so it
@@ -331,8 +365,10 @@ final class WindowServiceTests: XCTestCase {
             // Non-minimized windows must have a real on-screen frame — describe()
             // drops zero-area phantoms. Minimized windows are exempt: enumeration
             // uses .optionAll to keep them listed (bevel-m2.3) and they may report
-            // no on-screen frame.
-            if !win.isMinimized {
+            // no on-screen frame. App-presence entries ("app:<bundle>", windowless
+            // running apps) carry no frame by design — and since bevel-p7ia the very
+            // first enumeration already lists them, before reconcile has run.
+            if !win.isMinimized && !win.isAppPresence {
                 XCTAssertGreaterThan(win.frame.width, 0, "Window \(win.windowID) frame width should be > 0")
                 XCTAssertGreaterThan(win.frame.height, 0, "Window \(win.windowID) frame height should be > 0")
             }

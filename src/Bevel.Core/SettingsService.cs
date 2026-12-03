@@ -910,6 +910,12 @@ public sealed class BevelSettings
     /// <summary>M2: maximum width (logical px) of a taskbar window button.</summary>
     public int TaskbarButtonWidth { get; set; } = 160;
 
+    /// <summary>bevel-14yw: hover-preview width (logical px); live-applied. Click a preview to activate its window.</summary>
+    public int TaskbarPreviewWidth { get; set; } = 248;
+
+    /// <summary>bevel-14yw: hover-preview height (logical px); live-applied.</summary>
+    public int TaskbarPreviewHeight { get; set; } = 168;
+
     /// <summary>How many entries the Start menu's curated left column shows (newest + most-used). Default 6.</summary>
     public int TaskbarStartMenuFrequentCount { get; set; } = 6;
 

@@ -328,6 +328,10 @@ public sealed class TaskbarWindow : BevelWindow
     private void RecomputeWorkAreaBand()
     {
         PalRect? band = null, zoomArea = null;
+        // bevel-n41t: re-read live geometry — a Dock shown/hidden changes WorkingArea with no
+        // Screens.Changed on macOS, and bar-anchored popups anchored off a stale WorkingArea float
+        // above the bar with a gap. No-op when nothing changed; never throws.
+        ScreenRefresh.Invalidate(Screens);
         var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
         if (primary is not null)
         {

@@ -84,17 +84,36 @@ public partial class ClockWidget : UserControl
     private void StartTimer()
     {
         StopTimer();
+        UpdateTime();   // catch the initial render
+        _timer = new DispatcherTimer(DispatcherPriority.Background);
+        _timer.Tick += OnTimerTick;
+        ArmToNextBoundary();
+    }
 
-        // Tick every second only when seconds are displayed; otherwise the classic ≤1 wake/min budget
-        // (R-CL-1) holds. DispatcherTimer already fires on wall-clock intervals — good enough here; we
-        // don't chase sub-second boundary alignment.
-        var interval = _seconds ? TimeSpan.FromSeconds(1) : TimeSpan.FromMinutes(1);
-        _timer = new DispatcherTimer(interval, DispatcherPriority.Background, OnTimerTick);
-
-        // First tick: update now to catch the initial render.
-        UpdateTime();
+    /// <summary>bevel-dfv7: a fixed 1-minute interval ticks at whatever second the timer happened to
+    /// start, so the clock showed the previous minute for up to ~59s. Instead re-arm a one-shot to the
+    /// next whole minute (or second, when seconds are shown) EVERY tick. Re-deriving from the clock each
+    /// time also self-heals drift and a sleep/wake or clock change — the next tick lands on the next
+    /// real boundary, never on a stale cadence. Still one wake per minute (R-CL-1).</summary>
+    private void ArmToNextBoundary()
+    {
+        if (_timer is null) return;
+        _timer.Stop();
+        _timer.Interval = DelayToNextBoundary(Time.GetLocalNow(), _seconds);
         _timer.Start();
     }
+
+    /// <summary>Time from <paramref name="now"/> to the next whole minute (or second), plus a small
+    /// margin so the tick lands just AFTER the boundary — a timer firing a hair early would otherwise
+    /// render the old minute and wait a full period again. Pure — unit-tested.</summary>
+    internal static TimeSpan DelayToNextBoundary(DateTimeOffset now, bool seconds)
+    {
+        var period = seconds ? TimeSpan.TicksPerSecond : TimeSpan.TicksPerMinute;
+        var intoPeriod = now.Ticks % period;
+        return TimeSpan.FromTicks(period - intoPeriod) + BoundaryMargin;
+    }
+
+    internal static readonly TimeSpan BoundaryMargin = TimeSpan.FromMilliseconds(20);
 
     /// <summary>The .NET format string for the given 12/24h + seconds settings (pure — unit-tested).</summary>
     internal static string TimeFormat(bool h24, bool seconds)
@@ -114,6 +133,7 @@ public partial class ClockWidget : UserControl
     private void OnTimerTick(object? sender, EventArgs e)
     {
         UpdateTime();
+        ArmToNextBoundary();
     }
 
     /// <summary>
