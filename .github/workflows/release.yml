@@ -24,7 +24,10 @@ defaults:
 jobs:
   macos:
     name: macOS arm64
-    runs-on: macos-15
+    # macos-latest, not macos-15: the helper's grpc-swift-nio-transport dependency fails to compile
+    # under macos-15's Xcode 16 toolchain (non-Sendable SecCertificate in a Sendable struct), while
+    # the CI Swift job on macos-latest passes. macos-latest is still macOS 15+.
+    runs-on: macos-latest
     environment: release
     permissions:
       contents: write
