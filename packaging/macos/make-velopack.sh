@@ -31,6 +31,7 @@ mkdir -p "$OUT"
   --packId BevelDesktop \
   --packVersion "$VERSION" \
   --packDir "$APP" \
+  --mainExe Bevel \
   --packTitle "Bevel Desktop" \
   --packAuthors "ikari software" \
   --icon "$ROOT/branding/bevel.icns" \
