@@ -18,7 +18,7 @@ namespace Bevel.Pal.Windows;
 /// policy at <c>HKLM\...\Policies\System</c> value <c>Shell</c> overrides the per-user value on managed
 /// boxes; we detect it (see <see cref="IsRegisteredAsShellAsync"/>) but the toggle still reflects HKCU.
 /// Escape hatch if a broken shell locks you out: Ctrl+Alt+Del → Task Manager → Run new task → <c>filer</c>
-/// / <c>regedit</c> (see <c>packaging/windows/RESTORE-SHELL.md</c>).</para>
+/// / <c>regedit</c> (see <c>docs/windows/restore-shell.md</c>).</para>
 ///
     /// <para><b>Power</b>: <see cref="ExitWindowsEx"/> for logoff/reboot/shutdown, <see cref="LockWorkStation"/>
     /// for lock. Logoff needs no privilege; reboot/shutdown need <c>SE_SHUTDOWN_NAME</c> enabled on the process

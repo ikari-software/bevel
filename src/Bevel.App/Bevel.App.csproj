@@ -11,9 +11,12 @@
 
   <!-- Windows target: GUI subsystem so a double-clicked launcher / any role doesn't open a
        session-long console window (bevel-ncfp.1 / U1). Child-process stdout capture is orthogonal
-       (ProcessStartInfo redirection works regardless of subsystem), so CI logging is unaffected. -->
+       (ProcessStartInfo redirection works regardless of subsystem), so CI logging is unaffected.
+       The brand icon (generated from packaging/macos/Bevel.icns into branding/bevel.ico) is embedded
+       so Explorer, the taskbar and the MSI's Start-menu shortcut all show Bevel (bevel-9oyd). -->
   <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows')) or $(RuntimeIdentifier.StartsWith('win'))">
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>$(MSBuildThisFileDirectory)../../branding/bevel.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- Native publish strategy (RID-guarded, so a plain/RID-less build is unaffected).

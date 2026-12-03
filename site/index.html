@@ -209,7 +209,7 @@
     <linearGradient id="btile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5A9BF0"/><stop offset=".5" stop-color="#2E68C4"/><stop offset="1" stop-color="#14305E"/></linearGradient>
     <symbol id="logo" viewBox="0 0 1024 1024">
       <rect width="1024" height="1024" rx="230" fill="url(#btile)"/>
-      <!-- BevelMark (same geometry as packaging/macos/BevelMark.svg / BevelMark.cs), inset on the tile -->
+      <!-- BevelMark (same geometry as branding/bevel-mark.svg / BevelMark.cs), inset on the tile -->
       <g transform="translate(152,152) scale(7.2)" fill="none">
         <path d="M50 50 86 71 50 92 14 71Z" fill="#9DB8EA" fill-opacity="0.30"/>
         <path d="M50 8 86 29V71L50 50Z" fill="#4A74C4" fill-opacity="0.22"/>
@@ -370,7 +370,7 @@
       <div class="sechead">
         <span class="eyebrow">Get it</span>
         <h2>Install Bevel Desktop.</h2>
-        <p>v0.1.0 — self-contained builds from the <a href="https://github.com/ikari-software/bevel/releases/tag/v0.1.0">GitHub release</a>. macOS is Developer&nbsp;ID–signed and notarized; Windows and Linux are unsigned zips for now.</p>
+        <p>v0.2.1 — self-contained builds from the <a href="https://github.com/ikari-software/bevel/releases/tag/v0.2.1">GitHub release</a>. macOS is Developer&nbsp;ID–signed and notarized; Windows ships a Velopack installer (unsigned); Linux is an AppImage + tarball.</p>
       </div>
       <div class="dl">
         <div class="dlpanel">
@@ -378,12 +378,12 @@
           <div class="body">
             <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Drag the app into Applications. On first launch, grant Accessibility and Screen Recording so the helper can see your windows and tray.</p>
             <div class="dl-actions">
-              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.1.0/Bevel-0.1.0.dmg">
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/Bevel-0.2.1.dmg">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
                 Download .dmg
               </a>
             </div>
-            <p class="dl-meta">Bevel-0.1.0.dmg · arm64 · notarized</p>
+            <p class="dl-meta">Bevel-0.2.1.dmg · arm64 · notarized</p>
             <dl class="kv">
               <dt>platform</dt><dd>macOS 13+ · Apple Silicon</dd>
               <dt>signature</dt><dd>Developer ID · stapled notarization</dd>
@@ -394,19 +394,21 @@
         <div class="dlpanel">
           <div class="cap"><svg width="15" height="15" viewBox="0 0 24 24" fill="#fff"><path d="M3 4h18v16H3zM3 8h18"/></svg>Windows x64</div>
           <div class="body">
-            <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Unzip and run <code>Bevel.App.exe</code> (launcher). Default PAL is Windows; pass <code>--pal=fake</code> for a UI-only demo.</p>
+            <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Run the installer. It installs per-user by default; the MSI is for managed machines; the portable zip needs no install.</p>
             <div class="dl-actions">
-              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.1.0/Bevel-0.1.0-win-x64.zip">
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/BevelDesktop-win-x64-stable-Setup.exe">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
-                Download .zip
+                Download installer
               </a>
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/BevelDesktop-win-x64-stable.msi">MSI</a>
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/BevelDesktop-win-x64-stable-Portable.zip">Portable</a>
             </div>
-            <p class="dl-meta">Bevel-0.1.0-win-x64.zip · self-contained · unsigned</p>
+            <p class="dl-meta">Setup.exe · MSI · Portable.zip · unsigned</p>
             <dl class="kv">
-              <dt>launch</dt><dd><code>Bevel.App.exe</code></dd>
-              <dt>runtime</dt><dd><code>%LOCALAPPDATA%\bevel</code></dd>
+              <dt>install</dt><dd><code>%LOCALAPPDATA%\BevelDesktop</code></dd>
+              <dt>updates</dt><dd>Velopack · stable</dd>
             </dl>
-            <p class="note">If you set Bevel as the shell and need Explorer back, see <code>packaging/windows/RESTORE-SHELL.md</code>.</p>
+            <p class="note">The Start menu has "Restore Windows Explorer shell", or run <code>Bevel.App.exe --restore-shell</code>. See <code>docs/windows/restore-shell.md</code>.</p>
           </div>
         </div>
         <div class="dlpanel">
@@ -414,12 +416,12 @@
           <div class="body">
             <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Self-contained publish for experimentation. The Linux PAL is incomplete — use <code>--pal=fake</code> for the UI demo.</p>
             <div class="dl-actions">
-              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.1.0/Bevel-0.1.0-linux-x64.zip">
+              <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.2.1/Bevel-0.2.1-linux-x64.tar.gz">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
-                Download .zip
+                Download .tar.gz
               </a>
             </div>
-            <p class="dl-meta">Bevel-0.1.0-linux-x64.zip · self-contained · unsigned</p>
+            <p class="dl-meta">Bevel-0.2.1-linux-x64.tar.gz · AppImage in the release · unsigned</p>
             <dl class="kv">
               <dt>launch</dt><dd><code>./Bevel.App --pal=fake</code></dd>
               <dt>note</dt><dd>no native window/tray PAL yet</dd>

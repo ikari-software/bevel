@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-time setup of the six GitHub secrets that release-macos.yml needs (bevel-9po).
+# One-time setup of the six GitHub secrets that release.yml needs (bevel-9po).
 #
 # WHY YOU RUN THIS AND NOT AN AGENT
 #   Two of the three groups cannot be automated away:
@@ -15,13 +15,13 @@
 #
 # USAGE
 #   # Preferred — export JUST the Developer ID cert from Keychain Access first (see below), then:
-#   ./packaging/macos/setup-release-secrets.sh --p12 ~/Desktop/BevelSigning.p12 \
+#   ./tools/release/setup-release-secrets.sh --p12 ~/Desktop/BevelSigning.p12 \
 #       --p8 ~/Downloads/AuthKey_ABC123XYZ9.p8 --issuer 69a6de70-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 #
 #   # Or let the script export from your login keychain (NOTE: exports EVERY identity in it — both
 #   # your Developer ID and your Apple Development key end up in the .p12. Same team, both yours, but
 #   # a wider blast radius than necessary if the secret ever leaked. Prefer --p12.)
-#   ./packaging/macos/setup-release-secrets.sh --export-all --p8 ... --issuer ...
+#   ./tools/release/setup-release-secrets.sh --export-all --p8 ... --issuer ...
 #
 #   --check   verify which of the six secrets exist, change nothing
 #
@@ -57,12 +57,12 @@ gh auth status >/dev/null 2>&1 || { echo "run: gh auth login" >&2; exit 1; }
 # ── --check ─────────────────────────────────────────────────────────────────────────────────────
 present() { gh secret list 2>/dev/null | awk '{print $1}' | grep -qx "$1"; }
 if [ "$CHECK" = 1 ]; then
-	echo "release-macos.yml secrets:"
+	echo "release.yml secrets:"
 	missing=0
 	for s in "${REPO_SECRETS[@]}"; do
 		if present "$s"; then printf '  %-24s set\n' "$s"; else printf '  %-24s MISSING\n' "$s"; missing=1; fi
 	done
-	[ "$missing" = 1 ] && echo "" && echo "Incomplete — release-macos.yml will fail at the cert import step."
+	[ "$missing" = 1 ] && echo "" && echo "Incomplete — release.yml will fail at the cert import step."
 	exit 0
 fi
 
@@ -140,7 +140,7 @@ echo ""
 echo ""
 echo "Next: push a tag to run the pipeline, e.g."
 echo "  git tag v0.1.1 && git push origin v0.1.1"
-echo "Watch it with:  gh run watch \$(gh run list --workflow=release-macos.yml -L1 --json databaseId -q '.[0].databaseId')"
+echo "Watch it with:  gh run watch \$(gh run list --workflow=release.yml -L1 --json databaseId -q '.[0].databaseId')"
 echo ""
 echo "If you used --export-all, consider re-doing this with a single-cert --p12 export so your"
 echo "Apple Development key is not also sitting in a CI secret."
