@@ -111,6 +111,8 @@ jobs:
   # Windows/Linux release zips (bevel-oedd): the v0.1.0 win/linux zips were hand-uploaded; this
   # matrix publishes them per RID (cross-publish from ubuntu works — same command as ci.yml's
   # publish job) and zips them as Bevel-<version>-<rid>.zip, the names v0.1.0 shipped under.
+  # Windows goes through packaging/windows/{publish,package}.sh (bevel-rixx): single-file exe in a
+  # named folder plus LICENSE/NOTICE/README — not the 291-file flat publish dump v0.1.0 shipped.
   zips:
     name: Zip ${{ matrix.rid }}
     strategy:
@@ -132,23 +134,26 @@ jobs:
           [ -z "$V" ] && V="${GITHUB_REF_NAME#v}"
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
-      - name: Publish self-contained
-        shell: bash
-        run: |
-          dotnet publish src/Bevel.App/Bevel.App.csproj \
-            --configuration Release \
-            --runtime ${{ matrix.rid }} \
-            --self-contained true \
-            -p:BevelPackaging=true \
-            --output ".publish/bevel-${{ matrix.rid }}"
-
-      - name: Zip
+      - name: Publish + package
         shell: bash
         run: |
           V="${{ steps.ver.outputs.version }}"
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          cd ".publish/bevel-${{ matrix.rid }}"
-          zip -qr "$GITHUB_WORKSPACE/dist/Bevel-$V-${{ matrix.rid }}.zip" .
+          if [ "${{ matrix.rid }}" = "win-x64" ]; then
+            packaging/windows/publish.sh ".publish/bevel-${{ matrix.rid }}"
+            packaging/windows/package.sh "$V" ".publish/bevel-${{ matrix.rid }}"
+          else
+            dotnet publish src/Bevel.App/Bevel.App.csproj \
+              --configuration Release \
+              --runtime ${{ matrix.rid }} \
+              --self-contained true \
+              -p:BevelPackaging=true \
+              -p:DebugType=none \
+              -p:DebugSymbols=false \
+              --output ".publish/bevel-${{ matrix.rid }}"
+            mkdir -p "$GITHUB_WORKSPACE/dist"
+            cd ".publish/bevel-${{ matrix.rid }}"
+            zip -qr "$GITHUB_WORKSPACE/dist/Bevel-$V-${{ matrix.rid }}.zip" .
+          fi
 
       - name: Upload zip artifact
         uses: actions/upload-artifact@v4

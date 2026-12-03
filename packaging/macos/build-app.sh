@@ -79,7 +79,7 @@ dotnet publish "$ROOT/src/Bevel.App/Bevel.App.csproj" "${PUBLISH_ARGS[@]}" -o "$
 # throws XamlLoadException at first paint. python3 comes with the Xcode CLT that `swift build` below
 # already requires.
 echo "==> Verifying Avalonia payloads in the single-file bundle"
-python3 "$PKG/verify-bundle.py" "$OUT/publish-app/Bevel.App"
+python3 "$ROOT/packaging/verify-bundle.py" "$OUT/publish-app/Bevel.App"
 
 echo "==> Publishing bevelctl"
 dotnet publish "$ROOT/src/bevelctl/bevelctl.csproj" "${PUBLISH_ARGS[@]}" -o "$OUT/publish-cli"
