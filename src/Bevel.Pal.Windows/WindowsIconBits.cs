@@ -4,15 +4,17 @@ using System.Runtime.Versioning;
 namespace Bevel.Pal.Windows;
 
 /// <summary>
-/// HICON → top-down 32bpp BGRA with STRAIGHT (non-premultiplied) alpha. The one place the
+/// HICON / HBITMAP → top-down 32bpp BGRA with STRAIGHT (non-premultiplied) alpha. The one place the
 /// icon-bitmap interop lives: the taskbar's per-window icons (<see cref="WindowsWindowManager"/>)
 /// and the file/app type icons (<see cref="WindowsIconProvider"/>) need exactly this conversion,
 /// and a second hand-rolled copy of the GetIconInfo/GetObject/GetDIBits dance is how the two drift
 /// apart (one of them gaining a fix the other doesn't).
 ///
 /// Deliberately NOT a general "Interop" junk-drawer — the port's no-shared-interop rule is about
-/// not growing one of those: this is a single conversion with a single entry point, and its
-/// P/Invoke stays private to it.
+/// not growing one of those: this is one conversion with two entry points — <c>TryRead</c> (HICON,
+/// alpha from the AND mask when the icon has none) and <c>TryReadBitmap</c> (a caller-owned HBITMAP,
+/// alpha-less treated as opaque) — sharing <c>ReadDib</c>/<c>Premultiply</c>, and its P/Invoke stays
+/// private to it.
 ///
 /// Alpha is left straight because that is what a PNG encoder wants; the <c>PalImage</c> consumer
 /// premultiplies on its way into the shared icon pool.
@@ -70,6 +72,44 @@ internal static class WindowsIconBits
             if (hbmColor != IntPtr.Zero) DeleteObject(hbmColor);
             if (hbmMask != IntPtr.Zero) DeleteObject(hbmMask);
         }
+    }
+
+    /// <summary>
+    /// Reads a caller-owned 32bpp HBITMAP (the shell image factory's output) as top-down BGRA with
+    /// straight alpha. Unlike <see cref="TryRead"/> there is no AND mask to fall back on: a bitmap with
+    /// no alpha bits at all is treated as fully opaque rather than fully transparent, so a legacy
+    /// opaque DIB cannot render as an invisible square.
+    ///
+    /// <para>Ownership of <paramref name="hBitmap"/> stays with the caller and is NOT consumed here.</para>
+    /// </summary>
+    internal static bool TryReadBitmap(IntPtr hBitmap, out int width, out int height, out byte[] bgra)
+    {
+        width = height = 0;
+        bgra = Array.Empty<byte>();
+        if (hBitmap == IntPtr.Zero) return false;
+
+        try
+        {
+            var bm = new BITMAP();
+            if (GetObject(hBitmap, Marshal.SizeOf<BITMAP>(), ref bm) == 0) return false;
+            int w = bm.bmWidth, h = bm.bmHeight;
+            if (w <= 0 || h <= 0) return false;
+
+            var colour = ReadDib(hBitmap, w, h);
+            if (colour is null) return false;
+
+            if (!HasAnyAlpha(colour))
+            {
+                for (int i = 3; i < colour.Length; i += 4)
+                    colour[i] = 255;
+            }
+
+            width = w;
+            height = h;
+            bgra = colour;
+            return true;
+        }
+        catch { return false; }
     }
 
     /// <summary>Premultiplies BGR by A in place — the layout <c>PalImage</c> carries.</summary>

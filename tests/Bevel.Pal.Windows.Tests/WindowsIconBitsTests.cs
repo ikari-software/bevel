@@ -86,6 +86,68 @@ public class WindowsIconBitsTests
         finally { DestroyIcon(hIcon); }
     }
 
+    [Fact]
+    public void Windows_reads_a_shell_image_bitmap_with_straight_alpha()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.True(TryCreateDib(out var hbm, out var bits), "CreateDIBSection failed");
+
+        try
+        {
+            // Colour is greater than alpha (straight, not premultiplied) — exactly what
+            // IShellItemImageFactory hands the packaged-app icon path.
+            var pixels = new byte[]
+            {
+                200, 100, 50, 128,   0, 0, 0, 0,
+                0, 0, 0, 0,          0, 0, 0, 0,
+            };
+            Marshal.Copy(pixels, 0, bits, pixels.Length);
+
+            Assert.True(WindowsIconBits.TryReadBitmap(hbm, out int w, out int h, out var bgra));
+            Assert.Equal(2, w);
+            Assert.Equal(2, h);
+            Assert.Equal(pixels, bgra); // the caller premultiplies, so this must stay straight
+        }
+        finally { DeleteObject(hbm); }
+    }
+
+    [Fact]
+    public void Windows_reads_a_32bpp_bitmap_with_no_alpha_as_opaque()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.True(TryCreateDib(out var hbm, out _), "CreateDIBSection failed");
+
+        try
+        {
+            // A DIB section starts zeroed: alpha all zero. Unlike an HICON there is no AND mask to
+            // recover, and forcing transparency would render the icon invisible, so it becomes opaque.
+            Assert.True(WindowsIconBits.TryReadBitmap(hbm, out _, out _, out var bgra));
+            for (int i = 3; i < bgra.Length; i += 4)
+                Assert.Equal(255, bgra[i]);
+        }
+        finally { DeleteObject(hbm); }
+    }
+
+    private static bool TryCreateDib(out IntPtr hBitmap, out IntPtr bits)
+    {
+        hBitmap = IntPtr.Zero;
+        bits = IntPtr.Zero;
+        var bmi = new BITMAPINFO
+        {
+            bmiHeader = new BITMAPINFOHEADER
+            {
+                biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                biWidth = 2,
+                biHeight = -2,          // top-down, matching the reader
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,      // BI_RGB
+            },
+        };
+        hBitmap = CreateDIBSection(IntPtr.Zero, ref bmi, 0, out bits, IntPtr.Zero, 0);
+        return hBitmap != IntPtr.Zero && bits != IntPtr.Zero;
+    }
+
     private static bool TryExtract(string path, int edge, out IntPtr hIcon)
     {
         hIcon = IntPtr.Zero;
@@ -98,6 +160,36 @@ public class WindowsIconBitsTests
     }
 
     private const uint GR_GDIOBJECTS = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER bmiHeader;
+        public uint bmiColors;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint biSize;
+        public int biWidth;
+        public int biHeight;
+        public ushort biPlanes;
+        public ushort biBitCount;
+        public uint biCompression;
+        public uint biSizeImage;
+        public int biXPelsPerMeter;
+        public int biYPelsPerMeter;
+        public uint biClrUsed;
+        public uint biClrImportant;
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage,
+        out IntPtr ppvBits, IntPtr hSection, uint offset);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
 
     [DllImport("user32.dll", EntryPoint = "PrivateExtractIconsW", CharSet = CharSet.Unicode)]
     private static extern uint PrivateExtractIcons(string file, int index, int cx, int cy,

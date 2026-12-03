@@ -16,12 +16,17 @@ namespace Bevel.Pal.Windows;
 ///   <c>GetApplicationUserModelId</c> dance, O4/F11).</item>
 ///   <item><b>Installed apps</b>: Start-menu <c>.lnk</c> files under <c>%ProgramData%</c> and
 ///   <c>%AppData%</c> (recursive), each resolved via <c>IShellLink</c>+<c>IPersistFile</c> on a
-///   dedicated STA thread; a failed COM resolve falls back to the <c>.lnk</c> path as the AppId (F12).</item>
+///   dedicated STA thread; a failed COM resolve falls back to the <c>.lnk</c> path as the AppId (F12).
+///   PACKAGED (MSIX/UWP) apps have no shortcut file — they are merged in from the shell's AppsFolder
+///   namespace via <see cref="WindowsAppsFolder"/>, which is the only way Windows Terminal, Settings,
+///   the Store and friends can ever reach the Start menu.</item>
 ///   <item><b>Launch</b>: <c>ShellExecute</c> semantics via <c>Process.Start(UseShellExecute=true)</c>;
 ///   an AUMID launches through <c>explorer.exe shell:AppsFolder\{aumid}</c>. A path that is already
 ///   running prefers foreground-activating its window over relaunching (best-effort).</item>
 ///   <item><b>Live updates</b>: lazily-armed <see cref="FileSystemWatcher"/>s on the two Start-menu
-///   Programs dirs fire a debounced <see cref="InstalledAppsChanged"/> with the fresh list.</item>
+///   Programs dirs fire a debounced <see cref="InstalledAppsChanged"/> with the fresh list. Package
+///   installs raise no filesystem event (and Windows exposes no public "AppsFolder changed"
+///   notification), so a low-frequency poll of the packaged set triggers the same full refresh.</item>
 /// </list>
 ///
 /// Every native entry is guarded with <c>OperatingSystem.IsWindows()</c> so the assembly loads and the
@@ -52,6 +57,21 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
     private System.Threading.Timer? _debounce;
     private bool _refreshRunning;
     private bool _refreshQueued;
+
+    // Packaged apps have no .lnk to watch. Windows exposes no public notification for "the AppsFolder
+    // set changed" (SHChangeNotifyRegister needs a message window; no such window exists here), so the
+    // packaged set is polled at a low frequency and a difference triggers the normal full refresh.
+    // The stamp is the (AppId, DisplayName) sequence; only a real membership change repaints the menu.
+    private System.Threading.Timer? _packagePoll;
+    private volatile string? _packagedStamp;
+    private int _packagedPolling;
+
+    // The last packaged set the shell actually answered with. A refresh whose AppsFolder read fails
+    // (null) merges THIS instead of an empty list, so a transient shell failure cannot delete every
+    // packaged app from Programs.
+    private IReadOnlyList<InstalledApp> _lastPackagedApps = Array.Empty<InstalledApp>();
+
+    private const int PackagePollIntervalMs = 30_000;
 
     /// <summary>Default ctor: the standard machine + per-user Start-menu Programs roots. Does NOT touch
     /// the filesystem, COM, or any P/Invoke — safe to construct on any OS (tests build on macOS).</summary>
@@ -116,6 +136,10 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
         lock (_refreshLock) { debounce = _debounce; _debounce = null; }
         debounce?.Dispose();
 
+        var packagePoll = _packagePoll;
+        _packagePoll = null;
+        packagePoll?.Dispose();
+
         foreach (var w in _watchers)
         {
             try { w.EnableRaisingEvents = false; w.Dispose(); } catch { /* best-effort teardown */ }
@@ -165,6 +189,34 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             }
             catch { /* an inaccessible/vanished dir just goes unwatched */ }
         }
+
+        // Package installs/removals never touch the Programs dirs, so the watchers above cannot see
+        // them. Poll the (cheap) packaged set instead; a signature change triggers the same full
+        // enumeration + InstalledAppsChanged the filesystem watchers raise.
+        _packagePoll ??= new System.Threading.Timer(
+            _ => PollPackagedApps(), null, PackagePollIntervalMs, PackagePollIntervalMs);
+    }
+
+    private void PollPackagedApps()
+    {
+        if (_disposed || !OperatingSystem.IsWindows())
+            return;
+        if (Interlocked.Exchange(ref _packagedPolling, 1) == 1)
+            return; // the previous probe is still on an STA thread — never stack them
+        try
+        {
+            // Bounded: RunOnStaThread joins without a limit by default (the startup enumeration's
+            // .lnk resolution keeps that), but this recurring poll must not. A timeout abandons the
+            // hung worker (the same retire-don't-abort tradeoff WindowsShellStaThread documents) and
+            // the finally below clears the latch, so later ticks keep probing instead of the feature
+            // going dark for the life of the process.
+            var packaged = RunOnStaThread(WindowsAppsFolder.EnumeratePackagedApps, WindowsShellStaThread.CallTimeout);
+            // null = shell unreachable, not "no packaged apps": leave the current list alone.
+            if (packaged is not null && PackagedSetChanged(_packagedStamp, packaged))
+                TriggerRefresh();
+        }
+        catch { /* best-effort; the next tick retries */ }
+        finally { Volatile.Write(ref _packagedPolling, 0); }
     }
 
     private void OnStartMenuChanged(object sender, FileSystemEventArgs e)
@@ -229,12 +281,23 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             catch { /* one unreadable subtree never fails the whole enumeration */ }
         }
 
-        if (lnks.Count == 0)
-            return Array.Empty<InstalledApp>();
-
-        // 2. Resolve every .lnk on ONE dedicated STA thread — IShellLink/IPersistFile are apartment-
-        //    threaded COM and must never run on the calling (possibly MTA/UI) thread.
-        var resolved = RunOnStaThread(() => ResolveShortcuts(lnks));
+        // 2. Resolve every .lnk AND read the AppsFolder packaged set on ONE dedicated STA thread — both
+        //    are apartment-threaded COM. A packaged app (Windows Terminal, Settings, the Store) exists
+        //    only in that shell namespace; there is no shortcut file to find.
+        var resolved = RunOnStaThread(() =>
+        {
+            var list = ResolveShortcuts(lnks);
+            var packaged = WindowsAppsFolder.EnumeratePackagedApps();
+            if (packaged is not null)
+            {
+                _lastPackagedApps = packaged;
+                _packagedStamp = PackagedStamp(packaged);
+            }
+            // null keeps the last known packaged set: merging nothing would publish a list whose
+            // missing packaged rows the taskbar reconciles away, i.e. a visible vanish/reappear.
+            MergePackagedApps(list, _lastPackagedApps);
+            return list;
+        });
 
         // Dedupe by (DisplayName, AppId) so the same app appearing in both roots isn't listed twice.
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -248,6 +311,48 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
         result.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase));
         return result;
     }
+
+    /// <summary>
+    /// Appends packaged apps that the shortcut scan cannot see. A packaged app can also ship a .lnk
+    /// (rare); in that case the shortcut wins because its AppId is the launchable file and it carries
+    /// any arguments/working directory. Display name is the collision key because Windows itself
+    /// presents the Start menu by name, and an AUMID-vs-path AppId can never collide.
+    /// </summary>
+    internal static void MergePackagedApps(List<InstalledApp> target, IReadOnlyList<InstalledApp> packaged)
+    {
+        if (packaged.Count == 0)
+            return;
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var app in target)
+        {
+            names.Add(app.DisplayName);
+            ids.Add(app.AppId);
+        }
+
+        foreach (var app in packaged)
+        {
+            if (string.IsNullOrWhiteSpace(app.DisplayName) || !names.Add(app.DisplayName))
+                continue;
+            if (!ids.Add(app.AppId))
+                continue;
+            target.Add(app);
+        }
+    }
+
+    /// <summary>Order-independent identity of the packaged set (AUMID + display name). The poll
+    /// compares it so an unchanged set never repaints the Start menu.</summary>
+    internal static string PackagedStamp(IReadOnlyList<InstalledApp> apps)
+        => string.Join('\n', apps
+            .Select(a => a.AppId + "\0" + a.DisplayName)
+            .OrderBy(s => s, StringComparer.OrdinalIgnoreCase));
+
+    /// <summary>True when <paramref name="current"/> is a different packaged membership than the one
+    /// <paramref name="previousStamp"/> was taken from. A null stamp (nothing enumerated yet) counts
+    /// as changed so the first successful read baselines normally.</summary>
+    internal static bool PackagedSetChanged(string? previousStamp, IReadOnlyList<InstalledApp> current)
+        => !string.Equals(PackagedStamp(current), previousStamp, StringComparison.Ordinal);
 
     [SupportedOSPlatform("windows")]
     private static List<InstalledApp> ResolveShortcuts(List<string> lnkPaths)
@@ -310,7 +415,14 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
     /// before start), joins, and returns its result. Any COM here (IShellLink) MUST be apartment-
     /// threaded; a dedicated STA worker keeps it off the caller's thread entirely.</summary>
     [SupportedOSPlatform("windows")]
-    private static T RunOnStaThread<T>(Func<T> work)
+    /// <summary>
+    /// Runs <paramref name="work"/> on a fresh STA thread and joins it. With
+    /// <paramref name="joinTimeout"/> the join is bounded: an STA call wedged inside the shell is
+    /// abandoned on its background thread and reported as <see cref="TimeoutException"/> instead of
+    /// hanging the caller forever (the same isolate-and-retire tradeoff
+    /// <see cref="WindowsShellStaThread"/> uses; COM mutation in flight is never aborted).
+    /// </summary>
+    private static T RunOnStaThread<T>(Func<T> work, TimeSpan? joinTimeout = null)
     {
         T result = default!;
         Exception? failure = null;
@@ -325,7 +437,16 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
         };
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
-        t.Join();
+        if (joinTimeout is { } limit)
+        {
+            if (!t.Join(limit))
+                throw new TimeoutException(
+                    $"Windows shell STA call exceeded {limit.TotalSeconds:0}s; the hung call was abandoned on its thread.");
+        }
+        else
+        {
+            t.Join();
+        }
         if (failure is not null)
             throw failure;
         return result;
@@ -532,7 +653,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             Process.Start(new ProcessStartInfo
             {
                 FileName = "explorer.exe",
-                Arguments = "shell:AppsFolder\\" + appIdOrPath,
+                Arguments = WindowsAppsFolder.ParsingPrefix + appIdOrPath,
                 UseShellExecute = true,
             });
             return;

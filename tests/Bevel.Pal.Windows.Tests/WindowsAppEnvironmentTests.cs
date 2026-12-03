@@ -12,6 +12,10 @@ namespace Bevel.Pal.Windows.Tests;
 /// </summary>
 public class WindowsAppEnvironmentTests
 {
+    // Mirrors WindowsAppsFolder.ParsingPrefix. Kept as a literal so these cross-platform test methods
+    // need no platform-guard pragma around a constant read.
+    private const string AppsFolderPrefix = "shell:AppsFolder\\";
+
     // ── Portable: off Windows everything is an empty/no-op, never a throw ─────
 
     [Fact]
@@ -77,6 +81,130 @@ public class WindowsAppEnvironmentTests
         env.Dispose();
         env.Dispose(); // idempotent
     }
+
+    [Fact]
+    public void MergePackagedApps_adds_shell_entries_and_skips_shortcut_name_collisions()
+    {
+        // A .lnk and a packaged entry can describe the same app name. The shortcut must win: its AppId
+        // is the launchable file and it carries the shortcut's arguments/working directory.
+        var resolved = new List<InstalledApp>
+        {
+            new(@"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Terminal.lnk", "Terminal", null),
+        };
+
+        WindowsAppEnvironment.MergePackagedApps(resolved, new[]
+        {
+            new InstalledApp("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Terminal",
+                @"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"),
+            new InstalledApp("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "Calculator",
+                @"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+        });
+
+        Assert.Equal(2, resolved.Count);
+        var terminal = Assert.Single(resolved, a => a.DisplayName == "Terminal");
+        Assert.EndsWith(".lnk", terminal.AppId, StringComparison.OrdinalIgnoreCase);
+        var calculator = Assert.Single(resolved, a => a.DisplayName == "Calculator");
+        Assert.Equal("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", calculator.AppId);
+        Assert.StartsWith(AppsFolderPrefix, calculator.IconPath);
+    }
+
+    [Fact]
+    public void MergePackagedApps_is_a_no_op_when_the_shell_yielded_nothing()
+    {
+        var resolved = new List<InstalledApp> { new("a", "Alpha", null) };
+        WindowsAppEnvironment.MergePackagedApps(resolved, Array.Empty<InstalledApp>());
+        Assert.Single(resolved);
+    }
+
+    [Fact]
+    public void MergePackagedApps_skips_a_blank_display_name_without_taking_its_slot()
+    {
+        var resolved = new List<InstalledApp>();
+        WindowsAppEnvironment.MergePackagedApps(resolved, new[]
+        {
+            new InstalledApp("Blank_8wekyb3d8bbwe!App", "   ", @"shell:AppsFolder\Blank_8wekyb3d8bbwe!App"),
+            new InstalledApp("Real_8wekyb3d8bbwe!App", "Real", @"shell:AppsFolder\Real_8wekyb3d8bbwe!App"),
+        });
+
+        var app = Assert.Single(resolved);
+        Assert.Equal("Real", app.DisplayName);
+    }
+
+    [Fact]
+    public void MergePackagedApps_appends_only_the_first_entry_for_a_duplicate_app_id()
+    {
+        var resolved = new List<InstalledApp>();
+        WindowsAppEnvironment.MergePackagedApps(resolved, new[]
+        {
+            new InstalledApp("Same_8wekyb3d8bbwe!App", "First", null),
+            new InstalledApp("Same_8wekyb3d8bbwe!App", "Second", null),
+        });
+
+        var app = Assert.Single(resolved);
+        Assert.Equal("First", app.DisplayName);
+    }
+
+    // ── Portable: packaged-id filter, projection, and the poll's stamp decision ─
+    // Pure string/sequence logic (no COM, no P/Invoke), so it must run on every CI OS. The CA1416
+    // pragmas exist because the owning type is annotated for its Windows-only members, not because
+    // these helpers touch anything native.
+#pragma warning disable CA1416
+
+    [Theory]
+    [InlineData("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", true)]
+    [InlineData("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", true)]
+    [InlineData(@"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Terminal.lnk", false)]
+    [InlineData("a_b!c\\d", false)]
+    [InlineData("a_b!c/d", false)]
+    [InlineData("app!App", false)]      // no publisher underscore
+    [InlineData("pub!name_app", false)] // bang before the underscore
+    [InlineData("", false)]
+    public void TryCreatePackagedApp_accepts_only_aumid_shaped_parsing_names(string parsingName, bool expected)
+    {
+        Assert.Equal(expected, WindowsAppsFolder.TryCreatePackagedApp(parsingName, "Display", out _));
+    }
+
+    [Fact]
+    public void TryCreatePackagedApp_projects_the_row_and_falls_back_to_the_parsing_name()
+    {
+        const string aumid = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
+
+        Assert.True(WindowsAppsFolder.TryCreatePackagedApp(aumid, "  ", out var app));
+        Assert.Equal(aumid, app.AppId);
+        Assert.Equal(aumid, app.DisplayName);
+        Assert.Equal(AppsFolderPrefix + aumid, app.IconPath);
+    }
+
+    [Fact]
+    public void PackagedStamp_is_order_independent()
+    {
+        var a = new InstalledApp("A_8wekyb3d8bbwe!App", "Alpha", null);
+        var b = new InstalledApp("B_8wekyb3d8bbwe!App", "Beta", null);
+
+        Assert.Equal(
+            WindowsAppEnvironment.PackagedStamp(new[] { a, b }),
+            WindowsAppEnvironment.PackagedStamp(new[] { b, a }));
+        Assert.False(WindowsAppEnvironment.PackagedSetChanged(
+            WindowsAppEnvironment.PackagedStamp(new[] { a, b }), new[] { b, a }));
+    }
+
+    [Fact]
+    public void PackagedSetChanged_detects_membership_changes_and_a_null_baseline()
+    {
+        var a = new InstalledApp("A_8wekyb3d8bbwe!App", "Alpha", null);
+        var b = new InstalledApp("B_8wekyb3d8bbwe!App", "Beta", null);
+        var stampA = WindowsAppEnvironment.PackagedStamp(new[] { a });
+
+        Assert.True(WindowsAppEnvironment.PackagedSetChanged(null, new[] { a }));
+        Assert.True(WindowsAppEnvironment.PackagedSetChanged(stampA, new[] { a, b }));
+        Assert.True(WindowsAppEnvironment.PackagedSetChanged(
+            WindowsAppEnvironment.PackagedStamp(new[] { a, b }), new[] { a }));
+        Assert.True(WindowsAppEnvironment.PackagedSetChanged(stampA, new[] { a with { DisplayName = "Alpha (renamed)" } }));
+        Assert.False(WindowsAppEnvironment.PackagedSetChanged(stampA,
+            new[] { new InstalledApp("A_8wekyb3d8bbwe!App", "Alpha", null) }));
+    }
+
+#pragma warning restore CA1416
 
     // ── Windows-gated runtime behaviors ──────────────────────────────────────
 
@@ -169,6 +297,71 @@ public class WindowsAppEnvironmentTests
             Assert.Contains(fired.Task.Result, a => a.DisplayName == "New App");
         }
         finally { TryDelete(dir.FullName); }
+    }
+
+    [Fact]
+    public async Task InstalledApps_includes_packaged_apps_from_the_shell_namespace_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        // Empty Start-menu roots: anything returned can only have come from the AppsFolder merge.
+        using var env = new WindowsAppEnvironment(Array.Empty<string>());
+        var installed = await env.EnumerateInstalledAppsAsync();
+        var packaged = installed.Where(a => a.AppId.Contains('!')).ToList();
+        if (packaged.Count == 0)
+            return; // a runner with no packaged apps — nothing to assert on this machine
+
+        Assert.All(packaged, a =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(a.DisplayName));
+            Assert.StartsWith(AppsFolderPrefix, a.IconPath);
+        });
+    }
+
+    [Fact]
+    public async Task Packaged_app_icons_render_through_the_shell_image_factory_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var env = new WindowsAppEnvironment(Array.Empty<string>());
+        var installed = await env.EnumerateInstalledAppsAsync();
+        var candidates = installed
+            .Where(a => a.IconPath?.StartsWith(AppsFolderPrefix) == true)
+            .Take(5)
+            .ToList();
+        if (candidates.Count == 0)
+            return; // no packaged apps on this runner
+
+        var rendered = 0;
+        foreach (var app in candidates)
+        {
+            // Call the packaged decoder DIRECTLY. The provider falls through to SHGetFileInfo on any
+            // failure, and SHGetFileInfo resolves the literal "shell:AppsFolder\..." string to a
+            // generic per-type icon — so a provider round-trip passes even when the real path broke.
+            if (!WindowsAppsFolder.TryLoadIcon(app.IconPath!, 64, out var image))
+                continue;
+
+            Assert.True(image.Width > 1 && image.Height > 1,
+                $"TryLoadIcon yielded the blank sentinel for {app.AppId}");
+            // Dimensions alone also accept a solid or all-transparent render; require the alpha shape
+            // a real package logo has (transparent surround, opaque artwork), as the HICON test does.
+            if (HasTransparentAndOpaquePixels(image.Bgra))
+                rendered++;
+        }
+
+        Assert.True(rendered > 0, "no packaged app produced package artwork with real alpha");
+    }
+
+    private static bool HasTransparentAndOpaquePixels(byte[] bgra)
+    {
+        bool transparent = false, opaque = false;
+        for (var i = 3; i < bgra.Length; i += 4)
+        {
+            if (bgra[i] == 0) transparent = true;
+            else if (bgra[i] == 255) opaque = true;
+            if (transparent && opaque) return true;
+        }
+        return false;
     }
 
     private static void TryDelete(string dir)
