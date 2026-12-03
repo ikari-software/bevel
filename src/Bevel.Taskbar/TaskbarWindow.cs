@@ -193,6 +193,12 @@ public sealed class TaskbarWindow : BevelWindow
         // Claim the bottom edge: auto-hide the Dock / hide Shell_TrayWnd. Re-anchor AFTER
         // that returns — hiding the native bar expands rcWork, and Windows will have
         // clamped us into the old inset if we don't move again (bevel-h0sr).
+        //
+        // Install the work-area → screen-refresh hook FIRST: the claim broadcasts
+        // SPI_SETWORKAREA, and Avalonia only re-reads rcWork on WM_DISPLAYCHANGE, so without
+        // this every popup keeps clamping to the pre-claim working area (bevel-897a).
+        _screenRefreshHook?.Dispose();
+        _screenRefreshHook = WindowsScreenRefresh.Install(this);
         ClaimDockAndReanchor();
 
         // Publish the taskbar band for WorkAreaMitigator (bevel-m2.13). Screen geometry is
@@ -205,7 +211,8 @@ public sealed class TaskbarWindow : BevelWindow
         // the bottom edge but neither Avalonia nor the OS re-anchors our borderless bar, and no
         // window emits a move event — so re-anchor the bar, refresh the band, and re-nudge here.
         // On Windows, Screens.Changed often misses work-area-only updates; also listen to the
-        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr).
+        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr). Work-area-only updates are delivered to
+        // Screens.Changed by the Win32Properties hook installed above (bevel-897a).
         if (Screens is not null)
             Screens.Changed += OnScreensChanged;
         if (_desktop is not null)
@@ -220,9 +227,12 @@ public sealed class TaskbarWindow : BevelWindow
     }
 
     private Avalonia.Threading.DispatcherTimer? _workAreaTimer;
+    private IDisposable? _screenRefreshHook;
 
     protected override void OnClosed(EventArgs e)
     {
+        _screenRefreshHook?.Dispose();
+        _screenRefreshHook = null;
         _workAreaTimer?.Stop();
         if (Screens is not null)
             Screens.Changed -= OnScreensChanged;
@@ -262,6 +272,11 @@ public sealed class TaskbarWindow : BevelWindow
     /// work-area band, and signals the host to re-nudge windows onto the new work area.</summary>
     private void OnScreensChanged(object? sender, EventArgs e)
     {
+        // Log the work area on every re-enumeration: this is the value Avalonia clamps popups to, and
+        // the whole bevel-897a class is a stale one (pre-claim rcWork) surviving with no event.
+        var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
+        TaskbarLog.Debug($"OnScreensChanged bounds={primary?.Bounds} workArea={primary?.WorkingArea} rows={_rows}");
+
         // A shorter display may no longer fit the current row count; keep the bar within bounds.
         var previousRows = _rows;
         _rows = Math.Clamp(_rows, 1, MaxRows);
