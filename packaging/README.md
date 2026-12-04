@@ -24,7 +24,7 @@ Dev operations live in `tools/`: `tools/dev/windows/` for LAN deploy/diagnostics
 | Platform | Primary install | Portable | Update feed |
 |---|---|---|---|
 | Windows x64 | `BevelDesktop-win-x64-stable-Setup.exe` (per-user) + `BevelDesktop-win-x64-stable.msi` (`--instLocation Either`) | `BevelDesktop-win-x64-stable-Portable.zip` (Velopack) | `releases.win-x64-stable.json` |
-| macOS arm64 | `Bevel-<v>.dmg` (signed + notarized) | — | `releases.osx-arm64-stable.json` |
+| macOS arm64 | `Bevel-<v>.dmg` (signed + notarized) | — | `releases.osx-arm64-stable.json` (pkg signed + notarized + stapled inside the packer) |
 | Linux x64 | `Bevel.AppImage` | `Bevel-<v>-linux-x64.tar.gz` | `releases.linux-x64-stable.json` |
 
 Pack identity: `BevelDesktop`. Windows installs to `%LOCALAPPDATA%\BevelDesktop` (per-user) or
@@ -46,6 +46,9 @@ packaging/windows/velopack.sh "$V"
 VERSION=$V packaging/macos/build-app.sh
 VERSION=$V packaging/macos/sign-app.sh && packaging/macos/notarize-app.sh
 VERSION=$V packaging/macos/make-dmg.sh
+# make-velopack needs BOTH Developer ID identities (Application + Installer) + a notary profile in
+# the keychain: it signs, notarizes and staples the .pkg inside `vpk pack` — an unsigned pkg must
+# not ship, since the update feed serves it to installed shells.
 VERSION=$V packaging/macos/make-velopack.sh
 
 # Linux
