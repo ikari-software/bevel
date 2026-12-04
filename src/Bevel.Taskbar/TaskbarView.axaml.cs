@@ -25,7 +25,10 @@ public partial class TaskbarView : UserControl
     private Action? _quit;
     private Action? _restart;
     private Func<Bevel.Pal.Abstractions.LogoutKind, Task>? _session;   // bevel-4vce
-    private Func<Task<(bool Available, string? Version)>>? _queryUpdate;  // bevel-ij3n
+    private Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;  // bevel-ij3n
+    private Action? _applyUpdate;   // bevel-ym0: apply the pending package + restart
+    private DispatcherTimer? _updateBadgeTimer;
+    private bool _updateBadgeRefresh;
     /// Targeted repair for a lost core link: respawn only the shell-core process (the launcher owns it).
     /// Null when unsupervised — the repair menu then offers only the whole-shell restart.
     private Action? _restartCore;
@@ -192,7 +195,9 @@ public partial class TaskbarView : UserControl
         Bevel.Core.ISettingsService? settingsService = null,
         Func<Bevel.Pal.Abstractions.LogoutKind, Task>? session = null,   // bevel-4vce
         // bevel-ij3n: pull the core's update-availability answer for the Start-menu badge/relabel.
-        Func<Task<(bool Available, string? Version)>>? queryUpdate = null)
+        Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
+        // bevel-ym0: apply the pending package and restart the shell.
+        Action? applyUpdate = null)
     {
         // Non-settings wiring
         // Non-settings wiring (PAL services + the shell-command callbacks).
@@ -203,6 +208,7 @@ public partial class TaskbarView : UserControl
         _restart = restart;
         _session = session;
         _queryUpdate = queryUpdate;   // bevel-ij3n
+        _applyUpdate = applyUpdate;   // bevel-ym0
         _restartCore = restartCore;
         // Only offer a repair that can actually run: an unsupervised taskbar has no launcher to ask.
         if (RepairRestartCoreItem is not null) RepairRestartCoreItem.IsEnabled = restartCore is not null;
@@ -771,12 +777,15 @@ public partial class TaskbarView : UserControl
             runningTabBundleIds: RunningTabBundleIds,
             warmTabs: EnsureTabPrefetch,
             tabProvider: _tabProvider,
-            queryUpdate: _queryUpdate);
+            queryUpdate: _queryUpdate,
+            applyUpdate: _applyUpdate);
         // The menu hosts its content in a Popup, which only opens once attached to a visual tree
         // (it needs a TopLevel). It contributes no layout size, so parenting it in the taskbar
         // grid is invisible but is what lets the Start menu appear on screen.
         if (_startMenu.Parent is null)
             RootGrid.Children.Add(_startMenu);
+
+        StartUpdatePoll();
 
         // Subscribe exactly once. OnLoaded runs again on every re-attach to the visual tree; without
         // this guard a reparent would double-wire every handler (double tooltips, double reflows).
@@ -903,6 +912,44 @@ public partial class TaskbarView : UserControl
         QueueLayout();
     }
 
+    /// <summary>bevel-ij3n: a subtle Start-button dot while a newer release is available. Polled slowly
+    /// (the core's own check cadence is hours); the Start menu itself re-pulls labels on every open.
+    /// Failure is silent — an update check must never disturb the bar.</summary>
+    private void StartUpdatePoll()
+    {
+        if (_queryUpdate is null)
+        {
+            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = false;
+            return;
+        }
+
+        RefreshStartUpdateBadge();
+        _updateBadgeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+        if (!_updateBadgeTimer.IsEnabled)
+        {
+            _updateBadgeTimer.Tick += OnUpdateBadgeTick;
+            _updateBadgeTimer.Start();
+        }
+    }
+
+    private void OnUpdateBadgeTick(object? sender, EventArgs e) => RefreshStartUpdateBadge();
+
+    private async void RefreshStartUpdateBadge()
+    {
+        if (_queryUpdate is null || _updateBadgeRefresh) return;
+        _updateBadgeRefresh = true;
+        try
+        {
+            var (available, version, _) = await _queryUpdate().ConfigureAwait(true);
+            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = available;
+            ToolTip.SetTip(StartButton, available && !string.IsNullOrEmpty(version)
+                ? $"Restart to update to v{version}"
+                : null);
+        }
+        catch { /* a failed check must never break the bar */ }
+        finally { _updateBadgeRefresh = false; }
+    }
+
     protected override void OnUnloaded(RoutedEventArgs e)
     {
         // Release the process-global hotkey monitor with the view (bevel-vk4n) so a torn-down taskbar
@@ -914,6 +961,12 @@ public partial class TaskbarView : UserControl
         }
         _reduceMotionTimer?.Stop();   // bevel-qb19: no reduce-motion re-probe timer on a dead view
         _reduceMotionTimer = null;
+        if (_updateBadgeTimer is not null)
+        {
+            _updateBadgeTimer.Tick -= OnUpdateBadgeTick;
+            _updateBadgeTimer.Stop();
+            _updateBadgeTimer = null;
+        }
         // Favicon bitmaps are Skia-backed unmanaged memory the GC cannot see (bevel-1fy8): the cache
         // outlives individual menus on purpose, so the view is what has to free it.
         lock (_tabPrefetchGate)

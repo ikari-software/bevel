@@ -12,18 +12,16 @@ namespace Bevel.App.Updates;
 /// the shell-core IPC; if every peer polled its own feed, a five-process shell would make five times the
 /// requests and five processes would each have to decide what to do about the answer.
 ///
-/// It NEVER applies anything. UPD-01 is explicit that an update is not applied mid-session; this notices,
-/// and applying rides the existing quit/restart path. It also never surfaces a failure: a feed that is
-/// unreachable is indistinguishable, to the user, from being up to date.
-///
-/// Until Velopack is wired (bevel-ym0) the registered source is <see cref="NoUpdateSource"/>, so this
-/// loop runs, persists its cadence and reports nothing — which is also exactly what it does on a shell
-/// with no feed URL configured, the default.
+/// It NEVER applies anything. UPD-01/UPD-03 is explicit that an update is not applied mid-session;
+/// this checks AND (through <see cref="IUpdatePreparer"/>) downloads in the background, then the user
+/// chooses "Restart to update" and the launcher applies it. It also never surfaces a failure: a feed
+/// that is unreachable is indistinguishable, to the user, from being up to date.
 /// </summary>
 internal sealed class UpdateCheckService : BackgroundService
 {
     private readonly ISettingsService _settings;
     private readonly IUpdateSource _source;
+    private readonly IUpdatePreparer? _preparer;
     private readonly UpdateCheckState _state;
     private readonly TimeProvider _time;
     private readonly Func<double> _random;
@@ -37,13 +35,15 @@ internal sealed class UpdateCheckService : BackgroundService
         IUpdateSource source,
         UpdateCheckState state,
         TimeProvider? time = null,
-        Func<double>? random = null)
+        Func<double>? random = null,
+        IUpdatePreparer? preparer = null)
     {
         _settings = settings;
         _source = source;
         _state = state;
         _time = time ?? TimeProvider.System;
         _random = random ?? Random.Shared.NextDouble;
+        _preparer = preparer;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -62,10 +62,18 @@ internal sealed class UpdateCheckService : BackgroundService
     {
         var current = _settings.Current;
         var interval = UpdateCheckPolicy.ClampInterval(current.UpdateCheckIntervalHours);
+        var feed = current.UpdateFeedUrl;
 
-        // Disabled is the default. Re-read on the interval anyway so switching it on does not require a
-        // restart — that is how every other live setting behaves.
-        if (!UpdateCheckPolicy.IsEnabled(current.UpdateFeedUrl)) return interval;
+        // Re-read on the interval so switching the feed on/off does not require a restart — that is how
+        // every other live setting behaves.
+        if (!UpdateCheckPolicy.IsEnabled(feed)) return interval;
+
+        // A dev/portable/DMG build cannot apply a package; do not phone home just to hide the answer.
+        if (_preparer is { CanApply: false })
+        {
+            Latest = UpdateAvailability.None;
+            return interval;
+        }
 
         var now = _time.GetUtcNow();
         var wait = UpdateCheckPolicy.DelayUntilDue(now, _state.LastCheck, interval);
@@ -78,9 +86,32 @@ internal sealed class UpdateCheckService : BackgroundService
 
         try
         {
-            Latest = await _source
-                .CheckAsync(current.UpdateFeedUrl, BuildStamp.VersionString(), ct)
+            var availability = await _source
+                .CheckAsync(feed, BuildStamp.VersionString(), ct)
                 .ConfigureAwait(false);
+
+            if (availability.Available && _preparer is not null)
+            {
+                if (!_preparer.CanApply)
+                {
+                    // A portable/dev/DMG build cannot apply a Velopack package. Showing a badge that
+                    // cannot be acted on is worse than showing nothing (bevel-ym0).
+                    availability = UpdateAvailability.None;
+                }
+                else
+                {
+                    var ready = false;
+                    try
+                    {
+                        ready = await _preparer.PrepareAsync(feed, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch { ready = false; /* not ready — the next check retries */ }
+                    availability = availability with { Ready = ready };
+                }
+            }
+
+            Latest = availability;
         }
         catch (OperationCanceledException) { return interval; }
         catch (Exception)

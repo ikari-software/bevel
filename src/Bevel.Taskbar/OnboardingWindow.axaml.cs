@@ -955,7 +955,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         var s = _settings.Current;
         UpdateStatusText.Text = Bevel.Core.Updates.UpdateCheckPolicy.IsEnabled(s.UpdateFeedUrl)
-            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalHours).TotalHours:0} h. Updates apply on the next restart."
+            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalHours).TotalHours:0} h. Use Start ▸ Restart to update when one is ready."
             : "Automatic update checks are off in this build.";
     }
 

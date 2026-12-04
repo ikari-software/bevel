@@ -141,8 +141,16 @@
             </Button.ContextFlyout>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="5">
                 <!-- Badge injected in code (StartLogo): the Bevel mark, or Tux on Linux. It sizes itself from
-                     Bevel.Metric.StartBadgeSize, so no fixed Width/Height here. -->
-                <ContentControl x:Name="StartLogoHost" VerticalAlignment="Center" />
+                     Bevel.Metric.StartBadgeSize, so no fixed Width/Height here. The update dot is a
+                     non-interactive overlay shown while a downloaded update is waiting for a restart
+                     (bevel-ij3n / bevel-ym0). -->
+                <Panel VerticalAlignment="Center">
+                    <ContentControl x:Name="StartLogoHost" VerticalAlignment="Center" />
+                    <Border x:Name="StartUpdateBadge" Width="8" Height="8" CornerRadius="4"
+                            Background="{DynamicResource Bevel.Brush.Highlight}"
+                            HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                            IsVisible="False" IsHitTestVisible="False" />
+                </Panel>
                 <TextBlock x:Name="StartLabelText" Text="Bevel" VerticalAlignment="Center" TextTrimming="None" />
             </StackPanel>
         </Button>

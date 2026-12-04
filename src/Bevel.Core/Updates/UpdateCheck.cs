@@ -3,17 +3,17 @@ namespace Bevel.Core.Updates;
 
 /// <summary>What a check found. <see cref="None"/> is both "no update" and "nothing to check against",
 /// which the UI treats identically — a shell with no feed configured must look exactly like a shell that
-/// is up to date, never like one that is failing.</summary>
-public sealed record UpdateAvailability(bool Available, string? Version = null, string? Notes = null)
+/// is up to date, never like one that is failing. <see cref="Ready"/> means the package is already
+/// downloaded and a restart can apply it (bevel-ym0 / UPD-03).</summary>
+public sealed record UpdateAvailability(bool Available, string? Version = null, string? Notes = null, bool Ready = false)
 {
     public static readonly UpdateAvailability None = new(false);
 }
 
 /// <summary>
-/// Where update information comes from. Deliberately an interface with no shipping implementation yet:
-/// the updater is decided (UPD-01 — Velopack on all platforms, Sparkle and MSIX rejected), and wiring it
-/// is bevel-ym0. Inventing a feed format here would pre-empt that decision and create a second wire
-/// contract to migrate off.
+/// Where update information comes from. The shipping implementation is
+/// <c>VelopackUpdateSource</c> in Bevel.App (UPD-01: Velopack on all platforms); tests and the
+/// no-feed case use <see cref="NoUpdateSource"/>.
 ///
 /// What this project owns, and what is implemented, is the POLICY around the check: how often, whether
 /// it survives a restart, and the rule that a check never applies anything mid-session.
@@ -23,6 +23,22 @@ public interface IUpdateSource
     /// <summary>Asks the feed whether something newer than <paramref name="currentVersion"/> exists.
     /// Never throws: a network failure is not an error the user should see, it is simply "not now".</summary>
     ValueTask<UpdateAvailability> CheckAsync(string feedUrl, string currentVersion, CancellationToken ct);
+}
+
+/// <summary>
+/// The "download it in the background" half of UPD-03 (bevel-ym0): after a check reports a newer
+/// version, the core asks this to fetch and verify the package so a restart can apply it immediately.
+/// The launcher still owns the actual apply/relaunch; this type only prepares the local package.
+/// </summary>
+public interface IUpdatePreparer
+{
+    /// <summary>True when this binary is installed in a way the updater can apply (a Velopack-installed
+    /// app). A dev/portable/DMG run returns false so the UI never offers an update it cannot deliver.</summary>
+    bool CanApply { get; }
+
+    /// <summary>Downloads the newest package when needed. False means "not ready — retry later"; it never
+    /// surfaces an error. Cancellation must propagate.</summary>
+    ValueTask<bool> PrepareAsync(string feedUrl, CancellationToken ct);
 }
 
 /// <summary>The source used until Velopack is wired (bevel-ym0). Always reports nothing available.

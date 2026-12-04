@@ -32,10 +32,10 @@ public static class CompositionRoot
     /// build" is a stated fact in the container, not a resolve-time failure.</summary>
     private static void AddUpdateChecking(IServiceCollection services)
     {
-        // bevel-4b2v: Velopack owns installed updates on Windows/macOS/Linux now. The source is
-        // harmless in a dev/portable run — an empty updateFeedUrl short-circuits before any network
-        // call, and the check itself stays disabled until the owner sets a feed.
+        // bevel-4b2v/bevel-ym0: Velopack owns installed updates on Windows/macOS/Linux now. The source is
+        // harmless in a dev/portable run — an empty updateFeedUrl short-circuits before any network call.
         services.AddSingleton<Bevel.Core.Updates.IUpdateSource>(_ => new Updates.VelopackUpdateSource());
+        services.AddSingleton<Bevel.Core.Updates.IUpdatePreparer, Updates.VelopackUpdatePreparer>();
         services.AddSingleton(_ => new Bevel.Core.Updates.UpdateCheckState(BevelConfigDir.Path));
         // Registered by TYPE rather than through a factory so the descriptor carries the implementation
         // name: RoleSelectorTests tells the helper apart from other hosted services that way, and a

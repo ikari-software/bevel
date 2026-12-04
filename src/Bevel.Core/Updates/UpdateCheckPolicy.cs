@@ -22,8 +22,9 @@ public static class UpdateCheckPolicy
     public static TimeSpan ClampInterval(int hours) =>
         TimeSpan.FromHours(Math.Clamp(hours, 1, 24 * 7));
 
-    /// <summary>Checking requires somewhere to check. An empty feed URL is the disabled state, and it is
-    /// the DEFAULT — a shell that has never been configured must make no network calls at all.</summary>
+    /// <summary>Checking requires somewhere to check. An empty feed URL is the disabled state; the
+    /// default settings URL is the GitHub release repo (bevel-ym0), so a normal install checks without
+    /// configuration.</summary>
     public static bool IsEnabled(string? feedUrl) => !string.IsNullOrWhiteSpace(feedUrl);
 
     /// <summary>Whether a check is due. A missing or future-dated last-check counts as due: a clock that

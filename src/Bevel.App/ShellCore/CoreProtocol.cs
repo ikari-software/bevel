@@ -214,7 +214,9 @@ public sealed record CoreResponse(
     /// <summary>GetUpdateAvailability: whether a newer version exists (bevel-ij3n).</summary>
     bool? UpdateAvailable = null,
     /// <summary>GetUpdateAvailability: the newer version string, if any (bevel-ij3n).</summary>
-    string? UpdateVersion = null)
+    string? UpdateVersion = null,
+    /// <summary>GetUpdateAvailability: the package is downloaded and a restart can apply it (bevel-ym0).</summary>
+    bool? UpdateReady = null)
 {
     public static CoreResponse Success() => new(Ok: true);
     public static CoreResponse Fail(string error) => new(Ok: false, Error: error);

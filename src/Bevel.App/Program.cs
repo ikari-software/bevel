@@ -494,6 +494,40 @@ internal static class Program
                             }
                         });
                         break;
+                    case LauncherControl.Command.ApplyUpdate:
+                        var feedUrl = LauncherControl.DecodeApplyUpdate(payload.Span);
+                        if (string.IsNullOrEmpty(feedUrl))
+                        {
+                            RestartDiag.Log("launcher: ApplyUpdate payload undecodable — NACK");
+                            return new byte[] { 0 };
+                        }
+                        RestartDiag.Log("launcher: received ApplyUpdate → ack + scheduling update apply");
+                        Task.Run(() =>
+                        {
+                            try
+                            {
+                                if (Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
+                                {
+                                    // Ack has flushed; let Update.exe arm, then tear the shell down.
+                                    Thread.Sleep(RestartAckFlushMs);
+                                    supervisor.RequestStop();
+                                    filerSupervisor.RequestStop();
+                                    stop.Set();
+                                }
+                                else
+                                {
+                                    RestartDiag.Log("launcher: update not applied — falling back to RestartAll");
+                                    var relaunching = supervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
+                                    if (!relaunching)
+                                        filerSupervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                RestartDiag.Log($"launcher: ApplyUpdate failed ({ex.GetType().Name}: {ex.Message}); launcher stays up");
+                            }
+                        });
+                        break;
                     case LauncherControl.Command.RestartCore:
                         await supervisor.RestartCoreAsync(ct).ConfigureAwait(false); break;
                     case LauncherControl.Command.Quit:

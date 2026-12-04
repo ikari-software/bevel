@@ -528,7 +528,8 @@ public sealed class ShellCoreServer : IAsyncDisposable
                 var latest = _updateLatest?.Invoke();
                 return new CoreResponse(Ok: true,
                     UpdateAvailable: latest?.Available,
-                    UpdateVersion: latest?.Version);
+                    UpdateVersion: latest?.Version,
+                    UpdateReady: latest?.Ready);
             case CoreCommandKind.Activate:
                 await _windows.ActivateAsync(Id(cmd), ct).ConfigureAwait(false); return CoreResponse.Success();
             case CoreCommandKind.Minimize:

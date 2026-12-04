@@ -86,6 +86,14 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
     /// simple web directory.</summary>
     private static VelopackSource CreateSource(string feedUrl)
     {
+        return CreateSourceFor(feedUrl);
+    }
+
+    /// <summary>Shared with <see cref="VelopackUpdatePreparer"/> / <see cref="VelopackUpdateApplier"/>
+    /// so check, download and apply all use the same source (a GitHub URL must mean GithubSource, not a
+    /// simple web directory that would look for the feed at the repo root).</summary>
+    internal static VelopackSource CreateSourceFor(string feedUrl)
+    {
         if (Uri.TryCreate(feedUrl, UriKind.Absolute, out var uri)
             && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase))
         {
