@@ -36,16 +36,20 @@ public interface IUpdatePreparer
     /// app). A dev/portable/DMG run returns false so the UI never offers an update it cannot deliver.</summary>
     bool CanApply { get; }
 
+    /// <summary>The package already downloaded and waiting for a restart, or null when there is none.
+    /// This is a local, no-network read: it lets a restarted core report a pending update without
+    /// waiting for the next scheduled check.</summary>
+    UpdateAvailability? Pending { get; }
+
     /// <summary>Downloads the newest package when needed. False means "not ready — retry later"; it never
     /// surfaces an error. Cancellation must propagate.</summary>
     ValueTask<bool> PrepareAsync(string feedUrl, CancellationToken ct);
 }
 
-/// <summary>The source used until Velopack is wired (bevel-ym0). Always reports nothing available.
+/// <summary>The test/no-feed source. Always reports nothing available.
 ///
-/// It exists so the scheduler, its persistence and its settings can ship, be tested and be running
-/// before the network half lands — and so "no update source" is a stated registration rather than an
-/// unbound dependency that fails at resolve time.</summary>
+/// It exists so "no update source" is a stated registration rather than an unbound dependency that
+/// fails at resolve time.</summary>
 public sealed class NoUpdateSource : IUpdateSource
 {
     public static readonly NoUpdateSource Instance = new();

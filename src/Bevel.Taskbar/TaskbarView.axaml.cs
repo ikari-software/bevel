@@ -912,9 +912,9 @@ public partial class TaskbarView : UserControl
         QueueLayout();
     }
 
-    /// <summary>bevel-ij3n: a subtle Start-button dot while a newer release is available. Polled slowly
-    /// (the core's own check cadence is hours); the Start menu itself re-pulls labels on every open.
-    /// Failure is silent — an update check must never disturb the bar.</summary>
+    /// <summary>bevel-ij3n: a subtle Start-button dot while a downloaded update is waiting for a
+    /// restart. Polled slowly (the core's own check cadence is hours); the Start menu itself re-pulls
+    /// labels on every open. Failure is silent — an update check must never disturb the bar.</summary>
     private void StartUpdatePoll()
     {
         if (_queryUpdate is null)
@@ -940,11 +940,16 @@ public partial class TaskbarView : UserControl
         _updateBadgeRefresh = true;
         try
         {
-            var (available, version, _) = await _queryUpdate().ConfigureAwait(true);
-            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = available;
-            ToolTip.SetTip(StartButton, available && !string.IsNullOrEmpty(version)
-                ? $"Restart to update to v{version}"
-                : null);
+            var (available, version, ready) = await _queryUpdate().ConfigureAwait(true);
+            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = ready;
+            var tip = !available
+                ? null
+                : !ready
+                    ? "Update available"
+                    : string.IsNullOrEmpty(version)
+                        ? "Restart to update"
+                        : $"Restart to update to v{version}";
+            ToolTip.SetTip(StartButton, tip);
         }
         catch { /* a failed check must never break the bar */ }
         finally { _updateBadgeRefresh = false; }

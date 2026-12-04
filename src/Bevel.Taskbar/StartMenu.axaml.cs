@@ -677,13 +677,13 @@ public partial class StartMenu : UserControl
         catch { /* update check failure must never break the menu */ }
     }
 
-    /// <summary>bevel-ym0: a restart entry applies the pending update when one is offered, otherwise it
-    /// is the normal shell restart.</summary>
     /// <summary>Test seam (bevel-ij3n): the labels both skins show for the restart/update entry.</summary>
     internal string ClassicRestartLabel => RestartItem?.Header?.ToString() ?? "";
     internal string Blue2001RestartLabel => Blue2001RestartText?.Text ?? "";
     internal bool Blue2001UpdateBadgeVisible => Blue2001UpdateBadge?.IsVisible ?? false;
 
+    /// <summary>bevel-ym0: a restart entry applies the pending update when one is offered, otherwise it
+    /// is the normal shell restart.</summary>
     private void RestartOrUpdate()
     {
         if (_updateAvailable && _applyUpdate is not null) _applyUpdate();

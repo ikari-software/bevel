@@ -22,12 +22,26 @@ internal sealed class VelopackUpdatePreparer : IUpdatePreparer
                 // UpdateManager.IsInstalled is the authoritative "can download/check/apply" answer.
                 // Use the real release source (no network for this property) rather than the Flow
                 // constructor, which expects a Velopack Flow login.
-                var manager = new UpdateManager(
-                    VelopackUpdateSource.CreateSourceFor(Bevel.Core.BevelSettings.DefaultUpdateFeedUrl),
-                    new UpdateOptions(), locator: null);
-                return manager.IsInstalled;
+                return CreateManager(Bevel.Core.BevelSettings.DefaultUpdateFeedUrl).IsInstalled;
             }
             catch { return false; }
+        }
+    }
+
+    public UpdateAvailability? Pending
+    {
+        get
+        {
+            try
+            {
+                var manager = CreateManager(Bevel.Core.BevelSettings.DefaultUpdateFeedUrl);
+                if (!manager.IsInstalled) return null;
+                var pending = manager.UpdatePendingRestart;
+                return pending is null
+                    ? null
+                    : new UpdateAvailability(true, pending.Version?.ToString(), Ready: true);
+            }
+            catch { return null; }
         }
     }
 
@@ -37,18 +51,13 @@ internal sealed class VelopackUpdatePreparer : IUpdatePreparer
 
         try
         {
-            var manager = new UpdateManager(
-                VelopackUpdateSource.CreateSourceFor(feedUrl), new UpdateOptions(), locator: null);
+            var manager = CreateManager(feedUrl);
             if (!manager.IsInstalled) return false;
-            if (manager.UpdatePendingRestart is not null) return true;
 
-            var info = await manager.CheckForUpdatesAsync().ConfigureAwait(false);
-            if (info is null) return false;
-
-            await manager
-                .DownloadUpdatesAsync(info, _ => { }, ct)
+            var pending = await VelopackUpdatePackage
+                .EnsurePendingAsync(manager, ct)
                 .ConfigureAwait(false);
-            return manager.UpdatePendingRestart is not null;
+            return pending is not null;
         }
         catch (OperationCanceledException)
         {
@@ -61,4 +70,7 @@ internal sealed class VelopackUpdatePreparer : IUpdatePreparer
             return false;
         }
     }
+
+    private static UpdateManager CreateManager(string feedUrl) =>
+        new(VelopackUpdateSource.CreateSourceFor(feedUrl), new UpdateOptions(), locator: null);
 }

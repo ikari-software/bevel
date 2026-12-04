@@ -1066,8 +1066,8 @@ public sealed class BevelSettings
     public const string DefaultUpdateFeedUrl = "https://github.com/ikari-software/bevel";
 
     /// <summary>The update feed URL. Defaults to <see cref="DefaultUpdateFeedUrl"/> for new profiles and
-    /// for an older profile whose empty row is read back (the load path treats empty as the default).
-    /// A non-empty custom URL still wins; an empty URL is still "disabled" to the policy itself.</summary>
+    /// for profiles with no stored key. An explicitly stored empty URL stays empty and disables checks
+    /// (the policy treats an empty URL as off); a non-empty custom URL wins.</summary>
     public string UpdateFeedUrl { get; set; } = DefaultUpdateFeedUrl;
 
     /// <summary>How often to ask, in hours. Clamped to 1..168 when used; the check never applies anything

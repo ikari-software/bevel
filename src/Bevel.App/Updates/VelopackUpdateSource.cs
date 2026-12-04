@@ -51,7 +51,7 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
             if (!Version.TryParse(currentText, out var currentVer))
                 return UpdateAvailability.None;
 
-            VelopackSource source = CreateSource(feedUrl);
+            VelopackSource source = CreateSourceFor(feedUrl);
             var feed = await source.GetReleaseFeed(
                 NullVelopackLogger.Instance, AppId, CurrentChannel, stagingId: null, latestLocalRelease: null)
                 .ConfigureAwait(false);
@@ -79,14 +79,6 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
             // Network down, feed 404, malformed JSON — all mean "not now", never an error.
             return UpdateAvailability.None;
         }
-    }
-
-    /// <summary>Maps the configured feed URL to a Velopack source. GitHub release URLs use the
-    /// GitHub source; a local directory path uses SimpleFileSource (for tests); anything else is a
-    /// simple web directory.</summary>
-    private static VelopackSource CreateSource(string feedUrl)
-    {
-        return CreateSourceFor(feedUrl);
     }
 
     /// <summary>Shared with <see cref="VelopackUpdatePreparer"/> / <see cref="VelopackUpdateApplier"/>

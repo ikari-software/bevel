@@ -54,8 +54,48 @@ public class UpdateCheckServiceTests : IDisposable
         var wait = await svc.CheckIfDueAsync(CancellationToken.None);
 
         Assert.Equal(0, source.Calls);
-        Assert.Null(svc.Latest);
+        Assert.Equal(UpdateAvailability.None, svc.Latest);
         Assert.Equal(TimeSpan.FromHours(UpdateCheckPolicy.DefaultIntervalHours), wait);
+    }
+
+    [Fact]
+    public async Task Disabling_the_feed_clears_a_previous_answer()
+    {
+        using var settings = await SettingsAsync(s => s.UpdateFeedUrl = "https://example.test/feed.json");
+        var source = new CountingSource { Result = new UpdateAvailability(true, "9.9.9") };
+        var svc = new UpdateCheckService(settings, source, new UpdateCheckState(_dir), random: () => 0);
+
+        await svc.CheckIfDueAsync(CancellationToken.None);
+        Assert.True(svc.Latest?.Available);
+
+        await settings.UpdateAsync(s => s.UpdateFeedUrl = "");
+        await svc.CheckIfDueAsync(CancellationToken.None);
+
+        Assert.Equal(UpdateAvailability.None, svc.Latest);
+    }
+
+    [Fact]
+    public async Task A_pending_package_is_reported_after_a_restart_without_asking_the_feed()
+    {
+        using var settings = await SettingsAsync(_ => { });
+        var source = new CountingSource();
+        var state = new UpdateCheckState(_dir);
+        state.Record(DateTimeOffset.UtcNow);   // not due: the next check is hours away
+        var preparer = new StubPreparer
+        {
+            CanApply = true,
+            Pending = new UpdateAvailability(true, "9.9.9", Ready: true),
+        };
+        var svc = new UpdateCheckService(settings, source, state,
+            random: () => 0, preparer: preparer);
+
+        var wait = await svc.CheckIfDueAsync(CancellationToken.None);
+
+        Assert.Equal(0, source.Calls);
+        Assert.True(svc.Latest?.Available);
+        Assert.True(svc.Latest?.Ready);
+        Assert.Equal("9.9.9", svc.Latest?.Version);
+        Assert.True(wait > TimeSpan.Zero);
     }
 
     [Fact]
@@ -142,6 +182,7 @@ public class UpdateCheckServiceTests : IDisposable
         await svc.CheckIfDueAsync(CancellationToken.None);
 
         Assert.Equal(UpdateAvailability.None, svc.Latest);
+        Assert.Equal(0, source.Calls);
         Assert.Equal(0, preparer.Calls);
     }
 
@@ -150,6 +191,7 @@ public class UpdateCheckServiceTests : IDisposable
         public int Calls;
         public bool CanApply { get; init; }
         public bool Prepared { get; init; }
+        public UpdateAvailability? Pending { get; init; }
 
         public ValueTask<bool> PrepareAsync(string feedUrl, CancellationToken ct)
         {

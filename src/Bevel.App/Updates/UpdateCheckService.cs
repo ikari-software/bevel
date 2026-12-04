@@ -26,8 +26,8 @@ internal sealed class UpdateCheckService : BackgroundService
     private readonly TimeProvider _time;
     private readonly Func<double> _random;
 
-    /// <summary>The most recent answer, for anything that wants to surface it. Null until a check has
-    /// actually run.</summary>
+    /// <summary>The most recent answer, or the locally pending package at startup, for anything that
+    /// wants to surface it. Null until a check has run and there is no pending package.</summary>
     public UpdateAvailability? Latest { get; private set; }
 
     public UpdateCheckService(
@@ -66,7 +66,11 @@ internal sealed class UpdateCheckService : BackgroundService
 
         // Re-read on the interval so switching the feed on/off does not require a restart — that is how
         // every other live setting behaves.
-        if (!UpdateCheckPolicy.IsEnabled(feed)) return interval;
+        if (!UpdateCheckPolicy.IsEnabled(feed))
+        {
+            Latest = UpdateAvailability.None;
+            return interval;
+        }
 
         // A dev/portable/DMG build cannot apply a package; do not phone home just to hide the answer.
         if (_preparer is { CanApply: false })
@@ -74,6 +78,10 @@ internal sealed class UpdateCheckService : BackgroundService
             Latest = UpdateAvailability.None;
             return interval;
         }
+
+        // The last answer is in-memory, but a downloaded package is on disk. After a core restart the
+        // not-due branch below would otherwise hide a package that is already waiting for a restart.
+        if (_preparer?.Pending is { } pending) Latest = pending;
 
         var now = _time.GetUtcNow();
         var wait = UpdateCheckPolicy.DelayUntilDue(now, _state.LastCheck, interval);
@@ -92,23 +100,14 @@ internal sealed class UpdateCheckService : BackgroundService
 
             if (availability.Available && _preparer is not null)
             {
-                if (!_preparer.CanApply)
+                var ready = false;
+                try
                 {
-                    // A portable/dev/DMG build cannot apply a Velopack package. Showing a badge that
-                    // cannot be acted on is worse than showing nothing (bevel-ym0).
-                    availability = UpdateAvailability.None;
+                    ready = await _preparer.PrepareAsync(feed, ct).ConfigureAwait(false);
                 }
-                else
-                {
-                    var ready = false;
-                    try
-                    {
-                        ready = await _preparer.PrepareAsync(feed, ct).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch { ready = false; /* not ready — the next check retries */ }
-                    availability = availability with { Ready = ready };
-                }
+                catch (OperationCanceledException) { throw; }
+                catch { ready = false; /* not ready — the next check retries */ }
+                availability = availability with { Ready = ready };
             }
 
             Latest = availability;

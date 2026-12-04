@@ -12,6 +12,10 @@ namespace Bevel.App.Updates;
 /// </summary>
 internal static class VelopackUpdateApplier
 {
+    /// <summary>How long the launcher will wait for the click-before-download fallback before giving up
+    /// and restarting normally. A background feed request has no user waiting on it; this path does.</summary>
+    internal static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(2);
+
     /// <summary>Returns true once the updater has been armed; the caller must then stop the shell and
     /// exit. False means "no applicable update" (dev/portable, no package, or a failure) and the caller
     /// should fall back to a normal restart.</summary>
@@ -33,26 +37,16 @@ internal static class VelopackUpdateApplier
                 return false;
             }
 
-            var pending = manager.UpdatePendingRestart;
+            // The core normally pre-downloads. If it has not, the launcher is the last chance — but the
+            // user is already waiting on a restart, so bound the fallback instead of hanging the shell.
+            using var deadline = new CancellationTokenSource(DownloadDeadline);
+            var pending = VelopackUpdatePackage
+                .EnsurePendingAsync(manager, deadline.Token, log)
+                .GetAwaiter().GetResult();
             if (pending is null)
             {
-                // The core normally pre-downloads. This is the click-before-download fallback.
-                log?.Invoke("update: no pending package; checking + downloading now");
-                var info = manager.CheckForUpdatesAsync().GetAwaiter().GetResult();
-                if (info is null)
-                {
-                    log?.Invoke("update: feed reports nothing newer");
-                    return false;
-                }
-
-                manager.DownloadUpdatesAsync(info, _ => { }, CancellationToken.None)
-                    .GetAwaiter().GetResult();
-                pending = manager.UpdatePendingRestart;
-                if (pending is null)
-                {
-                    log?.Invoke("update: download finished but no package is pending");
-                    return false;
-                }
+                log?.Invoke("update: click-before-download did not produce a package");
+                return false;
             }
 
             // Arms Update.exe to wait up to 60s for this process to exit, apply, and relaunch the
@@ -60,6 +54,11 @@ internal static class VelopackUpdateApplier
             manager.WaitExitThenApplyUpdates(pending, silent: false, restart: true, restartArgs);
             log?.Invoke($"update: armed {pending.Version} for apply-on-exit");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            log?.Invoke($"update: click-before-download exceeded {DownloadDeadline.TotalMinutes:0} min; restarting normally");
+            return false;
         }
         catch (Exception ex)
         {
