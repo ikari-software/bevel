@@ -180,8 +180,13 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
     {
         // SPI_SETWORKAREA takes a RECT* in pvParam; the OS applies it to the monitor containing the rect.
         // SPIF_SENDCHANGE is required when we have just hidden Filer's bar (bevel-h0sr): without the
-        // broadcast, windows (and Avalonia's Screen list) keep the old rcWork inset and Bevel stays
-        // parked above an empty native-taskbar-sized strip.
+        // broadcast, windows keep the old rcWork inset and Bevel stays parked above an empty
+        // native-taskbar-sized strip.
+        //
+        // The broadcast is WM_SETTINGCHANGE and Avalonia does NOT re-read screens for it (its Win32
+        // backend only does that on WM_DISPLAYCHANGE) — a taskbar window converts the one into the
+        // other for its own process (WindowsScreenRefresh, bevel-897a). Do not describe the broadcast
+        // alone as refreshing Avalonia: it does not.
         var handle = GCHandle.Alloc(rect, GCHandleType.Pinned);
         try
         {
@@ -579,7 +584,9 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 // carries the OLD inset — and whoever cached that (Avalonia caches the work area and
                 // clamps every popup to it) keeps clamping to a rect that no longer exists. Measured:
                 // the Start menu's bottom stuck on the stale 1392 while the bar sat at 1410, an 18px
-                // gap that persisted even though the live work area had become the full 1440.
+                // gap. The taskbar's WndProc hook (WindowsScreenRefresh, bevel-897a) is what turns
+                // the later, truthful broadcast into a screen refresh; without it this second
+                // reassertion is invisible to Avalonia as well.
                 ReassertWorkAreaWhenExplorerReleases();
             }
             else
@@ -700,7 +707,9 @@ public sealed class WindowsDockController : IDockController, IDisposable
     /// schedule. Anything we broadcast before it complies republishes the stale inset, so this polls
     /// the live <c>rcWork</c> against <c>rcMonitor</c> and only then calls
     /// <see cref="WindowsDesktopEnvironment.ResetWorkAreasToFull"/> again — same value, but this time
-    /// the SPIF_SENDCHANGE carries the TRUTH, which is what makes cached-work-area consumers refresh.
+    /// the SPIF_SENDCHANGE carries the TRUTH. That last broadcast is what the taskbar's WndProc hook
+    /// turns into the WM_DISPLAYCHANGE Avalonia re-reads screens for (<c>WindowsScreenRefresh</c>,
+    /// bevel-897a); the broadcast on its own changes nothing for cached-work-area consumers.
     ///
     /// Bounded and fire-and-forget: a shell must not block startup on Explorer, and if Explorer never
     /// releases, the worst case is the pre-existing gap rather than a hang.

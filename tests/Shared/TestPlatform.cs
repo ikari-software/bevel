@@ -45,6 +45,15 @@ public class TestWindowManager : IWindowManager
     public virtual Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default)
         => Record(Repositions, (id, bounds, expected));
 
+    // bevel-44vg: the Space verbs have interface DEFAULTS (empty list / no-op). Re-declare them as
+    // virtuals so subclasses can intercept them: without a base member, an interface call binds to
+    // the DEFAULT body and a derived class's same-named public method is silently bypassed — and no
+    // CS0114 fires, because there is nothing to hide.
+    public virtual Task MoveWindowToSpaceAsync(ForeignWindowId id, ulong spaceId, int ownerPid = 0, CancellationToken ct = default)
+        => Task.CompletedTask;
+    public virtual ValueTask<SpaceList> ListSpacesAsync(ForeignWindowId? windowId = null, CancellationToken ct = default)
+        => ValueTask.FromResult(new SpaceList(Array.Empty<SpaceInfo>()));
+
     private static Task Record<T>(List<T> list, T item)
     {
         lock (list) list.Add(item);
