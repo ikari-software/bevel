@@ -48,26 +48,44 @@ jobs:
       - name: Install Velopack CLI
         run: dotnet tool install --global vpk --version 1.2.161
 
-      - name: Import Developer ID cert into an ephemeral keychain
+      - name: Import Developer ID certs into an ephemeral keychain
         env:
           CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
           CERT_PW: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          INSTALLER_CERT_P12: ${{ secrets.INSTALLER_CERT_P12 }}
+          INSTALLER_CERT_PW: ${{ secrets.INSTALLER_CERT_PASSWORD }}
           KC_PW: ${{ secrets.KEYCHAIN_PASSWORD }}
         run: |
           KEYCHAIN="$RUNNER_TEMP/bevel-signing.keychain-db"
           security create-keychain -p "$KC_PW" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
-          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$CERT_PW" -T /usr/bin/codesign
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/app-cert.p12"
+          security import "$RUNNER_TEMP/app-cert.p12" -k "$KEYCHAIN" -P "$CERT_PW" -T /usr/bin/codesign
+          # The .pkg is signed by the packer (make-velopack.sh) with a Developer ID INSTALLER cert —
+          # a SEPARATE identity from the Application one (Apple requires it for package signing).
+          echo "$INSTALLER_CERT_P12" | base64 --decode > "$RUNNER_TEMP/installer-cert.p12"
+          security import "$RUNNER_TEMP/installer-cert.p12" -k "$KEYCHAIN" -P "$INSTALLER_CERT_PW" -T /usr/bin/productbuild
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-          rm -f "$RUNNER_TEMP/cert.p12"
+          rm -f "$RUNNER_TEMP/app-cert.p12" "$RUNNER_TEMP/installer-cert.p12"
 
-      - name: Provision notarization API key
+      - name: Provision notarization API key + keychain profile
         env:
           NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
-        run: echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/bevel-signing.keychain-db"
+          echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          # vpk's --notaryProfile resolves a keychain profile: store the same App Store Connect API
+          # key under the default profile name (bevel) so the in-packer notarize (app zip + .pkg)
+          # uses the identical credentials as notarize-app.sh. The keychain is already unlocked.
+          xcrun notarytool store-credentials bevel \
+            --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER" \
+            --keychain "$KEYCHAIN"
 
       - name: Build -> sign -> notarize -> DMG -> Velopack
         env:

@@ -5,10 +5,20 @@
 # Release; Velopack's GitHubSource can serve it as the update feed.
 #
 #   Env: VERSION (x.y.z) · APP (dist/Bevel.app)
+#        APP_IDENTITY     — Developer ID Application subject (re-signs the packed bundle)
+#        INSTALL_IDENTITY — Developer ID Installer subject (signs the .pkg)
+#        NOTARY_PROFILE   — notarytool keychain profile (default: bevel; the CI release lane stores
+#                           the release environment's App Store Connect API key under this name)
+#
+# The .pkg is SIGNED + NOTARIZED + STAPLED inside `vpk pack` (signInstallIdentity + notaryProfile):
+# a post-hoc `pkg --sign` would invalidate the feed's installer hash, so the packer does it before
+# the releases JSON is written. Both identities must be in the keychain — an unsigned pkg must not
+# ship, since the update feed serves it to installed shells (the macOS auto-update path).
 #
 # Guardrails (bevel-ym0 card):
 #   - assert the helper's code-signature identifier survives packing (TCC grants key on it);
-#   - codesign --verify --deep --strict on the packed bundle.
+#   - codesign --verify --deep --strict on the packed bundle;
+#   - the feed's installer SHA256 must match the packed nupkg byte-for-byte.
 #
 set -euo pipefail
 
@@ -18,15 +28,31 @@ VERSION="${VERSION:-$("$ROOT/packaging/version.sh")}"
 OUT="$ROOT/dist/velopack"
 CHANNEL="osx-arm64-stable"
 
+APP_IDENTITY="${APP_IDENTITY:-Developer ID Application: Cezar Pokorski (4TP7TPH2K6)}"
+INSTALL_IDENTITY="${INSTALL_IDENTITY:-Developer ID Installer: Cezar Pokorski (4TP7TPH2K6)}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-bevel}"
+
 [ -d "$APP" ] || { echo "no bundle at $APP — run build/sign/notarize first" >&2; exit 1; }
 VPK="${VPK:-$(command -v vpk || true)}"
 if [ -z "$VPK" ] && [ -x "$HOME/.dotnet/tools/vpk" ]; then VPK="$HOME/.dotnet/tools/vpk"; fi
 [ -n "$VPK" ] || { echo "vpk CLI not found — install Velopack CLI (dotnet tool install -g vpk)" >&2; exit 1; }
 
-echo "==> Packing $APP as Bevel $VERSION ($CHANNEL)"
+# Both identities must be in the keychain; without them the packer would ship an unsigned pkg.
+for identity in "$APP_IDENTITY" "$INSTALL_IDENTITY"; do
+	if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$identity"; then
+		echo "FATAL: signing identity not in the keychain: $identity" >&2
+		echo "      create/import the Developer ID Application + Installer certificates first" >&2
+		exit 1
+	fi
+done
+
+echo "==> Packing $APP as Bevel $VERSION ($CHANNEL) — the packer signs + notarizes the .pkg"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
+# signDisableDeep: sign-app.sh already deep-signed the bundle; the packer only signs what it adds
+# (the UpdateMac helper) plus the final bundle — the nested Mach-O, and the helper's frozen
+# pl.ikari.bevel.helper identifier, keep their original signatures.
 "$VPK" pack \
   --packId BevelDesktop \
   --packVersion "$VERSION" \
@@ -36,7 +62,12 @@ mkdir -p "$OUT"
   --packAuthors "ikari software" \
   --icon "$ROOT/branding/bevel.icns" \
   --channel "$CHANNEL" \
-  --outputDir "$OUT"
+  --outputDir "$OUT" \
+  --signAppIdentity "$APP_IDENTITY" \
+  --signInstallIdentity "$INSTALL_IDENTITY" \
+  --signEntitlements "$ROOT/packaging/macos/Bevel.entitlements" \
+  --signDisableDeep \
+  --notaryProfile "$NOTARY_PROFILE"
 
 # Guardrail: the helper's code-signature identifier must survive packing.
 HELPER_ID="$(codesign -dv "$APP/Contents/MacOS/BevelHelper" 2>&1 | sed -n 's/.*Identifier=\(.*\)/\1/p' | head -1)"
@@ -50,6 +81,19 @@ echo "    helper identifier OK: $HELPER_ID"
 codesign --verify --deep --strict "$APP" 2>&1 | tail -1 || true
 
 [ -f "$OUT/releases.$CHANNEL.json" ] || { echo "FATAL: Velopack produced no releases.$CHANNEL.json" >&2; exit 1; }
+
+# Guardrail: the feed's installer hash must describe the packed nupkg as it exists on disk — sign,
+# notarize and staple all ran inside `vpk pack` BEFORE the feed was written, so a mismatch means the
+# feed would reject its own installer at download time.
+NUPKG="$(find "$OUT" -name '*-full.nupkg' | head -1)"
+[ -n "$NUPKG" ] || { echo "FATAL: no -full.nupkg in $OUT" >&2; exit 1; }
+FEED_HASH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["Assets"][0]["SHA256"].lower())' "$OUT/releases.$CHANNEL.json")"
+FILE_HASH="$(shasum -a 256 "$NUPKG" | awk '{print tolower($1)}')"
+if [ "$FEED_HASH" != "$FILE_HASH" ]; then
+  echo "FATAL: feed SHA256 ($FEED_HASH) != packed nupkg SHA256 ($FILE_HASH) — the feed describes a different file than the one shipped" >&2
+  exit 1
+fi
+echo "    feed hash OK: $FILE_HASH"
 
 echo "==> Velopack output in $OUT:"
 ls -la "$OUT"
