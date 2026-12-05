@@ -482,7 +482,7 @@
                                     <TextBlock x:Name="Blue2001DesktopText" Text="Show Desktop" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnRestartClick">
+                            <Button x:Name="Blue2001RestartButton" Classes="lunarow" Click="OnRestartClick">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuLogOffIcon}">
                                         <!-- All four session glyphs are authored in ONE shared 24x24 grid (matched size, circle
@@ -497,7 +497,10 @@
                                             </Canvas>
                                         </Viewbox>
                                     </Border>
-                                    <TextBlock Text="Restart Bevel" Classes="place" />
+                                    <TextBlock x:Name="Blue2001RestartText" Text="Restart Bevel" Classes="place" />
+                                    <Border x:Name="Blue2001UpdateBadge" Width="8" Height="8" CornerRadius="4"
+                                            Background="{DynamicResource Bevel.Brush.Highlight}" IsVisible="False"
+                                            VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
                             <Button Classes="lunarow" Click="OnQuitClick">

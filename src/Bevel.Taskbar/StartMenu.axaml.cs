@@ -36,7 +36,9 @@ public partial class StartMenu : UserControl
     private readonly StartMenuViewModel? _programsVm;
     private readonly Action _quit;
     private readonly Action _restart;
-    private readonly Func<Task<(bool Available, string? Version)>>? _queryUpdate;
+    private readonly Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;
+    private readonly Action? _applyUpdate;
+    private bool _updateAvailable;
     private readonly Action _openSettings;
     private readonly Action<VfsPath> _openFolder;
     private readonly Action _openSearch;
@@ -73,7 +75,9 @@ public partial class StartMenu : UserControl
         Func<string, Task<IReadOnlyList<TaskButtonMenu.TabMenuRow>>?>? warmTabs = null,
         ITabProvider? tabProvider = null,
         // bevel-ij3n: pull the core's update-availability answer when the menu opens.
-        Func<Task<(bool Available, string? Version)>>? queryUpdate = null)
+        Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
+        // bevel-ym0: apply the downloaded package and restart the shell.
+        Action? applyUpdate = null)
     {
         InitializeComponent();
         _programsVm = programs;
@@ -105,6 +109,7 @@ public partial class StartMenu : UserControl
         _quit = quit ?? RequestQuit;
         _restart = restart ?? (() => { });
         _queryUpdate = queryUpdate;
+        _applyUpdate = applyUpdate;
         _openSettings = openSettings ?? (() => { });
         _openFolder = openFolder ?? (_ => { });
         _openSearch = openSearch ?? (() => { });
@@ -639,7 +644,7 @@ public partial class StartMenu : UserControl
     private void OnRestartClick(object? sender, RoutedEventArgs e)
     {
         Close();
-        _restart();
+        RestartOrUpdate();
     }
 
     /// <summary>bevel-ij3n: on menu open, ask the core whether an update is available. If so, relabel
@@ -650,13 +655,39 @@ public partial class StartMenu : UserControl
         if (_queryUpdate is null) return;
         try
         {
-            var (available, version) = await _queryUpdate().ConfigureAwait(false);
-            if (available && !string.IsNullOrEmpty(version) && RestartItem is not null)
-                RestartItem.Header = $"Restart to _update (v{version})";
-            else if (RestartItem is not null)
-                RestartItem.Header = "_Restart Bevel";
+            var (available, version, _) = await _queryUpdate();
+            _updateAvailable = available;
+
+            // Relabel both skins' restart entry. A not-yet-downloaded update still offers the action;
+            // the launcher downloads it before restarting (the core normally pre-downloads).
+            var classic = available && !string.IsNullOrEmpty(version)
+                ? $"Restart to _update (v{version})"
+                : "_Restart Bevel";
+            var luna = available && !string.IsNullOrEmpty(version)
+                ? $"Restart to update (v{version})"
+                : "Restart Bevel";
+            if (RestartItem is not null) RestartItem.Header = classic;
+            if (Blue2001RestartText is not null) Blue2001RestartText.Text = luna;
+            if (Blue2001UpdateBadge is not null) Blue2001UpdateBadge.IsVisible = available;
+
+            // The Start-button dot is driven by TaskbarView's own poll; this menu-open pass refreshes
+            // the labels. Whether the package is already downloaded only changes the latency, not the
+            // action: the launcher downloads it if it is not pending yet.
         }
         catch { /* update check failure must never break the menu */ }
+    }
+
+    /// <summary>Test seam (bevel-ij3n): the labels both skins show for the restart/update entry.</summary>
+    internal string ClassicRestartLabel => RestartItem?.Header?.ToString() ?? "";
+    internal string Blue2001RestartLabel => Blue2001RestartText?.Text ?? "";
+    internal bool Blue2001UpdateBadgeVisible => Blue2001UpdateBadge?.IsVisible ?? false;
+
+    /// <summary>bevel-ym0: a restart entry applies the pending update when one is offered, otherwise it
+    /// is the normal shell restart.</summary>
+    private void RestartOrUpdate()
+    {
+        if (_updateAvailable && _applyUpdate is not null) _applyUpdate();
+        else _restart();
     }
 
     /// <summary>Start ▸ Show/Hide Desktop (bevel-gdie). Shared by the Win2000 leaf and the Luna row: close

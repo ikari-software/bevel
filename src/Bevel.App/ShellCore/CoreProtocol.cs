@@ -231,6 +231,8 @@ public sealed record CoreResponse(
     bool? UpdateAvailable = null,
     /// <summary>GetUpdateAvailability: the newer version string, if any (bevel-ij3n).</summary>
     string? UpdateVersion = null,
+    /// <summary>GetUpdateAvailability: the package is downloaded and a restart can apply it (bevel-ym0).</summary>
+    bool? UpdateReady = null,
     /// <summary>ListSpaces: every Mission Control Space on every display (bevel-44vg SPIKE).</summary>
     IReadOnlyList<SpaceInfo>? Spaces = null,
     /// <summary>ListSpaces: the Space <see cref="CoreCommand.WindowId"/> currently lives on

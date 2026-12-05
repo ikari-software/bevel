@@ -62,6 +62,23 @@ public sealed class LauncherControlTests : IDisposable
         Assert.Null(LauncherControl.DecodeSpawnFiler(new byte[] { (byte)LauncherControl.Command.SpawnFiler, 0 }));     // no path at all
     }
 
+    [Fact]
+    public void ApplyUpdate_payload_round_trips()
+    {
+        const string feed = "https://github.com/ikari-software/bevel";
+        var payload = LauncherControl.EncodeApplyUpdate(feed);
+        Assert.Equal((byte)LauncherControl.Command.ApplyUpdate, payload[0]);
+        Assert.Equal(feed, LauncherControl.DecodeApplyUpdate(payload));
+    }
+
+    [Fact]
+    public void ApplyUpdate_decode_rejects_other_verbs_and_empty_payloads()
+    {
+        Assert.Null(LauncherControl.DecodeApplyUpdate(Array.Empty<byte>()));
+        Assert.Null(LauncherControl.DecodeApplyUpdate(new byte[] { (byte)LauncherControl.Command.ApplyUpdate }));
+        Assert.Null(LauncherControl.DecodeApplyUpdate(new byte[] { (byte)LauncherControl.Command.Quit, (byte)'x' }));
+    }
+
     // ── Live round-trip ─────────────────────────────────────────────────
 
     [Fact]
