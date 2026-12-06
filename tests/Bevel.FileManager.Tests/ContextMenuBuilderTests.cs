@@ -86,6 +86,48 @@ public sealed class ContextMenuBuilderTests
     }
 
     [AvaloniaFact]
+    public async Task File_menu_open_with_lists_handlers_for_the_selection()
+    {
+        // The menu-bar File ▸ Open With path shares PopulateOpenWith with the context menu, but the File
+        // menu outlives selections, so it repopulates on every open (bevel-onyp item 4).
+        var handlers = new List<OpenWithHandler>
+        {
+            new("TextEdit", "/System/Applications/TextEdit.app", null, IsDefault: true),
+            new("Xcode", "/Applications/Xcode.app"),
+        };
+        OpenWithHandler? chosen = null;
+        var actions = new ContextMenuActions
+        {
+            GetOpenWithHandlers = () => Task.FromResult<IReadOnlyList<OpenWithHandler>>(handlers),
+            OpenWithApp = h => chosen = h,
+        };
+
+        var openWith = new MenuItem { Header = "Open _With…" };
+        ContextMenuBuilder.PopulateOpenWith(openWith, isFolder: false, actions, repopulateEachOpen: true);
+        Assert.True(openWith.IsEnabled);
+
+        openWith.RaiseEvent(new RoutedEventArgs(MenuItem.SubmenuOpenedEvent));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, openWith.Items.OfType<MenuItem>().Count());
+        Assert.Equal("TextEdit (default)", (string?)openWith.Items.OfType<MenuItem>().First().Header);
+
+        openWith.RaiseEvent(new RoutedEventArgs(MenuItem.SubmenuOpenedEvent));   // second open repopulates
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, openWith.Items.OfType<MenuItem>().Count());
+
+        openWith.Items.OfType<MenuItem>().Last().RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.Equal("Xcode", chosen?.AppName);
+    }
+
+    [AvaloniaFact]
+    public void File_menu_open_with_is_disabled_without_a_handler_source()
+    {
+        var openWith = new MenuItem { Header = "Open _With…" };
+        ContextMenuBuilder.PopulateOpenWith(openWith, isFolder: false, new ContextMenuActions(), repopulateEachOpen: true);
+        Assert.False(openWith.IsEnabled);
+    }
+
+    [AvaloniaFact]
     public void Reveal_and_open_in_finder_are_enabled_only_when_wired()
     {
         var wired = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"),
