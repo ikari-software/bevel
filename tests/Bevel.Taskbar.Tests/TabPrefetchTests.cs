@@ -78,6 +78,7 @@ public sealed class TabPrefetchTests
         Assert.Equal(2, tabs.Calls);
     }
 
+    [Fact]
     public async Task A_warm_slot_is_reused_instead_of_re_enumerating()
     {
         var provider = new CountingTabs { Tabs = [Tab(1), Tab(2)] };
