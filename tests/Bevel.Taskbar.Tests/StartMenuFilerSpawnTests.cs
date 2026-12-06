@@ -38,7 +38,7 @@ public sealed class StartMenuFilerSpawnTests
         // Inspect the descriptor rather than building the provider: the surrounding graph needs a real
         // PAL, and this registration is a dependency-free factory, so invoking it directly is both
         // sufficient and isolated (same approach as AutomationHostRoutingTests).
-        var descriptor = Assert.Single(services.Where(d => d.ServiceType == typeof(IFilerSpawner)));
+        var descriptor = Assert.Single(services, d => d.ServiceType == typeof(IFilerSpawner));
         var spawner = descriptor.ImplementationFactory!(null!);
 
         Assert.IsType<LauncherFilerSpawner>(spawner);
