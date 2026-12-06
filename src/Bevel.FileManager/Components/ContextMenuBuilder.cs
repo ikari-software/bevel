@@ -195,6 +195,7 @@ public static class ContextMenuBuilder
             ("S_mall Icons", "small-icons"),
             ("_List", "list"),
             ("_Details", "details"),
+            ("Th_umbnails", "thumbnails"),
         })
         {
             var item = new MenuItem { Header = label };

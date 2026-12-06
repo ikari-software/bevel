@@ -100,6 +100,7 @@ public partial class FileManagerWindow : BevelWindow
         Toolbar.ViewSmallIcons.Click += (_, _) => SetView(ViewMode.SmallIcons);
         Toolbar.ViewList.Click += (_, _) => SetView(ViewMode.List);
         Toolbar.ViewDetails.Click += (_, _) => SetView(ViewMode.Details);
+        Toolbar.ViewThumbnails.Click += (_, _) => SetView(ViewMode.Thumbnails);
 
         // Mutating actions (bevel-o2t): toolbar + item view -> controller
         Toolbar.Cut.Click += (_, _) => CutSelection();
@@ -177,6 +178,12 @@ public partial class FileManagerWindow : BevelWindow
 
     /// <summary>Injected by the composition root / window factory so search shares the app VfsRoot.</summary>
     public void SetSearchService(SearchService searchService) => _searchService = searchService;
+
+    /// <summary>Real icons and content previews (bevel-ioxx). Both providers come from DI; a window
+    /// without them keeps the theme's vector glyphs everywhere.</summary>
+    public void SetImageProviders(Bevel.Pal.Abstractions.IIconProvider icons,
+        Bevel.Pal.Abstractions.IThumbnailProvider thumbnails)
+        => ItemView.SetImageLoaders(new Bevel.UI.IconLoader(icons), thumbnails);
 
     /// <summary>Opens the Find pane and focuses it — the target for the Start menu's "Search ▸ For Files
     /// or Folders" (bevel-x6pv). Idempotent: if it's already open this just refocuses it.</summary>
@@ -366,6 +373,7 @@ public partial class FileManagerWindow : BevelWindow
         MenuBar.ViewSmallIcons.Click += (_, _) => SetView(ViewMode.SmallIcons);
         MenuBar.ViewList.Click += (_, _) => SetView(ViewMode.List);
         MenuBar.ViewDetails.Click += (_, _) => SetView(ViewMode.Details);
+        MenuBar.ViewThumbnails.Click += (_, _) => SetView(ViewMode.Thumbnails);
         MenuBar.Refresh.Click += (_, _) => _controller?.Refresh();
 
         // Go
@@ -1355,6 +1363,7 @@ public partial class FileManagerWindow : BevelWindow
         "small-icons" => ViewMode.SmallIcons,
         "list" => ViewMode.List,
         "details" => ViewMode.Details,
+        "thumbnails" => ViewMode.Thumbnails,
         _ => ViewMode.LargeIcons,
     };
 

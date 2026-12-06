@@ -55,6 +55,7 @@
             <MenuItem Header="_Small Icons" x:Name="SmallIconsItem" InputGesture="Ctrl+Shift+2" />
             <MenuItem Header="_List" x:Name="ListItem" InputGesture="Ctrl+Shift+3" />
             <MenuItem Header="_Details" x:Name="DetailsItem" InputGesture="Ctrl+Shift+4" />
+            <MenuItem Header="Th_umbnails" x:Name="ThumbnailsItem" InputGesture="Ctrl+Shift+5" />
             <Separator />
             <MenuItem Header="S_ort Icons" x:Name="SortIconsItem" />
             <MenuItem Header="Arrange _Icons" x:Name="ArrangeIconsItem" />

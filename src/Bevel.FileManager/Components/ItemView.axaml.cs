@@ -14,6 +14,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.FileOperations;
+using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -105,6 +106,39 @@ public partial class ItemView : UserControl
     private const int TypeResetMs = 700;
     private readonly Bevel.Core.Input.TypeToFind _typeToFind;
 
+    // Real icons and content previews (bevel-ioxx). The icon pipeline is per window;
+    // the preview cache is per LISTING (ResetItems builds a fresh one) so a folder's
+    // decoded thumbnails die with the folder instead of accumulating for the process.
+    private IconLoader? _iconLoader;
+    private IThumbnailProvider? _thumbnailProvider;
+    private PreviewLoader? _previewLoader;
+
+    /// <summary>Give the rows an icon pipeline and a thumbnail backend (bevel-ioxx). Pass null for
+    /// either to keep vector glyphs; only Thumbnails view ever asks for a content preview.</summary>
+    public void SetImageLoaders(IconLoader? icons, IThumbnailProvider? thumbnails)
+    {
+        _iconLoader = icons;
+        _thumbnailProvider = thumbnails;
+        _previewLoader = null;
+    }
+
+    /// <summary>Thumbnails view decodes at 2× its 96 DIP cell so previews stay crisp on Retina.</summary>
+    const int PreviewPixelSize = 192;
+
+    /// <summary>The native path behind a row, when it is a local file (the only thing the PAL can load).</summary>
+    static string? LocalPathOf(ItemViewModel vm) => vm.Path.Scheme == "file" ? vm.Path.Value : null;
+
+    /// <summary>A row's icon: a real bitmap where the file owns one, else the theme's glyph. Only the
+    /// Thumbnails template asks for a preview.</summary>
+    ItemImage Image(ItemViewModel vm, int size, bool preview = false) => new(_iconLoader, _previewLoader)
+    {
+        Key = vm.IconKey,
+        Size = size,
+        LocalPath = LocalPathOf(vm),
+        Stamp = vm.Modified?.UtcTicks ?? 0,
+        WantPreview = preview,
+    };
+
     private Point _marqueeOrigin;
     private bool _marqueeDragging;
 
@@ -163,6 +197,7 @@ public partial class ItemView : UserControl
 
         // Details columns: bind the header's Size/Type/Date widths to the shared properties
         // and let the header grips resize them. Rows bind the same way (BuildDetailsTemplate).
+        BuildTemplates();
         _detailsTpl = BuildDetailsTemplate();
         HeaderGrid.ColumnDefinitions[1].Bind(ColumnDefinition.WidthProperty, this.GetObservable(SizeColWidthProperty));
         HeaderGrid.ColumnDefinitions[2].Bind(ColumnDefinition.WidthProperty, this.GetObservable(TypeColWidthProperty));
@@ -405,26 +440,53 @@ public partial class ItemView : UserControl
         return row;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> LargeIconTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
-        s.Children.Add(GlyphIcon.For(vm.IconKey, 32));
-        s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
-        return Row(vm, s);
-    });
+    // Built by BuildTemplates() from the constructor: they capture this view's pipelines.
+    FuncDataTemplate<ItemViewModel> LargeIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> SmallIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> ListTpl = null!;
+    FuncDataTemplate<ItemViewModel> ThumbTpl = null!;
 
-    static readonly FuncDataTemplate<ItemViewModel> SmallIconTpl = new((vm, _) =>
+    /// <summary>The four grid/list row templates. Instance (not static) since bevel-ioxx: each row's
+    /// icon is an <see cref="ItemImage"/> fed by this view's icon and preview pipelines, and only the
+    /// Thumbnails template asks for a content preview.</summary>
+    void BuildTemplates()
     {
-        if (vm is null) return new TextBlock { Text = "" };
-        return Row(vm, IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName), new Thickness(2, 0)));
-    });
+        LargeIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
+            s.Children.Add(Image(vm, 32));
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
+            return Row(vm, s);
+        });
 
-    static readonly FuncDataTemplate<ItemViewModel> ListTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        return Row(vm, IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName), new Thickness(0, 1)));
-    });
+        SmallIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(2, 0)));
+        });
+
+        ListTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(0, 1)));
+        });
+
+        ThumbTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            // The frame holds only the picture; the caption sits under it, outside the box (Explorer's
+            // thumbnail view). The line is the light ButtonFace grey: WindowFrame (black) and ButtonShadow
+            // (#808080 in the classic scheme) both drew every tile as a hard box on the white window.
+            var frame = new Border { BorderThickness = new(1), Padding = new(4), Child = Image(vm, 96, preview: true) };
+            frame[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+            frame[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonFace);
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(2) };
+            s.Children.Add(frame);
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
+            return Row(vm, s);
+        });
+    }
 
     // Instance (not static) so each row's Size/Type/Date columns bind to the shared column
     // widths — a header resize then flows to every row live. Name column stays star-sized.
@@ -439,7 +501,7 @@ public partial class ItemView : UserControl
         g.ColumnDefinitions.Add(BoundCol(SizeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(TypeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(DateColWidthProperty));
-        g.Children.Add(IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName)));
+        g.Children.Add(IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName)));
         // Live cell text (bevel-onyp item 5): a surviving row's metadata changes on reconcile, so the
         // cells bind to the view-model instead of copying text once at build time.
         var sizeText = new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) };
@@ -463,21 +525,6 @@ public partial class ItemView : UserControl
         return c;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> ThumbTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        // The frame holds only the picture; the caption sits under it, outside the box (Explorer's
-        // thumbnail view). The line is the light ButtonFace grey: WindowFrame (black) and ButtonShadow
-        // (#808080 in the classic scheme) both drew every tile as a hard box on the white window.
-        var frame = new Border { BorderThickness = new(1), Padding = new(4), Child = GlyphIcon.For(vm.IconKey, 96) };
-        frame[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
-        frame[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonFace);
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(2) };
-        s.Children.Add(frame);
-        s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
-        return Row(vm, s);
-    });
-
     // ── Rebuild ───────────────────────────────────────────────────────
 
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
@@ -488,6 +535,10 @@ public partial class ItemView : UserControl
         FitListColumns(reset: true);
         _viewModels.Clear();
         _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        // A new listing: drop the previous folder's decoded previews (bevel-ioxx).
+        _previewLoader = _thumbnailProvider is null && _iconLoader is null
+            ? null
+            : new PreviewLoader(_iconLoader ?? new IconLoader(null), _thumbnailProvider, PreviewPixelSize);
         ItemsPresenter.ItemsSource = _viewModels;
     }
 

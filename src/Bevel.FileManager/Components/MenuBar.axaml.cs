@@ -33,6 +33,7 @@ public partial class MenuBar : UserControl
     public MenuItem ViewSmallIcons => SmallIconsItem;
     public MenuItem ViewList => ListItem;
     public MenuItem ViewDetails => DetailsItem;
+    public MenuItem ViewThumbnails => ThumbnailsItem;
     public MenuItem Refresh => RefreshItem;
 
     // Go menu
