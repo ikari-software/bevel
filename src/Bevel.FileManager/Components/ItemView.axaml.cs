@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Automation;
@@ -93,7 +92,7 @@ public partial class ItemView : UserControl
         RaiseSelection();
     }
 
-    private readonly ObservableCollection<ItemViewModel> _viewModels = new();
+    private readonly SortedItemList _viewModels = new();
     // List-view column width follows the names (bevel-3fgd); fed every DisplayName that enters the list.
     private readonly NameColumnSizer _nameSizer = new();
     private readonly HashSet<ItemViewModel> _selected = new();
@@ -502,42 +501,14 @@ public partial class ItemView : UserControl
         FitListColumns(reset: false);
     }
 
-    /// <summary>One backward O(n+m) merge of the sorted <see cref="_viewModels"/> with a sorted batch,
-    /// then a single detach/refill/attach. Equal keys land after existing ones (stable, matching
-    /// <see cref="InsertSorted"/>).</summary>
-    void MergeBatchSorted(List<ItemViewModel> sortedBatch)
-    {
-        var merged = new List<ItemViewModel>(_viewModels.Count + sortedBatch.Count);
-        int i = _viewModels.Count - 1, j = sortedBatch.Count - 1;
-        while (i >= 0 && j >= 0)
-        {
-            if (CompareItems(_viewModels[i], sortedBatch[j], _sortCol, _sortAsc) <= 0)
-                merged.Add(sortedBatch[j--]);
-            else
-                merged.Add(_viewModels[i--]);
-        }
-        while (i >= 0) merged.Add(_viewModels[i--]);
-        while (j >= 0) merged.Add(sortedBatch[j--]);
-        merged.Reverse();
-        ItemsPresenter.ItemsSource = null;
-        _viewModels.Clear();
-        foreach (var v in merged) _viewModels.Add(v);
-        ItemsPresenter.ItemsSource = _viewModels;
-    }
+    /// <summary>One backward O(n+m) merge in <see cref="SortedItemList"/>, one Reset.</summary>
+    void MergeBatchSorted(List<ItemViewModel> sortedBatch) =>
+        _viewModels.MergeSorted(sortedBatch, Compare);
 
-    /// <summary>Binary-search the current sorted position for <paramref name="vm"/> and Insert it there
-    /// (equal keys land after existing ones). One collection event, no teardown.</summary>
-    void InsertSorted(ItemViewModel vm)
-    {
-        int lo = 0, hi = _viewModels.Count;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >> 1;
-            if (CompareItems(_viewModels[mid], vm, _sortCol, _sortAsc) <= 0) lo = mid + 1;
-            else hi = mid;
-        }
-        _viewModels.Insert(lo, vm);
-    }
+    /// <summary>Insert one new row at its sorted position (used by reconcile); one Add event.</summary>
+    void InsertSorted(ItemViewModel vm) => _viewModels.InsertSorted(vm, Compare);
+
+    int Compare(ItemViewModel a, ItemViewModel b) => CompareItems(a, b, _sortCol, _sortAsc);
 
     public bool HasItems => _viewModels.Count > 0;
 
@@ -588,7 +559,7 @@ public partial class ItemView : UserControl
             {
                 var vm = new ItemViewModel(n);
                 _nameSizer.Add(vm.DisplayName);
-                _viewModels.Add(vm);
+                _viewModels.InsertSorted(vm, Compare);
             }
         FitListColumns(reset: true);
         SortItems();
@@ -677,11 +648,7 @@ public partial class ItemView : UserControl
     /// </summary>
     void ApplyOrder(IEnumerable<ItemViewModel> order)
     {
-        var ordered = order.ToList();
-        ItemsPresenter.ItemsSource = null;
-        _viewModels.Clear();
-        foreach (var v in ordered) _viewModels.Add(v);
-        ItemsPresenter.ItemsSource = _viewModels;
+        _viewModels.ReplaceAll(order.ToList());
     }
 
     internal static List<ItemViewModel> OrderItems(IEnumerable<ItemViewModel> items, SortColumn col, bool asc)
