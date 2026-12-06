@@ -91,6 +91,41 @@ public sealed class TabbedBrowsingTests : IDisposable
         return tabStrip.GetHeader(stripId);
     }
 
+    [AvaloniaFact]
+    public void Watcher_event_after_tab_switch_reloads_the_active_tab_only()
+    {
+        var provider = new DecoratingVfsProvider(new LocalFsProvider());
+        var vfs = new VfsRoot();
+        vfs.Register(provider);
+        var dirA = new VfsPath("file", _dir);
+        var dirB = new VfsPath("file", _sub);
+        var controller = new FileManagerController(vfs, new FileOperationService(vfs, new DefaultConflictHandler()));
+        var win = new FileManagerWindow();
+        win.SetVfsRoot(vfs);
+        win.SetController(controller, dirA);
+        win.Show();
+        WaitUntil(() => Rows(win).Contains("apple.txt"));
+
+        win.NewTab();
+        ActiveController(win).NavigateTo(dirB);
+        WaitUntil(() => Rows(win).Contains("banana.txt"));
+        var countA = provider.EnumerationCountFor(dirA);
+        var countB = provider.EnumerationCountFor(dirB);
+
+        // A change reported for the INACTIVE tab's directory: the debounce must reload only the active
+        // listing, never disturb the background tab (bevel-onyp test gap).
+        typeof(FileManagerWindow).GetMethod("OnDirectoryChanged", NI)!.Invoke(win, new object[]
+        {
+            new FsChangeBatch(Array.Empty<VfsPath>(), Array.Empty<VfsPath>(), new[] { dirA },
+                Array.Empty<(VfsPath OldPath, VfsPath NewPath)>()),
+        });
+        WaitUntil(() => provider.EnumerationCountFor(dirB) > countB);
+
+        Assert.Equal(countA, provider.EnumerationCountFor(dirA));
+        Assert.Contains("banana.txt", Rows(win));
+        Assert.Equal(dirB.Value, ActiveController(win).CurrentDirectory.Value);
+    }
+
     // ── New Tab ────────────────────────────────────────────────────────────
     [AvaloniaFact]
     public void NewTab_adds_a_tab_and_makes_it_active_at_the_current_directory()

@@ -1,12 +1,16 @@
 using System.Collections;
 using System.Diagnostics;
 using System.Reflection;
+using Avalonia;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Core.Vfs;
 using Bevel.FileManager;
 using Bevel.FileManager.Components;
@@ -127,6 +131,39 @@ public sealed class FeatureInteractionTests : IDisposable
 
         Assert.Contains("apple.txt", Rows(win));
         Assert.DoesNotContain("banana.txt", Rows(win));   // folder listing must not paint over results
+    }
+
+    [AvaloniaFact]
+    public async Task Left_pane_width_persists_and_restores()
+    {
+        var cfg = Path.Combine(Path.GetTempPath(), $"bevel-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(cfg);
+        try
+        {
+            using var settings = new SettingsService(cfg);
+            await settings.LoadAsync();
+            var (win, _, _) = BuildWindow(_dir);
+            win.SetSettingsService(settings);
+            win.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var splitter = (Control)Field(win, "LeftSplitter")!;
+            var startWidth = (int)Field(win, "_leftPaneWidth")!;
+            var grab = splitter.TranslatePoint(new Point(2, 20), win)!.Value;
+            win.MouseDown(grab, MouseButton.Left);
+            win.MouseMove(new Point(grab.X + 40, grab.Y));
+            win.MouseUp(new Point(grab.X + 40, grab.Y), MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+
+            var expected = startWidth + 40;
+            Assert.Equal(expected, (int)Field(win, "_leftPaneWidth")!);
+            DispatcherPump.PumpUntil(() => settings.Current.FilerLeftPaneWidth == expected);   // write completes
+
+            var restored = new FileManagerWindow();
+            restored.SetSettingsService(settings);
+            Assert.Equal(expected, (int)Field(restored, "_leftPaneWidth")!);
+        }
+        finally { Directory.Delete(cfg, recursive: true); }
     }
 
     // ── History ───────────────────────────────────────────────────────────

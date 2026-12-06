@@ -58,9 +58,12 @@ public sealed class FolderOptionsLiveTest : IDisposable
     }
 
     // ── End-to-end: the window applies the settings live via ApplyFolderOptions() ──────
+    private static ItemView ViewOf(FileManagerWindow win) =>
+        (ItemView)win.GetType().GetField("ItemView", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(win)!;
+
     private static IReadOnlyList<ItemViewModel> Vms(FileManagerWindow win)
     {
-        var itemView = win.GetType().GetField("ItemView", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(win)!;
+        var itemView = ViewOf(win);
         var list = (IEnumerable)itemView.GetType().GetField("_viewModels", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(itemView)!;
         return list.Cast<ItemViewModel>().ToList();
     }
@@ -105,5 +108,65 @@ public sealed class FolderOptionsLiveTest : IDisposable
         Assert.True(n2.Contains("notes") && !n2.Contains("notes.txt"), $"after HideExt: [{string.Join(",", n2)}]");
 
         ItemViewModel.HideKnownExtensions = false;
+    }
+
+    [AvaloniaFact]
+    public async Task Layout_only_setting_change_does_not_relist()
+    {
+        using var settings = new SettingsService(_cfg);
+        await settings.LoadAsync();
+        var provider = new DecoratingVfsProvider(new LocalFsProvider());
+        var root = new VfsRoot();
+        root.Register(provider);
+        var path = new VfsPath("file", _dir);
+        var win = new FileManagerWindow();
+        try
+        {
+            win.SetVfsRoot(root);
+            win.SetSettingsService(settings);
+            win.SetController(new FileManagerController(root,
+                new FileOperationService(root, new DefaultConflictHandler())), path);
+            win.Show();
+            DispatcherPump.PumpUntil(() => provider.EnumerationCountFor(path) == 1 && Vms(win).Count == 1);
+            var rowsBefore = Vms(win);
+            var enumerationsBefore = provider.EnumerationCountFor(path);
+
+            await settings.UpdateAsync(c =>
+            {
+                c.InfoPaneStyle = Bevel.Core.InfoPaneStyle.Tasks2001;
+                c.FilerFoldersOpen = !c.FilerFoldersOpen;
+            });
+            win.ApplyFolderOptions();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal(enumerationsBefore, provider.EnumerationCountFor(path));
+            Assert.Equal(rowsBefore, Vms(win));
+        }
+        finally { win.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task Unknown_default_view_mode_falls_back_to_large_icons()
+    {
+        using var settings = new SettingsService(_cfg);
+        await settings.LoadAsync();
+        await settings.UpdateAsync(c => c.DefaultViewMode = "Bogus");
+        var root = new VfsRoot();
+        root.Register(new LocalFsProvider());
+        var path = new VfsPath("file", _dir);
+        var win = new FileManagerWindow();
+        try
+        {
+            win.SetVfsRoot(root);
+            win.SetSettingsService(settings);
+            ViewOf(win).ViewMode = ViewMode.Details;
+            win.SetController(new FileManagerController(root,
+                new FileOperationService(root, new DefaultConflictHandler())), path);
+            win.Show();
+            DispatcherPump.PumpUntil(() => Vms(win).Count == 1);
+
+            Assert.Equal(ViewMode.LargeIcons, ViewOf(win).ViewMode);
+        }
+        finally { win.Close(); }
     }
 }

@@ -34,6 +34,34 @@ public class ItemViewTests
     }
 
     [AvaloniaFact]
+    public void Rename_left_unchanged_with_hidden_extension_raises_nothing()
+    {
+        var previous = ItemViewModel.HideKnownExtensions;
+        ItemViewModel.HideKnownExtensions = true;
+        try
+        {
+            var view = new ItemView { ViewMode = ViewMode.Details };
+            PumpAndShow(view);
+            view.Items = new[] { Node("notes.txt") };
+            Dispatcher.UIThread.RunJobs();
+            view.SelectPath(new VfsPath("test", "notes.txt"));
+            Dispatcher.UIThread.RunJobs();
+
+            view.BeginRenameSelected();
+            bool raised = false;
+            view.RenameCommitted += (_, _) => raised = true;
+
+            // The rename box opens with RealName; committing it unchanged must be a no-op even though
+            // the row DISPLAYS "notes" (extension hidden) (bevel-onyp test gap).
+            const System.Reflection.BindingFlags NI = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            typeof(ItemView).GetMethod("FinishRename", NI)!.Invoke(view, new object[] { true });
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(raised);
+        }
+        finally { ItemViewModel.HideKnownExtensions = previous; }
+    }
+
+    [AvaloniaFact]
     public void Type_ahead_cursor_survives_rows_streaming_in_above_it()
     {
         var view = new ItemView { ViewMode = ViewMode.Details };

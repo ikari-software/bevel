@@ -139,7 +139,7 @@ public sealed class FilerEnumerationThreadTests
         var posted = false;
         RowSource(win).CollectionChanged += (_, e) =>
         {
-            if (posted || e.Action != NotifyCollectionChangedAction.Add) return;
+            if (posted || Rows(win).Length == 0) return;   // first painted batch (one Reset since bevel-onyp)
             posted = true;
             Dispatcher.UIThread.Post(() => rowsWhenMarkerRan = Rows(win).Length, DispatcherPriority.Background);
         };
@@ -207,7 +207,7 @@ public sealed class FilerEnumerationThreadTests
         var posted = false;
         RowSource(win).CollectionChanged += (_, e) =>
         {
-            if (posted || e.Action != NotifyCollectionChangedAction.Add) return;
+            if (posted || Rows(win).Length == 0) return;   // first painted batch (one Reset since bevel-onyp)
             posted = true;
             Dispatcher.UIThread.Post(() => fresh = Invoke(win, "LoadDirectory", Folder), DispatcherPriority.Background);
         };
