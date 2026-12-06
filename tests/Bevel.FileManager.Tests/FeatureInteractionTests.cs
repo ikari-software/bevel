@@ -112,6 +112,23 @@ public sealed class FeatureInteractionTests : IDisposable
         Assert.Contains("banana.txt", Rows(win));                 // full directory listing is back
     }
 
+    [AvaloniaFact]
+    public async Task Watcher_reload_does_not_replace_search_results()
+    {
+        var (win, _, _) = BuildWindow(_dir);
+        Call(win, "OnSearchRequested", null, "apple");
+        WaitUntil(() => Rows(win).Contains("deep-apple.txt"));
+        Assert.DoesNotContain("banana.txt", Rows(win));
+
+        // A watcher debounce fires while the search results are on screen (search started via the
+        // SearchRequested event, not by toggling the pane — IsVisible alone doesn't cover this).
+        var reload = (Task)Call(win, "DebouncedReloadAsync", CancellationToken.None)!;
+        await reload;
+
+        Assert.Contains("apple.txt", Rows(win));
+        Assert.DoesNotContain("banana.txt", Rows(win));   // folder listing must not paint over results
+    }
+
     // ── History ───────────────────────────────────────────────────────────
     [AvaloniaFact]
     public void History_flyout_lists_visited_folders_current_is_bold_and_clicking_jumps()

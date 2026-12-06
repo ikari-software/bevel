@@ -169,6 +169,10 @@ public partial class FileManagerWindow : BevelWindow
 
     private SearchService? _searchService;
     private CancellationTokenSource? _searchCts;
+    // True while search RESULTS own the item list (bevel-onyp item 3). Set on every search request,
+    // cleared when the pane closes or the directory changes. The watcher debounce checks this (not just
+    // SearchPane.IsVisible) so a search started without toggling the pane is still protected.
+    private bool _searchActive;
 
     /// <summary>Injected by the composition root / window factory so search shares the app VfsRoot.</summary>
     public void SetSearchService(SearchService searchService) => _searchService = searchService;
@@ -192,6 +196,7 @@ public partial class FileManagerWindow : BevelWindow
         }
         else
         {
+            _searchActive = false;
             _searchCts?.Cancel();
             SearchPane.Reset();
             _controller?.Refresh();   // drop search results, reload the current folder
@@ -201,26 +206,34 @@ public partial class FileManagerWindow : BevelWindow
     async void OnSearchRequested(object? sender, string query)
     {
         if (_searchService is null || _controller is null) return;
+        _searchActive = true;
         _searchCts?.Cancel();
         _searchCts = new CancellationTokenSource();
         var ct = _searchCts.Token;
 
         SearchPane.SetStatus("Searching...");
         var results = new List<IVfsNode>();
+        ItemView.ResetItems();
+        var batch = new List<IVfsNode>(64);
         try
         {
             await foreach (var node in _searchService.SearchAsync(_controller.CurrentDirectory, query, ct: ct))
             {
                 // A match already in flight when the search was cancelled (pane closed, new query,
                 // navigation) must not paint: it would replace the refreshed listing with stale results.
-                // Latent; it surfaced once bevel-2vls moved the search's folder reads onto the pool.
                 if (ct.IsCancellationRequested) return;
                 results.Add(node);
-                ItemView.Items = results.ToArray();   // rebuild as matches stream in
+                batch.Add(node);
+                if (batch.Count == 64)
+                {
+                    ItemView.AddItems(batch.ToArray());   // bevel-onyp item 3: batch, not one Reset per match
+                    batch.Clear();
+                }
             }
         }
         catch (OperationCanceledException) { return; }
         if (ct.IsCancellationRequested) return;
+        if (batch.Count > 0) ItemView.AddItems(batch.ToArray());
         SearchPane.SetResultCount(results.Count);
     }
 
@@ -868,6 +881,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         // A directory change supersedes any in-flight search — otherwise its late results would
         // paint the OLD folder's matches over the NEW folder's listing (ce-review: frontend-races).
+        _searchActive = false;
         _searchCts?.Cancel();
         UpdateTitle(path);
         AddressBar.SetAddress(path.Value);
@@ -1595,10 +1609,10 @@ public partial class FileManagerWindow : BevelWindow
     {
         try { await System.Threading.Tasks.Task.Delay(250, ct); }
         catch (OperationCanceledException) { return; }
-        // While the search pane is open the list shows search RESULTS, not the folder: a folder
-        // reconcile here would paint the full listing over them (seen as a CI flake once the watcher
-        // attached a beat later, PR #33). Closing the pane refreshes the folder anyway.
-        if (SearchPane.IsVisible) return;
+        // While search results own the list a folder reconcile would paint the full listing over them.
+        // _searchActive covers searches that didn't come through a pane toggle; IsVisible covers an open
+        // pane whose query is still running. Closing the pane refreshes the folder anyway.
+        if (_searchActive || SearchPane.IsVisible) return;
         // Watcher-driven reloads are always of the current directory, so reconcile in place — a
         // spurious event or an unrelated mtime touch leaves the path set unchanged and the list
         // does not flicker.
