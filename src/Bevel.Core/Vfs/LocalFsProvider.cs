@@ -108,6 +108,9 @@ public sealed partial class LocalFsProvider : IVfsProvider
         else caps |= VfsCapabilities.Trash;
 
         var iconKey = isDir ? IconKey.Folder() : IconKey.File(Path.GetExtension(name));
+        // A bundle is a folder whose icon IS its identity (.app on macOS; .exe/.lnk for the Windows
+        // PAL), so point the themes at the native image instead of a generic type glyph (bevel-ioxx).
+        if (IsNativeIcon(name)) iconKey = iconKey with { NativeRef = entry };
 
         var node = new LazyFsNode
         {
@@ -208,7 +211,19 @@ public sealed partial class LocalFsProvider : IVfsProvider
         var caps = VfsCapabilities.CopySource | VfsCapabilities.Properties | VfsCapabilities.Rename | VfsCapabilities.Delete;
         if (isDir) caps |= VfsCapabilities.CreateChild | VfsCapabilities.MoveTarget | VfsCapabilities.Watchable;
         else caps |= VfsCapabilities.Trash;
-        return new LocalFsNode(vfsPath, info, kind, caps, isDir ? IconKey.Folder() : IconKey.File(info.Extension));
+        var iconKey = isDir ? IconKey.Folder() : IconKey.File(info.Extension);
+        if (IsNativeIcon(info.Name)) iconKey = iconKey with { NativeRef = fullPath };
+        return new LocalFsNode(vfsPath, info, kind, caps, iconKey);
+    }
+
+    /// <summary>Kinds whose icon is the file's identity rather than its type: macOS app bundles (a
+    /// directory with a .app name) and, for the Windows PAL, executables and shortcuts (bevel-ioxx).</summary>
+    private static bool IsNativeIcon(string name)
+    {
+        var ext = Path.GetExtension(name);
+        return ext.Equals(".app", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
     }
 }
 
