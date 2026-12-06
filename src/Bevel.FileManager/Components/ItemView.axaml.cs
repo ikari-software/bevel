@@ -98,7 +98,8 @@ public partial class ItemView : UserControl
     private readonly HashSet<ItemViewModel> _selected = new();
     private readonly List<ItemViewModel> _selectedOrder = new();
     private ItemViewModel? _anchor;
-    private int _lastClickIdx = -1;
+    private ItemViewModel? _cursor;   // bevel-onyp item 6: the cursor is the ROW, not an index — streamed
+    // inserts above it can't shift what the next key targets. Index computed on demand via Idx(_cursor).
 
     private readonly Stopwatch _typeClock = Stopwatch.StartNew();
     private const int TypeResetMs = 700;
@@ -486,7 +487,7 @@ public partial class ItemView : UserControl
         _nameSizer.Reset();
         FitListColumns(reset: true);
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _lastClickIdx = -1;
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
         ItemsPresenter.ItemsSource = _viewModels;
     }
 
@@ -575,7 +576,7 @@ public partial class ItemView : UserControl
     void RebuildItems()
     {
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _lastClickIdx = -1;
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
         _nameSizer.Reset();
         _pinnedToReadingStart = true;
         if (Items != null)
@@ -750,6 +751,7 @@ public partial class ItemView : UserControl
     void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     int Idx(ItemViewModel? vm) => vm is null ? -1 : _viewModels.IndexOf(vm);
+    int CursorIdx() => Idx(_cursor) is { } i && i >= 0 ? i : 0;
 
     void RangeTo(ItemViewModel vm)
     {
@@ -881,7 +883,7 @@ public partial class ItemView : UserControl
         if (shift) RangeTo(vm);
         else if (ctrl) Toggle(vm);
         else if (!vm.IsSelected) SelectOne(vm);
-        _lastClickIdx = Idx(vm);
+        _cursor = vm;
         _dragArmed = !ctrl;                 // a plain/shift press on an item can begin a drag
         _dragStart = e.GetPosition(this);
         // START resolving the selection's IStorageItems NOW, not at drag time (bevel-u2x6). DoDragDrop
@@ -1129,9 +1131,9 @@ public partial class ItemView : UserControl
             case Key.End:
                 MoveTo(_viewModels.Count - 1, e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageDown:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) + CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() + CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageUp:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) - CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() - CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.Escape:
                 ClearSel(); RaiseSelection(); e.Handled = true; break;
             default:
@@ -1149,14 +1151,14 @@ public partial class ItemView : UserControl
         var text = e.Text;
         if (string.IsNullOrEmpty(text)) return;
         if (text.Length == 1 && char.IsControl(text[0])) return;   // ignore Esc/Enter/Tab and friends
-        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, _lastClickIdx);
+        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, Idx(_cursor));
         if (idx >= 0) { MoveTo(idx, shift: false, smooth: true); e.Handled = true; }   // type-ahead glides (bevel-rzz)
     }
 
     void Navigate(Key key, bool shift)
     {
         if (_viewModels.Count == 0) return;
-        int cur = _lastClickIdx < 0 ? 0 : _lastClickIdx;
+        int cur = CursorIdx();
         // Arrow keys are VISUAL (bevel-0esz): WrapLayout.Move maps the arrow onto the view's flow, so in
         // List (items flow down, then wrap into columns) Right/Left cross columns and Up/Down move one
         // item, while in the icon views Up/Down cross rows. Under RTL the layout is mirrored (index 0
@@ -1183,7 +1185,7 @@ public partial class ItemView : UserControl
         if (_viewModels.Count == 0) return;
         index = Math.Clamp(index, 0, _viewModels.Count - 1);
         if (shift) RangeTo(_viewModels[index]); else SelectOne(_viewModels[index]);
-        _lastClickIdx = index;   // advance the cursor — the old code never did, so arrows stuck
+        _cursor = _viewModels[index];   // advance the cursor — the old code never did, so arrows stuck
         ScrollToIndex(index, smooth);
     }
 

@@ -34,6 +34,23 @@ public class ItemViewTests
     }
 
     [AvaloniaFact]
+    public void Type_ahead_cursor_survives_rows_streaming_in_above_it()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        PumpAndShow(view);
+        view.Items = new[] { Node("b.txt"), Node("c.txt"), Node("d.txt") };
+        Dispatcher.UIThread.RunJobs();
+
+        const System.Reflection.BindingFlags NI = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        typeof(ItemView).GetMethod("MoveTo", NI)!.Invoke(view, new object[] { 1, false, false });   // c.txt
+        view.AddItems(new[] { Node("a.txt") });   // streams in ABOVE the cursor
+        Dispatcher.UIThread.RunJobs();
+
+        typeof(ItemView).GetMethod("Navigate", NI)!.Invoke(view, new object[] { Avalonia.Input.Key.Down, false });
+        Assert.Equal("d.txt", view.SelectedItem?.DisplayName);   // still relative to c, not to index 1 (now b)
+    }
+
+    [AvaloniaFact]
     public void Details_sets_columns_visible()
     {
         var view = new ItemView { ViewMode = ViewMode.Details };
