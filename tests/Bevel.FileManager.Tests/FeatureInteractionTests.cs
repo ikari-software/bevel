@@ -101,19 +101,38 @@ public sealed class FeatureInteractionTests : IDisposable
     public void Toggling_the_search_pane_shows_hides_and_close_restores_the_listing()
     {
         var (win, _, _) = BuildWindow(_dir);
-        var pane = (Control)Field(win, "SearchPane")!;
+        var bar = (Control)Field(win, "FilerPane")!;
 
-        Assert.False(pane.IsVisible);
+        // bevel-o6cc child 4: Search is a Filer Bar now — the same SearchPane, hosted by FilerPane;
+        // the bar's visibility is what the toggle controls.
+        Assert.False(bar.IsVisible);
         Call(win, "ToggleSearchPane");
-        Assert.True(pane.IsVisible);
+        Assert.True(bar.IsVisible);
+        Assert.Equal("Search", ((FilerBar)bar).Title);
 
         Call(win, "OnSearchRequested", null, "apple");
         WaitUntil(() => Rows(win).Contains("apple.txt") && !Rows(win).Contains("banana.txt"));
 
         Call(win, "ToggleSearchPane");                            // close -> controller.Refresh reloads the folder
-        Assert.False(pane.IsVisible);
+        Assert.False(bar.IsVisible);
         WaitUntil(() => Rows(win).Contains("banana.txt"));
         Assert.Contains("banana.txt", Rows(win));                 // full directory listing is back
+    }
+
+    [AvaloniaFact]
+    public void BeginSearch_opens_the_search_bar_with_the_shared_pane()
+    {
+        var (win, _, _) = BuildWindow(_dir);
+        var pane = (SearchPane)Field(win, "SearchPane")!;
+        var bar = (FilerBar)Field(win, "FilerPane")!;
+
+        Assert.False(pane.ShowHeader);           // the FilerBar title is the header; no duplicate
+        win.BeginSearch();
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.True(bar.IsVisible);
+        Assert.Same(pane, bar.Content);
+        Assert.Equal("Search", bar.Title);
     }
 
     [AvaloniaFact]
