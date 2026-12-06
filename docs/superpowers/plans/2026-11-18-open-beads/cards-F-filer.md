@@ -196,12 +196,12 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - Cursor: replace `int _lastClickIdx` with `ItemViewModel? _cursor`; compute the index with `IndexOf` where needed.
 - **Test first:** `tests/Bevel.FileManager.Tests/SortedItemListTests.cs` (new) `MergeSorted_of_100k_in_512_batches_stays_sorted_and_raises_one_event_per_batch`; `tests/Bevel.FileManager.Tests/ItemViewSortTests.cs` `Reconcile_moves_a_row_whose_sort_key_changed` (sort by Size, reconcile with one file's size changed, assert order and the row's displayed size text); `FeatureInteractionTests.cs` `Watcher_reload_does_not_replace_search_results`.
 - **Steps:**
-  - [ ] Add `SortedItemList` + tests; swap it into `ItemView`; keep `Streaming_add_keeps_the_list_sorted_folders_first_without_full_resort` and `Async_sort_of_large_list_preserves_every_item` green.
-  - [ ] Search flag + batched search results + test.
-  - [ ] `PopulateOpenWith` extraction; wire `MenuBar.OpenWith`; add `ContextMenuBuilderTests.File_menu_open_with_lists_handlers_for_the_selection`.
-  - [ ] Bind row text; reconcile re-position; test.
-  - [ ] `_cursor`; add `ItemViewTests.Type_ahead_cursor_survives_rows_streaming_in_above_it`.
-  - [ ] Test gaps named in the bead, one test each: `ItemViewDragSourceTests.Drop_onto_a_folder_row_targets_that_folder`; `FolderOptionsLiveTest.Layout_only_setting_change_does_not_relist`; `FeatureInteractionTests.Left_pane_width_persists_and_restores`; `FolderOptionsLiveTest.Unknown_default_view_mode_falls_back_to_large_icons`; `ItemViewTests.Rename_left_unchanged_with_hidden_extension_raises_nothing`; `TabbedBrowsingTests.Watcher_event_after_tab_switch_reloads_the_active_tab_only`.
+  - [x] Add `SortedItemList` + tests; swap it into `ItemView`; keep `Streaming_add_keeps_the_list_sorted_folders_first_without_full_resort` and `Async_sort_of_large_list_preserves_every_item` green.
+  - [x] Search flag + batched search results + test.
+  - [x] `PopulateOpenWith` extraction; wire `MenuBar.OpenWith`; add `ContextMenuBuilderTests.File_menu_open_with_lists_handlers_for_the_selection`.
+  - [x] Bind row text; reconcile re-position; test.
+  - [x] `_cursor`; add `ItemViewTests.Type_ahead_cursor_survives_rows_streaming_in_above_it`.
+  - [x] Test gaps named in the bead, one test each: `ItemViewDragSourceTests.Drop_onto_a_folder_row_targets_that_folder`; `FolderOptionsLiveTest.Layout_only_setting_change_does_not_relist`; `FeatureInteractionTests.Left_pane_width_persists_and_restores`; `FolderOptionsLiveTest.Unknown_default_view_mode_falls_back_to_large_icons`; `ItemViewTests.Rename_left_unchanged_with_hidden_extension_raises_nothing`; `TabbedBrowsingTests.Watcher_event_after_tab_switch_reloads_the_active_tab_only`.
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj` → all pass, including the new tests above
 - **Done when:** items 2-6 are fixed with their tests and item 1 is tracked only in bevel-rzz; then `bd close bevel-onyp --reason "items 2-6 fixed; item 1 tracked in bevel-rzz"`
 
