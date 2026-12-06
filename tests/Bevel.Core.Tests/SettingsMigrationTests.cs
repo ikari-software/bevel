@@ -65,6 +65,37 @@ public sealed class SettingsMigrationTests : IDisposable
     }
 
     [Fact]
+    public async Task Filer_folders_open_true_migrates_to_the_folders_bar()
+    {
+        SeedLegacyJson("{ \"filerFoldersOpen\": true }");
+
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.SaveAsync();
+
+        Assert.Equal("Folders", service.Current.FilerBar);
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.Equal(2, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal("Folders", doc.RootElement.GetProperty("filerBar").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("filerFoldersOpen", out _));
+    }
+
+    [Fact]
+    public async Task A_missing_or_false_folders_flag_migrates_to_the_none_bar()
+    {
+        SeedLegacyJson("{ \"filerFoldersOpen\": false }");
+
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.SaveAsync();
+
+        Assert.Equal("None", service.Current.FilerBar);
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        // "None" is the default, so the pruned blob need not carry the key at all.
+        Assert.False(doc.RootElement.TryGetProperty("filerFoldersOpen", out _));
+    }
+
+    [Fact]
     public async Task A_newer_schema_version_is_preserved_not_downgraded()
     {
         // A blob written by a hypothetical future app (version 99 + an unknown key) must survive an

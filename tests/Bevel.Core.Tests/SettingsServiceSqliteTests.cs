@@ -147,13 +147,13 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         using (var writer = new SettingsService(_dir))
         {
             await writer.LoadAsync();
-            await writer.UpdateAsync(s => { s.FilerLeftPaneWidth = 260; s.FilerFoldersOpen = true; });
+            await writer.UpdateAsync(s => { s.FilerLeftPaneWidth = 260; s.FilerBar = "Folders"; });
         }
 
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();
         Assert.Equal(260, reader.Current.FilerLeftPaneWidth);
-        Assert.True(reader.Current.FilerFoldersOpen);
+        Assert.Equal("Folders", reader.Current.FilerBar);
     }
 
     [Fact]

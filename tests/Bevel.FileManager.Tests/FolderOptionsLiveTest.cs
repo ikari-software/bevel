@@ -134,7 +134,7 @@ public sealed class FolderOptionsLiveTest : IDisposable
             await settings.UpdateAsync(c =>
             {
                 c.InfoPaneStyle = Bevel.Core.InfoPaneStyle.Tasks2001;
-                c.FilerFoldersOpen = !c.FilerFoldersOpen;
+                c.FilerBar = c.FilerBar == "Folders" ? "None" : "Folders";
             });
             win.ApplyFolderOptions();
             Dispatcher.UIThread.RunJobs();

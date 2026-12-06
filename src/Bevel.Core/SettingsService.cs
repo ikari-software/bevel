@@ -526,7 +526,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("showHiddenFiles", _settings.ShowHiddenFiles, d.ShowHiddenFiles, SettingsJsonContext.Default.Boolean);
         SetOrPrune("hideKnownExtensions", _settings.HideKnownExtensions, d.HideKnownExtensions, SettingsJsonContext.Default.Boolean);
         SetOrPrune("filerLeftPaneWidth", _settings.FilerLeftPaneWidth, d.FilerLeftPaneWidth, SettingsJsonContext.Default.Int32);
-        SetOrPrune("filerFoldersOpen", _settings.FilerFoldersOpen, d.FilerFoldersOpen, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("filerBar", _settings.FilerBar, d.FilerBar, SettingsJsonContext.Default.String);
         SetOrPrune("defaultViewMode", _settings.DefaultViewMode, d.DefaultViewMode, SettingsJsonContext.Default.String);
         SetOrPrune("infoPaneStyle", _settings.InfoPaneStyle.ToString(), d.InfoPaneStyle.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("workAreaStrategy", _settings.WorkAreaStrategy.ToString(), d.WorkAreaStrategy.ToString(), SettingsJsonContext.Default.String);
@@ -572,6 +572,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
         // bevel-4pgk: empty = no favorites yet → prune (an empty array equals the default).
         if (_settings.FilerFavorites.Length == 0) _raw.Remove("filerFavorites");
         else _raw["filerFavorites"] = JsonSerializer.SerializeToElement(_settings.FilerFavorites, SettingsJsonContext.Default.StringArray);
+        if (_settings.FilerHistory.Length == 0) _raw.Remove("filerHistory");
+        else _raw["filerHistory"] = JsonSerializer.SerializeToElement(_settings.FilerHistory, SettingsJsonContext.Default.StringArray);
         // bevel-ze3o: empty = no per-folder states recorded yet → prune, like the other arrays.
         if (_settings.FilerFolderViews.Length == 0) _raw.Remove("filerFolderViews");
         else _raw["filerFolderViews"] = JsonSerializer.SerializeToElement(_settings.FilerFolderViews, SettingsJsonContext.Default.StringArray);
@@ -610,7 +612,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     /// <summary>Current settings-blob schema version. Bump ONLY when a stored key is renamed, re-shaped,
     /// or removed (adding a key needs no bump); each bump adds one <see cref="Migrations"/> entry.</summary>
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 2;
 
     private const string SchemaVersionKey = "schemaVersion";
 
@@ -631,6 +633,20 @@ public sealed class SettingsService : ISettingsService, IDisposable
                 raw["taskbarGrouping"] = JsonSerializer.SerializeToElement(mode, SettingsJsonContext.Default.String);
             }
             raw.Remove("taskbarGroupWindows");
+        },
+        // 1 → 2: the Filer's boolean "folders open" flag became the Filer Bar selector
+        // (`filerBar` = None/Folders/Search/History/Favorites, bevel-o6cc). Only "Folders" has a
+        // non-default meaning; an absent/false flag was the info pane, which is the None bar.
+        raw =>
+        {
+            if (!raw.ContainsKey("filerBar")
+                && raw.TryGetValue("filerFoldersOpen", out var el)
+                && el.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                var bar = el.GetBoolean() ? "Folders" : "None";
+                raw["filerBar"] = JsonSerializer.SerializeToElement(bar, SettingsJsonContext.Default.String);
+            }
+            raw.Remove("filerFoldersOpen");
         },
     };
 
@@ -698,7 +714,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             ShowHiddenFiles = GetBool("showHiddenFiles") ?? false,
             HideKnownExtensions = GetBool("hideKnownExtensions") ?? false,
             FilerLeftPaneWidth = GetInt("filerLeftPaneWidth") ?? 200,
-            FilerFoldersOpen = GetBool("filerFoldersOpen") ?? false,
+            FilerBar = GetString("filerBar") ?? "None",
             DefaultViewMode = GetString("defaultViewMode") ?? "LargeIcons",
             InfoPaneStyle = Enum.TryParse<InfoPaneStyle>(GetString("infoPaneStyle"), out var ips) ? ips : InfoPaneStyle.Auto,
             WorkAreaStrategy = Enum.TryParse<WorkAreaStrategy>(GetString("workAreaStrategy"), out var was)
@@ -714,6 +730,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
                 ? tbs : TaskbarButtonSize.Normal,
             TaskbarStacks = GetStringArray("taskbarStacks") ?? BevelSettings.DefaultStacks,
             FilerFavorites = GetStringArray("filerFavorites") ?? Array.Empty<string>(),
+            FilerHistory = GetStringArray("filerHistory") ?? Array.Empty<string>(),
             FilerFolderViews = GetStringArray("filerFolderViews") ?? Array.Empty<string>(),
             // bevel-be86: pins load through TaskbarPins.Sanitize — a path-shaped or oversized entry in
             // the blob is dropped here, at the load boundary, before it can ever reach the launch sink.
@@ -898,8 +915,10 @@ public sealed class BevelSettings
     /// <summary>Filer left-pane width in px (drag the splitter to resize). Persisted so the pane keeps its size.</summary>
     public int FilerLeftPaneWidth { get; set; } = 200;
 
-    /// <summary>Whether the Filer left pane shows the Folders tree (true) instead of the info pane (false).</summary>
-    public bool FilerFoldersOpen { get; set; }
+    /// <summary>Which Filer Bar the left pane shows: None (the web-view info pane), Folders, Search,
+    /// History or Favorites. Stored as a string because the enum lives in Bevel.FileManager.
+    /// Replaces the old boolean filerFoldersOpen (migration 1 → 2, bevel-o6cc).</summary>
+    public string FilerBar { get; set; } = "None";
 
     /// <summary>M2: work-area strategy (how the taskbar coexists with the Dock).</summary>
     public WorkAreaStrategy WorkAreaStrategy { get; set; } = WorkAreaStrategy.Nudge;
@@ -940,6 +959,10 @@ public sealed class BevelSettings
     /// <summary>bevel-4pgk: Filer favorites (Favorites menu + info-pane links), as
     /// <c>VfsPath.ToString()</c> values in display order. Empty = none.</summary>
     public string[] FilerFavorites { get; set; } = Array.Empty<string>();
+
+    /// <summary>Filer History bar visit log (bevel-o6cc): capped "unix-ms|vfsPath" entries, oldest
+    /// first. Added within the current schema, so it needs no migration; bounded by FilerHistory.DefaultCap.</summary>
+    public string[] FilerHistory { get; set; } = Array.Empty<string>();
     /// <summary>bevel-ze3o: per-folder view mode + sort state, one entry per folder in the
     /// <c>"ViewMode|SortColumn|A|D|path"</c> format <see cref="FolderViewStates"/> parses — MRU last,
     /// capped at 200. Empty when nothing recorded yet.</summary>
@@ -1118,6 +1141,7 @@ public sealed class BevelSettings
                 p.SetValue(this, p.GetValue(other));
         TaskbarStacks = (string[])other.TaskbarStacks.Clone();
         FilerFavorites = (string[])other.FilerFavorites.Clone();
+        FilerHistory = (string[])other.FilerHistory.Clone();
         FilerFolderViews = (string[])other.FilerFolderViews.Clone();
         TaskbarPinnedApps = (string[])other.TaskbarPinnedApps.Clone();
         TaskbarComponents = Array.ConvertAll(other.TaskbarComponents, i => i.DeepClone());
