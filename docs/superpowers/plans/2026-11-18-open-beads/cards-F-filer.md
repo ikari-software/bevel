@@ -220,12 +220,12 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - Out of scope, file a new bead: "PAL: Quick Look thumbnails for non-image formats (text, Office, video) behind IThumbnailProvider" — in-process in `Bevel.Pal.MacOS`, not in the Swift helper (the core owns the helper; a Filer must not call it).
 - **Test first:** `ItemImageTests.Shows_glyph_first_then_swaps_to_the_preview` (new): `FakeThumbnailProvider` + `FakeIconProvider`; assert child is `GlyphIcon` before the task completes and `Image` after `Dispatcher.UIThread.RunJobs()`. Second: `ItemImageTests.Only_realized_rows_request_previews` — 5 000 previewable nodes in Thumbnails view, counting provider records fewer than 200 calls.
 - **Steps:**
-  - [ ] Move the two loaders; fix usings in `Bevel.Taskbar` and `tests/Bevel.Taskbar.Tests` (`StackTests.cs`, `RenderStackGridTest.cs`, `RenderStackGridRealPalTest.cs`); taskbar tests still pass.
-  - [ ] `Task.Run` fix in `LoadCoreAsync`.
-  - [ ] `NativeRef` for bundles; add `LocalFsProviderTests.App_bundle_carries_a_native_icon_ref`.
-  - [ ] `ItemImage` + tests; replace the five `Glyphs.Icon` calls in `ItemView` templates.
-  - [ ] Setters, factory parameters, Thumbnails menu entries.
-  - [ ] Re-harvest a Thumbnails screenshot into `site/shots/` and update `site/index.html` (CLAUDE.md landing-page rule).
+  - [x] Move the two loaders; fix usings in `Bevel.Taskbar` and `tests/Bevel.Taskbar.Tests` (`StackTests.cs`, `RenderStackGridTest.cs`, `RenderStackGridRealPalTest.cs`); taskbar tests still pass.
+  - [x] `Task.Run` fix in `LoadCoreAsync`.
+  - [x] `NativeRef` for bundles; add `LocalFsProviderTests.App_bundle_carries_a_native_icon_ref`.
+  - [x] `ItemImage` + tests; replace the five `Glyphs.Icon` calls in `ItemView` templates.
+  - [x] Setters, factory parameters, Thumbnails menu entries.
+  - [x] Re-harvest a Thumbnails screenshot into `site/shots/` and update `site/index.html` (CLAUDE.md landing-page rule).
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~ItemImage"` and `dotnet test tests/Bevel.Taskbar.Tests/Bevel.Taskbar.Tests.csproj --filter "FullyQualifiedName~Stack"` → all pass
 - **Done when:** Thumbnails view shows real photo/PDF previews and `.app` rows show the app's icon, glyphs remain everywhere else, and no image work runs on the UI thread; then `bd close bevel-ioxx --reason "shared off-thread loaders in Bevel.UI; ItemImage; previews in Thumbnails, native icons for bundles"`
 
