@@ -1,12 +1,9 @@
 using System.Collections.Concurrent;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
+using System.Diagnostics;
 using Avalonia.Media.Imaging;
 using Bevel.Pal.Abstractions;
-using Bevel.UI;
 
-namespace Bevel.Taskbar;
+namespace Bevel.UI;
 
 /// <summary>What a stack cell ended up showing (bevel-9elh) — and, honestly, which of the two it is.
 /// <paramref name="IsContentPreview"/> false means the platform could not preview this file and the
@@ -15,7 +12,7 @@ namespace Bevel.Taskbar;
 public readonly record struct StackPreview(Bitmap? Image, bool IsContentPreview);
 
 /// <summary>
-/// Loads the stack grid's cell image (bevel-9elh): a real content preview from
+/// Loads a cell image (bevel-9elh): a real content preview from
 /// <see cref="IThumbnailProvider"/> when the platform can decode the file, otherwise the file's type
 /// icon from <see cref="IconLoader"/> rendered at cell size rather than 16×16. Everything — the
 /// decode, the BGRA→<see cref="Bitmap"/> build — happens off the UI thread; the caller marshals only
@@ -24,6 +21,10 @@ public readonly record struct StackPreview(Bitmap? Image, bool IsContentPreview)
 /// Bitmaps are cached and SHARED by path, so two cells for the same file cost one decode and nothing
 /// here is ever disposed while it may still be bound. <see cref="Trim"/> drops the entries a refresh
 /// left behind, keeping a long-lived taskbar's cache proportional to what the flyout actually shows.
+///
+/// Lives in <see cref="Bevel.UI"/> (moved out of the Taskbar, bevel-ioxx) so the taskbar's stacks and
+/// the Filer's Thumbnails view share ONE pipeline. The Filer builds a fresh instance per listing with
+/// <c>maxPixelSize</c> 192, so a folder's cache dies with the folder.
 /// </summary>
 public sealed class PreviewLoader
 {
@@ -37,16 +38,20 @@ public sealed class PreviewLoader
 
     private readonly IconLoader _icons;
     private readonly IThumbnailProvider? _thumbnails;
+    private readonly int _maxPixelSize;
     /// <summary>Cell images by path, each tagged with the file stamp it was decoded from, so a file
     /// replaced under the same name is not served from the previous file's bitmap.</summary>
     private readonly ConcurrentDictionary<string, Entry> _cache = new();
 
     private readonly record struct Entry(long Stamp, Task<StackPreview> Task);
 
-    public PreviewLoader(IconLoader icons, IThumbnailProvider? thumbnails)
+    /// <param name="maxPixelSize">Longest-side decode ceiling in pixels; the taskbar keeps the 64 DIP
+    /// cell's <see cref="PreviewPixelSize"/>, the Filer asks for 2× its 96 DIP Thumbnails cell.</param>
+    public PreviewLoader(IconLoader icons, IThumbnailProvider? thumbnails, int maxPixelSize = PreviewPixelSize)
     {
         _icons = icons;
         _thumbnails = thumbnails;
+        _maxPixelSize = maxPixelSize;
     }
 
     /// <summary>Whether a real content preview will even be attempted for <paramref name="path"/> —
@@ -93,18 +98,23 @@ public sealed class PreviewLoader
     /// bound to a live cell, and the GC reclaims it once nothing references it.</summary>
     public void Trim(IEnumerable<string> keep)
     {
-        var live = keep as ISet<string> ?? new HashSet<string>(keep, StringComparer.Ordinal);
+        var live = keep as ISet<string> ??
+            new HashSet<string>(keep, StringComparer.Ordinal);
         foreach (var stale in _cache.Keys.Where(k => !live.Contains(k)).ToList())
             _cache.TryRemove(stale, out _);
     }
 
-    private async Task<StackPreview> LoadCoreAsync(string path)
+    /// <summary>Runs the whole decode on the pool. <see cref="LoadAsync"/> is called from the UI thread
+    /// (a cell's <c>EnsurePreview</c> runs inside a dispatcher callback) and
+    /// <see cref="IThumbnailProvider.GetThumbnailAsync"/> stats the file before its own <c>Task.Run</c>,
+    /// so the synchronous prefix of the body would otherwise be a UI-thread stat per cell (bevel-ioxx).</summary>
+    private Task<StackPreview> LoadCoreAsync(string path) => Task.Run(async () =>
     {
         if (_thumbnails is not null && _thumbnails.CanPreview(path))
         {
             try
             {
-                var preview = await _thumbnails.GetThumbnailAsync(path, PreviewPixelSize).ConfigureAwait(false);
+                var preview = await _thumbnails.GetThumbnailAsync(path, _maxPixelSize).ConfigureAwait(false);
                 if (preview is not null)
                 {
                     var bitmap = PalImageBitmap.ToBitmap(preview);   // off-thread build (no UI affinity)
@@ -114,11 +124,12 @@ public sealed class PreviewLoader
             }
             catch (Exception ex)
             {
-                TaskbarLog.Swallowed("PreviewLoader", ex); // a preview is a nicety — fall back to the icon
+                // A preview is a nicety — fall back to the icon.
+                Trace.TraceWarning($"[Bevel.UI] PreviewLoader swallowed: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
         var icon = await _icons.LoadAsync(path, FallbackIconSize).ConfigureAwait(false);
         return new StackPreview(icon, false);
-    }
+    });
 }

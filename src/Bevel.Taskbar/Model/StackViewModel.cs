@@ -6,6 +6,7 @@ using System.Windows.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
+using Bevel.UI;
 
 namespace Bevel.Taskbar;
 

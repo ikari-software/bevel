@@ -1,9 +1,9 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using Avalonia.Media.Imaging;
 using Bevel.Pal.Abstractions;
-using Bevel.UI;
 
-namespace Bevel.Taskbar;
+namespace Bevel.UI;
 
 /// <summary>
 /// Loads app/file icons as Avalonia bitmaps for the view-models, entirely off the UI thread
@@ -12,6 +12,9 @@ namespace Bevel.Taskbar;
 /// (path, size). The bitmap is built on the worker thread too: a <see cref="WriteableBitmap"/>
 /// has no UI-thread affinity, so nothing about icon loading ever touches the dispatcher until
 /// the caller marshals the finished bitmap onto a bound property.
+///
+/// Lives in <see cref="Bevel.UI"/> (moved out of the Taskbar, bevel-ioxx) so the taskbar's stacks
+/// and the Filer's rows share ONE pipeline instead of two copies.
 /// </summary>
 public sealed class IconLoader
 {
@@ -52,7 +55,7 @@ public sealed class IconLoader
         }
         catch (Exception ex)
         {
-            TaskbarLog.Swallowed("IconLoader", ex);
+            Trace.TraceWarning($"[Bevel.UI] IconLoader swallowed: {ex.GetType().Name}: {ex.Message}");
             return null;
         }
     }
