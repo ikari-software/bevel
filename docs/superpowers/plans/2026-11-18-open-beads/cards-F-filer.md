@@ -324,12 +324,18 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
 - **Meta:** P2 · epic (typed `task` in the tracker) · size L · AGENT
 - **State today:** PARTLY DONE. The only child, bevel-o6cc.1 (visual era presets for the info pane), is closed. The host is not generalised: `FilerBar` (`Components/FilerBar.axaml.cs`) is a title + close button + content host used once, for the tree (`FileManagerWindow.axaml:23-26`); the left column is a two-way switch between `InfoPane` and that one bar (`UpdateLeftColumn`, `FileManagerWindow.axaml.cs:228-241`), persisted as the bool `FilerFoldersOpen`. Search is a top-docked `SearchPane` (`FileManagerWindow.axaml:15`), History is a toolbar flyout (:1042), Favorites does not exist, and `View > Filer Bar` (`MenuBar.axaml:48`) has no handler.
 - **Depends on:** bevel-4pgk (Favorites store), bevel-so27 (tree expansion pumps the dispatcher today; the tree bar must await real batches).
-- **Children, in order (none exist yet; create these):**
+- **Children, in order (created as the `.2`–`.6` child beads; `.1` predates them):**
   1. "Filer Bar host: one left bar chosen from None/Folders/Search/History/Favorites" — `enum FilerBarKind`; `FileManagerWindow.ShowBar(FilerBarKind)`; setting `FilerBar` (string) replacing `FilerFoldersOpen` with a schema migration (`SettingsService.CurrentSchemaVersion` 1 to 2); `View > Filer Bar` becomes a submenu of radio items; toolbar Search/Folders/History buttons become toggles for their bar. Info pane stays the content shown when the bar is None.
   2. "Folders bar: extract the tree into a FolderTreeView component" — moves `BuildTreeView`/`OnTreeNodeExpanded` out of the window, adds folder glyphs, incremental child loading, selection that follows navigation.
   3. "Favorites bar" — list from `FilerFavorites`, drag a folder in to add, context menu Remove/Rename.
   4. "Search bar: host SearchPane in the bar" — same `SearchService`, results stay in the item view.
   5. "History bar: visited folders grouped by day" — needs a persisted visit log; decide its store in that bead (capped `string[]` setting, same pattern as bevel-ze3o).
+- **Steps:**
+  - [x] Host: `FilerBarKind`, `ShowBar`, the `FilerBar` setting with the 1 → 2 migration, View ▸ Filer Bar radio submenu, toolbar Search/Folders/History toggles, and `Bevel.Brush.*` bar chrome (bevel-o6cc.2).
+  - [x] Folders bar: `FolderTreeView` extraction, glyphs, lazy off-thread loading, selection follows navigation (bevel-o6cc.4).
+  - [x] Favorites bar: navigation, drop-to-add, Remove/Rename through `ISettingsService` (bevel-o6cc.3).
+  - [x] Search bar: the existing `SearchPane` hosted in the bar, same `SearchService`, results in the item view (bevel-o6cc.6).
+  - [x] History bar: capped `string[]` visit log (`FilerHistory`, schema 2 key), grouped by day (bevel-o6cc.5).
 - **Work no child covers:** theme tokens for the bar chrome. `FilerBar.axaml` uses `SystemGradientBrush`, `SystemControlDarkBrush`, `SystemWindowColor` (:11-12,38-41), which are not `Bevel.Brush.*` tokens; fold the fix into child 1.
 - **Exit criterion:** the four bars are interchangeable from the View menu and toolbar, the choice persists per user, each bar is designed in every theme, no dead menu item remains under View or Favorites; then `bd close bevel-o6cc --reason "all bar children closed"`
 
