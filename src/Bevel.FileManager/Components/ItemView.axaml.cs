@@ -357,6 +357,9 @@ public partial class ItemView : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        // Live rename / hide-extensions: the label tracks DisplayName (bevel-onyp item 5), via the same
+        // AOT-safe InpcBind as the selection highlight.
+        Bevel.UI.InpcBind.Attach(label, vm, nameof(ItemViewModel.DisplayName), () => label.Text = vm.DisplayName);
         if (wrap != TextWrapping.NoWrap)
         {
             label.LineHeight = 15;
@@ -436,9 +439,17 @@ public partial class ItemView : UserControl
         g.ColumnDefinitions.Add(BoundCol(TypeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(DateColWidthProperty));
         g.Children.Add(IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName)));
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
+        // Live cell text (bevel-onyp item 5): a surviving row's metadata changes on reconcile, so the
+        // cells bind to the view-model instead of copying text once at build time.
+        var sizeText = new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(sizeText, vm, nameof(ItemViewModel.SizeDisplay), () => sizeText.Text = vm.SizeDisplay);
+        g.Children.Add(sizeText);
+        var typeText = new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(typeText, vm, nameof(ItemViewModel.TypeDescription), () => typeText.Text = vm.TypeDescription);
+        g.Children.Add(typeText);
+        var dateText = new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(dateText, vm, nameof(ItemViewModel.ModifiedDisplay), () => dateText.Text = vm.ModifiedDisplay);
+        g.Children.Add(dateText);
         row.Child = g;
         return Row(vm, row);
     });
@@ -529,7 +540,20 @@ public partial class ItemView : UserControl
         {
             incoming.Add(n.Path);
             if (existing.TryGetValue(n.Path, out var vm))
+            {
                 vm.Update(n);                       // same row, fresh metadata (a rename lands here)
+                // A surviving row's SORT KEY may have changed (size, type, date, name): if it now
+                // compares out of order with a neighbour, re-insert at its sorted position (bevel-onyp
+                // item 5). Object identity is kept, so selection survives the move.
+                int idx = _viewModels.IndexOf(vm);
+                bool outOfOrder = (idx > 0 && Compare(_viewModels[idx - 1], vm) > 0)
+                               || (idx < _viewModels.Count - 1 && Compare(vm, _viewModels[idx + 1]) > 0);
+                if (outOfOrder)
+                {
+                    _viewModels.RemoveAt(idx);
+                    _viewModels.InsertSorted(vm, Compare);
+                }
+            }
             else
                 InsertSorted(vm = new ItemViewModel(n)); // new row placed in order, no teardown
             _nameSizer.Add(vm.DisplayName);
