@@ -45,7 +45,7 @@ public class TaskbarComponentsMigrationTests
     public void ShowClock_false_hides_the_clock_instead_of_removing_it()
     {
         var list = TaskbarComponentsMigration.BuildDefaultList(new BevelSettings { TaskbarShowClock = false });
-        var clock = Assert.Single(list.Where(i => i.TypeId == TaskbarComponentTypes.Clock));
+        var clock = Assert.Single(list, i => i.TypeId == TaskbarComponentTypes.Clock);
         Assert.False(clock.Visible);
     }
 
@@ -79,7 +79,7 @@ public class TaskbarComponentsMigrationTests
     public void The_window_strip_is_the_only_greedy_participant_by_construction()
     {
         var list = TaskbarComponentsMigration.BuildDefaultList(new BevelSettings());
-        Assert.Single(list.Where(i => i.TypeId == TaskbarComponentTypes.WindowStrip));
+        Assert.Single(list, i => i.TypeId == TaskbarComponentTypes.WindowStrip);
         Assert.DoesNotContain(TaskbarComponentTypes.Spacer, list.Select(i => i.TypeId));
     }
 
