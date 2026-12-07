@@ -27,43 +27,77 @@
              The PATH text is pinned LeftToRight even when the surrounding chrome mirrors
              under RTL (bevel-3cd): filesystem paths are LTR strings ('/' separators read
              left-to-right), matching classic Filer's RTL behavior. -->
-        <Grid>
-            <TextBox x:Name="AddressBox"
-                     MinHeight="22"
-                     FontSize="11"
-                     Padding="22,1,18,1"
-                     VerticalContentAlignment="Center"
-                     FlowDirection="LeftToRight"
-                     AutomationProperties.Name="Address"
-                     KeyDown="OnAddressKeyDown" />
-
-            <!-- Folder icon: THE list glyph, hosted — not a transcription of it. This used to carry
-                 its own copy of both paths (so correcting the back panel's shape in Glyphs.cs left it
-                 drawing a rectangle behind a trapezoid, c98431d), then bound the geometry but kept
-                 three hex literals for the fills (so it stayed the same gold under every skin while
-                 the list's folders recoloured, bevel-i9iu). GlyphIcon builds the same icon from the
-                 same token brushes and rebuilds it whenever a theme/scheme/variant switch drops them. -->
-            <ui:GlyphIcon Glyph="folder" Size="16"
-                          HorizontalAlignment="Left" VerticalAlignment="Center"
-                          Margin="4,0,0,0" IsHitTestVisible="False" />
-
-            <!-- MRU chevron: opens the session's recent folders (bevel-c11a). A real button now,
-                 drawn from the theme's WindowText token, not the old hard-coded #404040 Path. -->
-            <Button x:Name="HistoryButton"
-                    HorizontalAlignment="Right" VerticalAlignment="Center"
-                    Margin="0,0,2,0"
-                    MinWidth="16" MinHeight="18"
-                    Padding="2,0"
+        <Grid x:Name="AddressField">
+            <!-- Breadcrumb mode: one button per path segment while the bar is not being edited.
+                 Clicking the empty part of the strip switches to the text box. -->
+            <Border x:Name="CrumbsHost"
                     Background="Transparent"
-                    BorderThickness="0"
-                    ToolTip.Tip="Recent folders"
-                    Click="OnHistoryClick">
-                <shapes:Path Width="8" Height="5"
-                             HorizontalAlignment="Center" VerticalAlignment="Center"
-                             Data="M0,0 L8,0 L4,4 Z"
-                             Fill="{DynamicResource Bevel.Brush.WindowText}"
-                             IsHitTestVisible="False" />
-            </Button>
+                    MinHeight="22"
+                    Cursor="Hand">
+                <ScrollViewer x:Name="CrumbsScroller"
+                              HorizontalScrollBarVisibility="Auto"
+                              VerticalScrollBarVisibility="Disabled">
+                    <StackPanel x:Name="Crumbs"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center" />
+                </ScrollViewer>
+            </Border>
+
+            <!-- Edit mode: the classic combo look (TextBox + glyph + MRU chevron). -->
+            <Grid x:Name="EditHost" IsVisible="False">
+                <TextBox x:Name="AddressBox"
+                         MinHeight="22"
+                         FontSize="11"
+                         Padding="22,1,18,1"
+                         VerticalContentAlignment="Center"
+                         FlowDirection="LeftToRight"
+                         AutomationProperties.Name="Address"
+                         KeyDown="OnAddressKeyDown" />
+
+                <!-- Folder icon: THE list glyph, hosted — not a transcription of it. This used to carry
+                     its own copy of both paths (so correcting the back panel's shape in Glyphs.cs left it
+                     drawing a rectangle behind a trapezoid, c98431d), then bound the geometry but kept
+                     three hex literals for the fills (so it stayed the same gold under every skin while
+                     the list's folders recoloured, bevel-i9iu). GlyphIcon builds the same icon from the
+                     same token brushes and rebuilds it whenever a theme/scheme/variant switch drops them. -->
+                <ui:GlyphIcon Glyph="folder" Size="16"
+                              HorizontalAlignment="Left" VerticalAlignment="Center"
+                              Margin="4,0,0,0" IsHitTestVisible="False" />
+
+                <!-- MRU chevron: opens the session's recent folders (bevel-c11a). A real button now,
+                     drawn from the theme's WindowText token, not the old hard-coded #404040 Path. -->
+                <Button x:Name="HistoryButton"
+                        HorizontalAlignment="Right" VerticalAlignment="Center"
+                        Margin="0,0,2,0"
+                        MinWidth="16" MinHeight="18"
+                        Padding="2,0"
+                        Background="Transparent"
+                        BorderThickness="0"
+                        ToolTip.Tip="Recent folders"
+                        Click="OnHistoryClick">
+                    <shapes:Path Width="8" Height="5"
+                                 HorizontalAlignment="Center" VerticalAlignment="Center"
+                                 Data="M0,0 L8,0 L4,4 Z"
+                                 Fill="{DynamicResource Bevel.Brush.WindowText}"
+                                 IsHitTestVisible="False" />
+                </Button>
+
+                <!-- Path completion (bevel-c11a). The ListBox lives in a Popup so it floats over the
+                     file list; the AddressBox keeps keyboard focus and drives selection with Up/Down. -->
+                <Popup x:Name="SuggestionsPopup"
+                       Placement="Bottom"
+                       IsLightDismissEnabled="True">
+                    <Border Background="{DynamicResource Bevel.Brush.Window}"
+                            BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}"
+                            BorderThickness="1"
+                            MinWidth="200" MaxWidth="640">
+                        <ListBox x:Name="Suggestions"
+                                 MaxHeight="220"
+                                 FontSize="11"
+                                 SelectionMode="Single" />
+                    </Border>
+                </Popup>
+            </Grid>
         </Grid>
     </DockPanel>
 </UserControl>

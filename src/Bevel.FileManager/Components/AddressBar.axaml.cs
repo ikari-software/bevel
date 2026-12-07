@@ -1,5 +1,8 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.VisualTree;
+using Bevel.Core.Vfs;
 
 
 namespace Bevel.FileManager.Components;
@@ -8,13 +11,213 @@ public partial class AddressBar : UserControl
 {
     public event EventHandler<string>? AddressNavigated;
 
-    public AddressBar() => InitializeComponent();
+    private VfsRoot? _vfsRoot;
+    private string _path = "";
+    private bool _editing;
+    private CancellationTokenSource? _debounceCts;
+    private CancellationTokenSource? _completionCts;
+    private bool _suppressCompletion;
+
+    public AddressBar()
+    {
+        InitializeComponent();
+        SuggestionsPopup.PlacementTarget = AddressField;
+        AddressBox.TextChanged += OnAddressTextChanged;
+        Suggestions.PointerReleased += (_, _) =>
+        {
+            if (Suggestions.SelectedItem is string path) AcceptSuggestion(path);
+        };
+        CrumbsHost.PointerPressed += OnCrumbsPressed;
+        SuggestionsPopup.Closed += (_, _) =>
+        {
+            if (_editing && !IsKeyboardFocusWithin) ShowCrumbs();
+        };
+        this.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == IsKeyboardFocusWithinProperty && !IsKeyboardFocusWithin && _editing)
+                ShowCrumbs();
+        };
+    }
 
     /// <summary>The active tab's recent locations (bevel-c11a MRU), newest first. The window
     /// supplies them; the bar de-duplicates and caps the dropdown as a second line of defence.</summary>
     public Func<IReadOnlyList<string>>? RecentProvider { get; set; }
 
-    public void SetAddress(string path) => AddressBox.Text = path;
+    /// <summary>The VFS completion reads from (bevel-c11a). Null disables the popup.</summary>
+    public void SetVfsRoot(VfsRoot? root) => _vfsRoot = root;
+
+    /// <summary>The path currently shown. Set by the window on every navigation; drives breadcrumbs.</summary>
+    public void SetAddress(string path)
+    {
+        _path = path;
+        _suppressCompletion = true;
+        try { AddressBox.Text = path; }
+        finally { _suppressCompletion = false; }
+        BuildCrumbs(path);
+        if (!_editing) ShowCrumbs();
+    }
+
+    /// <summary>Switch to edit mode and select the path (F4, Ctrl+L, clicking the crumb strip).
+    /// Public so the window's key handling can target the textbox, which is not the focusable root.</summary>
+    public void BeginEdit()
+    {
+        _editing = true;
+        CrumbsHost.IsVisible = false;
+        EditHost.IsVisible = true;
+        AddressBox.Text = _path;
+        AddressBox.Focus();
+        AddressBox.SelectAll();
+    }
+
+    private void ShowCrumbs()
+    {
+        _editing = false;
+        SuggestionsPopup.IsOpen = false;
+        _debounceCts?.Cancel();
+        _completionCts?.Cancel();
+        EditHost.IsVisible = false;
+        CrumbsHost.IsVisible = true;
+    }
+
+    private void OnCrumbsPressed(object? sender, PointerPressedEventArgs e)
+    {
+        // A click on a segment is that button's job: only the empty part of the strip edits.
+        if (e.Source is Visual v && (v is Button || v.GetVisualAncestors().OfType<Button>().Any())) return;
+        BeginEdit();
+    }
+
+    /// <summary>The breadcrumb segments for <paramref name="path"/>: (label, path it navigates to).
+    /// Pure, internal for tests. Handles POSIX roots, Windows drive roots and relative paths.</summary>
+    internal static IReadOnlyList<(string Label, string Path)> SegmentsFor(string? path)
+    {
+        var result = new List<(string Label, string Path)>();
+        if (string.IsNullOrEmpty(path)) return result;
+
+        var p = path.Replace('\\', '/');
+        var parts = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return result;
+
+        var start = 0;
+        string current;
+        if (p.StartsWith('/'))
+        {
+            result.Add(("/", "/"));
+            current = "/";
+        }
+        else
+        {
+            var first = parts[0];
+            var isDrive = first.Length == 2 && first[1] == ':';
+            current = isDrive ? first + "/" : first;
+            result.Add((current, current));
+            start = 1;
+        }
+
+        for (var i = start; i < parts.Length; i++)
+        {
+            current = current == "/" ? "/" + parts[i]
+                : current.EndsWith('/') ? current + parts[i]
+                : current + "/" + parts[i];
+            result.Add((parts[i], current));
+        }
+        return result;
+    }
+
+    private void BuildCrumbs(string path)
+    {
+        Crumbs.Children.Clear();
+        foreach (var (label, target) in SegmentsFor(path))
+        {
+            if (Crumbs.Children.Count > 0)
+            {
+                Crumbs.Children.Add(new TextBlock
+                {
+                    Text = "›",
+                    VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                    Margin = new Thickness(1, 0),
+                    Opacity = 0.6,
+                });
+            }
+            var captured = target;
+            var button = new Button
+            {
+                Content = label,
+                MinHeight = 20,
+                Padding = new Thickness(4, 0),
+                Margin = new Thickness(0),
+                Background = Avalonia.Media.Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                FontSize = 11,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+            };
+            button.Click += (_, _) => AddressNavigated?.Invoke(this, captured);
+            Crumbs.Children.Add(button);
+        }
+    }
+
+    private void OnAddressTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+        if (_suppressCompletion || !AddressBox.IsKeyboardFocusWithin) return;
+
+        var cts = _debounceCts = new CancellationTokenSource();
+        _ = DebouncedSuggestAsync(cts.Token);   // 150 ms per keystroke, cancelled by the next one
+    }
+
+    private async Task DebouncedSuggestAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(150, ct);
+            if (!ct.IsCancellationRequested) await RefreshSuggestionsAsync();
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task RefreshSuggestionsAsync()
+    {
+        var typed = AddressBox.Text ?? "";
+        var root = _vfsRoot;
+        if (root is null || string.IsNullOrWhiteSpace(typed))
+        {
+            SuggestionsPopup.IsOpen = false;
+            return;
+        }
+
+        _completionCts?.Cancel();
+        _completionCts?.Dispose();
+        var cts = _completionCts = new CancellationTokenSource();
+        var matches = await AddressCompletion.SuggestAsync(root, typed, AddressCompletion.DefaultLimit, cts.Token);
+        if (cts.IsCancellationRequested || !AddressBox.IsKeyboardFocusWithin) return;
+
+        Suggestions.ItemsSource = matches;
+        Suggestions.SelectedIndex = matches.Count > 0 ? 0 : -1;
+        Suggestions.Width = Math.Max(200, AddressField.Bounds.Width);
+        SuggestionsPopup.IsOpen = matches.Count > 0;
+    }
+
+    private void MoveSuggestion(int delta)
+    {
+        var count = Suggestions.ItemCount;
+        if (count == 0) return;
+        var next = Suggestions.SelectedIndex + delta;
+        Suggestions.SelectedIndex = Math.Clamp(next, 0, count - 1);
+        Suggestions.ScrollIntoView(Suggestions.SelectedItem!);
+    }
+
+    private void AcceptSuggestion(string path)
+    {
+        _suppressCompletion = true;
+        try
+        {
+            AddressBox.Text = path;
+            AddressBox.CaretIndex = path.Length;
+        }
+        finally { _suppressCompletion = false; }
+        SuggestionsPopup.IsOpen = false;
+        AddressBox.Focus();
+    }
 
     /// <summary>Build the MRU menu. Exposed internally so the ordering/de-dupe rules are testable
     /// without opening a native flyout.</summary>
@@ -42,6 +245,29 @@ public partial class AddressBar : UserControl
 
     private void OnAddressKeyDown(object? sender, KeyEventArgs e)
     {
+        if (SuggestionsPopup.IsOpen)
+        {
+            switch (e.Key)
+            {
+                case Key.Down:
+                    MoveSuggestion(1);
+                    e.Handled = true;
+                    return;
+                case Key.Up:
+                    MoveSuggestion(-1);
+                    e.Handled = true;
+                    return;
+                case Key.Escape:
+                    SuggestionsPopup.IsOpen = false;
+                    e.Handled = true;
+                    return;
+                case Key.Enter or Key.Tab when Suggestions.SelectedItem is string path:
+                    AcceptSuggestion(path);
+                    e.Handled = true;
+                    return;
+            }
+        }
+
         if (e.Key == Key.Enter)
         {
             NavigateToAddress();
@@ -54,8 +280,12 @@ public partial class AddressBar : UserControl
 
     private void NavigateToAddress()
     {
+        SuggestionsPopup.IsOpen = false;
         var text = AddressBox.Text?.Trim();
         if (string.IsNullOrEmpty(text)) return;
+        _path = text;
+        BuildCrumbs(text);
+        ShowCrumbs();
         AddressNavigated?.Invoke(this, text);
     }
 }

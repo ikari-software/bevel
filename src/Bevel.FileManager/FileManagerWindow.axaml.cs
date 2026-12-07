@@ -654,6 +654,7 @@ public partial class FileManagerWindow : BevelWindow
     public void SetVfsRoot(VfsRoot root)
     {
         _vfsRoot = root;
+        AddressBar.SetVfsRoot(root);   // address path completion (bevel-c11a)
         // Per-window token so tree expansions bind to THIS window's root and can be
         // cancelled when the root changes or the window closes (replaces the global
         // VfsRootLocator, which broke with more than one window — bevel-ee9).
@@ -1516,7 +1517,12 @@ public partial class FileManagerWindow : BevelWindow
                 if (alt)
                     Close();
                 else
-                    AddressBar.Focus();
+                    AddressBar.BeginEdit();
+                e.Handled = true;
+                break;
+
+            case Key.L when ctrl && !shift && !alt:
+                AddressBar.BeginEdit();
                 e.Handled = true;
                 break;
 
