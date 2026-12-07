@@ -7,7 +7,8 @@ using static Bevel.Pal.MacOS.CoreGraphicsInterop;
 namespace Bevel.Pal.MacOS;
 
 /// <summary>
-/// Real macOS IPermissionBroker using AXIsProcessTrustedWithOptions for Accessibility
+/// Real macOS IPermissionBroker using AXIsProcessTrusted with I1 marshalling for Accessibility
+/// (the TCC service behind both Accessibility and, on macOS 27.3+, System & App Protection Override)
 /// and deep-linking to System Settings for the grant flow.
 /// </summary>
 public sealed class MacOSPermissionBroker : IPermissionBroker
@@ -83,10 +84,9 @@ public sealed class MacOSPermissionBroker : IPermissionBroker
         switch (permission)
         {
             case ShellPermission.Accessibility:
-                // Deep-link to Security & Privacy → Accessibility.
-                // On Sequoia/Tahoe, the system no longer shows a modal from AXIsProcessTrustedWithOptions;
-                // the deep-link is the only reliable path.
-                OpenPrivacyPane("Privacy_Accessibility");
+                // The anchor opens Accessibility before macOS 27.3 and System & App Protection Override
+                // from 27.3 onward. Do not send users to the separate assistive-technology list.
+                OpenPrivacyPane(MacOSPermissionGuidance.Current.AccessibilityPaneAnchor);
                 return Task.FromResult(PermissionState.Denied);
 
             case ShellPermission.ScreenRecording:
