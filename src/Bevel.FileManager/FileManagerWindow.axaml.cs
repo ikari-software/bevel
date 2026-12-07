@@ -117,7 +117,16 @@ public partial class FileManagerWindow : BevelWindow
         _itemMenu.SetActions(_contextActions);
         _folderMenu.SetActions(_contextActions);
 
-        // Address bar
+        // Address bar. MRU is this tab's session history, newest first, de-duplicated (bevel-c11a);
+        // a persisted log lives in the History bar, so the dropdown needs no second store.
+        AddressBar.RecentProvider = () => (_controller?.HistoryMenu
+                .Select(e => e.Path)
+                .Reverse()
+                .Distinct()
+                .Take(25)
+                .Select(p => p.ToString())
+                .ToArray())
+            ?? Array.Empty<string>();
         AddressBar.AddressNavigated += (_, path) => NavigateTo(path);
 
         // Folders bar (bevel-o6cc child 2): the tree is a self-contained component; navigation and

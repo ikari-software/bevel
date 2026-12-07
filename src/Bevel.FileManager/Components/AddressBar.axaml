@@ -47,10 +47,23 @@
                           HorizontalAlignment="Left" VerticalAlignment="Center"
                           Margin="4,0,0,0" IsHitTestVisible="False" />
 
-            <!-- Dropdown chevron (history dropdown wired later) -->
-            <shapes:Path HorizontalAlignment="Right" VerticalAlignment="Center"
-                         Margin="0,0,5,0" Data="M0,0 L8,0 L4,4 Z"
-                         Fill="#404040" IsHitTestVisible="False" />
+            <!-- MRU chevron: opens the session's recent folders (bevel-c11a). A real button now,
+                 drawn from the theme's WindowText token, not the old hard-coded #404040 Path. -->
+            <Button x:Name="HistoryButton"
+                    HorizontalAlignment="Right" VerticalAlignment="Center"
+                    Margin="0,0,2,0"
+                    MinWidth="16" MinHeight="18"
+                    Padding="2,0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    ToolTip.Tip="Recent folders"
+                    Click="OnHistoryClick">
+                <shapes:Path Width="8" Height="5"
+                             HorizontalAlignment="Center" VerticalAlignment="Center"
+                             Data="M0,0 L8,0 L4,4 Z"
+                             Fill="{DynamicResource Bevel.Brush.WindowText}"
+                             IsHitTestVisible="False" />
+            </Button>
         </Grid>
     </DockPanel>
 </UserControl>
