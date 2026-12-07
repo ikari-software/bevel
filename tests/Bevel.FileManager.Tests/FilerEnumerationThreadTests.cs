@@ -147,9 +147,10 @@ public sealed class FilerEnumerationThreadTests
 
         PumpUntil(load);
 
-        Assert.Equal(128, Rows(win).Length);
+        Assert.Equal(RecordingVfsProvider.Names("/many").Length, Rows(win).Length);
         Assert.NotNull(rowsWhenMarkerRan);
-        Assert.True(rowsWhenMarkerRan < 128, $"marker ran only after {rowsWhenMarkerRan} rows: the batches were painted in one dispatcher job");
+        Assert.True(rowsWhenMarkerRan < RecordingVfsProvider.Names("/many").Length,
+            $"marker ran only after {rowsWhenMarkerRan} rows: the batches were painted in one dispatcher job");
     }
 
     [AvaloniaFact]
@@ -283,13 +284,13 @@ public sealed class FilerEnumerationThreadTests
         win.SelectAfterLoad(new[] { target });
 
         var load = Invoke(win, "LoadDirectory", gated);
-        PumpUntil(() => Rows(win).Length >= 32);   // first batch painted; the read is now held at the gate
+        PumpUntil(() => Rows(win).Length >= FileManagerWindow.ListBatchSize);   // first batch painted; the read is now held at the gate
         var reload = Invoke(win, "ReloadDifferential", gated);   // cancels the load
         provider.ReleaseGate();
         PumpUntil(reload);
         PumpUntil(load);
 
-        Assert.Equal(64, Rows(win).Length);
+        Assert.Equal(RecordingVfsProvider.Names("/gated").Length, Rows(win).Length);
         Assert.Equal(new[] { target }, ItemViewOf(win).SelectedItems.Select(v => v.Path));
     }
 

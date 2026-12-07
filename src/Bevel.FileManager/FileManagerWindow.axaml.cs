@@ -960,7 +960,10 @@ public partial class FileManagerWindow : BevelWindow
     }
 
     /// <summary>Item-list listing batch size: the UI thread yields (Background) before painting each batch of this many rows (bevel-so27).</summary>
-    private const int ListBatchSize = 32;
+    // FM-180 specifies 512-row chunks. Measured on the 100k path (bevel-b8t):
+    // 32-row batches take 1.73 s and allocate 1.25 GB for the sorted merge; 512-row batches take
+    // 120 ms and 79 MB. Internal so the enumeration tests can size their fixtures to one/two batches.
+    internal const int ListBatchSize = 512;
 
     private EnumerateOptions CurrentEnumerateOptions()
         => new() { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };

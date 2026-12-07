@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Bevel.FileManager.Tests" />
+    <InternalsVisibleTo Include="Bevel.Benchmarks" />
   </ItemGroup>
 
   <ItemGroup>
