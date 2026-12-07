@@ -56,20 +56,30 @@ lands, tighten the matching budget and update the table above.
 Benchmarks: `benchmarks/Bevel.Benchmarks/FilerListBenchmarks.cs` (Apple M2 Ultra, .NET 10, Release,
 ShortRun). The tests: `tests/Bevel.FileManager.Tests/LargeFolderBudgetTests.cs` (headless, Debug).
 
-### Spec targets and what is measured here
+### Spec targets and what the probe measured
 
 Targets are from `docs/spec/06-file-manager.md` §8 (Details view, reference Mac, local SSD). The
-end-to-end open/scroll/memory rows need the packaged app on a real 100k folder and are the HUMAN
-step of bevel-b8t; the numbers below cover the CPU pieces and the realized-row bounds.
+numbers below come from `FilerWindowPerfProbe` (`--measure-filer-100k`): a real temp folder of
+100k empty `.dat` files opened in the shipping `FileManagerWindow` on headless Skia at 1280x800.
+The probe exists because the owner cannot take manual measurements on this machine; it covers the
+actual VFS/controller/view/dispatcher and forces a rendered frame, but it is **not** a physical
+display or the packaged app. Treat frame times as a UI-pipeline proxy; the follow-ups should be
+confirmed on hardware.
 
-| Spec metric | Target | Measured |
-|------|--------:|---------|
-| 1k entries → fully painted | < 80 ms | not measured end-to-end; 512-row first-batch append + layout is **0.6 ms** in the headless budget test |
-| 100k → first 200 rows painted | < 250 ms | end-to-end pending HUMAN; the UI append/layout piece is ~1 ms per 512-row batch |
-| 100k → enumeration complete, sortable | < 2.5 s | local enumeration **552 ms** + 100k merge **120 ms** (512 chunks) ≈ **0.67 s** of pure work |
-| Re-sort 100k on any column | < 150 ms | **21.9 ms** Release (`OrderItems`, size desc); **~103 ms** Debug test average |
-| Scroll 100k | 60 fps, no placeholder icons > 1 frame | HUMAN (needs a display) |
-| Memory per 100k view | < 120 MB | HUMAN (needs the packaged process); merge allocates **79 MB** transiently, `OrderItems` **0.8 MB** |
+| Spec metric | Target | Measured (headless real-window probe) | Follow-up |
+|------|--------:|---------|-----------|
+| 1k entries → fully painted | < 80 ms | **~114 ms** (merge 75 ms) | bevel-63g7 |
+| 100k → first 200 rows painted | < 250 ms | merge **22–85 ms**; forced painted frame **111–171 ms** | within target (no bead) |
+| 100k → enumeration complete, sortable | < 2.5 s | **3.6–4.0 s** | bevel-oaa3 |
+| Re-sort 100k on any column | < 150 ms | **194–202 ms** through `ItemView.SortBy` | bevel-gyuc |
+| Scroll 100k | 60 fps, no placeholder icons > 1 frame | median **~11 ms**, p95 **~25 ms**, max ~42 ms; 29 rows realized, 0 empty image slots | bevel-6u0h |
+| Memory per 100k view | < 120 MB | **382–416 MiB managed** after load (working set 493–519 MiB; baseline measured before the window) | bevel-1du8 |
+
+The 100k open numbers are ranges over repeated runs. The first-200 row was measured both when the
+rows appeared in the bound collection and after a forced frame; completion is when all 100k rows
+are merged. The memory row is the total managed heap of the probe process after the window exists
+and the listing is loaded (the empty shell is ~1 MiB before the window), so it is an upper bound on
+the view's own retention, not a precise per-control delta; the follow-up must profile it.
 
 ### FilerListBenchmarks (Release)
 

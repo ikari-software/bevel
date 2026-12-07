@@ -368,7 +368,7 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
 - **Steps:**
   - [x] Add `FilerListBenchmarks`; run `dotnet run -c Release --project benchmarks/Bevel.Benchmarks -- --filter "*FilerList*"`; paste the table into `docs/perf.md` under a new "Filer 100k" heading with the spec targets beside each row. The 512-row chunk is a 14x win over 32 for the 100k merge, so `ListBatchSize` is 512 now.
   - [x] Add `LargeFolderBudgetTests` (realization bound, `First_batch_paints_within_budget`, `Resort_100k_within_budget`); all five view modes stay under 400 realized rows at 100k.
-  - [ ] HUMAN: open a real 100k-file folder in the packaged app; record time to first rows, time to complete, scroll smoothness, and process memory in `docs/perf.md`.
-  - [ ] For any target missed, create a bead naming the measured number and the hot path; do not close this bead on impressions.
+  - [x] Real-folder measurement on this Mac: `FilerWindowPerfProbe` (`--measure-filer-100k`) opens a real 100k folder in the actual `FileManagerWindow` (headless Skia, so a UI-pipeline proxy, not a physical display) and records first rows, first paint, completion, scroll frames and memory in `docs/perf.md`. The owner cannot take manual measurements here; the 60 fps tail and memory rows carry that caveat in their follow-ups.
+  - [x] Targets missed have follow-ups with the measured number and hot path: bevel-63g7 (1k paint), bevel-oaa3 (100k open), bevel-gyuc (re-sort), bevel-1du8 (memory), bevel-6u0h (scroll tail).
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~LargeFolderBudget"` → pass; `docs/perf.md` contains the Filer 100k table
 - **Done when:** all five spec rows have a measured number in `docs/perf.md` and each is either within target or has its own follow-up bead; then `bd close bevel-b8t --reason "100k validated: <numbers>; misses tracked in <ids>"`

@@ -22,6 +22,16 @@ internal static class Program
             return;
         }
 
+        // Filer 100k end-to-end probe (bevel-b8t): a real temporary folder, the actual Filer window,
+        // forced layout and frame captures on this (UI) thread. Not a BDN benchmark: the whole
+        // point is the live dispatcher/enumeration pipeline and rendered frames.
+        if (args.Length > 0 && args[0] == "--measure-filer-100k")
+        {
+            AvaloniaHarness.Ensure();
+            FilerWindowPerfProbe.Run();
+            return;
+        }
+
         // Bring up the headless Skia platform ONCE for this process. Several hot paths decode or
         // rasterize an Avalonia Bitmap (TrayIconTint, the vector glyphs), and BenchConfig pins an
         // in-process toolchain so every benchmark runs in this same, already-initialized process

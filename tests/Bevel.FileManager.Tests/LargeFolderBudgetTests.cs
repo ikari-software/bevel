@@ -127,4 +127,5 @@ public sealed class LargeFolderBudgetTests
         public IconKey IconKey => Kind == VfsNodeKind.Folder ? IconKey.Folder() : IconKey.File(".dat");
         public VfsCapabilities Caps => VfsCapabilities.None;
     }
+
 }
