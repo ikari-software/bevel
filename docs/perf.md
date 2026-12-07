@@ -51,6 +51,54 @@ sub-millisecond even with the disk write.
 Wide on purpose: they catch *complexity/allocation* regressions, not micro-variance. If a real optimization
 lands, tighten the matching budget and update the table above.
 
+## Filer 100k (bevel-b8t)
+
+Benchmarks: `benchmarks/Bevel.Benchmarks/FilerListBenchmarks.cs` (Apple M2 Ultra, .NET 10, Release,
+ShortRun). The tests: `tests/Bevel.FileManager.Tests/LargeFolderBudgetTests.cs` (headless, Debug).
+
+### Spec targets and what is measured here
+
+Targets are from `docs/spec/06-file-manager.md` §8 (Details view, reference Mac, local SSD). The
+end-to-end open/scroll/memory rows need the packaged app on a real 100k folder and are the HUMAN
+step of bevel-b8t; the numbers below cover the CPU pieces and the realized-row bounds.
+
+| Spec metric | Target | Measured |
+|------|--------:|---------|
+| 1k entries → fully painted | < 80 ms | not measured end-to-end; 512-row first-batch append + layout is **0.6 ms** in the headless budget test |
+| 100k → first 200 rows painted | < 250 ms | end-to-end pending HUMAN; the UI append/layout piece is ~1 ms per 512-row batch |
+| 100k → enumeration complete, sortable | < 2.5 s | local enumeration **552 ms** + 100k merge **120 ms** (512 chunks) ≈ **0.67 s** of pure work |
+| Re-sort 100k on any column | < 150 ms | **21.9 ms** Release (`OrderItems`, size desc); **~103 ms** Debug test average |
+| Scroll 100k | 60 fps, no placeholder icons > 1 frame | HUMAN (needs a display) |
+| Memory per 100k view | < 120 MB | HUMAN (needs the packaged process); merge allocates **79 MB** transiently, `OrderItems` **0.8 MB** |
+
+### FilerListBenchmarks (Release)
+
+| Method | Count | Mean | Allocated | Notes |
+|--------|------:|-----:|----------:|-------|
+| `MergeStream` (32-row batches) | 10k | 13.72 ms | 12.6 MB | old chunk size |
+| `MergeStream` (512-row batches) | 10k | 0.98 ms | 0.86 MB | **14× faster** |
+| `MergeStream` (32-row batches) | 100k | 1,734 ms | 1.25 GB | old chunk size: O(n²/chunk) copying |
+| `MergeStream` (512-row batches) | 100k | 119.5 ms | 79.1 MB | current chunk size |
+| `OrderItems` (re-sort, size desc) | 10k | 1.38 ms | 80 KB | |
+| `OrderItems` (re-sort, size desc) | 100k | 21.9 ms | 0.80 MB | within the 150 ms spec target |
+| `WrapLayout.RangeFor` (viewport + 1-page buffer) | 10k | 2.46 ns | 0 B | pure arithmetic |
+| `WrapLayout.RangeFor` (viewport + 1-page buffer) | 100k | 2.58 ns | 0 B | independent of item count |
+| `LocalFsProvider.EnumerateAsync` (empty files) | 10k | 49.7 ms | 13.3 MB | |
+| `LocalFsProvider.EnumerateAsync` (empty files) | 100k | 552 ms | 13.3 MB | within the 2.5 s spec target |
+
+**Chunk-size decision:** `FileManagerWindow.ListBatchSize` is now **512**, matching FM-180. The
+benchmark is not close: 512-row batches are 14× faster at 100k and allocate 16× less than 32-row
+batches, because each merge copies the accumulated list. `FolderTreeLoader.BatchSize` stays 32 —
+tree expansions are small and benefit from showing children sooner rather than from merge throughput.
+
+### LargeFolderBudgetTests (headless Debug)
+
+| Test | Budget | Measured |
+|------|-------:|---------|
+| Realized containers at 100k (bound < 400, all five views) | < 400 | Details **22**, List **338**, LargeIcons **98**, SmallIcons **153**, Thumbnails **32** |
+| First 512-row batch append + layout (avg of 4 after warmup) | < 1000 ms | **0.6 ms** |
+| 100k `OrderItems` resort (avg of 5 after 2 warmups) | < 500 ms | **~103 ms** (Debug; Release benchmark 21.9 ms) |
+
 ## Not covered (needs a live harness)
 
 - **Icon geometry build** (`Glyphs`/`ToolbarIcons`) — constructing an Avalonia `Control`/`Path` requires the
