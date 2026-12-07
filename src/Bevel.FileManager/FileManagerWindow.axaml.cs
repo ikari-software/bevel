@@ -965,6 +965,14 @@ public partial class FileManagerWindow : BevelWindow
     // 120 ms and 79 MB. Internal so the enumeration tests can size their fixtures to one/two batches.
     internal const int ListBatchSize = 512;
 
+    // A Reset re-realizes the viewport, so coalescing several producer batches into one AddItems is
+    // much cheaper than one Reset per 512 rows: measured 5.07 s for 196 flushes vs 0.42 s for 13
+    // flushes on a 100k folder (bevel-b8t). The first batch is always flushed immediately (the
+    // first-200-rows target), then batches coalesce up to this row count or one 60 Hz frame of
+    // accumulated work, whichever comes first.
+    private const int UiCoalesceRows = 8192;
+    private const int UiFlushBudgetMs = 16;
+
     private EnumerateOptions CurrentEnumerateOptions()
         => new() { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };
 
@@ -1013,16 +1021,42 @@ public partial class FileManagerWindow : BevelWindow
             // at Background priority before painting each batch — input and render run in between.
             try
             {
+                var pending = new List<IVfsNode>(UiCoalesceRows);
+                var flushClock = System.Diagnostics.Stopwatch.StartNew();
+                var firstFlush = true;
                 await foreach (var batch in VfsBatchReader.ReadBatchesAsync(_vfsRoot, path, CurrentEnumerateOptions(), ListBatchSize, ct))
                 {
-                    await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                    pending.AddRange(batch);
+                    // First flush is one producer batch (the first-200-rows target). After that,
+                    // coalesce: a Reset re-realizes the visible rows, and 196 of them cost 12x one
+                    // coalesced flush (bevel-b8t). A 16 ms budget keeps a slow volume responsive.
+                    if (!firstFlush && pending.Count < UiCoalesceRows && flushClock.ElapsedMilliseconds < UiFlushBudgetMs)
+                        continue;
+
                     // Discard a stale batch: a newer navigation cancelled ct and reset the view while
                     // this one was in flight (or while we yielded) — painting it would put THIS folder's
                     // items into the NEW folder's list (ce-review: adversarial+frontend-races).
                     ct.ThrowIfCancellationRequested();
-                    ItemView.AddItems(batch);
-                    count += batch.Count;
-                    foreach (var node in batch)
+                    ItemView.AddItems(pending);
+                    count += pending.Count;
+                    foreach (var node in pending)
+                        if (node.Size.HasValue) totalSize += node.Size.Value;
+                    StatusBar.UpdateObjectCount(count);
+                    pending.Clear();
+                    firstFlush = false;
+                    flushClock.Restart();
+
+                    // Yield to render/input after each flush. The test suite pins that a marker job
+                    // posted while one flush paints runs before the next flush.
+                    await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                    ct.ThrowIfCancellationRequested();
+                }
+                if (pending.Count > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    ItemView.AddItems(pending);
+                    count += pending.Count;
+                    foreach (var node in pending)
                         if (node.Size.HasValue) totalSize += node.Size.Value;
                     StatusBar.UpdateObjectCount(count);
                 }
