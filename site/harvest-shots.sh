@@ -88,6 +88,11 @@ BEVEL_FILER_THUMBS_OUT="$OUT/filer-thumbnails.png" \
   run "$FM" "FullyQualifiedName~RenderFilerThumbnailsRealPalTest"
 produced "filer-thumbnails.png"
 
+echo "==> Filer window"
+BEVEL_FILER_WINDOW_OUT="$OUT/filer-window.png" \
+  run "$FM" "FullyQualifiedName~RenderFilerWindowTest"
+produced "filer-window.png"
+
 echo "==> Downloads stack grid"
 BEVEL_STACKGRID_REAL_OUT="$OUT/stack-grid.png" \
   run "$TB" "FullyQualifiedName~RenderStackGridRealPalTest"
@@ -107,6 +112,9 @@ MANUAL=""
 #                      entire point of the test — its Fake-PAL sibling renders blank tiles and
 #                      "would show a feature that looks broken" — and system icons differ by macOS
 #                      version, so a dev Mac and the runner cannot agree. Proven from the code.
+#   filer-window.png   The Filer window's chrome is text-heavy (address breadcrumb, folder tree,
+#                      icon labels), so glyph rasterisation per runner macOS/arch differs even
+#                      though the pixels come from a real window.
 #   filer-thumbnails.png  RenderFilerThumbnailsRealPalTest decodes REAL PNGs through ImageIO (that
 #                      is the feature being shown), so the preview pixels depend on the host's
 #                      decoder; the two type-icon cells likewise come from the host.
@@ -117,7 +125,7 @@ MANUAL=""
 #
 # Both were invisible until 43e886f: three earlier faults aborted the script before it ever reached
 # the comparison, so this gate had never once run to completion on CI.
-NONDETERMINISTIC="stack-grid.png hero-blue2001.png filer-thumbnails.png"
+NONDETERMINISTIC="stack-grid.png hero-blue2001.png filer-thumbnails.png filer-window.png"
 
 # Two passes: each component test dumps its own piece (inheriting its settling and assertions), then
 # the composite arranges them. Separate dotnet runs so the parts exist before the hero reads them.

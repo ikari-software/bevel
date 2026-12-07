@@ -351,10 +351,10 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - All brushes via `DynamicResource` `Bevel.Brush.*` tokens; delete the `#404040` literal.
 - **Test first:** `AddressBarTests.SuggestAsync_returns_matching_child_folders_only` (new, temp directory with `Alpha/`, `Alps/`, `beta/`, `a.txt`; typed `<dir>/al` gives Alpha and Alps). Then `Breadcrumb_click_raises_AddressNavigated_with_the_ancestor_path` and `Recent_dropdown_lists_history_newest_first_without_duplicates`.
 - **Steps:**
-  - [ ] MRU dropdown + token brush + test.
-  - [ ] `AddressCompletion` + popup + tests.
-  - [ ] Breadcrumb mode + focus switching + test; keep `AddressBarFolderGlyphTests` green.
-  - [ ] Re-harvest the Filer screenshot for `site/` (user-facing change).
+  - [x] MRU dropdown (session history, de-duplicated, capped 25) + `Bevel.Brush.WindowText` chevron + test.
+  - [x] `AddressCompletion` (Task.Run, native folder paths) + 150 ms-debounced popup with Up/Down/Enter/Tab/Esc + tests.
+  - [x] Breadcrumb mode + focus switching + tests; `AddressBarFolderGlyphTests` and the RTL address test stay green.
+  - [x] Re-harvest the Filer screenshot for `site/`: `RenderFilerWindowTest` -> `site/shots/filer-window.png` + harvest + page entry.
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~AddressBar"` → pass
 - **Done when:** the bar shows clickable segments, typing offers folder completions without a UI stall, and the chevron lists recent folders; then `bd close bevel-c11a --reason "breadcrumbs + off-thread completion + recent dropdown"`
 
