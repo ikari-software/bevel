@@ -177,6 +177,7 @@ public sealed class FeatureInteractionTests : IDisposable
             var expected = startWidth + 40;
             Assert.Equal(expected, (int)Field(win, "_leftPaneWidth")!);
             DispatcherPump.PumpUntil(() => settings.Current.FilerLeftPaneWidth == expected);   // write completes
+            await settings.SaveAsync();
 
             var restored = new FileManagerWindow();
             restored.SetSettingsService(settings);
