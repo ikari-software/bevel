@@ -27,6 +27,8 @@ internal static class LauncherControl
         CloseDesktop = 5, // terminate + de-supervise the desktop child (Start ▸ Hide Desktop)
         QueryDesktop = 6, // ask whether the desktop child is running; reply byte is 1 (up) / 0 (down)
         SpawnFiler = 7,   // open a Filer window (bevel-t48y): payload = [flags][openPath][NUL][selectPath?]
+        ApplyUpdate = 8,  // download/apply the pending update, then restart the whole shell (bevel-ym0):
+                          // payload = [verb][utf8 feedUrl]
     }
 
     /// <summary>Encodes a <see cref="Command.SpawnFiler"/> request (bevel-t48y). Wire layout:
@@ -104,6 +106,22 @@ internal static class LauncherControl
     /// send off the thread pool and waits with a bounded budget.
     /// </summary>
     public static bool TrySend(Command command) => TrySendPayload(new[] { (byte)command });
+
+    /// <summary>Encodes a <see cref="Command.ApplyUpdate"/> request: <c>[verb][utf8 feedUrl]</c>.</summary>
+    internal static byte[] EncodeApplyUpdate(string feedUrl)
+        => System.Text.Encoding.UTF8.GetBytes(feedUrl).Prepend((byte)Command.ApplyUpdate).ToArray();
+
+    /// <summary>Decodes a full ApplyUpdate payload (verb byte included); null when malformed.</summary>
+    internal static string? DecodeApplyUpdate(ReadOnlySpan<byte> payload)
+        => payload.Length > 1 && payload[0] == (byte)Command.ApplyUpdate
+            ? System.Text.Encoding.UTF8.GetString(payload[1..])
+            : null;
+
+    /// <summary>Child side: ask the launcher to apply the downloaded update and restart the whole
+    /// shell. False when unsupervised/unreachable (dev or all-in-one); the caller falls back to a
+    /// plain restart or no-op.</summary>
+    public static bool TryApplyUpdate(string feedUrl)
+        => !string.IsNullOrWhiteSpace(feedUrl) && TrySendPayload(EncodeApplyUpdate(feedUrl));
 
     /// <summary>The one bounded launcher send: <paramref name="payload"/> as-is, ack when the reply's
     /// first byte is 1 (bevel-t48y: a verb handler may NACK with 0). Unsupervised or unreachable →

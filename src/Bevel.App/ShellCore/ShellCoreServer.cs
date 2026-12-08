@@ -528,7 +528,8 @@ public sealed class ShellCoreServer : IAsyncDisposable
                 var latest = _updateLatest?.Invoke();
                 return new CoreResponse(Ok: true,
                     UpdateAvailable: latest?.Available,
-                    UpdateVersion: latest?.Version);
+                    UpdateVersion: latest?.Version,
+                    UpdateReady: latest?.Ready);
             case CoreCommandKind.ListSpaces:
                 // bevel-44vg SPIKE: Spaces come from the PAL (the helper's private SkyLight read).
                 // The window id is optional context for the reply's WindowSpaceId.

@@ -84,6 +84,23 @@ public partial class App : Application
         return false;
     }
 
+    /// <summary>
+    /// Start ▸ "Restart to update" (bevel-ym0): ask the launcher to apply the pending Velopack
+    /// package and restart the whole shell. Unsupervised (dev/all-in-one) or no feed: fall back to a
+    /// plain restart rather than silently doing nothing.
+    /// </summary>
+    public static void RequestApplyUpdate(string feedUrl)
+    {
+        if (Supervision.LauncherControl.TryApplyUpdate(feedUrl))
+        {
+            RestartDiag.Log("RequestApplyUpdate: launcher-control send=true → update armed, shell will restart");
+            return;
+        }
+
+        RestartDiag.Log("RequestApplyUpdate: no launcher/feed → falling back to a plain restart");
+        RequestRestart();
+    }
+
     public static void RequestRestart()
     {
         if (Supervision.LauncherControl.TrySend(Supervision.LauncherControl.Command.RestartAll))
@@ -400,9 +417,11 @@ public partial class App : Application
                 ? async () =>
                 {
                     var resp = await core.SendAsync(new ShellCore.CoreCommand(ShellCore.CoreCommandKind.GetUpdateAvailability)).ConfigureAwait(false);
-                    return (resp.UpdateAvailable ?? false, resp.UpdateVersion);
+                    return (resp.UpdateAvailable ?? false, resp.UpdateVersion, resp.UpdateReady ?? false);
                 }
-                : null);
+                : null,
+            // bevel-ym0: Start ▸ "Restart to update" applies the downloaded package via the launcher.
+            applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl));
         // Start the background shell model's window side (subscribes to window events + starts the
         // reconcile loop) BEFORE the window manager's stream/poll, so its initial snapshot is
         // captured; then start the poll so events flow into the model. The installed-apps side
