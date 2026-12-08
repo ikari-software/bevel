@@ -436,6 +436,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             DataSource = _dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             DefaultTimeout = 3, // seconds; ADO command-level busy retry
+            Pooling = false,
         }.ToString();
 
         var conn = new SqliteConnection(cs);
