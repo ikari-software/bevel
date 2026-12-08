@@ -110,5 +110,5 @@ public class TaskbarComponentsPanelTests
 
     [AvaloniaFact]
     public void An_empty_panel_measures_without_throwing()
-        => Assert.Equal(0, Measured(300).Children.Count);
+        => Assert.Empty(Measured(300).Children);
 }

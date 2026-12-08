@@ -39,7 +39,7 @@ if [ -z "$VPK" ] && [ -x "$HOME/.dotnet/tools/vpk" ]; then VPK="$HOME/.dotnet/to
 
 # Both identities must be in the keychain; without them the packer would ship an unsigned pkg.
 for identity in "$APP_IDENTITY" "$INSTALL_IDENTITY"; do
-	if ! security find-identity -v -p codesigning 2>/dev/null | grep -qF "$identity"; then
+	if ! security find-identity -v -p basic 2>/dev/null | grep -qF "$identity"; then
 		echo "FATAL: signing identity not in the keychain: $identity" >&2
 		echo "      create/import the Developer ID Application + Installer certificates first" >&2
 		exit 1
