@@ -96,6 +96,50 @@ public sealed class SettingsMigrationTests : IDisposable
     }
 
     [Fact]
+    public async Task An_invalid_filerBar_does_not_shadow_a_legacy_folders_flag()
+    {
+        SeedLegacyJson("{ \"filerFoldersOpen\": true, \"filerBar\": \"bogus\" }");
+
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.SaveAsync();
+
+        Assert.Equal("Folders", service.Current.FilerBar);
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.Equal("Folders", doc.RootElement.GetProperty("filerBar").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("filerFoldersOpen", out _));
+    }
+
+    [Fact]
+    public async Task An_invalid_filerBar_without_a_legacy_flag_falls_back_to_none()
+    {
+        SeedLegacyJson("{ \"filerBar\": \"bogus\" }");
+
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.SaveAsync();
+
+        Assert.Equal("None", service.Current.FilerBar);
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.False(doc.RootElement.TryGetProperty("filerBar", out _));  // default is pruned
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(1.5)]
+    public async Task A_malformed_schema_version_does_not_crash_the_migration(double stored)
+    {
+        SeedLegacyJson($"{{ \"schemaVersion\": {stored.ToString(System.Globalization.CultureInfo.InvariantCulture)} }}");
+
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.SaveAsync();
+
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.Equal(SettingsService.CurrentSchemaVersion, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+    }
+
+    [Fact]
     public async Task A_newer_schema_version_is_preserved_not_downgraded()
     {
         // A blob written by a hypothetical future app (version 99 + an unknown key) must survive an

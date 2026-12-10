@@ -514,7 +514,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         // Stamp the schema version so every saved blob advertises its shape (bevel-4er2) — but never
         // DOWNGRADE one written by a newer app (MigrateRaw already lifted _raw to at least the current
         // version on load, and left an even-newer stamp intact).
-        var stored = _raw.TryGetValue(SchemaVersionKey, out var sv) && sv.ValueKind == JsonValueKind.Number ? sv.GetInt32() : 0;
+        var stored = StoredSchemaVersion();
         if (stored < CurrentSchemaVersion)
             _raw[SchemaVersionKey] = JsonSerializer.SerializeToElement(CurrentSchemaVersion, SettingsJsonContext.Default.Int32);
         SetOrPrune("themeId", _settings.ThemeId, d.ThemeId, SettingsJsonContext.Default.String);
@@ -617,6 +617,22 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     private const string SchemaVersionKey = "schemaVersion";
 
+    /// <summary>The Filer Bar selector is a string in Core because the enum lives in FileManager; only
+    /// these values have meaning (bevel-o6cc). Anything else is treated as "not set" rather than being
+    /// round-tripped and forever shadowing the legacy boolean.</summary>
+    private static readonly HashSet<string> ValidFilerBars =
+        new(StringComparer.Ordinal) { "None", "Folders", "Search", "History", "Favorites" };
+
+    /// <summary>Defensive read of a hand-edited/torn schema stamp: negative, fractional and oversized
+    /// numbers fall back to version 0 instead of throwing out of LoadAsync or indexing Migrations[-1].</summary>
+    private int StoredSchemaVersion()
+        => _raw.TryGetValue(SchemaVersionKey, out var v)
+           && v.ValueKind == JsonValueKind.Number
+           && v.TryGetInt32(out var version)
+           && version >= 0
+            ? version
+            : 0;
+
     /// <summary><c>Migrations[v]</c> upgrades a version-<c>v</c> blob in place to version-<c>(v+1)</c>. A blob
     /// with no <see cref="SchemaVersionKey"/> is treated as version 0. Each guards on the presence of the
     /// old/new keys so re-running is harmless.</summary>
@@ -640,12 +656,19 @@ public sealed class SettingsService : ISettingsService, IDisposable
         // non-default meaning; an absent/false flag was the info pane, which is the None bar.
         raw =>
         {
-            if (!raw.ContainsKey("filerBar")
-                && raw.TryGetValue("filerFoldersOpen", out var el)
-                && el.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            var legacy = raw.TryGetValue("filerFoldersOpen", out var el)
+                         && el.ValueKind is JsonValueKind.True or JsonValueKind.False;
+            var storedBar = raw.TryGetValue("filerBar", out var barEl) && barEl.ValueKind == JsonValueKind.String
+                ? barEl.GetString()
+                : null;
+            if (!ValidFilerBars.Contains(storedBar!))
             {
-                var bar = el.GetBoolean() ? "Folders" : "None";
-                raw["filerBar"] = JsonSerializer.SerializeToElement(bar, SettingsJsonContext.Default.String);
+                // An invalid stored value must NOT shadow the legacy flag and then be persisted as
+                // authoritative: that made the old Folders state unrecoverable (ce-review).
+                if (legacy && el.GetBoolean())
+                    raw["filerBar"] = JsonSerializer.SerializeToElement("Folders", SettingsJsonContext.Default.String);
+                else
+                    raw.Remove("filerBar");
             }
             raw.Remove("filerFoldersOpen");
         },
@@ -656,8 +679,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// we never downgrade — so forward-compat is preserved. Purely in-memory; persists on the next Save.</summary>
     private void MigrateRaw()
     {
-        var from = _raw.TryGetValue(SchemaVersionKey, out var v) && v.ValueKind == JsonValueKind.Number
-            ? v.GetInt32() : 0;
+        var from = StoredSchemaVersion();
         for (var ver = from; ver < CurrentSchemaVersion && ver < Migrations.Length; ver++)
             Migrations[ver](_raw);
         if (from < CurrentSchemaVersion)
@@ -715,7 +737,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             ShowHiddenFiles = GetBool("showHiddenFiles") ?? false,
             HideKnownExtensions = GetBool("hideKnownExtensions") ?? false,
             FilerLeftPaneWidth = GetInt("filerLeftPaneWidth") ?? 200,
-            FilerBar = GetString("filerBar") ?? "None",
+            FilerBar = GetString("filerBar") is { } bar && ValidFilerBars.Contains(bar) ? bar : "None",
             DefaultViewMode = GetString("defaultViewMode") ?? "LargeIcons",
             InfoPaneStyle = Enum.TryParse<InfoPaneStyle>(GetString("infoPaneStyle"), out var ips) ? ips : InfoPaneStyle.Auto,
             WorkAreaStrategy = Enum.TryParse<WorkAreaStrategy>(GetString("workAreaStrategy"), out var was)
