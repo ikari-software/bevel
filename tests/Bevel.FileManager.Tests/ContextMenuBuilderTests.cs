@@ -120,6 +120,35 @@ public sealed class ContextMenuBuilderTests
     }
 
     [AvaloniaFact]
+    public async Task File_menu_open_with_ignores_a_stale_completion_from_a_previous_selection()
+    {
+        var first = new TaskCompletionSource<IReadOnlyList<OpenWithHandler>>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var recent = new List<OpenWithHandler> { new("TextEdit", "/System/Applications/TextEdit.app", null, IsDefault: true) };
+        var calls = 0;
+        var actions = new ContextMenuActions
+        {
+            GetOpenWithHandlers = () => ++calls == 1
+                ? first.Task
+                : Task.FromResult<IReadOnlyList<OpenWithHandler>>(recent),
+            OpenWithApp = _ => { },
+        };
+        var openWith = new MenuItem { Header = "Open _With…" };
+        ContextMenuBuilder.PopulateOpenWith(openWith, isFolder: false, actions, repopulateEachOpen: true);
+
+        openWith.RaiseEvent(new RoutedEventArgs(MenuItem.SubmenuOpenedEvent));   // selection A (slow)
+        openWith.RaiseEvent(new RoutedEventArgs(MenuItem.SubmenuOpenedEvent));   // selection B (fast)
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("TextEdit (default)", (string?)openWith.Items.OfType<MenuItem>().Single().Header);
+
+        first.SetResult(new List<OpenWithHandler> { new("Xcode", "/Applications/Xcode.app") });
+        await first.Task;
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal("TextEdit (default)", (string?)openWith.Items.OfType<MenuItem>().Single().Header);
+    }
+
+    [AvaloniaFact]
     public void File_menu_open_with_is_disabled_without_a_handler_source()
     {
         var openWith = new MenuItem { Header = "Open _With…" };

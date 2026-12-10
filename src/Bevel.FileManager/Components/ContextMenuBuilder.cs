@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Bevel.Core.Vfs;
 using Bevel.Pal.Abstractions;
 
@@ -142,29 +143,40 @@ public static class ContextMenuBuilder
         {
             openWith.Items.Add(new MenuItem { Header = "(loading…)", IsEnabled = false }); // keeps the submenu arrow
             var populated = false;
+            var generation = 0;
             openWith.SubmenuOpened += async (_, _) =>
             {
                 if (populated && !repopulateEachOpen) return;
                 populated = true;
 
+                // The File menu outlives the selection (bevel-onyp item 4): a slow LaunchServices
+                // query for the previous selection must not repopulate the menu for the new one.
+                var request = ++generation;
                 IReadOnlyList<OpenWithHandler> handlers;
                 try { handlers = await actions.GetOpenWithHandlers(); }
                 catch { handlers = Array.Empty<OpenWithHandler>(); }
 
-                openWith.Items.Clear();
-                if (handlers.Count == 0)
+                void Apply()
                 {
-                    openWith.Items.Add(new MenuItem { Header = "(no applications)", IsEnabled = false });
-                    return;
+                    if (request != generation) return;
+                    openWith.Items.Clear();
+                    if (handlers.Count == 0)
+                    {
+                        openWith.Items.Add(new MenuItem { Header = "(no applications)", IsEnabled = false });
+                        return;
+                    }
+                    foreach (var handler in handlers)
+                    {
+                        var item = new MenuItem { Header = handler.IsDefault ? $"{handler.AppName} (default)" : handler.AppName };
+                        if (handler.IsDefault) item.FontWeight = BoldWeight;
+                        var captured = handler;
+                        item.Click += (_, _) => actions.OpenWithApp(captured);
+                        openWith.Items.Add(item);
+                    }
                 }
-                foreach (var handler in handlers)
-                {
-                    var item = new MenuItem { Header = handler.IsDefault ? $"{handler.AppName} (default)" : handler.AppName };
-                    if (handler.IsDefault) item.FontWeight = BoldWeight;
-                    var captured = handler;
-                    item.Click += (_, _) => actions.OpenWithApp(captured);
-                    openWith.Items.Add(item);
-                }
+
+                if (Dispatcher.UIThread.CheckAccess()) Apply();
+                else Dispatcher.UIThread.Post(Apply);
             };
         }
         else openWith.IsEnabled = false;
