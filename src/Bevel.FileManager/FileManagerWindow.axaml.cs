@@ -1024,15 +1024,10 @@ public partial class FileManagerWindow : BevelWindow
                 var pending = new List<IVfsNode>(UiCoalesceRows);
                 var flushClock = System.Diagnostics.Stopwatch.StartNew();
                 var firstFlush = true;
-                await foreach (var batch in VfsBatchReader.ReadBatchesAsync(_vfsRoot, path, CurrentEnumerateOptions(), ListBatchSize, ct))
-                {
-                    pending.AddRange(batch);
-                    // First flush is one producer batch (the first-200-rows target). After that,
-                    // coalesce: a Reset re-realizes the visible rows, and 196 of them cost 12x one
-                    // coalesced flush (bevel-b8t). A 16 ms budget keeps a slow volume responsive.
-                    if (!firstFlush && pending.Count < UiCoalesceRows && flushClock.ElapsedMilliseconds < UiFlushBudgetMs)
-                        continue;
 
+                async Task FlushAsync()
+                {
+                    if (pending.Count == 0) return;
                     // Discard a stale batch: a newer navigation cancelled ct and reset the view while
                     // this one was in flight (or while we yielded) — painting it would put THIS folder's
                     // items into the NEW folder's list (ce-review: adversarial+frontend-races).
@@ -1051,15 +1046,43 @@ public partial class FileManagerWindow : BevelWindow
                     await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
                     ct.ThrowIfCancellationRequested();
                 }
-                if (pending.Count > 0)
+
+                await using var batches = VfsBatchReader
+                    .ReadBatchesAsync(_vfsRoot, path, CurrentEnumerateOptions(), ListBatchSize, ct)
+                    .GetAsyncEnumerator(ct);
+
+                // A single async enumerator must never have two MoveNextAsync calls in flight: hold
+                // the pending move across a deadline flush instead of starting another one.
+                Task<bool>? next = null;
+                while (true)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    ItemView.AddItems(pending);
-                    count += pending.Count;
-                    foreach (var node in pending)
-                        if (node.Size.HasValue) totalSize += node.Size.Value;
-                    StatusBar.UpdateObjectCount(count);
+                    // The budget needs a TIMER, not just a check when the next batch lands: a slow
+                    // volume that stalls after a small batch used to leave those rows invisible
+                    // indefinitely (ce-review). Race the next batch against the remaining budget.
+                    next ??= batches.MoveNextAsync().AsTask();
+                    var remainingMs = firstFlush ? 0 : UiFlushBudgetMs - flushClock.ElapsedMilliseconds;
+                    if (remainingMs > 0)
+                    {
+                        var deadline = Task.Delay((int)remainingMs, ct);
+                        if (await Task.WhenAny(next, deadline) == deadline && !next.IsCompleted)
+                        {
+                            await FlushAsync();
+                            continue;   // still awaiting the SAME move on the next iteration
+                        }
+                    }
+                    var hasNext = await next;
+                    next = null;
+                    if (!hasNext) break;
+
+                    pending.AddRange(batches.Current);
+                    // First flush is one producer batch (the first-200-rows target). After that,
+                    // coalesce: a Reset re-realizes the visible rows, and 196 of them cost 12x one
+                    // coalesced flush (bevel-b8t).
+                    if (!firstFlush && pending.Count < UiCoalesceRows && flushClock.ElapsedMilliseconds < UiFlushBudgetMs)
+                        continue;
+                    await FlushAsync();
                 }
+                await FlushAsync();   // final partial batch
             }
             catch (KeyNotFoundException)
             {

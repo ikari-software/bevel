@@ -177,6 +177,25 @@ public sealed class FilerEnumerationThreadTests
         Assert.True(childrenWhenMarkerRan < 128, $"marker ran only after {childrenWhenMarkerRan} children: the batches were added in one dispatcher job");
     }
 
+    // ── the 16 ms budget is a deadline, not "whenever the next batch arrives" ─
+
+    [AvaloniaFact]
+    public void A_stalled_producer_cannot_hide_an_unflushed_batch_beyond_the_budget()
+    {
+        var (win, provider, _) = BuildWindow();
+        var load = Invoke(win, "LoadDirectory", RecordingVfsProvider.Path("/stall"));
+
+        // The first batch flushes at once; the second arrives within the same 16 ms window and is
+        // coalesced. The provider then blocks before the third, so ONLY a scheduled flush makes
+        // those 512 rows visible before the gate is released.
+        PumpUntil(() => Rows(win).Length >= 2 * FileManagerWindow.ListBatchSize);
+        Assert.False(load.IsCompleted, "the test did not actually stall the producer");
+
+        provider.ReleaseGate();
+        PumpUntil(load);
+        Assert.Equal(3 * FileManagerWindow.ListBatchSize, Rows(win).Length);
+    }
+
     // ── a superseded listing never paints (review #3, #4) ──────────────────
 
     [AvaloniaFact]

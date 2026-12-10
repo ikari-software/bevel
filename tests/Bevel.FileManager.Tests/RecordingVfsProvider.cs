@@ -64,6 +64,9 @@ internal sealed class RecordingVfsProvider : IVfsProvider
         "/slow" => Dirs("slow", 40).Concat(Files("slow", 60)).ToArray(),
         "/gated" => Files("gated-a", FileManagerWindow.ListBatchSize)
             .Concat(Files("gated-b", FileManagerWindow.ListBatchSize)).ToArray(),
+        // Two quick batches, then a stall before the third: proves the 16 ms flush budget is a
+        // scheduled deadline, not just a check performed when the next batch happens to arrive.
+        "/stall" => Enumerable.Range(0, 3).SelectMany(b => Files($"stall{b}-", FileManagerWindow.ListBatchSize)).ToArray(),
         "/many" => Files("many", 4 * FileManagerWindow.ListBatchSize),
         "/manydirs" => Dirs("many", 128),
         "/stale" => Files("stale", 2 * FileManagerWindow.ListBatchSize),
@@ -87,7 +90,8 @@ internal sealed class RecordingVfsProvider : IVfsProvider
             var names = Names(name);
             for (var i = 0; i < names.Length; i++)
             {
-                if (name == "/gated" && i == FileManagerWindow.ListBatchSize)
+                if ((name == "/gated" && i == FileManagerWindow.ListBatchSize)
+                    || (name == "/stall" && i == 2 * FileManagerWindow.ListBatchSize))
                     _gate.Wait(TimeSpan.FromSeconds(10), ct);
                 ct.ThrowIfCancellationRequested();
                 lock (Threads) Threads.Add(Environment.CurrentManagedThreadId);
