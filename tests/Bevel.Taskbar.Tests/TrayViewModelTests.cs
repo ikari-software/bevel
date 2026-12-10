@@ -274,7 +274,9 @@ public class TrayViewModelTests
         // The grant arrives mid-session: the SAME item is re-delivered live, at full native resolution.
         host.RaiseUpdated(new TrayItem(new TrayItemId("5:50"), "Battery", IconPng: live, IsLive: true,
             Bounds: new PalRect(0, 0, 22, 22)));
-        await PumpUntil(() => item.IsLive);
+        // IsLive flips before the replacement PNG is decoded on a loaded CI runner; wait for the
+        // full-resolution bitmap too, or the assertion races the decode and reads the old 16x16.
+        await PumpUntil(() => item.IsLive && item.IconSource?.PixelSize == new Avalonia.PixelSize(44, 44));
 
         Assert.True(item.IsLive);
         Assert.Equal(new Avalonia.PixelSize(44, 44), item.IconSource!.PixelSize);   // not stuck at 16x16

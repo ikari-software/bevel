@@ -348,7 +348,10 @@ public sealed class FilerEnumerationThreadTests
         Assert.Equal("60 Files, 40 Folders", dialog.ContainsValue.Text);   // the /top fixture: 40 folders + 60 files
     }
 
-    [Fact]
+    // These must run on Avalonia's DEDICATED dispatcher thread. A plain [Fact] async test runs on a
+    // pool thread that Task.Run can reuse as soon as the test awaits, making "off the UI thread"
+    // fail spuriously even though the enumeration is correctly on the pool.
+    [AvaloniaFact]
     public async Task SearchService_walk_enumerates_off_the_UI_thread()
     {
         var provider = new RecordingVfsProvider();
@@ -368,7 +371,7 @@ public sealed class FilerEnumerationThreadTests
         Assert.Equal(60, results.Count);
     }
 
-    [Fact]
+    [AvaloniaFact]
     public async Task FileManagerController_free_name_scan_enumerates_off_the_UI_thread()
     {
         var provider = new RecordingVfsProvider { Writable = true };   // no mutator = no scan at all
@@ -386,7 +389,7 @@ public sealed class FilerEnumerationThreadTests
         Assert.DoesNotContain(ui, provider.Threads);
     }
 
-    [Fact]
+    [AvaloniaFact]
     public async Task FileManagerController_free_name_scan_for_file_enumerates_off_the_UI_thread()
     {
         var provider = new RecordingVfsProvider { Writable = true };   // no mutator = no scan at all
