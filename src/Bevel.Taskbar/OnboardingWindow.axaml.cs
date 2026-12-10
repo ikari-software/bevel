@@ -326,7 +326,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     private static string DeniedHint(ShellPermission p) => p switch
     {
-        ShellPermission.Accessibility => "Grant Accessibility (to BevelHelper) in System Settings to enable window management. No restart required.",
+        ShellPermission.Accessibility => MacOSPermissionGuidance.Current.AccessibilityDeniedHint,
         ShellPermission.ScreenRecording => "Grant Screen Recording (to BevelHelper) for live window titles and tray icon mirroring. Takes effect after a relaunch.",
         ShellPermission.FullDiskAccess => "Grant Full Disk Access (to BevelHelper) so the Filer can read every folder it shows.",
         ShellPermission.AppleEvents => "Grant Apple Events (to BevelHelper) so other apps can script Bevel.",
@@ -922,9 +922,18 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         if (!OperatingSystem.IsMacOS()) return;
 
+        // Accessibility routes through the broker so the macOS 27.3 split-pane handling stays in one
+        // place. The request path does not prompt; it opens Accessibility before 27.3 and System &
+        // App Protection Override from 27.3 onward. The other permissions keep their direct links.
+        if (permission == ShellPermission.Accessibility && _permissionBroker is not null)
+        {
+            _ = _permissionBroker.RequestAsync(permission);
+            return;
+        }
+
         var pane = permission switch
         {
-            ShellPermission.Accessibility => "Privacy_Accessibility",
+            ShellPermission.Accessibility => MacOSPermissionGuidance.Current.AccessibilityPaneAnchor,
             ShellPermission.ScreenRecording => "Privacy_ScreenCapture",
             ShellPermission.FullDiskAccess => "Privacy_AllFiles",
             ShellPermission.AppleEvents => "Privacy_AppleEvents",

@@ -14,10 +14,11 @@ namespace Bevel.FileManager.Tests;
 ///   /slow       the same shape, "slow"-prefixed; blocks BEFORE its first entry until <see cref="ReleaseSlow"/>
 ///   /failslow   blocks until <see cref="ReleaseSlow"/>, then throws DirectoryNotFoundException
 ///   /fail       throws DirectoryNotFoundException immediately
-///   /gated      32 files "gated-a…", then blocks (cancellably) until <see cref="ReleaseGate"/>, then 32 "gated-b…"
-///   /many       128 files (exactly 4 batches of 32 — all fit the reader's 4-slot channel)
+///   /gated      one batch of "gated-a…" files, then blocks (cancellably) until <see cref="ReleaseGate"/>,
+///               then one batch of "gated-b…"
+///   /many       4 batches of FileManagerWindow.ListBatchSize (all fit the reader's 4-slot channel)
 ///   /manydirs   128 folders
-///   /stale      64 "stale"-prefixed files (2 batches)
+///   /stale      2 batches of FileManagerWindow.ListBatchSize
 ///   /staledirs  64 "stale"-prefixed folders
 ///   /empty      nothing
 /// </summary>
@@ -61,10 +62,14 @@ internal sealed class RecordingVfsProvider : IVfsProvider
     {
         "/top" => Dirs("", 40).Concat(Files("", 60)).ToArray(),
         "/slow" => Dirs("slow", 40).Concat(Files("slow", 60)).ToArray(),
-        "/gated" => Files("gated-a", 32).Concat(Files("gated-b", 32)).ToArray(),
-        "/many" => Files("many", 128),
+        "/gated" => Files("gated-a", FileManagerWindow.ListBatchSize)
+            .Concat(Files("gated-b", FileManagerWindow.ListBatchSize)).ToArray(),
+        // Two quick batches, then a stall before the third: proves the 16 ms flush budget is a
+        // scheduled deadline, not just a check performed when the next batch happens to arrive.
+        "/stall" => Enumerable.Range(0, 3).SelectMany(b => Files($"stall{b}-", FileManagerWindow.ListBatchSize)).ToArray(),
+        "/many" => Files("many", 4 * FileManagerWindow.ListBatchSize),
         "/manydirs" => Dirs("many", 128),
-        "/stale" => Files("stale", 64),
+        "/stale" => Files("stale", 2 * FileManagerWindow.ListBatchSize),
         "/staledirs" => Dirs("stale", 64),
         _ => Array.Empty<string>(),
     };
@@ -85,7 +90,9 @@ internal sealed class RecordingVfsProvider : IVfsProvider
             var names = Names(name);
             for (var i = 0; i < names.Length; i++)
             {
-                if (name == "/gated" && i == 32) _gate.Wait(TimeSpan.FromSeconds(10), ct);
+                if ((name == "/gated" && i == FileManagerWindow.ListBatchSize)
+                    || (name == "/stall" && i == 2 * FileManagerWindow.ListBatchSize))
+                    _gate.Wait(TimeSpan.FromSeconds(10), ct);
                 ct.ThrowIfCancellationRequested();
                 lock (Threads) Threads.Add(Environment.CurrentManagedThreadId);
                 var entry = names[i];

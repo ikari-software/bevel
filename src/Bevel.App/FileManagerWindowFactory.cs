@@ -27,15 +27,20 @@ public sealed class FileManagerWindowFactory
     private readonly IConflictHandler _conflictHandler;
     private readonly FileManagerWindowRegistry _registry;
     private readonly IFileOpener _fileOpener;
+    private readonly IIconProvider _icons;
+    private readonly IThumbnailProvider _thumbnails;
 
     public FileManagerWindowFactory(VfsRoot vfsRoot, ISettingsService settings, IConflictHandler conflictHandler,
-        FileManagerWindowRegistry registry, IFileOpener fileOpener)
+        FileManagerWindowRegistry registry, IFileOpener fileOpener, IIconProvider icons,
+        IThumbnailProvider thumbnails)
     {
         _vfsRoot = vfsRoot;
         _settings = settings;
         _conflictHandler = conflictHandler;
         _registry = registry;
         _fileOpener = fileOpener;
+        _icons = icons;
+        _thumbnails = thumbnails;
     }
 
     /// <summary>
@@ -59,6 +64,7 @@ public sealed class FileManagerWindowFactory
         window.SetVfsRoot(_vfsRoot);
         window.SetSettingsService(_settings);
         window.SetFileOpener(_fileOpener); // double-click / Open a file -> OS default handler
+        window.SetImageProviders(_icons, _thumbnails); // real bundle icons + Thumbnails previews (bevel-ioxx)
         window.SetSearchService(new SearchService(_vfsRoot)); // Find/Search shares the app VfsRoot
         // Open in the user's chosen default view (Folder Options), set BEFORE the single navigation so
         // the start directory streams straight into the right view. The ViewMode enum lives in

@@ -31,6 +31,7 @@ public partial class FileManagerWindow : BevelWindow
     public void SetFileOpener(Bevel.Pal.Abstractions.IFileOpener opener) => _fileOpener = opener;
     private readonly ItemContextMenu _itemMenu = new();
     private readonly FolderContextMenu _folderMenu = new();
+    private ContextMenuActions? _contextActions;
 
     /// <summary>
     /// One open browsing session (bevel-6j9): its own <see cref="FileManagerController"/> (hence
@@ -90,7 +91,7 @@ public partial class FileManagerWindow : BevelWindow
         Toolbar.BackButton.Click += (_, _) => _controller?.GoBack();
         Toolbar.ForwardButton.Click += (_, _) => _controller?.GoForward();
         Toolbar.UpButton.Click += (_, _) => _controller?.GoUp();
-        Toolbar.History.Click += (_, _) => ShowHistoryFlyout(Toolbar.History);
+        Toolbar.History.Click += (_, _) => ToggleBar(FilerBarKind.History);
         Toolbar.MoveTo.Click += (_, _) => _ = MoveToFolderAsync();
         Toolbar.CopyTo.Click += (_, _) => _ = CopyToFolderAsync();
 
@@ -99,6 +100,7 @@ public partial class FileManagerWindow : BevelWindow
         Toolbar.ViewSmallIcons.Click += (_, _) => SetView(ViewMode.SmallIcons);
         Toolbar.ViewList.Click += (_, _) => SetView(ViewMode.List);
         Toolbar.ViewDetails.Click += (_, _) => SetView(ViewMode.Details);
+        Toolbar.ViewThumbnails.Click += (_, _) => SetView(ViewMode.Thumbnails);
 
         // Mutating actions (bevel-o2t): toolbar + item view -> controller
         Toolbar.Cut.Click += (_, _) => CutSelection();
@@ -111,17 +113,35 @@ public partial class FileManagerWindow : BevelWindow
 
         // Right-click context menus (FM-080/081) share one action set wired to the controller.
         ItemView.ItemContextRequested += OnItemContextRequested;
-        var contextActions = BuildContextActions();
-        _itemMenu.SetActions(contextActions);
-        _folderMenu.SetActions(contextActions);
+        _contextActions = BuildContextActions();
+        _itemMenu.SetActions(_contextActions);
+        _folderMenu.SetActions(_contextActions);
 
-        // Address bar
+        // Address bar. MRU is this tab's session history, newest first, de-duplicated (bevel-c11a);
+        // a persisted log lives in the History bar, so the dropdown needs no second store.
+        AddressBar.RecentProvider = () => (_controller?.HistoryMenu
+                .Select(e => e.Path)
+                .Reverse()
+                .Distinct()
+                .Take(25)
+                .Select(p => p.ToString())
+                .ToArray())
+            ?? Array.Empty<string>();
         AddressBar.AddressNavigated += (_, path) => NavigateTo(path);
 
-        // Tree selection
-        TreeView.SelectionChanged += TreeView_SelectedItemChanged;
-        // Type-ahead in the folder tree (bevel-psro): shared TypeToFind over the visible nodes.
-        Components.TreeTypeAhead.Attach(TreeView, new Bevel.Core.Input.TypeToFind(() => _treeTypeClock.ElapsedMilliseconds));
+        // Folders bar (bevel-o6cc child 2): the tree is a self-contained component; navigation and
+        // type-ahead are the only things the window adds.
+        FolderTree.NavigateRequested += path => _controller?.NavigateTo(ToNavigablePath(path));
+        Components.TreeTypeAhead.Attach(FolderTree.TreeView, new Bevel.Core.Input.TypeToFind(() => _treeTypeClock.ElapsedMilliseconds));
+        _favoritesBar.NavigateRequested += path => _controller?.NavigateTo(path);
+        _favoritesBar.RenameRequested += (path, name) => _ = RenameFavoriteAsync(path, name);
+        _historyBar.NavigateRequested += path => _controller?.NavigateTo(path);
+
+        // Search bar: the same SearchPane the old top dock hosted, now a bar. Its own header is
+        // hidden because the FilerBar title bar supplies "Search" and the close button.
+        SearchPane.ShowHeader = false;
+        SearchPane.SearchRequested += OnSearchRequested;
+        SearchPane.CloseRequested += (_, _) => ShowBar(FilerBarKind.None);
 
         // Item activation (double-click / Enter on folder)
         ItemView.ItemActivated += OnItemActivated;
@@ -140,14 +160,13 @@ public partial class FileManagerWindow : BevelWindow
         TabStrip.TabSelected += SwitchToTabId;
         TabStrip.TabCloseRequested += CloseTabId;
 
-        // Folders toggle: swap InfoPane <-> FilerPane (tree)
-        Toolbar.Folders.Click += (_, _) => ToggleFolders();
+        // Bar toggles: each toolbar button shows its bar, or closes it back to the info pane.
+        Toolbar.Folders.Click += (_, _) => ToggleBar(FilerBarKind.Folders);
         Toolbar.Search.Click += (_, _) => ToggleSearchPane();
-        SearchPane.SearchRequested += OnSearchRequested;
-        SearchPane.CloseRequested += (_, _) => ToggleSearchPane();
         // bevel-ze3o: persist the per-folder view+sort whenever the user changes the sort.
         ItemView.SortChanged += SaveFolderViewState;
-        FilerPane.CloseClicked += (_, _) => ToggleFolders();
+        FilerPane.CloseClicked += (_, _) => ShowBar(FilerBarKind.None);
+        BuildFilerBarMenu();
 
         // Left-pane splitter (bevel-xw12): drag to resize the pane; the width is persisted.
         LeftSplitter.PointerPressed += OnSplitterPressed;
@@ -155,7 +174,18 @@ public partial class FileManagerWindow : BevelWindow
         LeftSplitter.PointerReleased += OnSplitterReleased;
     }
 
-    bool _showTree;
+    // The bar currently shown in the left column (bevel-o6cc). None means the InfoPane, matching
+    // the pre-bar Filer; the info pane's own Off style still collapses the whole column.
+    FilerBarKind _bar = FilerBarKind.None;
+    private readonly FolderTreeView FolderTree = new();
+    private readonly FavoritesBar _favoritesBar = new();
+    private readonly HistoryBar _historyBar = new();
+    internal FavoritesBar FavoritesBarForTest => _favoritesBar;
+    internal HistoryBar HistoryBarForTest => _historyBar;
+    private readonly Dictionary<FilerBarKind, MenuItem> _barMenuItems = new();
+    /// <summary>The one SearchPane; hosted by the Search bar (bevel-o6cc child 4). Kept as a field
+    /// so existing tests and the window's search code have the same seam as before.</summary>
+    private readonly SearchPane SearchPane = new();
     int _leftPaneWidth = 200;
     bool _draggingSplitter;
     double _dragStartX;
@@ -169,77 +199,115 @@ public partial class FileManagerWindow : BevelWindow
 
     private SearchService? _searchService;
     private CancellationTokenSource? _searchCts;
+    // True while search RESULTS own the item list (bevel-onyp item 3). Set on every search request,
+    // cleared when the pane closes or the directory changes. The watcher debounce checks this (not just
+    // SearchPane.IsVisible) so a search started without toggling the pane is still protected.
+    private bool _searchActive;
 
     /// <summary>Injected by the composition root / window factory so search shares the app VfsRoot.</summary>
     public void SetSearchService(SearchService searchService) => _searchService = searchService;
 
-    /// <summary>Opens the Find pane and focuses it — the target for the Start menu's "Search ▸ For Files
-    /// or Folders" (bevel-x6pv). Idempotent: if it's already open this just refocuses it.</summary>
+    /// <summary>Real icons and content previews (bevel-ioxx). Both providers come from DI; a window
+    /// without them keeps the theme's vector glyphs everywhere.</summary>
+    public void SetImageProviders(Bevel.Pal.Abstractions.IIconProvider icons,
+        Bevel.Pal.Abstractions.IThumbnailProvider thumbnails)
+        => ItemView.SetImageLoaders(new Bevel.UI.IconLoader(icons), thumbnails);
+
+    /// <summary>Opens the Search bar and focuses it — the target for the Start menu's "Search ▸ For
+    /// Files or Folders" (bevel-x6pv). Idempotent: if it's already showing this just refocuses it.</summary>
     public void BeginSearch()
     {
-        if (!SearchPane.IsVisible) SearchPane.IsVisible = true;
+        ShowBar(FilerBarKind.Search);
         SearchPane.Focus();
     }
 
-    /// <summary>Show/hide the Find pane (Search toolbar button, F3, Ctrl+F, Edit&gt;Find Files).
+    /// <summary>Toggle the Search bar (Search toolbar button, F3, Ctrl+F, Edit&gt;Find Files).
     /// Closing cancels any running search and restores the normal directory listing.</summary>
-    void ToggleSearchPane()
+    void ToggleSearchPane() => ToggleBar(FilerBarKind.Search);
+
+    /// <summary>Show a Filer Bar (bevel-o6cc). Leaving the Search bar cancels the search and restores
+    /// the folder listing; the chosen bar is persisted per user. Calling with the current bar is
+    /// harmless and just re-syncs the pane.</summary>
+    public void ShowBar(FilerBarKind kind) => SetBar(kind, persist: true);
+
+    /// <summary>Toolbar/menu toggle: re-selecting the active bar closes it back to the info pane.</summary>
+    void ToggleBar(FilerBarKind kind) => SetBar(_bar == kind ? FilerBarKind.None : kind, persist: true);
+
+    void SetBar(FilerBarKind kind, bool persist)
     {
-        SearchPane.IsVisible = !SearchPane.IsVisible;
-        if (SearchPane.IsVisible)
+        var changed = _bar != kind;
+        if (changed && _bar == FilerBarKind.Search)
         {
-            SearchPane.Focus();
-        }
-        else
-        {
+            _searchActive = false;
             _searchCts?.Cancel();
             SearchPane.Reset();
             _controller?.Refresh();   // drop search results, reload the current folder
         }
+        _bar = kind;
+        if (kind != FilerBarKind.None)
+        {
+            FilerPane.Title = kind.ToString();
+            FilerPane.Content = kind switch
+            {
+                FilerBarKind.Folders => FolderTree,
+                FilerBarKind.Search => SearchPane,
+                FilerBarKind.History => _historyBar,
+                FilerBarKind.Favorites => _favoritesBar,
+                _ => null,
+            };
+        }
+        foreach (var (k, item) in _barMenuItems) item.IsChecked = k == kind;
+        UpdateLeftColumn();
+        if (persist && changed && _settings is not null)
+            _ = _settings.UpdateAsync(s => s.FilerBar = kind.ToString());
     }
 
     async void OnSearchRequested(object? sender, string query)
     {
         if (_searchService is null || _controller is null) return;
+        _searchActive = true;
         _searchCts?.Cancel();
         _searchCts = new CancellationTokenSource();
         var ct = _searchCts.Token;
 
         SearchPane.SetStatus("Searching...");
         var results = new List<IVfsNode>();
+        ItemView.ResetItems();
+        var batch = new List<IVfsNode>(64);
         try
         {
             await foreach (var node in _searchService.SearchAsync(_controller.CurrentDirectory, query, ct: ct))
             {
                 // A match already in flight when the search was cancelled (pane closed, new query,
                 // navigation) must not paint: it would replace the refreshed listing with stale results.
-                // Latent; it surfaced once bevel-2vls moved the search's folder reads onto the pool.
                 if (ct.IsCancellationRequested) return;
                 results.Add(node);
-                ItemView.Items = results.ToArray();   // rebuild as matches stream in
+                batch.Add(node);
+                if (batch.Count == 64)
+                {
+                    ItemView.AddItems(batch.ToArray());   // bevel-onyp item 3: batch, not one Reset per match
+                    batch.Clear();
+                }
             }
         }
         catch (OperationCanceledException) { return; }
         if (ct.IsCancellationRequested) return;
+        if (batch.Count > 0) ItemView.AddItems(batch.ToArray());
         SearchPane.SetResultCount(results.Count);
     }
 
     private bool _infoPaneOff;
 
-    void ToggleFolders()
-    {
-        _showTree = !_showTree;
-        UpdateLeftColumn();
-        _ = _settings?.UpdateAsync(s => s.FilerFoldersOpen = _showTree);
-    }
-
-    /// <summary>Shows the folders tree, the info pane, or nothing (info style = Off), and collapses the
-    /// whole left column + splitter when neither is shown so the item view gets the full width.</summary>
+    /// <summary>Shows the chosen Filer Bar, or the info pane for <see cref="FilerBarKind.None"/>
+    /// (nothing when the info style is Off), collapsing the whole left column + splitter when the
+    /// info style is Off so the item view gets the full width.</summary>
     void UpdateLeftColumn()
     {
-        var showLeft = _showTree || !_infoPaneOff;
-        InfoPane.IsVisible = !_showTree && !_infoPaneOff;
-        FilerPane.IsVisible = _showTree;
+        var showBar = _bar != FilerBarKind.None;
+        var showInfo = !showBar && !_infoPaneOff;
+        var showLeft = showBar || showInfo;
+        InfoPane.IsVisible = showInfo;
+        FilerPane.IsVisible = showBar;
         LeftSplitter.IsVisible = showLeft;
         // Clamp a persisted width against the live window so a value saved in a wide window can't crush the
         // item view in a narrower one. Bounds is 0 before the first layout — skip until it has been measured.
@@ -291,6 +359,7 @@ public partial class FileManagerWindow : BevelWindow
         var style = ResolveInfoPaneStyle(_settings?.Current.InfoPaneStyle ?? Bevel.Core.InfoPaneStyle.Auto);
         InfoPane.Style = style;
         _infoPaneOff = style == Bevel.Core.InfoPaneStyle.Off;
+        _historyBar.Refresh();   // visits from sibling windows arrive via the settings fan-out
         // Set the app-wide extension flag HERE too, not only in App's settings.Changed handler — so the
         // reload below always sees the right value regardless of handler ordering (and so a window without
         // that App handler, e.g. in tests, still applies it). Idempotent.
@@ -317,34 +386,9 @@ public partial class FileManagerWindow : BevelWindow
         MenuBar.NewWindow.Click += (_, _) => NewWindow();
         MenuBar.NewTab.Click += (_, _) => NewTab();
         MenuBar.Open.Click += (_, _) => { if (ItemView.SelectedItem is { } item) OnItemActivated(this, new ItemActivatedEventArgs(item)); };
-        // bevel-onyp item 4: menu-bar Open With was enabled but inert — wire it to the same handler
-        // pipeline as the context menu (populate the submenu on first open).
-        MenuBar.OpenWithItem.SubmenuOpened += async (_, _) =>
-        {
-            MenuBar.OpenWithItem.Items.Clear();
-            MenuBar.OpenWithItem.Items.Add(new MenuItem { Header = "(loading…)", IsEnabled = false });
-            IReadOnlyList<Bevel.Pal.Abstractions.OpenWithHandler> handlers;
-            try { handlers = await GetOpenWithHandlersAsync(); }
-            catch { handlers = System.Array.Empty<Bevel.Pal.Abstractions.OpenWithHandler>(); }
-            MenuBar.OpenWithItem.Items.Clear();
-            if (handlers.Count == 0)
-            {
-                MenuBar.OpenWithItem.Items.Add(new MenuItem { Header = "(no applications)", IsEnabled = false });
-                return;
-            }
-            foreach (var handler in handlers)
-            {
-                var item = new MenuItem { Header = handler.IsDefault ? $"{handler.AppName} (default)" : handler.AppName };
-                if (handler.IsDefault) item.FontWeight = Avalonia.Media.FontWeight.Bold;
-                var captured = handler;
-                item.Click += (_, _) =>
-                {
-                    if (LocalPathOfSelected() is { } local && _fileOpener is not null)
-                        _ = OpenWithAsync(local, captured.AppPath);
-                };
-                MenuBar.OpenWithItem.Items.Add(item);
-            }
-        };
+        // bevel-onyp item 4: menu-bar Open With shares the context menu's PopulateOpenWith; the File
+        // menu outlives selections, so it repopulates on every open.
+        ContextMenuBuilder.PopulateOpenWith(MenuBar.OpenWithItem, isFolder: false, _contextActions!, repopulateEachOpen: true);
         MenuBar.MoveToFolder.Click += (_, _) => _ = MoveToFolderAsync();
         MenuBar.CopyToFolder.Click += (_, _) => _ = CopyToFolderAsync();
         MenuBar.Delete.Click += (_, _) => _ = DeleteSelectionAsync(toTrash: true);
@@ -377,6 +421,7 @@ public partial class FileManagerWindow : BevelWindow
         MenuBar.ViewSmallIcons.Click += (_, _) => SetView(ViewMode.SmallIcons);
         MenuBar.ViewList.Click += (_, _) => SetView(ViewMode.List);
         MenuBar.ViewDetails.Click += (_, _) => SetView(ViewMode.Details);
+        MenuBar.ViewThumbnails.Click += (_, _) => SetView(ViewMode.Thumbnails);
         MenuBar.Refresh.Click += (_, _) => _controller?.Refresh();
 
         // Go
@@ -425,6 +470,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         RebuildFavoritesMenu();
         RefreshInfoPaneLinks();
+        _favoritesBar.Refresh();
     }
 
     /// <summary>
@@ -589,8 +635,8 @@ public partial class FileManagerWindow : BevelWindow
     public void SetSettingsService(Core.ISettingsService settings)
     {
         _settings = settings;
-        // Restore the persisted left-pane state (bevel-xw12): which pane is showing + its width.
-        _showTree = settings.Current.FilerFoldersOpen;
+        // Restore the persisted left-pane state (bevel-xw12): which bar is showing + its width.
+        _bar = System.Enum.TryParse<FilerBarKind>(settings.Current.FilerBar, out var bar) ? bar : FilerBarKind.None;
         _leftPaneWidth = System.Math.Max(LeftPaneMinWidth, settings.Current.FilerLeftPaneWidth);
         // The initial listing reflects these inputs, so a later layout-only fan-out is correctly a no-op.
         _lastListingInputs = (settings.Current.ShowHiddenFiles, settings.Current.HideKnownExtensions);
@@ -599,93 +645,41 @@ public partial class FileManagerWindow : BevelWindow
         var style = ResolveInfoPaneStyle(settings.Current.InfoPaneStyle);
         InfoPane.Style = style;
         _infoPaneOff = style == Bevel.Core.InfoPaneStyle.Off;
-        UpdateLeftColumn();
+        _favoritesBar.SetSettingsService(settings);
+        _historyBar.SetSettingsService(settings);
+        if (_vfsRoot is not null) SetTreeRoot(_vfsRoot);
+        SetBar(_bar, persist: false);
     }
 
     public void SetVfsRoot(VfsRoot root)
     {
         _vfsRoot = root;
+        AddressBar.SetVfsRoot(root);   // address path completion (bevel-c11a)
         // Per-window token so tree expansions bind to THIS window's root and can be
         // cancelled when the root changes or the window closes (replaces the global
         // VfsRootLocator, which broke with more than one window — bevel-ee9).
         _treeCts?.Cancel();
         _treeCts?.Dispose();
         _treeCts = new CancellationTokenSource();
-        BuildTreeView();
+        SetTreeRoot(root);
         // Initial navigation is driven by SetController so it flows through the controller.
     }
 
-    private void BuildTreeView()
-    {
-        if (_vfsRoot is null) return;
-
-        TreeView.Items.Clear();
-
-        // Root: Desktop
-        var desktop = CreateTreeNode("Desktop", null);
-        desktop.IsExpanded = true;
-
-        // Home folder
-        var homePath = HomePath;
-        desktop.Items.Add(CreateTreeNode("Home", homePath));
-
-        // My Computer
-        var computerPath = VfsPath.Root("computer");
-        var computer = CreateTreeNode("My Computer", computerPath);
-        computer.Items.Add(Placeholder());
-        desktop.Items.Add(computer);
-
-        // Network (bevel-lkib: NetworkProvider lists mounted shares)
-        var networkPath = VfsPath.Root("net");
-        var network = CreateTreeNode("Network", networkPath);
-        desktop.Items.Add(network);
-
-        // Trash (bevel-sw3k)
-        var trashPath = VfsPath.Root("trash");
-        var trash = CreateTreeNode("Trash", trashPath);
-        desktop.Items.Add(trash);
-
-        // Actual Desktop folder contents
-        var desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-        if (Directory.Exists(desktopDir))
-        {
-            var desktopFsPath = new VfsPath("file", desktopDir);
-            var desktopFs = CreateTreeNode("Desktop Files", desktopFsPath);
-            desktopFs.Items.Add(Placeholder());
-            desktop.Items.Add(desktopFs);
-        }
-
-        TreeView.Items.Add(desktop);
-    }
-
-    private TreeViewItem CreateTreeNode(string header, VfsPath? tag)
-    {
-        var item = new TreeViewItem { Header = header, Tag = tag };
-        item.Expanded += OnTreeNodeExpanded;
-        return item;
-    }
-
-    private static TreeViewItem Placeholder() => FolderTreeLoader.Placeholder();
-
-    private async void OnTreeNodeExpanded(object? sender, RoutedEventArgs e)
-    {
-        if (sender is TreeViewItem node) await ExpandTreeNodeAsync(node);
-    }
+    private void SetTreeRoot(VfsRoot root)
+        => FolderTree.SetRoot(root,
+            () => new EnumerateOptions { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false });
 
     /// <summary>Lazily populates a tree node's folder children on first expand. The listing is read on
     /// the pool (<see cref="VfsBatchReader"/> via <see cref="FolderTreeLoader"/>) and lands here one
     /// batch at a time, so expanding a huge folder never stalls the UI thread (bevel-so27). Returns
-    /// the load so tests can wait on it; the <c>async void</c> handler above just awaits it.</summary>
+    /// the load so tests can wait on it. The tree's own expansion goes through
+    /// <see cref="FolderTreeView.ExpandNodeAsync(TreeViewItem)"/>; this is the window-level seam.</summary>
     internal Task ExpandTreeNodeAsync(TreeViewItem node)
     {
         if (_vfsRoot is null) return Task.CompletedTask;
         var options = new EnumerateOptions { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };
-        return FolderTreeLoader.PopulateAsync(node, _vfsRoot, options, child =>
-        {
-            var childNode = CreateTreeNode(child.DisplayName, child.Path);
-            childNode.Items.Add(Placeholder());
-            return childNode;
-        }, _treeCts?.Token ?? CancellationToken.None);
+        return FolderTreeView.ExpandNodeAsync(node, _vfsRoot, options, onCreate: null,
+            _treeCts?.Token ?? CancellationToken.None);
     }
 
     protected override void OnClosed(EventArgs e)
@@ -706,15 +700,6 @@ public partial class FileManagerWindow : BevelWindow
         _watcherDebounceCts?.Dispose();
         _directoryWatcher?.Dispose();
         base.OnClosed(e);
-    }
-
-    private void TreeView_SelectedItemChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        if (TreeView.SelectedItem is not TreeViewItem node || node.Tag is not VfsPath path)
-            return;
-        if (_vfsRoot is null) return;
-
-        _controller?.NavigateTo(ToNavigablePath(path));
     }
 
     /// <summary>
@@ -868,11 +853,14 @@ public partial class FileManagerWindow : BevelWindow
     {
         // A directory change supersedes any in-flight search — otherwise its late results would
         // paint the OLD folder's matches over the NEW folder's listing (ce-review: frontend-races).
+        _searchActive = false;
         _searchCts?.Cancel();
         UpdateTitle(path);
         AddressBar.SetAddress(path.Value);
         if (_activeTab is { } tab) TabStrip.SetHeader(tab.StripId, LabelFor(path));
         MenuBar.EmptyTrash.IsEnabled = path.Scheme == "trash";   // bevel-j905: only inside the Trash
+        FolderTree.SelectPath(path);   // bevel-o6cc child 2: the tree follows navigation
+        _ = RecordHistoryAsync(path);  // bevel-o6cc child 5: persist the visit
         ApplyFolderViewState(path);   // bevel-ze3o: restore this folder's view+sort before the listing streams
         // Re-landing on the directory already shown (F5, or a controller Refresh) is a
         // differential update — reconcile in place rather than clearing and rebuilding, so the
@@ -881,6 +869,49 @@ public partial class FileManagerWindow : BevelWindow
             await ReloadDifferential(path);
         else
             await LoadDirectory(path);
+    }
+
+    /// <summary>Append the visit to the persisted History log (bevel-o6cc child 5). Same-path repeats
+    /// collapse inside <see cref="Core.FilerHistory.Add"/>, so refresh/reload loops do not spam the
+    /// log; failures are ignored because history is a nicety, never a reason to break navigation.</summary>
+    private async Task RecordHistoryAsync(VfsPath path)
+    {
+        if (_settings is null) return;
+        try
+        {
+            await _settings.UpdateAsync(s =>
+                s.FilerHistory = Core.FilerHistory.Add(s.FilerHistory, path, DateTimeOffset.Now));
+            _historyBar.Refresh();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"history write failed: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Rename the folder behind a favorite and repoint the favorite to the new path
+    /// (bevel-o6cc child 3). Best-effort: a failed rename leaves the favorite untouched.</summary>
+    private async Task RenameFavoriteAsync(VfsPath path, string newName)
+    {
+        if (_controller is null) return;
+        try
+        {
+            var result = await _controller.RenameAsync(path, newName);
+            if (result.Status is FileOpStatus.Completed or FileOpStatus.PartiallyCompleted && _settings is not null)
+            {
+                var parent = new VfsPath(path.Scheme, path.ParentValue);
+                var moved = VfsPath.Combine(parent, newName);
+                await _settings.UpdateAsync(s => s.FilerFavorites =
+                    s.FilerFavorites.Select(f => f == path.ToString() ? moved.ToString() : f).ToArray());
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"favorite rename failed: {ex.GetType().Name}: {ex.Message}");
+        }
+        _favoritesBar.Refresh();
+        RefreshFavorites();
+        _controller.Refresh();
     }
 
     private bool _applyingFolderViewState;
@@ -910,7 +941,7 @@ public partial class FileManagerWindow : BevelWindow
     /// a stored state is being applied (avoids writing back what was just read).</summary>
     private void SaveFolderViewState()
     {
-        if (_applyingFolderViewState || SearchPane.IsVisible) return;
+        if (_applyingFolderViewState || _bar == FilerBarKind.Search) return;
         if (_settings is null || _loadedPath is not { } path) return;
         var sort = ItemView.SortState;
         var state = new Core.FolderViewStates.FolderViewState(ItemView.ViewMode.ToString(), sort.Column, sort.Ascending);
@@ -929,7 +960,18 @@ public partial class FileManagerWindow : BevelWindow
     }
 
     /// <summary>Item-list listing batch size: the UI thread yields (Background) before painting each batch of this many rows (bevel-so27).</summary>
-    private const int ListBatchSize = 32;
+    // FM-180 specifies 512-row chunks. Measured on the 100k path (bevel-b8t):
+    // 32-row batches take 1.73 s and allocate 1.25 GB for the sorted merge; 512-row batches take
+    // 120 ms and 79 MB. Internal so the enumeration tests can size their fixtures to one/two batches.
+    internal const int ListBatchSize = 512;
+
+    // A Reset re-realizes the viewport, so coalescing several producer batches into one AddItems is
+    // much cheaper than one Reset per 512 rows: measured 5.07 s for 196 flushes vs 0.42 s for 13
+    // flushes on a 100k folder (bevel-b8t). The first batch is always flushed immediately (the
+    // first-200-rows target), then batches coalesce up to this row count or one 60 Hz frame of
+    // accumulated work, whichever comes first.
+    private const int UiCoalesceRows = 8192;
+    private const int UiFlushBudgetMs = 16;
 
     private EnumerateOptions CurrentEnumerateOptions()
         => new() { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };
@@ -979,19 +1021,68 @@ public partial class FileManagerWindow : BevelWindow
             // at Background priority before painting each batch — input and render run in between.
             try
             {
-                await foreach (var batch in VfsBatchReader.ReadBatchesAsync(_vfsRoot, path, CurrentEnumerateOptions(), ListBatchSize, ct))
+                var pending = new List<IVfsNode>(UiCoalesceRows);
+                var flushClock = System.Diagnostics.Stopwatch.StartNew();
+                var firstFlush = true;
+
+                async Task FlushAsync()
                 {
-                    await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                    if (pending.Count == 0) return;
                     // Discard a stale batch: a newer navigation cancelled ct and reset the view while
                     // this one was in flight (or while we yielded) — painting it would put THIS folder's
                     // items into the NEW folder's list (ce-review: adversarial+frontend-races).
                     ct.ThrowIfCancellationRequested();
-                    ItemView.AddItems(batch);
-                    count += batch.Count;
-                    foreach (var node in batch)
+                    ItemView.AddItems(pending);
+                    count += pending.Count;
+                    foreach (var node in pending)
                         if (node.Size.HasValue) totalSize += node.Size.Value;
                     StatusBar.UpdateObjectCount(count);
+                    pending.Clear();
+                    firstFlush = false;
+                    flushClock.Restart();
+
+                    // Yield to render/input after each flush. The test suite pins that a marker job
+                    // posted while one flush paints runs before the next flush.
+                    await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+                    ct.ThrowIfCancellationRequested();
                 }
+
+                await using var batches = VfsBatchReader
+                    .ReadBatchesAsync(_vfsRoot, path, CurrentEnumerateOptions(), ListBatchSize, ct)
+                    .GetAsyncEnumerator(ct);
+
+                // A single async enumerator must never have two MoveNextAsync calls in flight: hold
+                // the pending move across a deadline flush instead of starting another one.
+                Task<bool>? next = null;
+                while (true)
+                {
+                    // The budget needs a TIMER, not just a check when the next batch lands: a slow
+                    // volume that stalls after a small batch used to leave those rows invisible
+                    // indefinitely (ce-review). Race the next batch against the remaining budget.
+                    next ??= batches.MoveNextAsync().AsTask();
+                    var remainingMs = firstFlush ? 0 : UiFlushBudgetMs - flushClock.ElapsedMilliseconds;
+                    if (remainingMs > 0)
+                    {
+                        var deadline = Task.Delay((int)remainingMs, ct);
+                        if (await Task.WhenAny(next, deadline) == deadline && !next.IsCompleted)
+                        {
+                            await FlushAsync();
+                            continue;   // still awaiting the SAME move on the next iteration
+                        }
+                    }
+                    var hasNext = await next;
+                    next = null;
+                    if (!hasNext) break;
+
+                    pending.AddRange(batches.Current);
+                    // First flush is one producer batch (the first-200-rows target). After that,
+                    // coalesce: a Reset re-realizes the visible rows, and 196 of them cost 12x one
+                    // coalesced flush (bevel-b8t).
+                    if (!firstFlush && pending.Count < UiCoalesceRows && flushClock.ElapsedMilliseconds < UiFlushBudgetMs)
+                        continue;
+                    await FlushAsync();
+                }
+                await FlushAsync();   // final partial batch
             }
             catch (KeyNotFoundException)
             {
@@ -1111,6 +1202,30 @@ public partial class FileManagerWindow : BevelWindow
         InfoPane.ClearTasks();
         InfoPane.AddTask("Delete selected items", () => _ = DeleteSelectionAsync(toTrash: true));
         InfoPane.AddTask("View item properties", ShowProperties);
+    }
+
+    /// <summary>View &gt; Filer Bar is a radio submenu (bevel-o6cc child 1): one checked entry per
+    /// bar, including None (the info pane). The items are rebuilt once at startup and their checks
+    /// follow <see cref="ShowBar"/>.</summary>
+    private void BuildFilerBarMenu()
+    {
+        var menu = MenuBar.FilerBarMenu;
+        menu.Items.Clear();
+        foreach (var (label, kind) in new[]
+        {
+            ("N_one", FilerBarKind.None),
+            ("_Folders", FilerBarKind.Folders),
+            ("_Search", FilerBarKind.Search),
+            ("_History", FilerBarKind.History),
+            ("Fa_vorites", FilerBarKind.Favorites),
+        })
+        {
+            var item = new MenuItem { Header = label, ToggleType = MenuItemToggleType.Radio };
+            var captured = kind;
+            item.Click += (_, _) => SetBar(captured, persist: true);
+            _barMenuItems[kind] = item;
+            menu.Items.Add(item);
+        }
     }
 
     private void SetView(ViewMode mode)
@@ -1365,6 +1480,7 @@ public partial class FileManagerWindow : BevelWindow
         "small-icons" => ViewMode.SmallIcons,
         "list" => ViewMode.List,
         "details" => ViewMode.Details,
+        "thumbnails" => ViewMode.Thumbnails,
         _ => ViewMode.LargeIcons,
     };
 
@@ -1461,7 +1577,12 @@ public partial class FileManagerWindow : BevelWindow
                 if (alt)
                     Close();
                 else
-                    AddressBar.Focus();
+                    AddressBar.BeginEdit();
+                e.Handled = true;
+                break;
+
+            case Key.L when ctrl && !shift && !alt:
+                AddressBar.BeginEdit();
                 e.Handled = true;
                 break;
 
@@ -1563,16 +1684,16 @@ public partial class FileManagerWindow : BevelWindow
     /// <summary>True when keyboard focus is within one of the three cycle panes — the gate for
     /// hijacking Tab (F6 always cycles regardless).</summary>
     private bool FocusInPaneCycle() =>
-        TreeView.IsKeyboardFocusWithin || ItemView.IsKeyboardFocusWithin || AddressBar.IsKeyboardFocusWithin;
+        FolderTree.TreeView.IsKeyboardFocusWithin || ItemView.IsKeyboardFocusWithin || AddressBar.IsKeyboardFocusWithin;
 
     private void CycleFocus(bool reverse = false)
     {
         // F6/Tab: cycle TreeView → ItemView → AddressBar (reverse for Shift).
         Control next =
-            TreeView.IsKeyboardFocusWithin ? (reverse ? AddressBar : ItemView) :
-            ItemView.IsKeyboardFocusWithin ? (reverse ? (Control)TreeView : AddressBar) :
-            AddressBar.IsKeyboardFocusWithin ? (reverse ? ItemView : TreeView) :
-            TreeView;
+            FolderTree.TreeView.IsKeyboardFocusWithin ? (reverse ? AddressBar : ItemView) :
+            ItemView.IsKeyboardFocusWithin ? (reverse ? (Control)FolderTree.TreeView : AddressBar) :
+            AddressBar.IsKeyboardFocusWithin ? (reverse ? ItemView : FolderTree.TreeView) :
+            FolderTree.TreeView;
         next.Focus();
     }
 
@@ -1595,10 +1716,10 @@ public partial class FileManagerWindow : BevelWindow
     {
         try { await System.Threading.Tasks.Task.Delay(250, ct); }
         catch (OperationCanceledException) { return; }
-        // While the search pane is open the list shows search RESULTS, not the folder: a folder
-        // reconcile here would paint the full listing over them (seen as a CI flake once the watcher
-        // attached a beat later, PR #33). Closing the pane refreshes the folder anyway.
-        if (SearchPane.IsVisible) return;
+        // While search results own the list a folder reconcile would paint the full listing over them.
+        // _searchActive covers searches that didn't come through a pane toggle; IsVisible covers an open
+        // pane whose query is still running. Closing the pane refreshes the folder anyway.
+        if (_searchActive || _bar == FilerBarKind.Search) return;
         // Watcher-driven reloads are always of the current directory, so reconcile in place — a
         // spurious event or an unrelated mtime touch leaves the path set unchanged and the list
         // does not flicker.

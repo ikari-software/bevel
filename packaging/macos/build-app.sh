@@ -114,8 +114,10 @@ cp "$OUT/publish-cli/bevelctl" "$APP/Contents/MacOS/bevelctl"
 
 # The Swift helper (window + tray enumeration via AX / CGWindowList / ScreenCaptureKit) → Contents/MacOS.
 # WITHOUT this the shipped app can't enumerate windows or the tray at all — ResolveHelperBinary finds no
-# BevelHelper, the helper never launches, and the taskbar stays empty regardless of TCC grants. It's a
-# distinct binary that needs its OWN Accessibility + Screen Recording grants, keyed to its signature.
+# BevelHelper, the helper never launches, and the taskbar stays empty regardless of TCC grants. It's
+# a distinct signed binary. Accessibility trust follows the Bevel app that launches it (grant Bevel,
+# or on macOS 27.3+ grant Bevel in System & App Protection Override); Screen Recording is checked
+# separately by the helper's non-prompting preflight.
 echo "==> Building + bundling BevelHelper ($CONFIG)"
 swift build --package-path "$ROOT/native/helper-macos" --configuration release
 cp "$ROOT/native/helper-macos/.build/release/BevelHelper" "$APP/Contents/MacOS/BevelHelper"

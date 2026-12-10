@@ -103,6 +103,43 @@ public class ItemViewSortTests
     }
 
     [AvaloniaFact]
+    public void Reconcile_moves_a_row_whose_sort_key_changed()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        new Window { Content = view, Width = 600, Height = 400 }.Show();
+        Dispatcher.UIThread.RunJobs();
+        view.ResetItems();
+        view.AddItems(new IVfsNode[]
+        {
+            FakeNode.File("a.txt", size: 10),
+            FakeNode.File("b.txt", size: 20),
+            FakeNode.File("c.txt", size: 30),
+        });
+        Dispatcher.UIThread.RunJobs();
+        view.SortBy("size");   // size ascending
+        Dispatcher.UIThread.RunJobs();
+
+        var list = (System.Collections.IList)view.ItemsControl.ItemsSource!;
+        var b = list.Cast<ItemViewModel>().Single(v => v.DisplayName == "b.txt");
+
+        // b grows past c: the surviving row must move to its new sorted position AND show the new size.
+        view.ReconcileItems(new IVfsNode[]
+        {
+            FakeNode.File("a.txt", size: 10),
+            FakeNode.File("b.txt", size: 40),
+            FakeNode.File("c.txt", size: 30),
+        });
+        Dispatcher.UIThread.RunJobs();
+
+        var names = list.Cast<ItemViewModel>().Select(v => v.DisplayName).ToArray();
+        Assert.Equal(new[] { "a.txt", "c.txt", "b.txt" }, names);
+        Assert.Equal("40 B", b.SizeDisplay);
+        var container = (Control)view.ItemsControl.ContainerFromItem(b)!;
+        Assert.Contains(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(container)
+            .OfType<TextBlock>(), t => t.Text == "40 B");
+    }
+
+    [AvaloniaFact]
     public void Async_sort_of_large_list_preserves_every_item()
     {
         // The async path triggers for >= 500 items. It must keep all items (no dropped

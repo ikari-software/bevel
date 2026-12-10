@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Automation;
@@ -15,6 +14,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.FileOperations;
+using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -93,17 +93,51 @@ public partial class ItemView : UserControl
         RaiseSelection();
     }
 
-    private readonly ObservableCollection<ItemViewModel> _viewModels = new();
+    private readonly SortedItemList _viewModels = new();
     // List-view column width follows the names (bevel-3fgd); fed every DisplayName that enters the list.
     private readonly NameColumnSizer _nameSizer = new();
     private readonly HashSet<ItemViewModel> _selected = new();
     private readonly List<ItemViewModel> _selectedOrder = new();
     private ItemViewModel? _anchor;
-    private int _lastClickIdx = -1;
+    private ItemViewModel? _cursor;   // bevel-onyp item 6: the cursor is the ROW, not an index — streamed
+    // inserts above it can't shift what the next key targets. Index computed on demand via Idx(_cursor).
 
     private readonly Stopwatch _typeClock = Stopwatch.StartNew();
     private const int TypeResetMs = 700;
     private readonly Bevel.Core.Input.TypeToFind _typeToFind;
+
+    // Real icons and content previews (bevel-ioxx). The icon pipeline is per window;
+    // the preview cache is per LISTING (ResetItems builds a fresh one) so a folder's
+    // decoded thumbnails die with the folder instead of accumulating for the process.
+    private IconLoader? _iconLoader;
+    private IThumbnailProvider? _thumbnailProvider;
+    private PreviewLoader? _previewLoader;
+
+    /// <summary>Give the rows an icon pipeline and a thumbnail backend (bevel-ioxx). Pass null for
+    /// either to keep vector glyphs; only Thumbnails view ever asks for a content preview.</summary>
+    public void SetImageLoaders(IconLoader? icons, IThumbnailProvider? thumbnails)
+    {
+        _iconLoader = icons;
+        _thumbnailProvider = thumbnails;
+        _previewLoader = null;
+    }
+
+    /// <summary>Thumbnails view decodes at 2× its 96 DIP cell so previews stay crisp on Retina.</summary>
+    const int PreviewPixelSize = 192;
+
+    /// <summary>The native path behind a row, when it is a local file (the only thing the PAL can load).</summary>
+    static string? LocalPathOf(ItemViewModel vm) => vm.Path.Scheme == "file" ? vm.Path.Value : null;
+
+    /// <summary>A row's icon: a real bitmap where the file owns one, else the theme's glyph. Only the
+    /// Thumbnails template asks for a preview.</summary>
+    ItemImage Image(ItemViewModel vm, int size, bool preview = false) => new(_iconLoader, _previewLoader)
+    {
+        Key = vm.IconKey,
+        Size = size,
+        LocalPath = LocalPathOf(vm),
+        Stamp = vm.Modified?.UtcTicks ?? 0,
+        WantPreview = preview,
+    };
 
     private Point _marqueeOrigin;
     private bool _marqueeDragging;
@@ -163,6 +197,7 @@ public partial class ItemView : UserControl
 
         // Details columns: bind the header's Size/Type/Date widths to the shared properties
         // and let the header grips resize them. Rows bind the same way (BuildDetailsTemplate).
+        BuildTemplates();
         _detailsTpl = BuildDetailsTemplate();
         HeaderGrid.ColumnDefinitions[1].Bind(ColumnDefinition.WidthProperty, this.GetObservable(SizeColWidthProperty));
         HeaderGrid.ColumnDefinitions[2].Bind(ColumnDefinition.WidthProperty, this.GetObservable(TypeColWidthProperty));
@@ -358,6 +393,9 @@ public partial class ItemView : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        // Live rename / hide-extensions: the label tracks DisplayName (bevel-onyp item 5), via the same
+        // AOT-safe InpcBind as the selection highlight.
+        Bevel.UI.InpcBind.Attach(label, vm, nameof(ItemViewModel.DisplayName), () => label.Text = vm.DisplayName);
         if (wrap != TextWrapping.NoWrap)
         {
             label.LineHeight = 15;
@@ -402,26 +440,53 @@ public partial class ItemView : UserControl
         return row;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> LargeIconTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
-        s.Children.Add(GlyphIcon.For(vm.IconKey, 32));
-        s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
-        return Row(vm, s);
-    });
+    // Built by BuildTemplates() from the constructor: they capture this view's pipelines.
+    FuncDataTemplate<ItemViewModel> LargeIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> SmallIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> ListTpl = null!;
+    FuncDataTemplate<ItemViewModel> ThumbTpl = null!;
 
-    static readonly FuncDataTemplate<ItemViewModel> SmallIconTpl = new((vm, _) =>
+    /// <summary>The four grid/list row templates. Instance (not static) since bevel-ioxx: each row's
+    /// icon is an <see cref="ItemImage"/> fed by this view's icon and preview pipelines, and only the
+    /// Thumbnails template asks for a content preview.</summary>
+    void BuildTemplates()
     {
-        if (vm is null) return new TextBlock { Text = "" };
-        return Row(vm, IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName), new Thickness(2, 0)));
-    });
+        LargeIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
+            s.Children.Add(Image(vm, 32));
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
+            return Row(vm, s);
+        });
 
-    static readonly FuncDataTemplate<ItemViewModel> ListTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        return Row(vm, IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName), new Thickness(0, 1)));
-    });
+        SmallIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(2, 0)));
+        });
+
+        ListTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(0, 1)));
+        });
+
+        ThumbTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            // The frame holds only the picture; the caption sits under it, outside the box (Explorer's
+            // thumbnail view). The line is the light ButtonFace grey: WindowFrame (black) and ButtonShadow
+            // (#808080 in the classic scheme) both drew every tile as a hard box on the white window.
+            var frame = new Border { BorderThickness = new(1), Padding = new(4), Child = Image(vm, 96, preview: true) };
+            frame[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+            frame[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonFace);
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(2) };
+            s.Children.Add(frame);
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
+            return Row(vm, s);
+        });
+    }
 
     // Instance (not static) so each row's Size/Type/Date columns bind to the shared column
     // widths — a header resize then flows to every row live. Name column stays star-sized.
@@ -436,10 +501,18 @@ public partial class ItemView : UserControl
         g.ColumnDefinitions.Add(BoundCol(SizeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(TypeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(DateColWidthProperty));
-        g.Children.Add(IconAndName(GlyphIcon.For(vm.IconKey, 16), NameCell(vm, vm.DisplayName)));
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
+        g.Children.Add(IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName)));
+        // Live cell text (bevel-onyp item 5): a surviving row's metadata changes on reconcile, so the
+        // cells bind to the view-model instead of copying text once at build time.
+        var sizeText = new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(sizeText, vm, nameof(ItemViewModel.SizeDisplay), () => sizeText.Text = vm.SizeDisplay);
+        g.Children.Add(sizeText);
+        var typeText = new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(typeText, vm, nameof(ItemViewModel.TypeDescription), () => typeText.Text = vm.TypeDescription);
+        g.Children.Add(typeText);
+        var dateText = new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(dateText, vm, nameof(ItemViewModel.ModifiedDisplay), () => dateText.Text = vm.ModifiedDisplay);
+        g.Children.Add(dateText);
         row.Child = g;
         return Row(vm, row);
     });
@@ -452,21 +525,6 @@ public partial class ItemView : UserControl
         return c;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> ThumbTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        // The frame holds only the picture; the caption sits under it, outside the box (Explorer's
-        // thumbnail view). The line is the light ButtonFace grey: WindowFrame (black) and ButtonShadow
-        // (#808080 in the classic scheme) both drew every tile as a hard box on the white window.
-        var frame = new Border { BorderThickness = new(1), Padding = new(4), Child = GlyphIcon.For(vm.IconKey, 96) };
-        frame[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
-        frame[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonFace);
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(2) };
-        s.Children.Add(frame);
-        s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
-        return Row(vm, s);
-    });
-
     // ── Rebuild ───────────────────────────────────────────────────────
 
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
@@ -476,7 +534,11 @@ public partial class ItemView : UserControl
         _nameSizer.Reset();
         FitListColumns(reset: true);
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _lastClickIdx = -1;
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        // A new listing: drop the previous folder's decoded previews (bevel-ioxx).
+        _previewLoader = _thumbnailProvider is null && _iconLoader is null
+            ? null
+            : new PreviewLoader(_iconLoader ?? new IconLoader(null), _thumbnailProvider, PreviewPixelSize);
         ItemsPresenter.ItemsSource = _viewModels;
     }
 
@@ -502,42 +564,14 @@ public partial class ItemView : UserControl
         FitListColumns(reset: false);
     }
 
-    /// <summary>One backward O(n+m) merge of the sorted <see cref="_viewModels"/> with a sorted batch,
-    /// then a single detach/refill/attach. Equal keys land after existing ones (stable, matching
-    /// <see cref="InsertSorted"/>).</summary>
-    void MergeBatchSorted(List<ItemViewModel> sortedBatch)
-    {
-        var merged = new List<ItemViewModel>(_viewModels.Count + sortedBatch.Count);
-        int i = _viewModels.Count - 1, j = sortedBatch.Count - 1;
-        while (i >= 0 && j >= 0)
-        {
-            if (CompareItems(_viewModels[i], sortedBatch[j], _sortCol, _sortAsc) <= 0)
-                merged.Add(sortedBatch[j--]);
-            else
-                merged.Add(_viewModels[i--]);
-        }
-        while (i >= 0) merged.Add(_viewModels[i--]);
-        while (j >= 0) merged.Add(sortedBatch[j--]);
-        merged.Reverse();
-        ItemsPresenter.ItemsSource = null;
-        _viewModels.Clear();
-        foreach (var v in merged) _viewModels.Add(v);
-        ItemsPresenter.ItemsSource = _viewModels;
-    }
+    /// <summary>One backward O(n+m) merge in <see cref="SortedItemList"/>, one Reset.</summary>
+    void MergeBatchSorted(List<ItemViewModel> sortedBatch) =>
+        _viewModels.MergeSorted(sortedBatch, Compare);
 
-    /// <summary>Binary-search the current sorted position for <paramref name="vm"/> and Insert it there
-    /// (equal keys land after existing ones). One collection event, no teardown.</summary>
-    void InsertSorted(ItemViewModel vm)
-    {
-        int lo = 0, hi = _viewModels.Count;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >> 1;
-            if (CompareItems(_viewModels[mid], vm, _sortCol, _sortAsc) <= 0) lo = mid + 1;
-            else hi = mid;
-        }
-        _viewModels.Insert(lo, vm);
-    }
+    /// <summary>Insert one new row at its sorted position (used by reconcile); one Add event.</summary>
+    void InsertSorted(ItemViewModel vm) => _viewModels.InsertSorted(vm, Compare);
+
+    int Compare(ItemViewModel a, ItemViewModel b) => CompareItems(a, b, _sortCol, _sortAsc);
 
     public bool HasItems => _viewModels.Count > 0;
 
@@ -554,16 +588,33 @@ public partial class ItemView : UserControl
         foreach (var vm in _viewModels) existing[vm.Path] = vm;
 
         var incoming = new HashSet<VfsPath>(nodes.Count);
+        var refreshed = new HashSet<ItemViewModel>();
         foreach (var n in nodes)
         {
             incoming.Add(n.Path);
             if (existing.TryGetValue(n.Path, out var vm))
+            {
+                var metadataChanged = !ReferenceEquals(vm.Node, n);
                 vm.Update(n);                       // same row, fresh metadata (a rename lands here)
+                if (metadataChanged) refreshed.Add(vm);  // realized images follow the new stamp/key (bevel-xqmf)
+                // A surviving row's SORT KEY may have changed (size, type, date, name): if it now
+                // compares out of order with a neighbour, re-insert at its sorted position (bevel-onyp
+                // item 5). Object identity is kept, so selection survives the move.
+                int idx = _viewModels.IndexOf(vm);
+                bool outOfOrder = (idx > 0 && Compare(_viewModels[idx - 1], vm) > 0)
+                               || (idx < _viewModels.Count - 1 && Compare(vm, _viewModels[idx + 1]) > 0);
+                if (outOfOrder)
+                {
+                    _viewModels.RemoveAt(idx);
+                    _viewModels.InsertSorted(vm, Compare);
+                }
+            }
             else
                 InsertSorted(vm = new ItemViewModel(n)); // new row placed in order, no teardown
             _nameSizer.Add(vm.DisplayName);
         }
         FitListColumns(reset: false);
+        RefreshRealizedImages(refreshed);
 
         // Drop rows whose paths disappeared (in place — a Remove doesn't tear down the list).
         for (var i = _viewModels.Count - 1; i >= 0; i--)
@@ -577,10 +628,24 @@ public partial class ItemView : UserControl
         // Inserts and removals both preserve sorted order, so no full re-sort is needed.
     }
 
+    /// <summary>A realized row's ItemImage captures its path/stamp/key at template construction, so a
+    /// reconciled metadata change used to leave the old thumbnail or icon on screen indefinitely.
+    /// Only the handful of realized rows are touched — never the 100k backing list.</summary>
+    private void RefreshRealizedImages(HashSet<ItemViewModel> vms)
+    {
+        if (vms.Count == 0) return;
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+        {
+            if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm || !vms.Contains(vm)) continue;
+            foreach (var image in ctl.GetVisualDescendants().OfType<ItemImage>())
+                image.SetInputs(LocalPathOf(vm), vm.Modified?.UtcTicks ?? 0, vm.IconKey);
+        }
+    }
+
     void RebuildItems()
     {
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _lastClickIdx = -1;
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
         _nameSizer.Reset();
         _pinnedToReadingStart = true;
         if (Items != null)
@@ -588,7 +653,7 @@ public partial class ItemView : UserControl
             {
                 var vm = new ItemViewModel(n);
                 _nameSizer.Add(vm.DisplayName);
-                _viewModels.Add(vm);
+                _viewModels.InsertSorted(vm, Compare);
             }
         FitListColumns(reset: true);
         SortItems();
@@ -677,11 +742,7 @@ public partial class ItemView : UserControl
     /// </summary>
     void ApplyOrder(IEnumerable<ItemViewModel> order)
     {
-        var ordered = order.ToList();
-        ItemsPresenter.ItemsSource = null;
-        _viewModels.Clear();
-        foreach (var v in ordered) _viewModels.Add(v);
-        ItemsPresenter.ItemsSource = _viewModels;
+        _viewModels.ReplaceAll(order.ToList());
     }
 
     internal static List<ItemViewModel> OrderItems(IEnumerable<ItemViewModel> items, SortColumn col, bool asc)
@@ -759,6 +820,7 @@ public partial class ItemView : UserControl
     void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     int Idx(ItemViewModel? vm) => vm is null ? -1 : _viewModels.IndexOf(vm);
+    int CursorIdx() => Idx(_cursor) is { } i && i >= 0 ? i : 0;
 
     void RangeTo(ItemViewModel vm)
     {
@@ -890,7 +952,7 @@ public partial class ItemView : UserControl
         if (shift) RangeTo(vm);
         else if (ctrl) Toggle(vm);
         else if (!vm.IsSelected) SelectOne(vm);
-        _lastClickIdx = Idx(vm);
+        _cursor = vm;
         _dragArmed = !ctrl;                 // a plain/shift press on an item can begin a drag
         _dragStart = e.GetPosition(this);
         // START resolving the selection's IStorageItems NOW, not at drag time (bevel-u2x6). DoDragDrop
@@ -1138,9 +1200,9 @@ public partial class ItemView : UserControl
             case Key.End:
                 MoveTo(_viewModels.Count - 1, e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageDown:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) + CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() + CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageUp:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) - CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() - CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.Escape:
                 ClearSel(); RaiseSelection(); e.Handled = true; break;
             default:
@@ -1158,14 +1220,14 @@ public partial class ItemView : UserControl
         var text = e.Text;
         if (string.IsNullOrEmpty(text)) return;
         if (text.Length == 1 && char.IsControl(text[0])) return;   // ignore Esc/Enter/Tab and friends
-        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, _lastClickIdx);
+        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, Idx(_cursor));
         if (idx >= 0) { MoveTo(idx, shift: false, smooth: true); e.Handled = true; }   // type-ahead glides (bevel-rzz)
     }
 
     void Navigate(Key key, bool shift)
     {
         if (_viewModels.Count == 0) return;
-        int cur = _lastClickIdx < 0 ? 0 : _lastClickIdx;
+        int cur = CursorIdx();
         // Arrow keys are VISUAL (bevel-0esz): WrapLayout.Move maps the arrow onto the view's flow, so in
         // List (items flow down, then wrap into columns) Right/Left cross columns and Up/Down move one
         // item, while in the icon views Up/Down cross rows. Under RTL the layout is mirrored (index 0
@@ -1192,7 +1254,7 @@ public partial class ItemView : UserControl
         if (_viewModels.Count == 0) return;
         index = Math.Clamp(index, 0, _viewModels.Count - 1);
         if (shift) RangeTo(_viewModels[index]); else SelectOne(_viewModels[index]);
-        _lastClickIdx = index;   // advance the cursor — the old code never did, so arrows stuck
+        _cursor = _viewModels[index];   // advance the cursor — the old code never did, so arrows stuck
         ScrollToIndex(index, smooth);
     }
 

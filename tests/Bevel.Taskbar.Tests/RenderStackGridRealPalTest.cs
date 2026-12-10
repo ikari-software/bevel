@@ -6,6 +6,7 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

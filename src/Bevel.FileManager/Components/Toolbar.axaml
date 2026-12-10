@@ -36,6 +36,7 @@
                         <MenuItem Header="Small Icons" x:Name="MenuViewSmallIcons" />
                         <MenuItem Header="List" x:Name="MenuViewList" />
                         <MenuItem Header="Details" x:Name="MenuViewDetails" />
+                        <MenuItem Header="Thumbnails" x:Name="MenuViewThumbnails" />
                     </MenuFlyout>
                 </cc:ToolBarButton.Flyout>
             </cc:ToolBarButton>

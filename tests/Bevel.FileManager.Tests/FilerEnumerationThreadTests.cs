@@ -139,7 +139,7 @@ public sealed class FilerEnumerationThreadTests
         var posted = false;
         RowSource(win).CollectionChanged += (_, e) =>
         {
-            if (posted || e.Action != NotifyCollectionChangedAction.Add) return;
+            if (posted || Rows(win).Length == 0) return;   // first painted batch (one Reset since bevel-onyp)
             posted = true;
             Dispatcher.UIThread.Post(() => rowsWhenMarkerRan = Rows(win).Length, DispatcherPriority.Background);
         };
@@ -147,9 +147,10 @@ public sealed class FilerEnumerationThreadTests
 
         PumpUntil(load);
 
-        Assert.Equal(128, Rows(win).Length);
+        Assert.Equal(RecordingVfsProvider.Names("/many").Length, Rows(win).Length);
         Assert.NotNull(rowsWhenMarkerRan);
-        Assert.True(rowsWhenMarkerRan < 128, $"marker ran only after {rowsWhenMarkerRan} rows: the batches were painted in one dispatcher job");
+        Assert.True(rowsWhenMarkerRan < RecordingVfsProvider.Names("/many").Length,
+            $"marker ran only after {rowsWhenMarkerRan} rows: the batches were painted in one dispatcher job");
     }
 
     [AvaloniaFact]
@@ -174,6 +175,25 @@ public sealed class FilerEnumerationThreadTests
         Assert.Equal(128, node.Items.Count);
         Assert.NotNull(childrenWhenMarkerRan);
         Assert.True(childrenWhenMarkerRan < 128, $"marker ran only after {childrenWhenMarkerRan} children: the batches were added in one dispatcher job");
+    }
+
+    // ── the 16 ms budget is a deadline, not "whenever the next batch arrives" ─
+
+    [AvaloniaFact]
+    public void A_stalled_producer_cannot_hide_an_unflushed_batch_beyond_the_budget()
+    {
+        var (win, provider, _) = BuildWindow();
+        var load = Invoke(win, "LoadDirectory", RecordingVfsProvider.Path("/stall"));
+
+        // The first batch flushes at once; the second arrives within the same 16 ms window and is
+        // coalesced. The provider then blocks before the third, so ONLY a scheduled flush makes
+        // those 512 rows visible before the gate is released.
+        PumpUntil(() => Rows(win).Length >= 2 * FileManagerWindow.ListBatchSize);
+        Assert.False(load.IsCompleted, "the test did not actually stall the producer");
+
+        provider.ReleaseGate();
+        PumpUntil(load);
+        Assert.Equal(3 * FileManagerWindow.ListBatchSize, Rows(win).Length);
     }
 
     // ── a superseded listing never paints (review #3, #4) ──────────────────
@@ -207,7 +227,7 @@ public sealed class FilerEnumerationThreadTests
         var posted = false;
         RowSource(win).CollectionChanged += (_, e) =>
         {
-            if (posted || e.Action != NotifyCollectionChangedAction.Add) return;
+            if (posted || Rows(win).Length == 0) return;   // first painted batch (one Reset since bevel-onyp)
             posted = true;
             Dispatcher.UIThread.Post(() => fresh = Invoke(win, "LoadDirectory", Folder), DispatcherPriority.Background);
         };
@@ -283,13 +303,13 @@ public sealed class FilerEnumerationThreadTests
         win.SelectAfterLoad(new[] { target });
 
         var load = Invoke(win, "LoadDirectory", gated);
-        PumpUntil(() => Rows(win).Length >= 32);   // first batch painted; the read is now held at the gate
+        PumpUntil(() => Rows(win).Length >= FileManagerWindow.ListBatchSize);   // first batch painted; the read is now held at the gate
         var reload = Invoke(win, "ReloadDifferential", gated);   // cancels the load
         provider.ReleaseGate();
         PumpUntil(reload);
         PumpUntil(load);
 
-        Assert.Equal(64, Rows(win).Length);
+        Assert.Equal(RecordingVfsProvider.Names("/gated").Length, Rows(win).Length);
         Assert.Equal(new[] { target }, ItemViewOf(win).SelectedItems.Select(v => v.Path));
     }
 

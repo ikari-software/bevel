@@ -98,6 +98,7 @@ public sealed class DecoratingVfsProvider : IVfsProvider
 
     private readonly object _gate = new();
     private readonly List<VfsPath> _resolved = new();
+    private readonly List<VfsPath> _enumerated = new();
 
     public IReadOnlyList<VfsPath> ResolvedPaths
     {
@@ -117,8 +118,16 @@ public sealed class DecoratingVfsProvider : IVfsProvider
         return await _inner.ResolveAsync(path, ct);
     }
 
+    public int EnumerationCountFor(VfsPath path)
+    {
+        lock (_gate) return _enumerated.Count(p => p == path);
+    }
+
     public IAsyncEnumerable<IVfsNode> EnumerateAsync(VfsPath folder, EnumerateOptions options, CancellationToken ct)
-        => _inner.EnumerateAsync(folder, options, ct);
+    {
+        lock (_gate) _enumerated.Add(folder);
+        return _inner.EnumerateAsync(folder, options, ct);
+    }
 
     public ValueTask<Stream> OpenReadAsync(VfsPath file, CancellationToken ct)
         => _inner.OpenReadAsync(file, ct);

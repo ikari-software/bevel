@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Headless.XUnit;
 using Bevel.Pal.Abstractions;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

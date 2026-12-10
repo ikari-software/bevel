@@ -196,12 +196,12 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - Cursor: replace `int _lastClickIdx` with `ItemViewModel? _cursor`; compute the index with `IndexOf` where needed.
 - **Test first:** `tests/Bevel.FileManager.Tests/SortedItemListTests.cs` (new) `MergeSorted_of_100k_in_512_batches_stays_sorted_and_raises_one_event_per_batch`; `tests/Bevel.FileManager.Tests/ItemViewSortTests.cs` `Reconcile_moves_a_row_whose_sort_key_changed` (sort by Size, reconcile with one file's size changed, assert order and the row's displayed size text); `FeatureInteractionTests.cs` `Watcher_reload_does_not_replace_search_results`.
 - **Steps:**
-  - [ ] Add `SortedItemList` + tests; swap it into `ItemView`; keep `Streaming_add_keeps_the_list_sorted_folders_first_without_full_resort` and `Async_sort_of_large_list_preserves_every_item` green.
-  - [ ] Search flag + batched search results + test.
-  - [ ] `PopulateOpenWith` extraction; wire `MenuBar.OpenWith`; add `ContextMenuBuilderTests.File_menu_open_with_lists_handlers_for_the_selection`.
-  - [ ] Bind row text; reconcile re-position; test.
-  - [ ] `_cursor`; add `ItemViewTests.Type_ahead_cursor_survives_rows_streaming_in_above_it`.
-  - [ ] Test gaps named in the bead, one test each: `ItemViewDragSourceTests.Drop_onto_a_folder_row_targets_that_folder`; `FolderOptionsLiveTest.Layout_only_setting_change_does_not_relist`; `FeatureInteractionTests.Left_pane_width_persists_and_restores`; `FolderOptionsLiveTest.Unknown_default_view_mode_falls_back_to_large_icons`; `ItemViewTests.Rename_left_unchanged_with_hidden_extension_raises_nothing`; `TabbedBrowsingTests.Watcher_event_after_tab_switch_reloads_the_active_tab_only`.
+  - [x] Add `SortedItemList` + tests; swap it into `ItemView`; keep `Streaming_add_keeps_the_list_sorted_folders_first_without_full_resort` and `Async_sort_of_large_list_preserves_every_item` green.
+  - [x] Search flag + batched search results + test.
+  - [x] `PopulateOpenWith` extraction; wire `MenuBar.OpenWith`; add `ContextMenuBuilderTests.File_menu_open_with_lists_handlers_for_the_selection`.
+  - [x] Bind row text; reconcile re-position; test.
+  - [x] `_cursor`; add `ItemViewTests.Type_ahead_cursor_survives_rows_streaming_in_above_it`.
+  - [x] Test gaps named in the bead, one test each: `ItemViewDragSourceTests.Drop_onto_a_folder_row_targets_that_folder`; `FolderOptionsLiveTest.Layout_only_setting_change_does_not_relist`; `FeatureInteractionTests.Left_pane_width_persists_and_restores`; `FolderOptionsLiveTest.Unknown_default_view_mode_falls_back_to_large_icons`; `ItemViewTests.Rename_left_unchanged_with_hidden_extension_raises_nothing`; `TabbedBrowsingTests.Watcher_event_after_tab_switch_reloads_the_active_tab_only`.
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj` → all pass, including the new tests above
 - **Done when:** items 2-6 are fixed with their tests and item 1 is tracked only in bevel-rzz; then `bd close bevel-onyp --reason "items 2-6 fixed; item 1 tracked in bevel-rzz"`
 
@@ -220,12 +220,12 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - Out of scope, file a new bead: "PAL: Quick Look thumbnails for non-image formats (text, Office, video) behind IThumbnailProvider" — in-process in `Bevel.Pal.MacOS`, not in the Swift helper (the core owns the helper; a Filer must not call it).
 - **Test first:** `ItemImageTests.Shows_glyph_first_then_swaps_to_the_preview` (new): `FakeThumbnailProvider` + `FakeIconProvider`; assert child is `GlyphIcon` before the task completes and `Image` after `Dispatcher.UIThread.RunJobs()`. Second: `ItemImageTests.Only_realized_rows_request_previews` — 5 000 previewable nodes in Thumbnails view, counting provider records fewer than 200 calls.
 - **Steps:**
-  - [ ] Move the two loaders; fix usings in `Bevel.Taskbar` and `tests/Bevel.Taskbar.Tests` (`StackTests.cs`, `RenderStackGridTest.cs`, `RenderStackGridRealPalTest.cs`); taskbar tests still pass.
-  - [ ] `Task.Run` fix in `LoadCoreAsync`.
-  - [ ] `NativeRef` for bundles; add `LocalFsProviderTests.App_bundle_carries_a_native_icon_ref`.
-  - [ ] `ItemImage` + tests; replace the five `Glyphs.Icon` calls in `ItemView` templates.
-  - [ ] Setters, factory parameters, Thumbnails menu entries.
-  - [ ] Re-harvest a Thumbnails screenshot into `site/shots/` and update `site/index.html` (CLAUDE.md landing-page rule).
+  - [x] Move the two loaders; fix usings in `Bevel.Taskbar` and `tests/Bevel.Taskbar.Tests` (`StackTests.cs`, `RenderStackGridTest.cs`, `RenderStackGridRealPalTest.cs`); taskbar tests still pass.
+  - [x] `Task.Run` fix in `LoadCoreAsync`.
+  - [x] `NativeRef` for bundles; add `LocalFsProviderTests.App_bundle_carries_a_native_icon_ref`.
+  - [x] `ItemImage` + tests; replace the five `Glyphs.Icon` calls in `ItemView` templates.
+  - [x] Setters, factory parameters, Thumbnails menu entries.
+  - [x] Re-harvest a Thumbnails screenshot into `site/shots/` and update `site/index.html` (CLAUDE.md landing-page rule).
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~ItemImage"` and `dotnet test tests/Bevel.Taskbar.Tests/Bevel.Taskbar.Tests.csproj --filter "FullyQualifiedName~Stack"` → all pass
 - **Done when:** Thumbnails view shows real photo/PDF previews and `.app` rows show the app's icon, glyphs remain everywhere else, and no image work runs on the UI thread; then `bd close bevel-ioxx --reason "shared off-thread loaders in Bevel.UI; ItemImage; previews in Thumbnails, native icons for bundles"`
 
@@ -324,12 +324,18 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
 - **Meta:** P2 · epic (typed `task` in the tracker) · size L · AGENT
 - **State today:** PARTLY DONE. The only child, bevel-o6cc.1 (visual era presets for the info pane), is closed. The host is not generalised: `FilerBar` (`Components/FilerBar.axaml.cs`) is a title + close button + content host used once, for the tree (`FileManagerWindow.axaml:23-26`); the left column is a two-way switch between `InfoPane` and that one bar (`UpdateLeftColumn`, `FileManagerWindow.axaml.cs:228-241`), persisted as the bool `FilerFoldersOpen`. Search is a top-docked `SearchPane` (`FileManagerWindow.axaml:15`), History is a toolbar flyout (:1042), Favorites does not exist, and `View > Filer Bar` (`MenuBar.axaml:48`) has no handler.
 - **Depends on:** bevel-4pgk (Favorites store), bevel-so27 (tree expansion pumps the dispatcher today; the tree bar must await real batches).
-- **Children, in order (none exist yet; create these):**
+- **Children, in order (created as the `.2`–`.6` child beads; `.1` predates them):**
   1. "Filer Bar host: one left bar chosen from None/Folders/Search/History/Favorites" — `enum FilerBarKind`; `FileManagerWindow.ShowBar(FilerBarKind)`; setting `FilerBar` (string) replacing `FilerFoldersOpen` with a schema migration (`SettingsService.CurrentSchemaVersion` 1 to 2); `View > Filer Bar` becomes a submenu of radio items; toolbar Search/Folders/History buttons become toggles for their bar. Info pane stays the content shown when the bar is None.
   2. "Folders bar: extract the tree into a FolderTreeView component" — moves `BuildTreeView`/`OnTreeNodeExpanded` out of the window, adds folder glyphs, incremental child loading, selection that follows navigation.
   3. "Favorites bar" — list from `FilerFavorites`, drag a folder in to add, context menu Remove/Rename.
   4. "Search bar: host SearchPane in the bar" — same `SearchService`, results stay in the item view.
   5. "History bar: visited folders grouped by day" — needs a persisted visit log; decide its store in that bead (capped `string[]` setting, same pattern as bevel-ze3o).
+- **Steps:**
+  - [x] Host: `FilerBarKind`, `ShowBar`, the `FilerBar` setting with the 1 → 2 migration, View ▸ Filer Bar radio submenu, toolbar Search/Folders/History toggles, and `Bevel.Brush.*` bar chrome (bevel-o6cc.2).
+  - [x] Folders bar: `FolderTreeView` extraction, glyphs, lazy off-thread loading, selection follows navigation (bevel-o6cc.4).
+  - [x] Favorites bar: navigation, drop-to-add, Remove/Rename through `ISettingsService` (bevel-o6cc.3).
+  - [x] Search bar: the existing `SearchPane` hosted in the bar, same `SearchService`, results in the item view (bevel-o6cc.6).
+  - [x] History bar: capped `string[]` visit log (`FilerHistory`, schema 2 key), grouped by day (bevel-o6cc.5).
 - **Work no child covers:** theme tokens for the bar chrome. `FilerBar.axaml` uses `SystemGradientBrush`, `SystemControlDarkBrush`, `SystemWindowColor` (:11-12,38-41), which are not `Bevel.Brush.*` tokens; fold the fix into child 1.
 - **Exit criterion:** the four bars are interchangeable from the View menu and toolbar, the choice persists per user, each bar is designed in every theme, no dead menu item remains under View or Favorites; then `bd close bevel-o6cc --reason "all bar children closed"`
 
@@ -345,10 +351,10 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
   - All brushes via `DynamicResource` `Bevel.Brush.*` tokens; delete the `#404040` literal.
 - **Test first:** `AddressBarTests.SuggestAsync_returns_matching_child_folders_only` (new, temp directory with `Alpha/`, `Alps/`, `beta/`, `a.txt`; typed `<dir>/al` gives Alpha and Alps). Then `Breadcrumb_click_raises_AddressNavigated_with_the_ancestor_path` and `Recent_dropdown_lists_history_newest_first_without_duplicates`.
 - **Steps:**
-  - [ ] MRU dropdown + token brush + test.
-  - [ ] `AddressCompletion` + popup + tests.
-  - [ ] Breadcrumb mode + focus switching + test; keep `AddressBarFolderGlyphTests` green.
-  - [ ] Re-harvest the Filer screenshot for `site/` (user-facing change).
+  - [x] MRU dropdown (session history, de-duplicated, capped 25) + `Bevel.Brush.WindowText` chevron + test.
+  - [x] `AddressCompletion` (Task.Run, native folder paths) + 150 ms-debounced popup with Up/Down/Enter/Tab/Esc + tests.
+  - [x] Breadcrumb mode + focus switching + tests; `AddressBarFolderGlyphTests` and the RTL address test stay green.
+  - [x] Re-harvest the Filer screenshot for `site/`: `RenderFilerWindowTest` -> `site/shots/filer-window.png` + harvest + page entry.
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~AddressBar"` → pass
 - **Done when:** the bar shows clickable segments, typing offers folder completions without a UI stall, and the chevron lists recent folders; then `bd close bevel-c11a --reason "breadcrumbs + off-thread completion + recent dropdown"`
 
@@ -360,9 +366,9 @@ Unlike the rest of this file, these cards were checked by running code. On 2026-
 - **Decision:** Two layers, per north-star rule 7. (a) BenchmarkDotNet numbers, `[Params(10_000, 100_000)]`: `MergeStream` (512-item sorted batches into `SortedItemList`), `Resort` (`ItemView.OrderItems` per column), `LayoutRange` (`WrapLayout.Compute` + `RangeFor`), `EnumerateLocal` (`LocalFsProvider.EnumerateAsync` over a temp directory of N empty files, created in `[GlobalSetup]`, deleted in `[GlobalCleanup]`). (b) Regression budgets in the test suite, following the threshold convention already written in `docs/perf.md:9` (average over warmed iterations, threshold a large multiple of the measured median) so CI does not flake: realized-container count under 400 in every view mode at 100k, first batch to first layout, re-sort. Set the stream chunk size to 512 to match FM-180 only if the benchmark shows it is not slower than 32; record the choice in `docs/perf.md`.
 - **Test first:** `LargeFolderBudgetTests.Every_view_mode_realizes_a_bounded_number_of_rows_at_100k` (`[AvaloniaTheory]` over the five `ViewMode` values, 100 000 `FakeNode`s). It fails today for the four wrap modes, which is the point.
 - **Steps:**
-  - [ ] Add `FilerListBenchmarks`; run `dotnet run -c Release --project benchmarks/Bevel.Benchmarks -- --filter "*FilerList*"`; paste the table into `docs/perf.md` under a new "Filer 100k" heading with the spec targets beside each row.
-  - [ ] Add `LargeFolderBudgetTests` (realization bound, `First_batch_paints_within_budget`, `Resort_100k_within_budget`).
-  - [ ] HUMAN: open a real 100k-file folder in the packaged app; record time to first rows, time to complete, scroll smoothness, and process memory in `docs/perf.md`.
-  - [ ] For any target missed, create a bead naming the measured number and the hot path; do not close this bead on impressions.
+  - [x] Add `FilerListBenchmarks`; run `dotnet run -c Release --project benchmarks/Bevel.Benchmarks -- --filter "*FilerList*"`; paste the table into `docs/perf.md` under a new "Filer 100k" heading with the spec targets beside each row. The 512-row chunk is a 14x win over 32 for the 100k merge, so `ListBatchSize` is 512 now.
+  - [x] Add `LargeFolderBudgetTests` (realization bound, `First_batch_paints_within_budget`, `Resort_100k_within_budget`); all five view modes stay under 400 realized rows at 100k.
+  - [x] Real-folder measurement on this Mac: `FilerWindowPerfProbe` (`--measure-filer-100k`) opens a real 100k folder in the actual `FileManagerWindow` (headless Skia, so a UI-pipeline proxy, not a physical display) and records first rows, first paint, completion, scroll frames and memory in `docs/perf.md`. The owner cannot take manual measurements here; the 60 fps tail and memory rows carry that caveat in their follow-ups.
+  - [x] Targets missed have follow-ups with the measured number and hot path: bevel-63g7 (1k paint), bevel-oaa3 (100k open), bevel-gyuc (re-sort), bevel-1du8 (memory), bevel-6u0h (scroll tail).
 - **Verify:** `dotnet test tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj --filter "FullyQualifiedName~LargeFolderBudget"` → pass; `docs/perf.md` contains the Filer 100k table
 - **Done when:** all five spec rows have a measured number in `docs/perf.md` and each is either within target or has its own follow-up bead; then `bd close bevel-b8t --reason "100k validated: <numbers>; misses tracked in <ids>"`

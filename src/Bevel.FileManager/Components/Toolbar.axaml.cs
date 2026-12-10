@@ -80,4 +80,5 @@ public partial class Toolbar : UserControl
     public MenuItem ViewSmallIcons => MenuViewSmallIcons;
     public MenuItem ViewList => MenuViewList;
     public MenuItem ViewDetails => MenuViewDetails;
+    public MenuItem ViewThumbnails => MenuViewThumbnails;
 }

@@ -12,7 +12,6 @@
         <fmcomp:MenuBar DockPanel.Dock="Top" x:Name="MenuBar" />
         <fmcomp:Toolbar DockPanel.Dock="Top" x:Name="Toolbar" />
         <fmcomp:AddressBar DockPanel.Dock="Top" x:Name="AddressBar" />
-        <fmcomp:SearchPane DockPanel.Dock="Top" x:Name="SearchPane" IsVisible="False" />
         <fmcomp:TabStrip DockPanel.Dock="Top" x:Name="TabStrip" />
         <fmcomp:StatusBar DockPanel.Dock="Bottom" x:Name="StatusBar" />
 
@@ -21,9 +20,7 @@
             <fmcomp:InfoPane x:Name="InfoPane" Grid.Column="0" IsVisible="True"
                              Title="" Description="" Instruction="" ObjectCount="" />
             <fmcomp:FilerBar x:Name="FilerPane" Grid.Column="0" IsVisible="False"
-                                Title="Folders">
-                <TreeView x:Name="TreeView" BorderThickness="0" Margin="-1,-1,-1,-1" />
-            </fmcomp:FilerBar>
+                                Title="Folders" />
 
             <!-- Sunken splitter -->
             <Border x:Name="LeftSplitter" Grid.Column="1" Width="4" Background="{DynamicResource Bevel.Brush.ButtonFace}"
