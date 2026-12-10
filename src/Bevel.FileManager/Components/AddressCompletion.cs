@@ -76,6 +76,7 @@ public static class AddressCompletion
         var slash = p.LastIndexOf('/');
         if (slash < 0) return ("", p);                       // relative: no parent to read
         var parent = slash == 0 ? "/" : p[..slash];
+        if (parent.Length == 2 && parent[1] == ':') parent += "/"; // "C:\Users" → "C:/"
         return (parent, p[(slash + 1)..]);
     }
 }

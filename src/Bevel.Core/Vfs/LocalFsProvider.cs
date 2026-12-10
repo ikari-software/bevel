@@ -174,6 +174,11 @@ public sealed partial class LocalFsProvider : IVfsProvider
     {
         if (path.IsRoot) return Path.GetPathRoot(Environment.CurrentDirectory) ?? "/";
         var value = path.Value;
+        // VfsPath strips a drive root's trailing separator, so "C:\" arrives as "C:". On Windows
+        // that is drive-relative (it would resolve against the current directory ON that drive),
+        // not the drive root — volume navigation and address-bar completion both need the root.
+        if (OperatingSystem.IsWindows() && value.Length == 2 && value[1] == ':' && char.IsAsciiLetter(value[0]))
+            return value + Path.DirectorySeparatorChar;
         // Value should be absolute for the file scheme; resolve relative paths.
         if (!Path.IsPathRooted(value))
             value = Path.Combine(Path.GetPathRoot(Environment.CurrentDirectory) ?? "/", value);

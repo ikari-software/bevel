@@ -100,6 +100,32 @@ public sealed class AddressBarTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void Typing_after_a_suppressed_SetAddress_does_not_throw_from_a_disposed_source()
+    {
+        // SetAddress changes AddressBox.Text with completion suppressed; that path used to dispose
+        // the debounce CTS and leave the disposed instance in the field, so the next keystroke's
+        // Cancel() threw ObjectDisposedException.
+        var bar = new AddressBar();
+        var window = new Window { Content = bar, Width = 600, Height = 60 };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        bar.BeginEdit();
+        bar.SetAddress(Path.Combine(_dir, "Alpha"));
+        bar.AddressBox.Text = Path.Combine(_dir, "Alp");
+        Dispatcher.UIThread.RunJobs();
+
+        window.Close();
+    }
+
+    [AvaloniaFact]
+    public void Drive_root_paths_split_into_a_root_parent()
+    {
+        Assert.Equal(("C:/", ""), AddressCompletion.Split("C:\\"));
+        Assert.Equal(("C:/", "Users"), AddressCompletion.Split("C:\\Users"));
+    }
+
+    [AvaloniaFact]
     public void Segments_split_posix_paths_into_clickable_ancestors()
     {
         Assert.Equal(

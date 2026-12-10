@@ -73,10 +73,21 @@ public partial class AddressBar : UserControl
     {
         _editing = false;
         SuggestionsPopup.IsOpen = false;
-        _debounceCts?.Cancel();
-        _completionCts?.Cancel();
+        CancelWork();
         EditHost.IsVisible = false;
         CrumbsHost.IsVisible = true;
+    }
+
+    /// <summary>A disposed CTS must never stay in the field: the next keystroke would call Cancel()
+    /// on it and throw ObjectDisposedException (suppressed text changes take the early return).</summary>
+    private void CancelWork()
+    {
+        _debounceCts?.Cancel();
+        _debounceCts?.Dispose();
+        _debounceCts = null;
+        _completionCts?.Cancel();
+        _completionCts?.Dispose();
+        _completionCts = null;
     }
 
     private void OnCrumbsPressed(object? sender, PointerPressedEventArgs e)
@@ -157,27 +168,31 @@ public partial class AddressBar : UserControl
 
     private void OnAddressTextChanged(object? sender, TextChangedEventArgs e)
     {
-        _debounceCts?.Cancel();
-        _debounceCts?.Dispose();
-        if (_suppressCompletion || !AddressBox.IsKeyboardFocusWithin) return;
+        CancelWork();
+        if (_suppressCompletion || !AddressBox.IsKeyboardFocusWithin)
+        {
+            SuggestionsPopup.IsOpen = false;
+            return;
+        }
 
+        // Capture the text now: a later keystroke cancels this generation before starting its own.
+        var typed = AddressBox.Text ?? "";
         var cts = _debounceCts = new CancellationTokenSource();
-        _ = DebouncedSuggestAsync(cts.Token);   // 150 ms per keystroke, cancelled by the next one
+        _ = DebouncedSuggestAsync(cts.Token, typed);   // 150 ms per keystroke, cancelled by the next one
     }
 
-    private async Task DebouncedSuggestAsync(CancellationToken ct)
+    private async Task DebouncedSuggestAsync(CancellationToken ct, string typed)
     {
         try
         {
             await Task.Delay(150, ct);
-            if (!ct.IsCancellationRequested) await RefreshSuggestionsAsync();
+            if (!ct.IsCancellationRequested) await RefreshSuggestionsAsync(typed);
         }
         catch (OperationCanceledException) { }
     }
 
-    private async Task RefreshSuggestionsAsync()
+    private async Task RefreshSuggestionsAsync(string typed)
     {
-        var typed = AddressBox.Text ?? "";
         var root = _vfsRoot;
         if (root is null || string.IsNullOrWhiteSpace(typed))
         {
@@ -190,6 +205,8 @@ public partial class AddressBar : UserControl
         var cts = _completionCts = new CancellationTokenSource();
         var matches = await AddressCompletion.SuggestAsync(root, typed, AddressCompletion.DefaultLimit, cts.Token);
         if (cts.IsCancellationRequested || !AddressBox.IsKeyboardFocusWithin) return;
+        // Never let a slow result for older text replace what the user has since typed or accepted.
+        if (!string.Equals(AddressBox.Text, typed, StringComparison.Ordinal)) return;
 
         Suggestions.ItemsSource = matches;
         Suggestions.SelectedIndex = matches.Count > 0 ? 0 : -1;
@@ -208,6 +225,8 @@ public partial class AddressBar : UserControl
 
     private void AcceptSuggestion(string path)
     {
+        CancelWork();   // accepting must not let an in-flight query reopen the popup later
+        SuggestionsPopup.IsOpen = false;
         _suppressCompletion = true;
         try
         {
@@ -215,7 +234,6 @@ public partial class AddressBar : UserControl
             AddressBox.CaretIndex = path.Length;
         }
         finally { _suppressCompletion = false; }
-        SuggestionsPopup.IsOpen = false;
         AddressBox.Focus();
     }
 
@@ -258,6 +276,7 @@ public partial class AddressBar : UserControl
                     e.Handled = true;
                     return;
                 case Key.Escape:
+                    CancelWork();
                     SuggestionsPopup.IsOpen = false;
                     e.Handled = true;
                     return;
@@ -280,6 +299,7 @@ public partial class AddressBar : UserControl
 
     private void NavigateToAddress()
     {
+        CancelWork();
         SuggestionsPopup.IsOpen = false;
         var text = AddressBox.Text?.Trim();
         if (string.IsNullOrEmpty(text)) return;
