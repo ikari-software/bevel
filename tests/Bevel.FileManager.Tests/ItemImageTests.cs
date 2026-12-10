@@ -73,6 +73,41 @@ public sealed class ItemImageTests
         Assert.IsType<Image>(image.Child);
     }
 
+    static IVfsNode AtStamp(string name, DateTimeOffset modified) => new ImageTestNode
+    {
+        Path = new VfsPath("file", "/tmp/" + name),
+        DisplayName = name,
+        Kind = VfsNodeKind.File,
+        Modified = modified,
+        TypeDescription = "Image",
+        IconKey = IconKey.File(".png"),
+    };
+
+    [AvaloniaFact]
+    public void Reconcile_refreshes_an_already_realized_thumbnail()
+    {
+        var t0 = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
+        var t1 = t0.AddMinutes(1);
+        var thumbs = new CountingThumbnails();
+        var view = new ItemView { ViewMode = ViewMode.Thumbnails };
+        view.SetImageLoaders(new IconLoader(new FakeIconProvider()), thumbs);
+        var window = new Window { Content = view, Width = 640, Height = 420 };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        view.ResetItems();
+
+        view.AddItems(new[] { AtStamp("photo.png", t0) });
+        DispatcherPump.PumpUntil(() => ImageOf(view, 0).Child is Image);
+        Assert.Equal(t0.UtcTicks, ImageOf(view, 0).Stamp);
+        var callsBefore = thumbs.Calls;
+
+        view.ReconcileItems(new[] { AtStamp("photo.png", t1) });
+        DispatcherPump.PumpUntil(() => thumbs.Calls > callsBefore);
+
+        Assert.Equal(t1.UtcTicks, ImageOf(view, 0).Stamp);
+        window.Close();
+    }
+
     [AvaloniaFact]
     public void Only_realized_rows_request_previews()
     {

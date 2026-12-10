@@ -33,6 +33,8 @@ public sealed class ItemImage : Decorator
     private readonly PreviewLoader? _previews;
     private IconKey _key;
     private int _size = 16;
+    private string? _localPath;
+    private long _stamp;
     private bool _wantPreview;
     private Bitmap? _bitmap;
     private int _token;
@@ -52,27 +54,57 @@ public sealed class ItemImage : Decorator
     public IconKey Key
     {
         get => _key;
-        set { if (_key == value) return; _key = value; Rebuild(); }
+        set { if (_key == value) return; _key = value; Reload(); }
     }
 
     /// <summary>Rendered size in DIPs — the glyph and the bitmap both fill this square.</summary>
     public int Size
     {
         get => _size;
-        set { if (_size == value) return; _size = value; Rebuild(); }
+        set { if (_size == value) return; _size = value; Reload(); }
     }
 
     /// <summary>The native file path used for a content preview; null for non-local rows.</summary>
-    public string? LocalPath { get; set; }
+    public string? LocalPath
+    {
+        get => _localPath;
+        set { if (_localPath == value) return; _localPath = value; Reload(); }
+    }
 
-    /// <summary>The file's last-write ticks, so a file replaced under the same name re-decodes.</summary>
-    public long Stamp { get; set; }
+    /// <summary>The file's last-write ticks, so a file replaced under the same name re-decodes.
+    /// Reconciled rows update this in place — the image must follow, not keep the old bitmap.</summary>
+    public long Stamp
+    {
+        get => _stamp;
+        set { if (_stamp == value) return; _stamp = value; Reload(); }
+    }
 
     /// <summary>Thumbnails view: ask for a content preview when the provider can decode the file.</summary>
     public bool WantPreview
     {
         get => _wantPreview;
-        set { if (_wantPreview == value) return; _wantPreview = value; }
+        set { if (_wantPreview == value) return; _wantPreview = value; Reload(); }
+    }
+
+    /// <summary>Update every input at once for a reconciled row, then decode once (not once per
+    /// setter). Called on the UI thread for the handful of realized rows a watcher changed.</summary>
+    public void SetInputs(string? path, long stamp, IconKey key)
+    {
+        _localPath = path;
+        _stamp = stamp;
+        _key = key;
+        Reload();
+    }
+
+    /// <summary>Drop the cached bitmap (if any), show the glyph again and re-decode from the current
+    /// inputs while attached. Before attach the template's initializers just set fields; the load
+    /// happens once in <see cref="OnAttachedToVisualTree"/>.</summary>
+    private void Reload()
+    {
+        if (!_attached) return;
+        _bitmap = null;
+        Rebuild();
+        _ = LoadAsync();   // bumps _token, so an in-flight result for the old inputs is discarded
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)

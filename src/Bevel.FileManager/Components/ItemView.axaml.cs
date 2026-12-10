@@ -588,12 +588,15 @@ public partial class ItemView : UserControl
         foreach (var vm in _viewModels) existing[vm.Path] = vm;
 
         var incoming = new HashSet<VfsPath>(nodes.Count);
+        var refreshed = new HashSet<ItemViewModel>();
         foreach (var n in nodes)
         {
             incoming.Add(n.Path);
             if (existing.TryGetValue(n.Path, out var vm))
             {
+                var metadataChanged = !ReferenceEquals(vm.Node, n);
                 vm.Update(n);                       // same row, fresh metadata (a rename lands here)
+                if (metadataChanged) refreshed.Add(vm);  // realized images follow the new stamp/key (bevel-xqmf)
                 // A surviving row's SORT KEY may have changed (size, type, date, name): if it now
                 // compares out of order with a neighbour, re-insert at its sorted position (bevel-onyp
                 // item 5). Object identity is kept, so selection survives the move.
@@ -611,6 +614,7 @@ public partial class ItemView : UserControl
             _nameSizer.Add(vm.DisplayName);
         }
         FitListColumns(reset: false);
+        RefreshRealizedImages(refreshed);
 
         // Drop rows whose paths disappeared (in place — a Remove doesn't tear down the list).
         for (var i = _viewModels.Count - 1; i >= 0; i--)
@@ -622,6 +626,20 @@ public partial class ItemView : UserControl
             _selectedOrder.Remove(vm);
         }
         // Inserts and removals both preserve sorted order, so no full re-sort is needed.
+    }
+
+    /// <summary>A realized row's ItemImage captures its path/stamp/key at template construction, so a
+    /// reconciled metadata change used to leave the old thumbnail or icon on screen indefinitely.
+    /// Only the handful of realized rows are touched — never the 100k backing list.</summary>
+    private void RefreshRealizedImages(HashSet<ItemViewModel> vms)
+    {
+        if (vms.Count == 0) return;
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+        {
+            if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm || !vms.Contains(vm)) continue;
+            foreach (var image in ctl.GetVisualDescendants().OfType<ItemImage>())
+                image.SetInputs(LocalPathOf(vm), vm.Modified?.UtcTicks ?? 0, vm.IconKey);
+        }
     }
 
     void RebuildItems()
