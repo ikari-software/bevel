@@ -234,8 +234,12 @@ jobs:
             echo "site feed already current"
           else
             git commit -m "chore(site): v$VERSION downloads + Velopack feed"
-            git push origin main
-            gh workflow run deploy-site.yml --ref main
+            BRANCH="release/site-feed-$VERSION-$(date +%s)"
+            git checkout -b "$BRANCH"
+            git push -u origin "$BRANCH"
+            gh pr create --base main --head "$BRANCH" \
+              --title "chore(site): v$VERSION downloads + Velopack feed" \
+              --body "Automated site-feed update for v$VERSION. Merging this PR deploys the site."
           fi
 
       - name: Create release with all assets
