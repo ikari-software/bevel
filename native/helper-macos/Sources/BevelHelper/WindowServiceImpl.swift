@@ -705,13 +705,6 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         func isOnScreen(_ id: CGWindowID) -> Bool { onScreen.contains(id) }
     }
 
-    /// Per-pass record of owner lookups the per-PID call missed. A reference type so the value-type
-    /// pass can carry it through `describe()`; a pass runs on one thread.
-    final class ResolutionTally {
-        var rescued: [(pid: pid_t, name: String, source: AppResolutionSource)] = []
-        var lostAlive: [(pid: pid_t, name: String)] = []
-    }
-
     /// Capture one pass. `forReconcile` marks the 500ms poll, the only caller that has side effects:
     /// it registers AX observers for new window owners and advances the off-screen tombstone
     /// counters (ListWindows/snapshot calls must stay read-only or they would double-count ticks).
@@ -2274,37 +2267,19 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// only reconcile prunes the owner cache and re-arms the dedupe. `[BEVEL-WIN]` lines reach
     /// bevel-restart.log even without BEVEL_DEBUG_WINDOWS (HelperProcessHost).
     private func reportResolution(_ pass: SnapshotPass, forReconcile: Bool) {
-        // One entry per PID (an app may own several windows), in PID order so a z-order change alone
-        // doesn't look like a new picture.
-        var seen = Set<pid_t>()
-        let rescued = pass.resolution.rescued.filter { seen.insert($0.pid).inserted }
-            .sorted { $0.pid < $1.pid }
-            .map { "\($0.name)/\($0.pid)(\($0.source))" }
-        seen.removeAll()
-        let lost = pass.resolution.lostAlive.filter { seen.insert($0.pid).inserted }
-            .sorted { $0.pid < $1.pid }
-            .map { "\($0.name)/\($0.pid)" }
-        let key = rescued.isEmpty && lost.isEmpty
-            ? "" : "kept=[\(rescued.joined(separator: ", "))] LOST-while-cached=[\(lost.joined(separator: ", "))]"
+        let picture = OwnerLookupReport.picture(pass.resolution)
         let listedPIDs = Set(pass.entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
 
         // Passes can overlap (poll task, post-Space-switch queue, gRPC calls): decide under the lock,
         // write outside it.
         let shouldWrite: Bool = stateLock.withLock {
             if forReconcile { resolvedAppCache = resolvedAppCache.filter { listedPIDs.contains($0.key) } }
-            if key.isEmpty {
-                if forReconcile { lastResolutionKey = "" }
-                return false
-            }
-            // A PID that misses EVERY pass would repeat at 2 Hz; once per distinct picture is enough.
-            guard key != lastResolutionKey else { return false }
-            lastResolutionKey = key
-            return true
+            let d = OwnerLookupReport.decide(key: picture.key, last: lastResolutionKey, forReconcile: forReconcile)
+            lastResolutionKey = d.last
+            return d.write
         }
         guard shouldWrite else { return }
-        let line = "[BEVEL-WIN] owner-lookup glitch: per-pid lookup missed \(rescued.count + lost.count) app(s); "
-            + "runningApplications=\(pass.runningApps.count); \(key)\n"
-        FileHandle.standardError.write(Data(line.utf8))
+        FileHandle.standardError.write(Data(OwnerLookupReport.line(picture, runningApplications: pass.runningApps.count).utf8))
     }
 
     /// Last owner-lookup glitch picture written; consecutive repeats are suppressed. Guarded by `stateLock`.

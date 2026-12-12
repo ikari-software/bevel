@@ -38,6 +38,32 @@ public sealed class TaskbarPreviewTests
         Assert.NotEqual(before, (image.MaxWidth, image.MaxHeight));
     }
 
+    /// The setting is clamped to 32..1024 so a hand-edited settings.db can't make a giant or invisible
+    /// card, and a non-positive value keeps the previous size instead of collapsing the preview.
+    [AvaloniaFact]
+    public void Preview_size_is_clamped_and_non_positive_keeps_previous()
+    {
+        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        var window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var image = view.FindControl<Image>("PreviewImage")!;
+        var card = view.FindControl<Avalonia.Controls.Border>("TooltipCard")!;
+
+        view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarPreviewWidth = 5000, TaskbarPreviewHeight = 1 }));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(1024, image.MaxWidth);
+        Assert.Equal(32, image.MaxHeight);
+        Assert.Equal(1024 + 32, card.MaxWidth);
+
+        view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarPreviewWidth = 0, TaskbarPreviewHeight = -5 }));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(1024, image.MaxWidth);
+        Assert.Equal(32, image.MaxHeight);
+    }
+
     [Fact]
     public void Preview_size_defaults_match_classic_preview()
     {

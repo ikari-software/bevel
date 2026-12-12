@@ -53,3 +53,45 @@ enum RunningAppResolver {
         return n > 0 ? String(cString: buf) : nil
     }
 }
+
+/// Per-pass record of owner lookups the per-PID call missed. A reference type so the value-type
+/// `SnapshotPass` can carry it through `describe()`; a pass runs on one thread.
+final class ResolutionTally {
+    var rescued: [(pid: pid_t, name: String, source: AppResolutionSource)] = []
+    var lostAlive: [(pid: pid_t, name: String)] = []
+}
+
+/// The always-on `[BEVEL-WIN] owner-lookup glitch` report, kept pure so its formatting and dedupe are
+/// unit-tested without a live WindowServer. `WindowServiceImpl.reportResolution` only adds the lock
+/// and the stderr write.
+enum OwnerLookupReport {
+    /// The picture a pass saw: one entry per PID (an app may own several windows), in PID order so a
+    /// z-order change alone doesn't read as a new picture. `key` is "" when nothing needed a fallback.
+    static func picture(_ tally: ResolutionTally) -> (key: String, apps: Int) {
+        let rescued = uniqueByPID(tally.rescued, pid: \.pid).map { "\($0.name)/\($0.pid)(\($0.source))" }
+        let lost = uniqueByPID(tally.lostAlive, pid: \.pid).map { "\($0.name)/\($0.pid)" }
+        guard !rescued.isEmpty || !lost.isEmpty else { return ("", 0) }
+        let key = "kept=[\(rescued.joined(separator: ", "))] LOST-while-cached=[\(lost.joined(separator: ", "))]"
+        return (key, rescued.count + lost.count)
+    }
+
+    /// Whether to write this pass's picture, and the dedupe state afterwards. A PID that misses EVERY
+    /// pass would otherwise repeat at 2 Hz, so a picture is written once until it changes. Only a
+    /// clean reconcile re-arms it: ListWindows/Changes-snapshot passes interleave with the poll and
+    /// must not reset what the poll is suppressing.
+    static func decide(key: String, last: String, forReconcile: Bool) -> (write: Bool, last: String) {
+        if key.isEmpty { return (false, forReconcile ? "" : last) }
+        if key == last { return (false, last) }
+        return (true, key)
+    }
+
+    static func line(_ picture: (key: String, apps: Int), runningApplications: Int) -> String {
+        "[BEVEL-WIN] owner-lookup glitch: per-pid lookup missed \(picture.apps) app(s); "
+            + "runningApplications=\(runningApplications); \(picture.key)\n"
+    }
+
+    private static func uniqueByPID<T>(_ items: [T], pid: KeyPath<T, pid_t>) -> [T] {
+        var seen = Set<pid_t>()
+        return items.filter { seen.insert($0[keyPath: pid]).inserted }.sorted { $0[keyPath: pid] < $1[keyPath: pid] }
+    }
+}
