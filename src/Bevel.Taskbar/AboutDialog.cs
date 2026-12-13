@@ -1,4 +1,3 @@
-using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -44,7 +43,7 @@ public sealed class AboutDialog : BevelWindow
 
         var version = new TextBlock
         {
-            Text = "Version " + VersionString(),
+            Text = "Version " + BevelVersion.Display,
             Opacity = 0.7,
             Margin = new Thickness(0, 0, 0, 0),
         };
@@ -119,18 +118,5 @@ public sealed class AboutDialog : BevelWindow
         Content = root;
 
         KeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
-    }
-
-    private static string VersionString()
-    {
-        var asm = typeof(AboutDialog).Assembly;
-        var info = asm.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-        if (!string.IsNullOrEmpty(info))
-        {
-            // Strip any "+<git-sha>" build metadata for a clean display string.
-            var plus = info.IndexOf('+');
-            return plus > 0 ? info[..plus] : info;
-        }
-        return asm.GetName().Version?.ToString(3) ?? "0.1.0";
     }
 }
