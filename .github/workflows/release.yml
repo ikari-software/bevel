@@ -196,8 +196,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: release
     permissions:
-      contents: write   # create the release and push the site feed
-      actions: write    # dispatch deploy-site.yml (GITHUB_TOKEN pushes don't trigger workflows)
+      contents: write        # create the release and push the site-feed branch
+      pull-requests: write   # open the site-feed PR (main only accepts changes via the merge queue)
     steps:
       - name: Checkout main for the site feed
         uses: actions/checkout@v4
@@ -217,7 +217,33 @@ jobs:
           pattern: Bevel-*
           merge-multiple: true
 
-      - name: Update site download links + Velopack feed
+      - name: Create release with all assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          shopt -s nullglob
+          mapfile -t assets < <(find dist -type f | sort)
+          if [ ${#assets[@]} -eq 0 ]; then echo '::error::no release assets downloaded'; exit 1; fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            # Notes start at the last PUBLISHED release: a tag whose release never got created
+            # (v0.4.0) must not swallow its changes from the next release's notes.
+            PREV=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "Bevel Desktop $VERSION" \
+              --generate-notes \
+              ${PREV:+--notes-start-tag "$PREV"} \
+              --verify-tag
+          fi
+
+      # Runs AFTER the release exists, so a site-feed problem can never again cost the release
+      # (v0.3.0 and v0.4.0 both built every platform, then died pushing the feed to main).
+      # main is merge-queue only (ruleset: "changes must be made through a pull request"), so the
+      # feed goes up as a PR. Whoever merges it through the queue also triggers deploy-site.yml
+      # (push to main under site/**), which a GITHUB_TOKEN push could not.
+      - name: Open site download links + Velopack feed PR
         env:
           VERSION: ${{ steps.ver.outputs.version }}
           GH_TOKEN: ${{ github.token }}
@@ -232,29 +258,17 @@ jobs:
           git add site
           if git diff --cached --quiet; then
             echo "site feed already current"
-          else
-            git commit -m "chore(site): v$VERSION downloads + Velopack feed"
-            BRANCH="release/site-feed-$VERSION-$(date +%s)"
-            git checkout -b "$BRANCH"
-            git push -u origin "$BRANCH"
-            gh pr create --base main --head "$BRANCH" \
-              --title "chore(site): v$VERSION downloads + Velopack feed" \
-              --body "Automated site-feed update for v$VERSION. Merging this PR deploys the site."
+            exit 0
           fi
-
-      - name: Create release with all assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          shopt -s nullglob
-          mapfile -t assets < <(find dist -type f | sort)
-          if [ ${#assets[@]} -eq 0 ]; then echo '::error::no release assets downloaded'; exit 1; fi
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          BRANCH="release/site-feed-v$VERSION"
+          git switch -c "$BRANCH"
+          git commit -m "chore(site): v$VERSION downloads + Velopack feed"
+          git push --force origin "$BRANCH"
+          if url=$(gh pr view "$BRANCH" --json url --jq .url 2>/dev/null) && [ -n "$url" ]; then
+            echo "site-feed PR already open: $url"
           else
-            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
-              --title "Bevel Desktop $VERSION" \
-              --generate-notes \
-              --verify-tag
+            url=$(gh pr create --base main --head "$BRANCH" \
+              --title "chore(site): publish v$VERSION downloads and Velopack feed" \
+              --body "Points the landing page's download links and the Velopack update feed at the v$VERSION release. Opened by the release workflow; merge it through the queue to deploy the site.")
           fi
+          echo "::notice title=Site feed PR::$url — merge it to publish v$VERSION on bevel.run and the update feed"
