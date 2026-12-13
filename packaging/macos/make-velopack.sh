@@ -77,6 +77,26 @@ if [ "$HELPER_ID" != "pl.ikari.bevel.helper" ]; then
 fi
 echo "    helper identifier OK: $HELPER_ID"
 
+# Guardrail: bevelctl (a .NET apphost) must keep the JIT entitlement AND actually start (bevel-n55b).
+# Without allow-jit it dies under the hardened runtime with "Failed to create CoreCLR, HRESULT:
+# 0x80070008" — shipped that way in v0.4.1. The entitlement check reads the value, not just the key, and
+# the launch check runs the signed binary: no arguments prints usage and exits 2 before any socket is
+# opened, so it needs no running shell. Output is captured first (no pipe into grep under pipefail).
+CTL="$APP/Contents/MacOS/bevelctl"
+CTL_ENT="$(codesign -d --entitlements - --xml "$CTL" 2>/dev/null || true)"
+if ! printf '%s' "$CTL_ENT" | tr -d ' \t\n' | grep -q '<key>com.apple.security.cs.allow-jit</key><true/>'; then
+  echo "FATAL: bevelctl is missing com.apple.security.cs.allow-jit=true — it would fail with 'Failed to create CoreCLR'" >&2
+  exit 1
+fi
+set +e
+CTL_OUT="$("$CTL" 2>&1)"; CTL_RC=$?
+set -e
+if [ "$CTL_RC" -ne 2 ] || ! printf '%s' "$CTL_OUT" | grep -q '^usage: bevelctl'; then
+  echo "FATAL: the signed bevelctl did not start (exit $CTL_RC): $CTL_OUT" >&2
+  exit 1
+fi
+echo "    bevelctl entitlements + launch OK"
+
 # Guardrail: the packed bundle must verify.
 codesign --verify --deep --strict "$APP" 2>&1 | tail -1 || true
 
