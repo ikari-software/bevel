@@ -20,6 +20,21 @@ public class StartMenuTests
     }
 
     [AvaloniaFact]
+    public void Both_layouts_show_bevels_version_at_the_bottom()
+    {
+        var menu = new StartMenu();
+        var expected = "Bevel " + BevelVersion.Display;
+
+        Assert.Equal(expected, menu.FindControl<TextBlock>("ClassicVersionText")!.Text);
+        Assert.Equal(expected, menu.FindControl<TextBlock>("Blue2001VersionText")!.Text);
+        Assert.Equal(Dock.Bottom, DockPanel.GetDock(menu.FindControl<TextBlock>("ClassicVersionText")!));
+
+        // Build metadata ("+<git-sha>") never reaches the screen, and the string is never empty.
+        Assert.DoesNotContain("+", BevelVersion.Display);
+        Assert.False(string.IsNullOrWhiteSpace(BevelVersion.Display));
+    }
+
+    [AvaloniaFact]
     public void Formerly_dead_items_are_visible_and_wired_to_real_actions()
     {
         var opened = 0;

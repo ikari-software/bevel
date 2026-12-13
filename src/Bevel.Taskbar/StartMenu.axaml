@@ -68,6 +68,18 @@
                                          IsVisible="False"
                                          Classes="classic" />
 
+                    <!-- Bevel's version on the menu's bottom line: quiet GrayText, right-aligned so it reads
+                         as a colophon under Quit rather than another item. Docked before the item Grid so the
+                         Grid still fills the rest. -->
+                    <TextBlock x:Name="ClassicVersionText"
+                               DockPanel.Dock="Bottom"
+                               Text="{x:Static tb:BevelVersion.Label}"
+                               HorizontalAlignment="Right"
+                               Margin="6,1,6,3"
+                               FontFamily="{DynamicResource Bevel.Font.UI}"
+                               FontSize="10"
+                               Foreground="{DynamicResource Bevel.Brush.GrayText}" />
+
                     <!-- bevel-6sk6: while a search is active the sectioned results panel replaces the
                          item column; the Menu itself is never re-pointed at results. -->
                     <Grid>
@@ -263,6 +275,16 @@
                         <DockPanel LastChildFill="True">
                             <Border DockPanel.Dock="Top" Height="2"
                                     Background="{DynamicResource Bevel.Brush.StartMenuFooterRule}" />
+                            <!-- Bevel's version at the band's left, opposite Log Off / Turn Off: white like the
+                                 footer captions, dimmed so it stays secondary. -->
+                            <TextBlock x:Name="Blue2001VersionText"
+                                       DockPanel.Dock="Left"
+                                       Text="{x:Static tb:BevelVersion.Label}"
+                                       VerticalAlignment="Center"
+                                       Margin="12,0,0,0"
+                                       FontSize="11"
+                                       Foreground="White"
+                                       Opacity="0.8" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8"
                                         VerticalAlignment="Center" Margin="0,0,10,0">
                             <Button x:Name="Blue2001LogOffButton" Classes="footer-round" Click="OnBlue2001LogOffClick" ToolTip.Tip="Log Off">
