@@ -77,6 +77,14 @@ if [ "$HELPER_ID" != "pl.ikari.bevel.helper" ]; then
 fi
 echo "    helper identifier OK: $HELPER_ID"
 
+# Guardrail: bevelctl (a .NET apphost) must keep the JIT entitlement, or it cannot start CoreCLR under
+# the hardened runtime (bevel-n55b).
+if ! codesign -d --entitlements - --xml "$APP/Contents/MacOS/bevelctl" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'; then
+  echo "FATAL: bevelctl lost com.apple.security.cs.allow-jit — it would fail with 'Failed to create CoreCLR'" >&2
+  exit 1
+fi
+echo "    bevelctl entitlements OK"
+
 # Guardrail: the packed bundle must verify.
 codesign --verify --deep --strict "$APP" 2>&1 | tail -1 || true
 
