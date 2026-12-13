@@ -169,7 +169,9 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
                     Apply(change.Kind, Map(change.Item));
                 }
             }
-            catch (OperationCanceledException) { break; }
+            // Only our own shutdown ends the stream loop (bevel-bg5o): any other cancellation falls through
+            // to the retry below instead of silently ending the subscription for the session.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
             {
                 _logger.LogWarning("Tray Changes stream unavailable, retrying: {Message}", ex.Message);

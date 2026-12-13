@@ -98,6 +98,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Off-screen + AX-less windows: live (other Space / AX-less app) vs closed-window tombstone.
     let offscreenTracker = OffscreenWindowTracker()   // internal for @testable unit coverage
     private var windowStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
+    /// Fast-path announcements the snapshot has yet to confirm, and the generation of the latest
+    /// reconcile pass to begin (both under `stateLock`; see `FastPathLedger`, bevel-bg5o).
+    private var fastPathLedger = FastPathLedger()
+    private var passGeneration: UInt64 = 0
 
     /// Last successfully resolved Dock app per window-owning PID — the third rung of
     /// `RunningAppResolver`, so a one-pass LaunchServices glitch can't read as "the app quit".
@@ -1538,9 +1542,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Emit `.focused` for the window the taskbar asked to activate — not whatever AX still
     /// reports as focused mid-ladder (Jump sibling on another Space).
     private func broadcastPinnedFocus(_ target: WindowTarget) {
-        if let axWin = target.axWin, let change = focusedWindowChange(cgID: target.cgID, element: axWin) {
+        if let axWin = target.axWin, let (change, fromAX) = focusedWindowChange(cgID: target.cgID, element: axWin) {
             dbg("activate-focus-pin pid=\(target.pid) cg=\(target.cgID) '\(change.window.appName)' title='\(change.window.title)'")
-            broadcast(change)
+            broadcast(change, announcedFromAX: fromAX ? target.cgID : nil)
             return
         }
         stateLock.lock()
@@ -1898,6 +1902,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             if var fresh = buildTaskbarWindowFromAX(element: elementForBuild, cgID: cgID) {
                 if kind == .focused { fresh.isFocused = true }
                 change.window = fresh
+                broadcast(change, announcedFromAX: cgID)
+                return
             }
         }
 
@@ -1932,9 +1938,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         var cgID: CGWindowID = 0
         guard _AXUIElementGetWindow(focusedAX, &cgID) == .success, cgID != 0 else { return }
 
-        guard let change = focusedWindowChange(cgID: cgID, element: focusedAX) else { return }
+        guard let (change, fromAX) = focusedWindowChange(cgID: cgID, element: focusedAX) else { return }
         dbg("activate-focus pid=\(pid) cg=\(cgID) '\(change.window.appName)' title='\(change.window.title)'")
-        broadcast(change)
+        broadcast(change, announcedFromAX: fromAX ? cgID : nil)
     }
 
     /// Build a `.focused` WindowChange for `cgID`, preferring the enumerated `windowStore`
@@ -1942,7 +1948,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// `buildTaskbarWindowFromAX`. Shared by the app-activation hook and any caller that has
     /// already resolved the focused window's `(cgID, element)`. Returns nil when the window is
     /// ineligible — nothing to broadcast.
-    private func focusedWindowChange(cgID: CGWindowID, element: AXUIElement) -> Bevel_Helper_V1_WindowChange? {
+    private func focusedWindowChange(cgID: CGWindowID, element: AXUIElement) -> (change: Bevel_Helper_V1_WindowChange, fromAX: Bool)? {
         stateLock.lock()
         let stored = windowStore[cgID]
         stateLock.unlock()
@@ -1953,13 +1959,26 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var updated = stored
             updated.isFocused = true
             change.window = updated
+            return (change, false)
         } else if var fresh = buildTaskbarWindowFromAX(element: element, cgID: cgID) {
             fresh.isFocused = true
             change.window = fresh
+            return (change, true)
         } else {
             return nil
         }
-        return change
+    }
+
+    /// Broadcast a change whose window was built from AX rather than taken from `windowStore` (pass nil
+    /// when it came from the store). The snapshot must later confirm such a window or take it back
+    /// (`FastPathLedger`, bevel-bg5o). It is recorded AFTER the broadcast is queued: recording first let a
+    /// reconcile that settled in between queue its take-back CLOSED ahead of this OPENED, and the late
+    /// OPENED then left exactly the ghost the ledger exists to prevent. Recording after costs at most one
+    /// extra pass before a take-back.
+    private func broadcast(_ change: Bevel_Helper_V1_WindowChange, announcedFromAX cgID: CGWindowID?) {
+        broadcast(change)
+        guard let cgID else { return }
+        stateLock.withLock { fastPathLedger.note(cgID, generation: passGeneration) }
     }
 
     /// Build a minimal TaskbarWindow from an AXUIElement + CGWindowID.
@@ -2286,6 +2305,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     private var lastResolutionKey = ""
 
     private func reconcile() {
+        // Begin a generation BEFORE reading CG: only fast-path announcements made before this point
+        // may be taken back by this pass (FastPathLedger).
+        let generation: UInt64 = stateLock.withLock { passGeneration += 1; return passGeneration }
         // One pass = one consistent picture. `.optionAll` inside `beginPass` keeps minimized windows in
         // the set (else they'd be diffed as CLOSED every poll, bevel-m2.3); the SAME builder ListWindows
         // uses means the poll path carries icons + minimized state (bevel-m2.1 / bevel-m2.3).
@@ -2307,6 +2329,11 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let prevWindowPIDs: Set<pid_t> = stateLock.withLock { Set(windowStore.values.map { $0.pid }) }
         let opened = currentSet.subtracting(previousSet)
         let closed = previousSet.subtracting(currentSet)
+        // Fast-path-only windows this pass did not confirm: never in the store, so `closed` cannot
+        // cover them, and without this they stayed on the taskbar for good (bevel-bg5o).
+        let takenBack = stateLock.withLock {
+            fastPathLedger.settle(kept: currentSet, passGeneration: generation)
+        }.filter { !previousSet.contains($0) }
 
         // Emit OPENED events.
         for cgID in opened {
@@ -2314,6 +2341,18 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var change = Bevel_Helper_V1_WindowChange()
             change.kind = .opened
             change.window = win
+            broadcast(change)
+        }
+
+        // Take back unconfirmed fast-path announcements (id-only stub, like a closed window the store
+        // no longer describes).
+        for cgID in takenBack {
+            dbg("fast-path take-back cg=\(cgID): announced by an AX event, not kept by the snapshot")
+            var change = Bevel_Helper_V1_WindowChange()
+            change.kind = .closed
+            var stub = Bevel_Helper_V1_TaskbarWindow()
+            stub.windowID = String(cgID)
+            change.window = stub
             broadcast(change)
         }
 
