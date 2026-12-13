@@ -309,7 +309,9 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
                 await foreach (var change in source(ct))
                     Apply(change.Kind, change.Window is null ? null : Map(change.Window));
             }
-            catch (OperationCanceledException) { break; }
+            // Only our own shutdown ends the stream loop (bevel-bg5o): any other cancellation falls through
+            // to the retry below instead of silently ending the subscription for the session.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
             {
                 // Helper not up yet — wait and resubscribe.

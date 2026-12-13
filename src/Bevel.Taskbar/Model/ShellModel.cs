@@ -307,7 +307,7 @@ public sealed class ShellModel : IDisposable
                         ? new Dictionary<string, string>()
                         : TaskBadges.Index(await _badges.GetBadgesAsync(ct).ConfigureAwait(false));
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     TaskbarLog.Swallowed("BadgePoll", ex);
@@ -321,8 +321,13 @@ public sealed class ShellModel : IDisposable
                 });
                 settled = true;   // the window source answered — back to the steady backstop cadence
             }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex) { TaskbarLog.Swallowed("ReconcileLoop", ex); } // helper not up yet — retry next tick
+            // Only OUR shutdown ends the loop (bevel-bg5o). Every IPC command carries its own 5 s deadline
+            // (ShellCoreClient.SendAsync), and a slow ListWindows surfaces as an OperationCanceledException
+            // that is NOT ct. Treating that as shutdown killed this backstop for the rest of the session:
+            // from then on nothing pruned the strip, and any window whose Close the event stream missed
+            // stayed as a ghost button until restart. A timeout is "unavailable" — retry next tick.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { TaskbarLog.Swallowed("ReconcileLoop", ex); } // helper not up / timed out — retry next tick
 
             // Interruptible wait: OnConnectionChanged cancels this to force an immediate re-enumerate
             // on reconnect. A linked source keeps real shutdown (ct) distinct from a poke.

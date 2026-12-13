@@ -93,6 +93,80 @@ public sealed class ReconcileBackoffTests
             $"...and it must be far shorter than the steady interval ({gap1.TotalMilliseconds:F0}ms)");
     }
 
+    /// <summary>Throws the shape a timed-out IPC command produces: an OperationCanceledException from the
+    /// command's OWN deadline (ShellCoreClient.SendAsync's 5 s CancelAfter), not from the loop's token.</summary>
+    private sealed class TimingOutWindows : TestWindowManager
+    {
+        private readonly int _timeouts;
+        private int _attempts;
+        private readonly TaskCompletionSource _firstSuccess =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TimingOutWindows(int timeouts) => _timeouts = timeouts;
+        public Task FirstSuccess => _firstSuccess.Task;
+        public int Attempts => Volatile.Read(ref _attempts);
+
+        public override ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _attempts) <= _timeouts)
+            {
+                using var deadline = new CancellationTokenSource();
+                deadline.Cancel();
+                throw new TaskCanceledException("command deadline", null, deadline.Token);
+            }
+            _firstSuccess.TrySetResult();
+            return base.EnumerateAsync(ct);
+        }
+    }
+
+    /// <summary>A badge source whose every read hits its own deadline.</summary>
+    private sealed class TimingOutBadges : IAppBadgeSource
+    {
+        public Capabilities Capabilities { get; } = new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>());
+
+        public ValueTask<IReadOnlyList<AppBadge>> GetBadgesAsync(CancellationToken ct = default)
+        {
+            using var deadline = new CancellationTokenSource();
+            deadline.Cancel();
+            throw new TaskCanceledException("badge deadline", null, deadline.Token);
+        }
+    }
+
+    /// <summary>Ghost buttons (bevel-bg5o): one slow ListWindows used to end this loop for the session,
+    /// because it treated ANY OperationCanceledException as shutdown. With the backstop gone, nothing
+    /// pruned the strip again and every missed Close became a permanent button. A timeout must be
+    /// retried like any other failed tick; only the model's own disposal stops the loop.</summary>
+    [Fact]
+    public async Task A_timed_out_enumerate_is_retried_not_treated_as_shutdown()
+    {
+        var windows = new TimingOutWindows(timeouts: 2);
+        using var model = new ShellModel(windows, null, null, usage: TestUsage.Scratch());
+        model.Start();
+
+        var completed = await Task.WhenAny(windows.FirstSuccess, Task.Delay(TimeSpan.FromSeconds(8)));
+        Assert.True(ReferenceEquals(windows.FirstSuccess, completed),
+            $"the reconcile loop stopped after a command timeout ({windows.Attempts} attempt(s)); "
+            + "it must keep running so stale buttons are still pruned");
+    }
+
+    /// <summary>The badge read shares the tick: its own timeout must cost only that tick's badges, never
+    /// the window reconcile, and never the loop.</summary>
+    [Fact]
+    public async Task A_timed_out_badge_read_does_not_stop_the_window_reconcile()
+    {
+        var windows = new FlakyWindows(failures: 0);
+        var badges = new TimingOutBadges();
+        using var model = new ShellModel(windows, null, null, usage: TestUsage.Scratch(), badges: badges);
+        model.Start();
+
+        var completed = await Task.WhenAny(windows.FirstSuccess, Task.Delay(TimeSpan.FromSeconds(8)));
+        Assert.Same(windows.FirstSuccess, completed);
+        // The first tick's badge read timed out; the loop must still be alive for the next tick.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(6);
+        while (windows.Attempts < 2 && DateTime.UtcNow < deadline) await Task.Delay(50);
+        Assert.True(windows.Attempts >= 2, "a badge timeout ended the reconcile loop");
+    }
+
     /// <summary>Once a tick succeeds the loop returns to the steady backstop cadence instead of keeping a
     /// fast poll alive for the rest of the session — the loop walks the whole window list and, on macOS,
     /// the Dock's accessibility tree for badges, so a permanently fast one is not free.</summary>

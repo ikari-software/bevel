@@ -98,6 +98,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Off-screen + AX-less windows: live (other Space / AX-less app) vs closed-window tombstone.
     let offscreenTracker = OffscreenWindowTracker()   // internal for @testable unit coverage
     private var windowStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
+    /// Fast-path announcements the snapshot has yet to confirm, and the generation of the latest
+    /// reconcile pass to begin (both under `stateLock`; see `FastPathLedger`, bevel-bg5o).
+    private var fastPathLedger = FastPathLedger()
+    private var passGeneration: UInt64 = 0
 
     /// Last successfully resolved Dock app per window-owning PID — the third rung of
     /// `RunningAppResolver`, so a one-pass LaunchServices glitch can't read as "the app quit".
@@ -1898,6 +1902,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             if var fresh = buildTaskbarWindowFromAX(element: elementForBuild, cgID: cgID) {
                 if kind == .focused { fresh.isFocused = true }
                 change.window = fresh
+                noteFastPathAnnouncement(cgID)
             }
         }
 
@@ -1956,6 +1961,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         } else if var fresh = buildTaskbarWindowFromAX(element: element, cgID: cgID) {
             fresh.isFocused = true
             change.window = fresh
+            noteFastPathAnnouncement(cgID)
         } else {
             return nil
         }
@@ -1963,6 +1969,12 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     }
 
     /// Build a minimal TaskbarWindow from an AXUIElement + CGWindowID.
+    /// A window built here (not from `windowStore`) is about to be broadcast: the snapshot must later
+    /// confirm it or take it back (`FastPathLedger`, bevel-bg5o).
+    private func noteFastPathAnnouncement(_ cgID: CGWindowID) {
+        stateLock.withLock { fastPathLedger.note(cgID, generation: passGeneration) }
+    }
+
     private func buildTaskbarWindowFromAX(element: AXUIElement, cgID: CGWindowID) -> Bevel_Helper_V1_TaskbarWindow? {
         var win = Bevel_Helper_V1_TaskbarWindow()
         win.windowID = String(cgID)
@@ -2286,6 +2298,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     private var lastResolutionKey = ""
 
     private func reconcile() {
+        // Begin a generation BEFORE reading CG: only fast-path announcements made before this point
+        // may be taken back by this pass (FastPathLedger).
+        let generation: UInt64 = stateLock.withLock { passGeneration += 1; return passGeneration }
         // One pass = one consistent picture. `.optionAll` inside `beginPass` keeps minimized windows in
         // the set (else they'd be diffed as CLOSED every poll, bevel-m2.3); the SAME builder ListWindows
         // uses means the poll path carries icons + minimized state (bevel-m2.1 / bevel-m2.3).
@@ -2307,6 +2322,11 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let prevWindowPIDs: Set<pid_t> = stateLock.withLock { Set(windowStore.values.map { $0.pid }) }
         let opened = currentSet.subtracting(previousSet)
         let closed = previousSet.subtracting(currentSet)
+        // Fast-path-only windows this pass did not confirm: never in the store, so `closed` cannot
+        // cover them, and without this they stayed on the taskbar for good (bevel-bg5o).
+        let takenBack = stateLock.withLock {
+            fastPathLedger.settle(kept: currentSet, passGeneration: generation)
+        }.filter { !previousSet.contains($0) }
 
         // Emit OPENED events.
         for cgID in opened {
@@ -2314,6 +2334,18 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var change = Bevel_Helper_V1_WindowChange()
             change.kind = .opened
             change.window = win
+            broadcast(change)
+        }
+
+        // Take back unconfirmed fast-path announcements (id-only stub, like a closed window the store
+        // no longer describes).
+        for cgID in takenBack {
+            dbg("fast-path take-back cg=\(cgID): announced by an AX event, not kept by the snapshot")
+            var change = Bevel_Helper_V1_WindowChange()
+            change.kind = .closed
+            var stub = Bevel_Helper_V1_TaskbarWindow()
+            stub.windowID = String(cgID)
+            change.window = stub
             broadcast(change)
         }
 
