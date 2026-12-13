@@ -38,7 +38,9 @@ while IFS= read -r -d '' f; do
 		# bevelctl is a .NET apphost like Bevel: under the hardened runtime CoreCLR needs the same JIT /
 		# executable-memory entitlements, or it dies at start with "Failed to create CoreCLR, HRESULT:
 		# 0x80070008" — which every release build shipped until this (bevel-n55b). Dev builds hid it
-		# (dev-sign.sh signs differently). make-velopack.sh asserts the entitlement survives packing.
+		# (dev-sign.sh signs differently). Not the old brotli workaround (bevel-ka6c) coming back: that
+		# entitlements branch covered a Homebrew-linked dylib; this one is what CoreCLR needs to JIT at all.
+		# make-velopack.sh asserts the entitlement survives packing and that the signed binary launches.
 		codesign --force --options runtime "${TS[@]}" --entitlements "$ENT" --sign "$IDENTITY" "$f"
 	else
 		# Other nested Mach-O (native dylibs) need no entitlements.
