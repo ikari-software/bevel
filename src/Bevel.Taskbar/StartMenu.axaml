@@ -275,15 +275,17 @@
                         <DockPanel LastChildFill="True">
                             <Border DockPanel.Dock="Top" Height="2"
                                     Background="{DynamicResource Bevel.Brush.StartMenuFooterRule}" />
-                            <!-- Bevel's version at the band's left, opposite Log Off / Turn Off: white like the
-                                 footer captions, dimmed so it stays secondary. -->
+                            <!-- Bevel's version at the band's left, opposite Log Off / Turn Off, dimmed so it stays
+                                 secondary. Its colour follows the band it sits on: the footer is re-tinted at
+                                 runtime per variant (dark blue in Blue2001, beige in Flat, mint in Pastel), so a
+                                 fixed white was unreadable on the light ones. -->
                             <TextBlock x:Name="Blue2001VersionText"
                                        DockPanel.Dock="Left"
                                        Text="{x:Static tb:BevelVersion.Label}"
                                        VerticalAlignment="Center"
                                        Margin="12,0,0,0"
                                        FontSize="11"
-                                       Foreground="White"
+                                       Foreground="{Binding #Blue2001Footer.Background, Converter={x:Static tb:ReadableOnBrush.Instance}}"
                                        Opacity="0.8" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8"
                                         VerticalAlignment="Center" Margin="0,0,10,0">

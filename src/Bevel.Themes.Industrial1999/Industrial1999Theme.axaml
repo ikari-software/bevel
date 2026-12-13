@@ -89,7 +89,6 @@
             <CornerRadius x:Key="Bevel.Metric.StartMenuCornerRadius">8,8,5,5</CornerRadius>
             <CornerRadius x:Key="Bevel.Metric.StartMenuRowCornerRadius">3</CornerRadius>
             <CornerRadius x:Key="Bevel.Metric.StartMenuIconCornerRadius">4</CornerRadius>
-            <SolidColorBrush x:Key="Flat.Brush.StartMenuFooterText" Color="#FFFFFF" />
             <LinearGradientBrush x:Key="Bevel.Brush.StartMenuFooterButton" StartPoint="0%,0%" EndPoint="0%,100%">
                 <GradientStop Offset="0" Color="#66A4F8"/>
                 <GradientStop Offset="1" Color="#2064D8"/>
