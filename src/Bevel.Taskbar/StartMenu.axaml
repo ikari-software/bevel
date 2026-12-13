@@ -19,7 +19,7 @@
             <!-- The popup lives in its own visual tree/TopLevel, so the type-to-search key + text handlers
                  (bevel-cezo) are attached to THIS panel in code-behind: keystrokes from either layout — and
                  from the Programs cascade's own nested popup — route up to it. -->
-            <Panel x:Name="PopupRoot">
+            <Panel x:Name="PopupRoot" tb:TruncationTip.IsEnabled="True">
             <!-- ══════════════════ Win2000 layout ══════════════════ -->
             <classic:ClassicBorderDecorator x:Name="ClassicLayout"
                                             BorderStyle="AltRaised"
