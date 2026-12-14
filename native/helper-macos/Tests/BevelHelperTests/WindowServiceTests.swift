@@ -354,6 +354,26 @@ final class WindowServiceTests: XCTestCase {
             "")
     }
 
+    /// bevel-uidk: without Screen Recording a window's only title is its AX title. When the app's
+    /// AX times out for a pass (hung main thread), the last title carries over instead of the window
+    /// dying at the no-title gate and flashing back in on a stray AX event. An app that ANSWERED
+    /// without listing the window (closed / phantom) still gets no carry-over.
+    func testStableDiffRetainsTitleWhileTheAppCannotAnswerAX() {
+        let svc = WindowServiceImpl(expectedKey: "test-key")
+        XCTAssertEqual(
+            svc.titleForStableDiff(current: "", previous: "Activity Monitor", hasAXWindow: false, appAXAnswered: false),
+            "Activity Monitor")
+        XCTAssertEqual(
+            svc.titleForStableDiff(current: "", previous: "Phantom", hasAXWindow: false, appAXAnswered: true),
+            "")
+        XCTAssertEqual(
+            svc.titleForStableDiff(current: "", previous: nil, hasAXWindow: false, appAXAnswered: false),
+            "", "nothing remembered: still title-less")
+        XCTAssertEqual(
+            svc.titleForStableDiff(current: "Renamed", previous: "Activity Monitor", hasAXWindow: false, appAXAnswered: false),
+            "Renamed", "a live CG title always wins")
+    }
+
     func testEnumerateWindowsHasExpectedFields() {
         let svc = WindowServiceImpl(expectedKey: "test-key")
         let windows = svc.enumerateWindows()
