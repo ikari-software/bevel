@@ -108,6 +108,14 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Pruned each reconcile to the PIDs CG still lists. Guarded by `stateLock`.
     private var resolvedAppCache: [pid_t: NSRunningApplication] = [:]
 
+    /// Last non-empty AX title seen per window, from the snapshot or the AX fast path, with the PID it
+    /// belonged to (bevel-uidk). Without Screen Recording, kCGWindowName is blank and AX is a
+    /// window's only title source — so when its app stops answering AX (a hung main thread: OrbStack
+    /// at 100% CPU timed out on every query), the window lost its title, died at the no-title gate,
+    /// and only flashed in when a stray AX event got through. Pruned each reconcile to the windows CG
+    /// still lists. Guarded by `stateLock`.
+    private var axTitleMemory: [CGWindowID: (pid: pid_t, title: String)] = [:]
+
     /// Running-but-windowless regular apps (bevel-ww71), keyed by bundle id. Each is a synthetic
     /// TaskbarWindow (windowID "app:<bundle>", isAppPresence=true, no frame) diffed + emitted on the
     /// Changes stream exactly like windows. Guarded by `stateLock` alongside `windowStore`.
@@ -741,6 +749,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 candidates: Set(ids.filter { axMap[$0] == nil && !onScreen.contains($0) }),
                 listed: Set(ids)
             )
+            let listed = Set(ids)
+            stateLock.withLock { axTitleMemory = axTitleMemory.filter { listed.contains($0.key) } }
         }
         return pass
     }
@@ -850,9 +860,12 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
         var win = baseDescriptor(entry: entry, cgID: cgID, pid: pid, app: app, skipIcons: skipIcons)
 
-        if let axWin = pass.axMap[cgID], let reason = applyAXState(to: &win, axWin: axWin) {
-            dbg("drop cg=\(cgID) '\(win.appName)' reason=\(reason)")
-            return nil
+        if let axWin = pass.axMap[cgID] {
+            if let reason = applyAXState(to: &win, axWin: axWin) {
+                dbg("drop cg=\(cgID) '\(win.appName)' reason=\(reason)")
+                return nil
+            }
+            rememberAXTitle(win.title, cgID: cgID, pid: pid)
         }
 
         // AX/CG can expose an empty title for one reconciliation tick while an existing window is
@@ -860,9 +873,13 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // accepted title while that same PID/window remains AX-correlated. Without this, the no-title
         // gate below emits CLOSED then OPENED on the next 500ms poll, making the button shrink and
         // regrow instead of updating in place.
-        let previous = stateLock.withLock { windowStore[cgID] }
+        let (previous, remembered) = stateLock.withLock { (windowStore[cgID], axTitleMemory[cgID]) }
         let previousMatches = previous != nil && previous!.pid == win.pid
-        win.title = titleForStableDiff(current: win.title, previous: previousMatches ? previous!.title : nil, hasAXWindow: pass.axMap[cgID] != nil)
+        let lastTitle = previousMatches && !previous!.title.isEmpty
+            ? previous!.title
+            : (remembered?.pid == pid ? remembered?.title : nil)
+        win.title = titleForStableDiff(current: win.title, previous: lastTitle, hasAXWindow: pass.axMap[cgID] != nil,
+                                       appAXAnswered: pass.axAnsweredPIDs.contains(pid))
 
         // Attention signal (bevel-qb19): stamp the moment this window newly appeared or its title
         // changed while its app is NOT the foreground app. The Dock AX tree exposes no
@@ -1180,14 +1197,24 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     }
 
     /// Preserve presentation data across a transient observation gap without changing identity.
+    /// The last title is kept while the window is still AX-correlated (a rename tick), or while its
+    /// app's AX could not answer at all this pass (bevel-uidk): a timeout is "unknown", not "this
+    /// window has no title". An app that ANSWERED without listing the window gets no carry-over —
+    /// that is the closed/phantom case, which the gates must still see title-less.
     /// Internal for focused unit coverage via `@testable import BevelHelper`.
-    func titleForStableDiff(current: String, previous: String?, hasAXWindow: Bool) -> String {
+    func titleForStableDiff(current: String, previous: String?, hasAXWindow: Bool, appAXAnswered: Bool = true) -> String {
         guard current.isEmpty,
-              hasAXWindow,
+              hasAXWindow || !appAXAnswered,
               let previous,
               !previous.isEmpty
         else { return current }
         return previous
+    }
+
+    /// Record a window's AX-sourced title (blank titles are not evidence and are ignored).
+    private func rememberAXTitle(_ title: String, cgID: CGWindowID, pid: pid_t) {
+        guard !title.isEmpty else { return }
+        stateLock.withLock { axTitleMemory[cgID] = (pid, title) }
     }
 
     /// Enumerate all layer-0 windows (including minimized), each with a full
@@ -2054,6 +2081,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             return nil
         }
 
+        // Only a window that passed every gate lends its title to later passes — a panel's title
+        // must not let it in once its app stops answering and its subrole can no longer be read.
+        rememberAXTitle(win.title, cgID: cgID, pid: pid)
         return win
     }
 
