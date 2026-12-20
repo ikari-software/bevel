@@ -114,6 +114,18 @@ public class PinnedAppsTests
     {
         public List<string> Launched { get; } = new();
         public List<InstalledApp> Installed { get; } = new();
+
+        // On Windows a saved bundle ID must resolve in the live catalog before it can launch.
+        // Go through the same enumeration as Start so the tests also exercise the catalog index.
+        public void LoadCatalog(ShellModel model, params string[] ids)
+        {
+            Installed.AddRange(ids.Select(id => new InstalledApp(id, id, null)));
+            model.StartProgramsAsync();
+            Bevel.TestSupport.Settle.Until(() => model.Programs.Count == ids.Length, "installed pin targets");
+            foreach (var id in ids)
+                Assert.Equal(id, model.ResolveCatalog(TaskbarLaunchKeys.Catalog(id))?.AppId);
+        }
+
         public ValueTask<IReadOnlyList<RunningApp>> GetRunningAppsAsync(CancellationToken ct = default)
             => ValueTask.FromResult<IReadOnlyList<RunningApp>>([]);
         public ValueTask<IReadOnlyList<InstalledApp>> EnumerateInstalledAppsAsync(CancellationToken ct = default)
@@ -332,6 +344,7 @@ public class PinnedAppsTests
     {
         var apps = new RecordingAppEnv();
         using var model = new ShellModel(new RecordingWm(), apps, null, usage: TestUsage.Scratch());
+        apps.LoadCatalog(model, "com.a", "com.b", "com.c");
         using var settings = new StubSettings();
         settings.Current.TaskbarPinnedApps = ["com.a", "com.b", "com.c"];
         settings.Current.TaskbarAnchorPins = true;
@@ -421,6 +434,7 @@ public class PinnedAppsTests
         var wm = new RecordingWm();
         var appEnv = new RecordingAppEnv();
         using var model = new ShellModel(wm, appEnv, null, usage: TestUsage.Scratch());
+        appEnv.LoadCatalog(model, "com.pinned");
         var settings = new StubSettings();
         using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
         Dispatcher.UIThread.RunJobs();
@@ -510,11 +524,27 @@ public class PinnedAppsTests
     // ── bevel-be86 review fixes ─────────────────────────────────────────
 
     [AvaloniaFact]
+    public async Task Legacy_bundle_ids_require_an_installed_match_on_Windows()
+    {
+        var apps = new RecordingAppEnv();
+        using var model = new ShellModel(new RecordingWm(), apps, null, usage: TestUsage.Scratch());
+        apps.LoadCatalog(model, "com.other");
+
+        await model.LaunchPinnedAppAsync("com.unknown");
+
+        // Windows would interpret an unlisted ID as a shell command. The bundle launcher
+        // on other platforms can resolve a valid ID independently of the installed list.
+        if (OperatingSystem.IsWindows()) Assert.Empty(apps.Launched);
+        else Assert.Equal("com.unknown", Assert.Single(apps.Launched));
+    }
+
+    [AvaloniaFact]
     public void Path_shaped_pin_is_refused_at_the_launch_sink_and_app_prefix_is_stripped()
     {
         var wm = new RecordingWm();
         var appEnv = new RecordingAppEnv();
         using var model = new ShellModel(wm, appEnv, null, usage: TestUsage.Scratch());
+        appEnv.LoadCatalog(model, "com.valid", "com.prefixed");
 
         // A path-shaped key never reaches IAppEnvironment.LaunchAsync (bevel-318a invariant).
         model.CreatePinnedItem("/Applications/Evil.app").ActivateCommand.Execute(null);
