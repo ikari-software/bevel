@@ -6,9 +6,7 @@ section into another map only when evidence points there. Format rules: `FORMAT.
 | Map | Covers |
 |---|---|
 | [`/CODEMAP.md`](../../CODEMAP.md) | Repo overview — process roles, project boundaries, and where theming / settings / IPC / the native helper live. |
+| [Taskbar](../../src/Bevel.Taskbar/CODEMAP.md) | Per-display and shared state, layouts, task buttons, settings, input, tray, activity and shell-core actions. |
 
-No per-package `CODEMAP.md` files yet. Add one at a package root (e.g. `src/Bevel.Taskbar/CODEMAP.md`)
-when that package has grep-fails facts worth recording — sibling disambiguation, not-this trails, ownership
-boundaries, or key symbols — and list it here in the same change. Good first candidates: `Bevel.UI`
-(theming engines), `Bevel.Taskbar` (ShellModel + tray), `Bevel.FileManager` (Filer + VFS UI), and the
-Swift helper under `native/helper-macos`.
+Add a package map when a package has ownership or navigation details that search alone cannot reveal.
+List it here in the same change.

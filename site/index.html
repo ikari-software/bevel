@@ -298,7 +298,7 @@
       <div class="feat-grid">
         <article class="card"><div class="cap"><svg><use href="#i-themes"/></svg>Three skins, one shell</div><div class="body"><h3>Switch eras, live</h3><p>Bevel 1999 Industrial by default, glossy Bevel 2001 Blue, and a Flat preview — swapped at runtime by two recolor engines, no restart.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-filer"/></svg>A real Filer</div><div class="body"><h3>It actually manages files</h3><p>Folder Options, show-hidden, extension handling, view styles and four functional sidebar eras — a working file manager, not a screenshot. Pin a folder to the taskbar and it opens as a grid of real content previews.</p></div></article>
-        <article class="card"><div class="cap"><svg><use href="#i-taskbar"/></svg>Taskbar, Start &amp; tray</div><div class="body"><h3>Live window buttons</h3><p>A Start menu you can type into, per-window task buttons with unread badges, and a system tray that mirrors the host extras — menu-bar items on macOS, notify icons on Windows — with their real icons. Right-click a browser or terminal button to jump straight to any of its tabs, with their real favicons. Sizes run from compact to large-icon layouts.</p></div></article>
+        <article class="card"><div class="cap"><svg><use href="#i-taskbar"/></svg>Taskbar, Start &amp; tray</div><div class="body"><h3>Put the bar on any edge</h3><p>Pin apps, find open windows from Start, and switch between grouped windows with previews where available. Add a folder, the calendar or quick settings. Follow copies and moves from Filer. On macOS, mirror menu bar icons. On Windows, keep the native notification area alongside Bevel.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-vector"/></svg>Pure vector, always</div><div class="body"><h3>No bitmaps, ever</h3><p>Every icon and control is code-drawn geometry bound to theme tokens — antialiased, Retina-crisp, and infinitely scalable.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-native"/></svg>Native underneath</div><div class="body"><h3>A real PAL per OS</h3><p>A multi-process shell: on macOS, sandboxed helpers over gRPC/UDS with AX + ScreenCaptureKit; on Windows, in-process Win32/COM (WinEvent + a dedicated STA worker) selected by <code>--pal=windows</code>.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-open"/></svg>Yours to shape</div><div class="body"><h3>Scriptable &amp; open</h3><p>Drive it from the command line with <code>bevelctl</code> and <code>bevel://</code> verbs. Every surface is a theme token, so a new skin is a resource dictionary, not a fork.</p></div></article>
@@ -317,12 +317,16 @@
           <figcaption><span class="tag">1999 Industrial</span> the Start menu, in the default skin</figcaption>
         </figure>
         <figure class="shot">
-          <div class="frame"><img src="shots/startmenu-search.png" width="211" height="255" loading="lazy" alt="The Bevel Start menu with a search field above the Programs list; typing &quot;cal&quot; has narrowed it to Calculator, Calendar and Calm Notes."></div>
-          <figcaption><span class="tag">Type to search</span> start typing with the menu open — Enter launches the top hit</figcaption>
+          <div class="frame"><img src="shots/startmenu-search.png" width="211" height="214" loading="lazy" alt="Start search for cal finds Calculator, Calendar, Calm Notes and an open Team calendar window."></div>
+          <figcaption><span class="tag">Type to search</span> find apps and open windows together, then press Enter for the first result</figcaption>
         </figure>
         <figure class="shot">
           <div class="frame"><img src="shots/stack-grid.png" width="316" height="228" loading="lazy" alt="The Downloads stack open as a grid: four image thumbnails in sunken photo frames, and two files with no preview showing their system type icons."></div>
           <figcaption><span class="tag">Downloads stack</span> real thumbnails, with an honest type icon where there is no preview</figcaption>
+        </figure>
+        <figure class="shot">
+          <div class="frame"><img src="shots/taskbar-calendar.png" width="272" height="311" loading="lazy" alt="The taskbar calendar in Bevel 2001 Blue, showing December 2026 and clocks for UTC and Tokyo."></div>
+          <figcaption><span class="tag">Taskbar clock</span> browse the month and compare two other time zones</figcaption>
         </figure>
         <figure class="shot">
           <div class="frame trip">
