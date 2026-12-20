@@ -64,20 +64,24 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     /// <summary>The real on-disk name (used for rename, so hiding the extension never truncates a file).</summary>
     public string RealName => _node.DisplayName;
 
-    public string DisplayName
+    public string DisplayName => DisplayNameOf(_node);
+
+    /// <summary>The name <paramref name="node"/> is shown — and sorted — under: its own name, minus a known
+    /// extension when <see cref="HideKnownExtensions"/> is on. Static so a background sort can read it from
+    /// a snapshot of nodes rather than from rows the UI thread is updating (bevel-igb5).</summary>
+    internal static string DisplayNameOf(IVfsNode node)
     {
-        get
-        {
-            var name = _node.DisplayName;
-            if (!HideKnownExtensions || IsFolder) return name;
-            var ext = System.IO.Path.GetExtension(name);
-            // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
-            if (ext.Length <= 1 || ext.Length >= name.Length) return name;
-            return name[..^ext.Length];
-        }
+        var name = node.DisplayName;
+        if (!HideKnownExtensions || IsFolderNode(node)) return name;
+        var ext = System.IO.Path.GetExtension(name);
+        // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
+        if (ext.Length <= 1 || ext.Length >= name.Length) return name;
+        return name[..^ext.Length];
     }
     public VfsNodeKind Kind => _node.Kind;
-    public bool IsFolder => _node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
+    public bool IsFolder => IsFolderNode(_node);
+    internal static bool IsFolderNode(IVfsNode node)
+        => node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
     public long? Size => _node.Size;
     public DateTimeOffset? Modified => _node.Modified;
     public string TypeDescription => _node.TypeDescription;

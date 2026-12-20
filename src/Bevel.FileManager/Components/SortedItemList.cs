@@ -28,22 +28,26 @@ public sealed class SortedItemList : IList, IReadOnlyList<ItemViewModel>, INotif
 
     public int IndexOf(ItemViewModel vm) => _items.IndexOf(vm);
 
-    /// <summary>One backward O(n+m) merge of the sorted current list with <paramref name="sortedBatch"/>,
+    /// <summary>One O(n+m) merge of the sorted current list with <paramref name="sortedBatch"/>,
     /// then a single Reset. Equal keys from the batch land after existing ones (stable).</summary>
     public void MergeSorted(List<ItemViewModel> sortedBatch, Comparison<ItemViewModel> cmp)
     {
         if (sortedBatch.Count == 0) return;
-        var merged = new List<ItemViewModel>(_items.Count + sortedBatch.Count);
-        int i = _items.Count - 1, j = sortedBatch.Count - 1;
-        while (i >= 0 && j >= 0)
-        {
-            if (cmp(_items[i], sortedBatch[j]) <= 0) merged.Add(sortedBatch[j--]);
-            else merged.Add(_items[i--]);
-        }
-        while (i >= 0) merged.Add(_items[i--]);
-        while (j >= 0) merged.Add(sortedBatch[j--]);
-        merged.Reverse();
-        ReplaceInternal(merged);
+        ReplaceInternal(Merge(_items, sortedBatch, cmp));
+    }
+
+    /// <summary>Merges two lists already sorted by <paramref name="cmp"/> in one O(n+m) pass; on equal keys
+    /// <paramref name="first"/>'s rows come first.</summary>
+    public static List<ItemViewModel> Merge(
+        IReadOnlyList<ItemViewModel> first, IReadOnlyList<ItemViewModel> second, Comparison<ItemViewModel> cmp)
+    {
+        var merged = new List<ItemViewModel>(first.Count + second.Count);
+        int i = 0, j = 0;
+        while (i < first.Count && j < second.Count)
+            merged.Add(cmp(second[j], first[i]) < 0 ? second[j++] : first[i++]);
+        while (i < first.Count) merged.Add(first[i++]);
+        while (j < second.Count) merged.Add(second[j++]);
+        return merged;
     }
 
     /// <summary>Replace the whole contents with <paramref name="ordered"/> in one Reset.</summary>

@@ -168,4 +168,76 @@ public class ItemViewSortTests
         var src = (System.Collections.IList)view.ItemsControl.ItemsSource!;
         Assert.Equal(600, src.Count);
     }
+    // ── Background sort races (bevel-igb5) ─────────────────────────────────────────────────────
+
+    private static ItemView ShownView()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        new Window { Content = view, Width = 600, Height = 400 }.Show();
+        Dispatcher.UIThread.RunJobs();
+        return view;
+    }
+
+    /// <summary>Starts the background sort and returns its task WITHOUT pumping the dispatcher, so the
+    /// sort's continuation cannot run until the test has changed the list under it.</summary>
+    private static Task StartBackgroundSort(ItemView view)
+        => (Task)typeof(ItemView).GetMethod("SortAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(view, null)!;
+
+    private static void PumpUntilDone(Task task)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!task.IsCompleted && sw.ElapsedMilliseconds < 5000)
+        {
+            Dispatcher.UIThread.RunJobs();
+            Thread.Sleep(5);
+        }
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(task.IsCompletedSuccessfully, "SortAsync did not complete successfully");
+    }
+
+    private static List<ItemViewModel> Rows(ItemView view)
+        => ((IEnumerable<ItemViewModel>)view.ItemsControl.ItemsSource!).ToList();
+
+    [AvaloniaFact]
+    public void A_background_sort_never_writes_the_previous_folders_rows_into_a_new_listing()
+    {
+        var view = ShownView();
+        view.ResetItems();
+        view.AddItems(Enumerable.Range(0, 600).Select(i => FakeNode.File($"old_{i:D4}.txt")).ToArray());
+        Dispatcher.UIThread.RunJobs();
+
+        var sort = StartBackgroundSort(view);   // e.g. the folder's saved sort, applied as we navigate away
+        view.ResetItems();                      // …then the new folder's listing replaces the old one
+        view.AddItems(new[] { FakeNode.File("new_b.txt"), FakeNode.File("new_a.txt") });
+        PumpUntilDone(sort);
+
+        Assert.Equal(new[] { "new_a.txt", "new_b.txt" }, Rows(view).Select(r => r.DisplayName));
+    }
+
+    [AvaloniaFact]
+    public void Rows_that_arrive_or_change_during_a_background_sort_are_merged_in_order()
+    {
+        var view = ShownView();
+        view.ResetItems();
+        view.AddItems(Enumerable.Range(0, 600).Select(i => FakeNode.File($"file_{i:D4}.txt", size: i)).ToArray());
+        Dispatcher.UIThread.RunJobs();
+
+        var sort = StartBackgroundSort(view);
+        // While it runs: a streamed batch lands between existing names, and a watcher reload renames
+        // nothing but drops one row and grows another's size (not the sort column, so it stays put).
+        view.AddItems(new[] { FakeNode.File("file_0100a.txt"), FakeNode.File("file_0499a.txt") });
+        var reload = Enumerable.Range(0, 600).Where(i => i != 7)
+            .Select(i => (IVfsNode)FakeNode.File($"file_{i:D4}.txt", size: i == 42 ? 9999 : i))
+            .Append(FakeNode.File("file_0100a.txt")).Append(FakeNode.File("file_0499a.txt"))
+            .ToArray();
+        view.ReconcileItems(reload);
+        PumpUntilDone(sort);
+
+        var names = Rows(view).Select(r => r.DisplayName).ToList();
+        Assert.Equal(names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase), names);   // fully sorted
+        Assert.Equal(601, names.Count);
+        Assert.DoesNotContain("file_0007.txt", names);
+        Assert.Contains("file_0100a.txt", names);
+    }
 }
