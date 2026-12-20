@@ -64,19 +64,28 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     /// <summary>The real on-disk name (used for rename, so hiding the extension never truncates a file).</summary>
     public string RealName => _node.DisplayName;
 
-    public string DisplayName => DisplayNameOf(_node);
+    public string DisplayName
+    {
+        get
+        {
+            var name = _node.DisplayName;
+            return name[..VisibleLength(name, _node, HideKnownExtensions)];
+        }
+    }
 
-    /// <summary>The name <paramref name="node"/> is shown — and sorted — under: its own name, minus a known
-    /// extension when <see cref="HideKnownExtensions"/> is on. Static so a background sort can read it from
-    /// a snapshot of nodes rather than from rows the UI thread is updating (bevel-igb5).</summary>
-    internal static string DisplayNameOf(IVfsNode node)
+    // Compare the same text the view displays without allocating a substring per comparison.
+    internal static ReadOnlySpan<char> SortName(IVfsNode node, bool hideExtensions)
     {
         var name = node.DisplayName;
-        if (!HideKnownExtensions || IsFolderNode(node)) return name;
-        var ext = System.IO.Path.GetExtension(name);
+        return name.AsSpan(0, VisibleLength(name, node, hideExtensions));
+    }
+
+    static int VisibleLength(string name, IVfsNode node, bool hideExtensions)
+    {
+        if (!hideExtensions || IsFolderNode(node)) return name.Length;
+        var ext = System.IO.Path.GetExtension(name.AsSpan());
         // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
-        if (ext.Length <= 1 || ext.Length >= name.Length) return name;
-        return name[..^ext.Length];
+        return ext.Length <= 1 || ext.Length >= name.Length ? name.Length : name.Length - ext.Length;
     }
     public VfsNodeKind Kind => _node.Kind;
     public bool IsFolder => IsFolderNode(_node);

@@ -36,12 +36,20 @@ public sealed class SortedItemList : IList, IReadOnlyList<ItemViewModel>, INotif
         ReplaceInternal(Merge(_items, sortedBatch, cmp));
     }
 
+    /// <summary>Keep arrivals visible while a worker is reordering the list. The owner must use
+    /// ReplaceAll to finish that sort before calling MergeSorted or InsertSorted again.</summary>
+    internal void AppendDuringSort(List<ItemViewModel> batch)
+    {
+        _items.AddRange(batch);
+        CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(
+            NotifyCollectionChangedAction.Reset));
+    }
+
     /// <summary>Merges two lists already sorted by <paramref name="cmp"/> in one O(n+m) pass; on equal keys
     /// <paramref name="first"/>'s rows come first.</summary>
-    public static List<ItemViewModel> Merge(
-        IReadOnlyList<ItemViewModel> first, IReadOnlyList<ItemViewModel> second, Comparison<ItemViewModel> cmp)
+    internal static List<T> Merge<T>(IReadOnlyList<T> first, IReadOnlyList<T> second, Comparison<T> cmp)
     {
-        var merged = new List<ItemViewModel>(first.Count + second.Count);
+        var merged = new List<T>(first.Count + second.Count);
         int i = 0, j = 0;
         while (i < first.Count && j < second.Count)
             merged.Add(cmp(second[j], first[i]) < 0 ? second[j++] : first[i++]);
@@ -53,7 +61,7 @@ public sealed class SortedItemList : IList, IReadOnlyList<ItemViewModel>, INotif
     /// <summary>Replace the whole contents with <paramref name="ordered"/> in one Reset.</summary>
     public void ReplaceAll(IReadOnlyList<ItemViewModel> ordered)
     {
-        ReplaceInternal(ordered.ToList());
+        ReplaceInternal(ordered as List<ItemViewModel> ?? ordered.ToList());
     }
 
     /// <summary>Clear the list in one Reset.</summary>
