@@ -1,6 +1,4 @@
-using System;
 using System.Net.Sockets;
-using System.Threading.Tasks;
 using Bevel.Interop.Cli;
 
 // Validate locally first, so bad args are exit 2 without needing a running shell (08-os-interop §3.2).

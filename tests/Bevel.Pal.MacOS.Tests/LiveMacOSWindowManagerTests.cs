@@ -133,7 +133,7 @@ public sealed class LiveMacOSWindowManagerTests
         MacOSWindowManager wm, Func<IReadOnlyList<ForeignWindow>, bool> done, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
-        IReadOnlyList<ForeignWindow> last = Array.Empty<ForeignWindow>();
+        IReadOnlyList<ForeignWindow> last;
         do
         {
             last = await wm.EnumerateAsync();

@@ -35,7 +35,7 @@ public partial class FolderPickerDialog : BevelWindow
         // Type-ahead in the picker tree (bevel-psro): same shared matcher as the Filer sidebar.
         TreeTypeAhead.Attach(TreeView, new Bevel.Core.Input.TypeToFind(() => _typeClock.ElapsedMilliseconds));
 
-        var start = rootPath ?? new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+        var start = rootPath ?? VfsPath.Home;
         BuildTree(start);
     }
 

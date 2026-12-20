@@ -2,7 +2,6 @@ using System.Diagnostics;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
@@ -10,10 +9,8 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
-using Bevel.FileManager.FileOperations;
 using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
@@ -362,14 +359,6 @@ public partial class ItemView : UserControl
 
     // ── Templates ─────────────────────────────────────────────────────
 
-
-    static TextBlock Label(string text, int maxW = 0) => new()
-    {
-        Text = text, FontSize = 11,
-        MaxWidth = maxW > 0 ? maxW : double.MaxValue,
-        TextTrimming = TextTrimming.CharacterEllipsis,
-    };
-
     // Win2000 selection: the filename label gets a Highlight-coloured bar with HighlightText text; the
     // icon is left un-highlighted, exactly like classic Filer. The colours are NOT brush objects resolved
     // here: the name cell carries the "namecell" class (plus "selected", bound to IsSelected) and the
@@ -527,14 +516,20 @@ public partial class ItemView : UserControl
 
     // ── Rebuild ───────────────────────────────────────────────────────
 
+    void ResetSelectionState()
+    {
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+    }
+
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
     public void ResetItems()
     {
+        _sortChanges = null;   // abandon any background sort of the previous listing
         _pinnedToReadingStart = true;
         _nameSizer.Reset();
         FitListColumns(reset: true);
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        ResetSelectionState();
         // A new listing: drop the previous folder's decoded previews (bevel-ioxx).
         _previewLoader = _thumbnailProvider is null && _iconLoader is null
             ? null
@@ -542,13 +537,8 @@ public partial class ItemView : UserControl
         ItemsPresenter.ItemsSource = _viewModels;
     }
 
-    /// <summary>Append a streamed batch, merged in one O(n+m) pass. The incoming batch is sorted, then
-    /// merged backward with the already-sorted <see cref="_viewModels"/> into a single new list, and
-    /// the bound collection is swapped once (detach → refill → re-attach = one Reset) instead of m ×
-    /// O(n) per-item Inserts. With the panel now virtualized (bevel-rzz) the Reset only recycles the
-    /// realized viewport, so the swap is cheap; the win is killing the O(n²) array shifts in
-    /// ObservableCollection.Insert. A deliberate re-sort (header click) still goes through
-    /// SortAsync/ApplyOrder. (bevel-onyp item 2)</summary>
+    /// <summary>One Reset per streamed batch. Normally merge in sorted order. During a header sort
+    /// the displayed rows still have the previous order, so only the worker can merge by the new key.</summary>
     public void AddItems(IReadOnlyList<IVfsNode> nodes)
     {
         if (nodes.Count == 0) return;
@@ -559,17 +549,25 @@ public partial class ItemView : UserControl
             _nameSizer.Add(vm.DisplayName);
             batch.Add(vm);
         }
-        batch.Sort((a, b) => CompareItems(a, b, _sortCol, _sortAsc));
-        MergeBatchSorted(batch);
+        if (_sortChanges is null)
+        {
+            batch.Sort(Compare);
+            _viewModels.MergeSorted(batch, Compare);
+        }
+        else
+            AddDuringSort(batch);
         FitListColumns(reset: false);
     }
 
-    /// <summary>One backward O(n+m) merge in <see cref="SortedItemList"/>, one Reset.</summary>
-    void MergeBatchSorted(List<ItemViewModel> sortedBatch) =>
-        _viewModels.MergeSorted(sortedBatch, Compare);
-
-    /// <summary>Insert one new row at its sorted position (used by reconcile); one Add event.</summary>
-    void InsertSorted(ItemViewModel vm) => _viewModels.InsertSorted(vm, Compare);
+    // Keep new rows available for selection and for a superseding sort's snapshot. Leave the
+    // existing rows in place until the worker publishes the whole order in one Reset.
+    void AddDuringSort(List<ItemViewModel> batch)
+    {
+        var changes = _sortChanges!;
+        changes.EnsureCapacity(changes.Count + batch.Count);
+        foreach (var vm in batch) changes[vm] = vm.Node;
+        _viewModels.AppendDuringSort(batch);
+    }
 
     int Compare(ItemViewModel a, ItemViewModel b) => CompareItems(a, b, _sortCol, _sortAsc);
 
@@ -580,7 +578,8 @@ public partial class ItemView : UserControl
     /// style keyed diff. Surviving rows keep their object identity (and selection); only genuinely
     /// added or removed entries mutate the collection, and metadata is refreshed in place. When the
     /// path set is unchanged (the common watcher/refresh case) nothing rebinds, so the view does
-    /// not flicker. New rows are inserted in sorted position, so no full re-sort/teardown is needed.
+    /// not flicker. New rows go straight to their sorted position unless a worker is already
+    /// reordering the list, in which case it merges them before publishing the final order.
     /// </summary>
     public void ReconcileItems(IReadOnlyList<IVfsNode> nodes)
     {
@@ -589,30 +588,32 @@ public partial class ItemView : UserControl
 
         var incoming = new HashSet<VfsPath>(nodes.Count);
         var refreshed = new HashSet<ItemViewModel>();
+        List<ItemViewModel>? additions = null;
         foreach (var n in nodes)
         {
             incoming.Add(n.Path);
             if (existing.TryGetValue(n.Path, out var vm))
             {
-                var metadataChanged = !ReferenceEquals(vm.Node, n);
+                var before = vm.Node;
                 vm.Update(n);                       // same row, fresh metadata (a rename lands here)
-                if (metadataChanged) refreshed.Add(vm);  // realized images follow the new stamp/key (bevel-xqmf)
-                // A surviving row's SORT KEY may have changed (size, type, date, name): if it now
-                // compares out of order with a neighbour, re-insert at its sorted position (bevel-onyp
-                // item 5). Object identity is kept, so selection survives the move.
-                int idx = _viewModels.IndexOf(vm);
-                bool outOfOrder = (idx > 0 && Compare(_viewModels[idx - 1], vm) > 0)
-                               || (idx < _viewModels.Count - 1 && Compare(vm, _viewModels[idx + 1]) > 0);
-                if (outOfOrder)
+                if (!ReferenceEquals(before, n)) refreshed.Add(vm);  // realized images follow the new stamp/key (bevel-xqmf)
+                // Skip the linear index lookup on unchanged keys (bevel-igb5). Only a settled list
+                // has the order needed for a neighbour check and binary insert.
+                if (!SameSortKey(before, n))
                 {
-                    _viewModels.RemoveAt(idx);
-                    _viewModels.InsertSorted(vm, Compare);
+                    if (_sortChanges is null) RepositionIfNeeded(vm);
+                    else _sortChanges[vm] = n;
                 }
             }
             else
-                InsertSorted(vm = new ItemViewModel(n)); // new row placed in order, no teardown
+            {
+                vm = new ItemViewModel(n);
+                if (_sortChanges is null) _viewModels.InsertSorted(vm, Compare);
+                else (additions ??= new()).Add(vm);
+            }
             _nameSizer.Add(vm.DisplayName);
         }
+        if (additions is not null) AddDuringSort(additions);
         FitListColumns(reset: false);
         RefreshRealizedImages(refreshed);
 
@@ -621,11 +622,22 @@ public partial class ItemView : UserControl
         {
             var vm = _viewModels[i];
             if (incoming.Contains(vm.Path)) continue;
+            _sortChanges?[vm] = null;
             _viewModels.RemoveAt(i);
             _selected.Remove(vm);
             _selectedOrder.Remove(vm);
         }
-        // Inserts and removals both preserve sorted order, so no full re-sort is needed.
+    }
+
+    void RepositionIfNeeded(ItemViewModel vm)
+    {
+        int idx = _viewModels.IndexOf(vm);
+        if ((idx > 0 && Compare(_viewModels[idx - 1], vm) > 0)
+            || (idx < _viewModels.Count - 1 && Compare(vm, _viewModels[idx + 1]) > 0))
+        {
+            _viewModels.RemoveAt(idx);
+            _viewModels.InsertSorted(vm, Compare);
+        }
     }
 
     /// <summary>A realized row's ItemImage captures its path/stamp/key at template construction, so a
@@ -644,8 +656,9 @@ public partial class ItemView : UserControl
 
     void RebuildItems()
     {
+        _sortChanges = null;
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        ResetSelectionState();
         _nameSizer.Reset();
         _pinnedToReadingStart = true;
         if (Items != null)
@@ -679,19 +692,14 @@ public partial class ItemView : UserControl
         if (_sortCol == col && _sortAsc == ascending) return;
         _sortCol = col;
         _sortAsc = ascending;
-        _ = SortAsync();
-        RefreshSortIndicators();
-        SortChanged?.Invoke();
+        ApplySortChange();
     }
 
     void OnHeaderClick(object? sender, PointerPressedEventArgs e)
     {
         if (sender is not TextBlock tb || tb.Tag is not string ts
             || !Enum.TryParse<SortColumn>(ts, out var col)) return;
-        _sortAsc = _sortCol == col ? !_sortAsc : true;
-        _sortCol = col;
-        _ = SortAsync(); RefreshSortIndicators();
-        SortChanged?.Invoke();
+        ToggleSort(col);
         e.Handled = true;
     }
 
@@ -707,43 +715,83 @@ public partial class ItemView : UserControl
             "date" => SortColumn.Modified,
             _ => SortColumn.Name,
         };
+        ToggleSort(col);
+    }
+
+    /// <summary>Sort by <paramref name="col"/>, flipping the direction when it is already the sort column
+    /// (a fresh column starts ascending) — the Details header and Arrange Icons behaviour.</summary>
+    void ToggleSort(SortColumn col)
+    {
         _sortAsc = _sortCol == col ? !_sortAsc : true;
         _sortCol = col;
-        _ = SortAsync();
+        ApplySortChange();
+    }
+
+    internal Task SortCompletion { get; private set; } = Task.CompletedTask;
+
+    void ApplySortChange()
+    {
+        SortCompletion = SortAsync();
         RefreshSortIndicators();
         SortChanged?.Invoke();
     }
 
-    /// <summary>Sort on a background thread for large lists, synchronously for small.</summary>
+    // Only the UI writes this dictionary. Its identity also identifies the current pass. A new
+    // sort or listing replaces it, so a superseded worker can never publish over the new rows.
+    // The last update to a row wins, with null standing for removal (bevel-igb5, bevel-wu5e).
+    Dictionary<ItemViewModel, IVfsNode?>? _sortChanges;
+
+    // The worker carries the row for identity only. All comparisons use its immutable node snapshot.
+    readonly record struct SortRow(ItemViewModel Row, IVfsNode Node);
+
     async Task SortAsync()
     {
-        var count = _viewModels.Count;
-        if (count < 500) { SortItems(); return; }
+        _sortChanges = null;
+        if (_viewModels.Count < 500) { SortItems(); return; }
 
-        // Compute the order off-thread from a snapshot. Items can stream in (AddItems)
-        // during the await; we must NOT drop them — append any late arrivals so nothing
-        // is lost (bevel-rn9). SortAsync and AddItems both run on the UI thread, so no
-        // items are added between resuming here and the rebuild below.
-        var snapshot = _viewModels.ToArray();
-        var col = _sortCol; var asc = _sortAsc;
-        var sorted = await Task.Run(() => OrderItems(snapshot, col, asc));
+        var col = _sortCol;
+        var asc = _sortAsc;
+        var hideExtensions = ItemViewModel.HideKnownExtensions;
+        int CompareRows(SortRow a, SortRow b) => CompareNodes(a.Node, b.Node, col, asc, hideExtensions);
 
-        var inSorted = new HashSet<ItemViewModel>(sorted);
-        var latecomers = _viewModels.Where(v => !inSorted.Contains(v)).ToList();
+        var sorted = new List<SortRow>(_viewModels.Count);
+        foreach (var vm in _viewModels) sorted.Add(new(vm, vm.Node));
+        var pending = _sortChanges = new();
+        try
+        {
+            await Task.Run(() => sorted.Sort(CompareRows));
+            while (pending == _sortChanges && pending.Count != 0)
+            {
+                // Hand off the entire batch. Any change during the merge goes into a fresh
+                // dictionary for the next pass, even if it updates the very same row again.
+                var batch = pending;
+                pending = _sortChanges = new();
+                sorted = await Task.Run(() => MergeChanges(sorted, batch, CompareRows));
+            }
+            if (pending != _sortChanges) return;
+        }
+        finally
+        {
+            if (pending == _sortChanges) _sortChanges = null;
+        }
 
-        ApplyOrder(sorted.Concat(latecomers));
+        // No await between the final check and the single Reset on the UI thread.
+        _viewModels.ReplaceAll(sorted.ConvertAll(static entry => entry.Row));
     }
 
-    void SortItems() => ApplyOrder(OrderItems(_viewModels, _sortCol, _sortAsc));
-
-    /// <summary>
-    /// Rebuilds the bound collection in the given order. ItemsSource is detached first to
-    /// avoid the virtualization teardown crash, then re-attached.
-    /// </summary>
-    void ApplyOrder(IEnumerable<ItemViewModel> order)
+    static List<SortRow> MergeChanges(List<SortRow> sorted,
+        Dictionary<ItemViewModel, IVfsNode?> changes, Comparison<SortRow> compare)
     {
-        _viewModels.ReplaceAll(order.ToList());
+        sorted.RemoveAll(entry => changes.ContainsKey(entry.Row));
+        var changed = new List<SortRow>(changes.Count);
+        foreach (var (row, node) in changes)
+            if (node is not null) changed.Add(new(row, node));
+        if (changed.Count == 0) return sorted;
+        changed.Sort(compare);
+        return SortedItemList.Merge(sorted, changed, compare);
     }
+
+    void SortItems() => _viewModels.ReplaceAll(OrderItems(_viewModels, _sortCol, _sortAsc));
 
     internal static List<ItemViewModel> OrderItems(IEnumerable<ItemViewModel> items, SortColumn col, bool asc)
     {
@@ -757,19 +805,34 @@ public partial class ItemView : UserControl
     /// group the chosen column decides, with a name tiebreak so the order stays deterministic
     /// (List.Sort/binary-insert aren't otherwise stable).</summary>
     internal static int CompareItems(ItemViewModel a, ItemViewModel b, SortColumn col, bool asc)
+        => CompareNodes(a.Node, b.Node, col, asc, ItemViewModel.HideKnownExtensions);
+
+    static int CompareNodes(IVfsNode a, IVfsNode b, SortColumn col, bool asc, bool hideExtensions)
     {
-        if (a.IsFolder != b.IsFolder) return a.IsFolder ? -1 : 1;   // folders first, always
+        var aFolder = ItemViewModel.IsFolderNode(a);
+        if (aFolder != ItemViewModel.IsFolderNode(b)) return aFolder ? -1 : 1;   // folders first, always
         int c = col switch
         {
             SortColumn.Size     => Nullable.Compare(a.Size, b.Size),
             SortColumn.Type     => string.Compare(a.TypeDescription, b.TypeDescription, StringComparison.OrdinalIgnoreCase),
             SortColumn.Modified => Nullable.Compare(a.Modified, b.Modified),
-            _                   => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase),
+            _                   => 0,
         };
-        if (c == 0 && col != SortColumn.Name)
-            c = string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+        if (c == 0)
+            c = ItemViewModel.SortName(a, hideExtensions).CompareTo(
+                ItemViewModel.SortName(b, hideExtensions), StringComparison.OrdinalIgnoreCase);
         return asc ? c : -c;
     }
+
+    /// <summary>True when two nodes order identically under every column: everything
+    /// <see cref="CompareNodes"/> reads is equal.</summary>
+    static bool SameSortKey(IVfsNode a, IVfsNode b)
+        => ReferenceEquals(a, b)
+        || (ItemViewModel.IsFolderNode(a) == ItemViewModel.IsFolderNode(b)
+            && a.Size == b.Size
+            && a.Modified == b.Modified
+            && string.Equals(a.TypeDescription, b.TypeDescription, StringComparison.Ordinal)
+            && string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal));
 
     void RefreshSortIndicators()
     {
@@ -1293,14 +1356,13 @@ public partial class ItemView : UserControl
 
         double axisDelta = layout.Horizontal ? Math.Abs(y - off.Y) : Math.Abs(x - off.X);
         double axisViewport = layout.Horizontal ? vp.Height : vp.Width;
+        _scrollAnim?.Cancel();
         if (!smooth)
         {
-            _scrollAnim?.Cancel();
             ItemsScroller.Offset = new Vector(x, y);
             return;
         }
 
-        _scrollAnim?.Cancel();
         var cts = _scrollAnim = new CancellationTokenSource();
         var start = off;
         var target = new Vector(x, y);
@@ -1342,13 +1404,18 @@ public partial class ItemView : UserControl
     /// <summary>Begin inline rename of the single selected item (F2, or the Rename menu item).</summary>
     public void BeginRenameSelected() => BeginRename();
 
+    Control? RealizedContainerOf(ItemViewModel vm)
+    {
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+            if (c is Control ctl && ctl.DataContext == vm) return ctl;
+        return null;
+    }
+
     void BeginRename()
     {
         if (SelectedItem is null || _selected.Count != 1) return;
         var vm = SelectedItem;
-        Control? host = null;
-        foreach (var c in ItemsPresenter.GetRealizedContainers())
-            if (c is Control ctl && ctl.DataContext == vm) { host = ctl; break; }
+        var host = RealizedContainerOf(vm);
         if (host is null)
         {
             // bevel-rzz: the row is outside the realized window (huge folder). Scroll to it, force a
@@ -1357,8 +1424,7 @@ public partial class ItemView : UserControl
             if (idx < 0) return;
             ScrollToIndex(idx, smooth: false);
             UpdateLayout();
-            foreach (var c in ItemsPresenter.GetRealizedContainers())
-                if (c is Control ctl && ctl.DataContext == vm) { host = ctl; break; }
+            host = RealizedContainerOf(vm);
             if (host is null) return;
         }
         var tb = host.FindDescendantOfType<TextBlock>();
@@ -1387,7 +1453,7 @@ public partial class ItemView : UserControl
 
         // Commit through the controller (which drives FileOperationService); the optimistic
         // EditName is only a visual echo until the directory reloads with the real name.
-        // Compare against RealName — the box was seeded with RealName (line ~864), not the possibly
+        // Compare against RealName — the box was seeded with RealName (BeginRename), not the possibly
         // extension-hidden DisplayName. Comparing to DisplayName fired a spurious rename when the
         // name was left unchanged, and DROPPED a real "x.txt"→"x" edit (ce-review: correctness).
         if (commit && !string.IsNullOrWhiteSpace(newName)

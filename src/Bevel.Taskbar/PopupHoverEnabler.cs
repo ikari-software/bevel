@@ -38,7 +38,7 @@ internal static class PopupHoverEnabler
         if (popup.Host is not PopupRoot root) return;
         var handle = ((TopLevel)root).TryGetPlatformHandle();
         if (handle is null) return;
-        var nsWindow = TaskbarNative.ResolveWindow(handle.Handle);
+        var nsWindow = Bevel.UI.Native.MacObjC.ResolveWindow(handle.Handle);
         if (nsWindow != IntPtr.Zero)
             TaskbarNative.SetAcceptsMouseMovedEvents(nsWindow, true);
     }

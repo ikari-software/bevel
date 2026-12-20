@@ -25,7 +25,8 @@ public sealed class TrashProvider : IVfsProvider
     public TrashProvider(string? trashDirectory = null)
         => _trashDirectory = trashDirectory ?? DefaultTrashDirectory();
 
-    private static string DefaultTrashDirectory()
+    /// <summary>The macOS user Trash, <c>~/.Trash</c>.</summary>
+    public static string DefaultTrashDirectory()
         => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
 
     public string Scheme => "trash";

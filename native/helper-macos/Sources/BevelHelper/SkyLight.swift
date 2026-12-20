@@ -398,20 +398,6 @@ enum SkyLight {
         }
     }
 
-    @discardableResult
-    private static func postClick(atCocoa cocoa: CGPoint) -> Bool {
-        let quartz = quartzPoint(fromCocoa: cocoa)
-        let src = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown,
-                                 mouseCursorPosition: quartz, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
-                               mouseCursorPosition: quartz, mouseButton: .left)
-        else { return false }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        return true
-    }
-
     /// Pin `pid` as the front process on a single Space without clobbering other Spaces' front
     /// memory (alt-tab / yabai `SLSSpaceSetFrontPSN` — needed when an app owns several fullscreen
     /// Spaces on one display so a sibling session does not steal focus after the switch).

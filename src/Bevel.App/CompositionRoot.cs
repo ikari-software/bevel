@@ -6,7 +6,6 @@ using Bevel.Taskbar;
 using Bevel.UI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Hosting;
 
 namespace Bevel.App;
 
@@ -46,17 +45,13 @@ public static class CompositionRoot
     /// <summary>Settings for a PEER role — Taskbar / Filer / Desktop (core-owns-settings, bevel-6nve):
     /// reads and writes flow through the shell core so the peer never opens settings.db. Three pieces:
     /// <list type="bullet">
-    ///   <item>Its OWN shell-core client, keyed <c>"settings"</c>, NOT the shared window/app/tray client the
-    ///     taskbar also has: <c>RemoteSettingsService</c> connects during startup <c>LoadAsync</c>, and sharing
-    ///     the tray client would make that early connect consume the core's on-connect TraySnapshot before
-    ///     the tray adapter subscribes — leaving the split taskbar's tray empty (the tray has no reconcile
-    ///     backstop to re-derive it). A separate client keeps each connection's on-connect snapshot flowing
-    ///     to its own subscriber. Filer / Desktop have no other client at all (their window/app/tray stay
-    ///     direct-PAL), so for them this IS the only link to the core.</item>
+    ///   <item>The process's ONE shell-core client (bevel-4zfs), shared with the taskbar's window/app/tray
+    ///     adapters when the taskbar registered it first. Filer / Desktop have no other client at all (their
+    ///     window/app/tray stay direct-PAL), so for them this IS the only link to the core.</item>
     ///   <item>The on-disk snapshot cache (bevel-7s9n) the peer paints its FIRST frame from, with zero IPC,
     ///     and writes every applied snapshot through to. Rooted at the real config dir: this is the one
     ///     place a peer touches <c>~/.config/bevel</c>, and it is a cache of the core's state, not a store.</item>
-    ///   <item>The remote service itself, which pulls the keyed client via <c>[FromKeyedServices("settings")]</c>.</item>
+    ///   <item>The remote service itself, constructed from that client and the cache.</item>
     /// </list>
     /// DI owns the client's disposal.</summary>
     private static void AddSettingsPeer(IServiceCollection services)
@@ -70,6 +65,17 @@ public static class CompositionRoot
         services.AddSingleton(_ => new SettingsSnapshotCache(BevelConfigDir.Path));
         // Both ctor params are the registered singletons: the shared client + the snapshot cache.
         services.AddSingleton<ISettingsService, ShellCore.RemoteSettingsService>();
+    }
+
+    /// <summary>The taskbar process's link to the shell core: ONE client (one UDS connection) backing the
+    /// window manager and app environment, and the link-health source the tray indicator tracks. The core
+    /// owns the real helper stream and app watchers; the taskbar only mirrors them.</summary>
+    private static void AddShellCoreClient(IServiceCollection services)
+    {
+        services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
+        services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
+        services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
+        services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
     }
 
     // Shared icon-pool geometry (bevel-gww.6). Co-located with the shell-core runtime dir so a
@@ -203,11 +209,7 @@ public static class CompositionRoot
         // roles they are the DIRECT macOS implementations.
         if (role is ShellRole.Taskbar)
         {
-            services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
-            services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
-            services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
-            // The one core connection IS the link-health source the taskbar's tray indicator tracks.
-            services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+            AddShellCoreClient(services);
             // The split taskbar mirrors the tray via the shell core (bevel-m3.1.1): the core owns the
             // real TrayService stream and pushes items here, exactly like windows. The NATIVE hide applies
             // IN this taskbar process (bevel-qpir): the macOS control NSStatusItem needs a serviced AppKit
@@ -216,8 +218,8 @@ public static class CompositionRoot
             services.AddSingleton<ISystemTrayHost>(sp => new ShellCore.ShellCoreSystemTrayHost(
                 sp.GetRequiredService<ShellCore.ShellCoreClient>(),
                 applyLocalHide: hidden => Pal.MacOS.MacMenuBarControl.SetHidden(hidden)));
-            // Settings peer: its own keyed "settings" client (never the shared tray client above — see
-            // AddSettingsPeer for why) + the first-paint snapshot cache + the remote service.
+            // Settings peer: the same client (TryAdd keeps the one registered above) + the first-paint
+            // snapshot cache + the remote service.
             AddSettingsPeer(services);
         }
         else
@@ -254,7 +256,7 @@ public static class CompositionRoot
 
     /// <summary>
     /// Windows PAL wiring (bevel-ncfp, the Windows port). Mirrors <see cref="AddMacOSPal"/>'s role split
-    /// exactly — same shared icon pool (single-writer = Core), same shell-core CLIENT wiring for the
+    /// exactly — same shared icon pool (single-writer = Taskbar), same shell-core CLIENT wiring for the
     /// Taskbar/peer roles, same core-owns-settings gating — but with the <c>Windows*</c> PAL impls and
     /// NO Swift helper: on Windows, window discovery is in-process (the Core owns an EnumWindows +
     /// SetWinEventHook pump thread, U3), so there is no helper lifecycle to host. U1 ships stubs.
@@ -269,7 +271,7 @@ public static class CompositionRoot
         services.AddSingleton<IFileOperations, Pal.Windows.WindowsFileOperations>();
 
         // Shared memory-mapped BGRA icon pool (bevel-gww.6), identical to macOS: single-writer = the
-        // The TASKBAR owns the pool; other UI roles are readers (miss -> private render), and the
+        // TASKBAR, which owns the pool; other UI roles are readers (miss -> private render), and the
         // isWriter flag also gates whether the pool file is created/resized. See the macOS branch above
         // for why this is the taskbar and not the core (bevel-3gad): the core never resolves
         // IIconProvider, so with Core as writer nothing ever wrote a slot and the cache was inert.
@@ -300,10 +302,7 @@ public static class CompositionRoot
         // (lazy) filer/desktop roles they are the DIRECT Windows implementations.
         if (role is ShellRole.Taskbar)
         {
-            services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
-            services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
-            services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
-            services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+            AddShellCoreClient(services);
             // Same local-hide seam as macOS (bevel-qpir): the Windows TrayNotifyWnd toggle is in-proc Win32,
             // so the split taskbar applies it directly — the headless core must not be the one to.
             services.AddSingleton<Pal.Windows.WindowsSystemTrayHost>();
@@ -311,8 +310,7 @@ public static class CompositionRoot
                 sp.GetRequiredService<ShellCore.ShellCoreClient>(),
                 applyLocalHide: hidden => { _ = sp.GetRequiredService<Pal.Windows.WindowsSystemTrayHost>()
                     .SetNativeTrayHiddenAsync(hidden); }));
-            // Settings peer + dedicated keyed "settings" client + first-paint cache (bevel-6nve / 7s9n),
-            // same rationale as macOS.
+            // Settings peer on the same client + first-paint cache (bevel-6nve / 7s9n), as on macOS.
             AddSettingsPeer(services);
         }
         else

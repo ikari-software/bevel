@@ -2,7 +2,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Avalonia;
 using Avalonia.Media.Imaging;
-using Avalonia.Platform;
 using Bevel.Pal.Abstractions;
 using Xunit;
 

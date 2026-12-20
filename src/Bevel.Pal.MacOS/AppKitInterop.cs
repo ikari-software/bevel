@@ -5,8 +5,8 @@ namespace Bevel.Pal.MacOS;
 
 /// <summary>
 /// Centralized P/Invoke helpers for safe in-process AppKit / Foundation calls on macOS.
-/// Follows the pattern established in <c>Bevel.Desktop.NativeMac</c>: selectors are cached,
-/// objc_msgSend overloads are typed, and all interop lives in one place.
+/// Selectors are cached, objc_msgSend overloads are typed, and all interop lives in one place (the
+/// window-chrome subset Bevel.UI needs lives in <c>Bevel.UI.Native.MacObjC</c>).
 /// Every call is non-fragile — no swizzling, no private API, no helper dependency.
 /// </summary>
 internal static class AppKitInterop

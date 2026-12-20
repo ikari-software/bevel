@@ -2,7 +2,6 @@ using Avalonia.Headless.XUnit;
 using Bevel.App;
 using Bevel.Core;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.FileOperations;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;

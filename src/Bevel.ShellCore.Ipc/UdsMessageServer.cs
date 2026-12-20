@@ -40,8 +40,9 @@ public sealed class UdsMessageServer : IAsyncDisposable
     /// enqueues a Broadcast-kind frame to ONLY the new client — a transport-level hook. The
     /// shell-core protocol no longer pushes state here: its session layer gates the snapshot behind a
     /// Hello REQUEST (bevel-4zfs) because push-on-connect is exactly the race that ate snapshots
-    /// when a client's subscribers attached late. The snapshot is enqueued ahead of the request loop.
-    /// later <see cref="Broadcast"/>, so a just-connected UI sees "full state, then deltas".
+    /// when a client's subscribers attached late. Whatever the handler enqueues lands ahead of the request
+    /// loop and of every later <see cref="Broadcast"/>, so a client sent a snapshot here sees "full state,
+    /// then deltas".
     /// </summary>
     public event Action<Func<ReadOnlyMemory<byte>, ValueTask>>? ClientConnected;
 

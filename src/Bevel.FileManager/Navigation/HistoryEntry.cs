@@ -4,8 +4,7 @@ namespace Bevel.FileManager.Navigation;
 
 /// <summary>
 /// A single item in the navigation history, paired with a human-readable label and its absolute
-/// index in <see cref="NavigationStack.Entries"/> — for building a History dropdown menu (Toolbar
-/// History button / Back-chevron flyout, Go menu). Pass <see cref="Index"/> to
+/// index in <see cref="NavigationStack.Entries"/>. Pass <see cref="Index"/> to
 /// <see cref="FileManagerController.JumpToHistory(int)"/> to navigate there.
 /// </summary>
 public sealed record HistoryEntry(int Index, VfsPath Path, string Label)

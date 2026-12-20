@@ -1,4 +1,3 @@
-using System;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
@@ -173,8 +172,6 @@ public partial class TaskAttentionOverlay : UserControl
 
     // ── Test seams (read-only views of the animated values) ─────────────
     internal double GlowOpacityForTest => Glow.Opacity;
-    internal double SweepXForTest => SweepTransform.X;
-    internal double SweepOpacityForTest => SweepStrip.Opacity;
     /// <summary>Test seam: true while the animation DispatcherTimer is running (bevel-qb19 review:
     /// it must be stopped while the top-level window is hidden).</summary>
     internal bool TimerRunningForTest => _timer is not null;

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using Bevel.App.ShellCore;
 using Bevel.Core;
 using Bevel.Pal.Fake;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -37,13 +38,8 @@ public sealed class RemoteSettingsFirstPaintTests : IAsyncLifetime
 
     private SettingsSnapshotCache Cache => new(_peerDir);
 
-    private static async Task WaitFor(Func<bool> condition, string because)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (!condition() && DateTime.UtcNow < deadline)
-            await Task.Delay(15);
-        Assert.True(condition(), because);
-    }
+    private static Task WaitFor(Func<bool> condition, string because)
+        => Settle.UntilAsync(condition, because, Timeout);
 
     /// <summary>A real core settings store at <see cref="_coreDir"/> with the persisted theme set to Luna.</summary>
     private async Task<SettingsService> Blue2001CoreAsync()

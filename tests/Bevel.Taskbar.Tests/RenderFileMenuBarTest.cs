@@ -115,7 +115,7 @@ public class RenderFileMenuBarTest
             var vm = new StartMenuViewModel(model);
             Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
-            var menu = new StartMenu(null, null, programs: vm);
+            var menu = new StartMenu(programs: vm);
             var button = new Button { Content = "Start" };
             var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
             host.Show();

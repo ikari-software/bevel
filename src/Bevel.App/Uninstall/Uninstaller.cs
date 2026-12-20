@@ -66,7 +66,7 @@ internal static class Uninstaller
         if (!File.Exists(pidFile)) return;
         if (!int.TryParse(File.ReadAllText(pidFile).Trim(), out var pid)) return;
 
-        Process? proc = null;
+        Process proc;
         try { proc = Process.GetProcessById(pid); }
         catch (ArgumentException) { return; } // already gone
 

@@ -10,7 +10,6 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
-using Bevel.Core.Components;
 using Bevel.Pal.Abstractions;
 using Bevel.Taskbar.Components;
 
@@ -19,8 +18,6 @@ namespace Bevel.Taskbar;
 public partial class TaskbarView : UserControl
 {
     private StartMenu? _startMenu;
-    private IAppEnvironment? _appEnv;
-    private IIconProvider? _iconProvider;
     private ITabProvider? _tabProvider;
     private Action? _quit;
     private Action? _restart;
@@ -124,9 +121,15 @@ public partial class TaskbarView : UserControl
         var reduceMotion = TaskbarNative.ReduceMotionOn();
         if (reduceMotion == TaskAttentionPolicy.Shared.ReduceMotion) return;
         TaskAttentionPolicy.Shared.ReduceMotion = reduceMotion;
-        if (_vm is not null)
-            foreach (var item in _vm.Windows)
-                item.RefreshAttentionVisual();
+        RefreshAttentionVisuals();
+    }
+
+    /// <summary>Re-resolves every button's attention overlay against the shared policy.</summary>
+    private void RefreshAttentionVisuals()
+    {
+        if (_vm is null) return;
+        foreach (var item in _vm.Windows)
+            item.RefreshAttentionVisual();
     }
 
     // Menu-scoped key focus (bevel-vk4n): the taskbar becomes key ONLY while a menu/popover it owns is
@@ -163,12 +166,6 @@ public partial class TaskbarView : UserControl
     public ClockWidget ClockControl => Clock;
 
     /// <summary>
-    /// Supplies the Start menu's app environment + icon provider and the max button width. The
-    /// window-button list itself now comes from the bound <see cref="TaskbarViewModel"/>
-    /// (DataContext) via the background <see cref="ShellModel"/> — the taskbar no longer
-    /// subscribes to window events or builds/mutates buttons by hand (bevel-d2z).
-    /// </summary>
-    /// <summary>
     /// Click on the pulsing disconnected indicator — opens the repair menu (bevel-corepulse). The
     /// indicator is the only affordance the user has while the core is unreachable: the Start menu's
     /// own restart path routes through shell state that may itself be stale, so the repairs are offered
@@ -188,10 +185,14 @@ public partial class TaskbarView : UserControl
     /// <summary>Restart every shell process — the heavier fallback when a core respawn doesn't take.</summary>
     private void OnRepairRestartShell(object? sender, RoutedEventArgs e) => _restart?.Invoke();
 
+    /// <summary>
+    /// Supplies the initial settings and the shell-command callbacks. The window-button list itself
+    /// comes from the bound <see cref="TaskbarViewModel"/> (DataContext) via the background
+    /// <see cref="ShellModel"/> — the taskbar no longer subscribes to window events or builds/mutates
+    /// buttons by hand (bevel-d2z).
+    /// </summary>
     public void Initialize(
         Bevel.Core.BevelSettings settings,
-        IAppEnvironment? appEnv = null,
-        IIconProvider? iconProvider = null,
         Action? quit = null,
         Action? restart = null,
         Action? restartCore = null,
@@ -210,10 +211,7 @@ public partial class TaskbarView : UserControl
         // bevel-ym0: apply the pending package and restart the shell.
         Action? applyUpdate = null)
     {
-        // Non-settings wiring
         // Non-settings wiring (PAL services + the shell-command callbacks).
-        _appEnv = appEnv;
-        _iconProvider = iconProvider;
         _tabProvider = tabProvider;
         _quit = quit;
         _restart = restart;
@@ -261,6 +259,7 @@ public partial class TaskbarView : UserControl
         _showDesktop = settings.TaskbarShowDesktopButton;
         Clock.Configure(settings.TaskbarShowClock, settings.TaskbarClock24Hour, settings.TaskbarClockShowSeconds, settings.TaskbarClockShowDate);
         ApplyStart(settings.TaskbarShowStart, settings.TaskbarStartLabel);
+        ApplyPreviewSize(settings);
         _startBadgeFullDetail = settings.StartBadgeFullDetail;   // the OnLoaded size observable does the first build
         _fontSize = settings.TaskbarFontSize;
         _bgColor = settings.TaskbarBackgroundColor;
@@ -366,12 +365,24 @@ public partial class TaskbarView : UserControl
         Dispatcher.UIThread.Post(() => ApplyLiveSettings(service.Current));
     }
 
-    /// <summary>Sets the Start button's visibility and caption (empty caption = logo only).</summary>
     /// <summary>Rebuilds the Start badge from the current theme size + the user's detail option. Cheap (a
     /// handful of vector paths), so theme switches and the Appearance checkbox just call it.</summary>
     private void RebuildStartBadge()
         => StartLogoHost.Content = StartLogo.For(_startBadgeSize, _startBadgeFullDetail);
 
+    // Both first paint and live changes must size the capture, image and tooltip together.
+    private void ApplyPreviewSize(BevelSettings settings)
+    {
+        if (settings.TaskbarPreviewWidth > 0)
+            _previewWidth = Math.Clamp(settings.TaskbarPreviewWidth, MinPreviewPx, MaxPreviewPx);
+        if (settings.TaskbarPreviewHeight > 0)
+            _previewHeight = Math.Clamp(settings.TaskbarPreviewHeight, MinPreviewPx, MaxPreviewPx);
+        PreviewImage.MaxWidth = _previewWidth;
+        PreviewImage.MaxHeight = _previewHeight;
+        TooltipCard.MaxWidth = Math.Max(280, _previewWidth + 32);
+    }
+
+    /// <summary>Sets the Start button's visibility and caption (empty caption = logo only).</summary>
     private void ApplyStart(bool show, string label)
     {
         StartButton.IsVisible = show;
@@ -505,19 +516,10 @@ public partial class TaskbarView : UserControl
             TaskButtonClickPolicy.Shared.Mode = s.TaskbarReclickMinimize;   // bevel-au94: live, no restart
         }
 
-        // bevel-14yw: hover-preview size is a taskbar setting, live-applied.
-        var previewSizeChanged = applied is null ||
+        if (applied is null ||
             s.TaskbarPreviewWidth != applied.TaskbarPreviewWidth ||
-            s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight;
-        if (previewSizeChanged)
-        {
-            _previewWidth = s.TaskbarPreviewWidth > 0 ? Math.Clamp(s.TaskbarPreviewWidth, MinPreviewPx, MaxPreviewPx) : _previewWidth;
-            _previewHeight = s.TaskbarPreviewHeight > 0 ? Math.Clamp(s.TaskbarPreviewHeight, MinPreviewPx, MaxPreviewPx) : _previewHeight;
-            PreviewImage.MaxWidth = _previewWidth;
-            PreviewImage.MaxHeight = _previewHeight;
-            // tooltip card width must fit the (possibly larger) preview
-            TooltipCard.MaxWidth = Math.Max(280, _previewWidth + 32);
-        }
+            s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight)
+            ApplyPreviewSize(s);
 
         // Attention display (bevel-qb19): animation + duration from settings. Live — re-resolve
         // every existing button's overlay visual when they change.
@@ -536,11 +538,7 @@ public partial class TaskbarView : UserControl
         var reduceMotionChanged = reduceMotion != TaskAttentionPolicy.Shared.ReduceMotion;
         TaskAttentionPolicy.Shared.ReduceMotion = reduceMotion;
         if (attentionSettingsChanged || reduceMotionChanged)
-        {
-            if (_vm is not null)
-                foreach (var item in _vm.Windows)
-                    item.RefreshAttentionVisual();
-        }
+            RefreshAttentionVisuals();
 
         // Appearance section: 3 fields (bevel-5dn)
         if (applied is null ||
@@ -610,15 +608,12 @@ public partial class TaskbarView : UserControl
                 ReapplyButtonHeights();
                 ApplyTaskIconMetric();         // bigger/smaller glyphs follow the tier, live (bevel-c54t)
             }
-            // Row count from the settings slider — the same knob as dragging the resize grip. SetRows is a
-            // no-op when unchanged and clamps to the screen-derived MaxRows.
-            if (_window != null && _window.Rows != s.TaskbarRows)
-                _window.SetRows(s.TaskbarRows);
-            LayoutButtons();
         }
-        else if (applied is null || s.TaskbarRows != applied.TaskbarRows)
+        // Width fields or the row count (applied is non-null whenever widthFieldsChanged is false). Row
+        // count from the settings slider — the same knob as dragging the resize grip. SetRows is a no-op
+        // when unchanged and clamps to the screen-derived MaxRows.
+        if (widthFieldsChanged || s.TaskbarRows != applied!.TaskbarRows)
         {
-            // Only rows changed, but not width/layout fields
             if (_window != null && _window.Rows != s.TaskbarRows)
                 _window.SetRows(s.TaskbarRows);
             LayoutButtons();
@@ -783,7 +778,7 @@ public partial class TaskbarView : UserControl
         // the off-thread collection instead of enumerating + rendering icons on the UI thread.
         // bevel-vtc6: also hand it the tab plumbing so the search's Tabs section is fed by the SAME
         // TabPrefetch cache the context menu uses (EnsureTabPrefetch) over the running apps' bundle ids.
-        _startMenu ??= new StartMenu(_appEnv, _iconProvider, _quit, _restart, _vm?.StartMenu, _openSettings, _openFolder, _openSearch, _toggleDesktop, _desktopRunning, _session,
+        _startMenu ??= new StartMenu(_quit, _restart, _vm?.StartMenu, _openSettings, _openFolder, _openSearch, _toggleDesktop, _desktopRunning, _session,
             runningTabBundleIds: RunningTabBundleIds,
             warmTabs: EnsureTabPrefetch,
             tabProvider: _tabProvider,
@@ -1304,12 +1299,6 @@ public partial class TaskbarView : UserControl
     /// <summary>Start button height cap, in button rows (user: "cap start at 2x-3x row height").</summary>
     private const int StartMaxRows = 3;
 
-    /// <summary>
-    /// Pins the content height to the current row count and re-flows the buttons. The window's
-    /// content presenter doesn't reliably stretch to a runtime height change, so without an
-    /// explicit height the RootGrid sizes to its content and the full-height Start button and tray
-    /// don't track the taller bar's real edges (bevel-0ml).
-    /// </summary>
     /// <summary>Open the app-centric taskbar-button menu (bevel-ww71) — app header, per-window submenu,
     /// Quit/Force-Quit — built in code so the Alt swap + nesting stay simple.</summary>
     private Avalonia.Controls.MenuFlyout? _openTaskMenu;
@@ -1450,8 +1439,7 @@ public partial class TaskbarView : UserControl
         return new[]
         {
             new TaskButtonMenu.TaskMenuAction("New _Window", () =>
-                _openFolder(new Bevel.Core.Vfs.VfsPath("file",
-                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)))),
+                _openFolder(Bevel.Core.Vfs.VfsPath.Home)),
         };
     }
 
@@ -1576,6 +1564,12 @@ public partial class TaskbarView : UserControl
     /// reusable across several menu opens.</para></summary>
     private static readonly TimeSpan TabPrefetchFreshness = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// Pins the content height to the current row count and re-flows the buttons. The window's
+    /// content presenter doesn't reliably stretch to a runtime height change, so without an
+    /// explicit height the RootGrid sizes to its content and the full-height Start button and tray
+    /// don't track the taller bar's real edges (bevel-0ml).
+    /// </summary>
     private void ApplyRowLayout()
     {
         RootGrid.Height = TaskbarTheme.HeightForRows(_window?.Rows ?? 1);
@@ -1683,6 +1677,10 @@ public partial class TaskbarView : UserControl
         }
     }
 
+    /// <summary>Icon-only buttons never grow past this — a square-ish hit target, not a wide empty button.
+    /// Scales with the tier's glyph so a 32px Big icon gets a 56px slot, not a 40px one (bevel-c54t).</summary>
+    private static double IconOnlyMaxFor(int iconSize) => iconSize + 24;
+
     /// <summary>
     /// Pure width/label policy for the window buttons (bevel-m2.10) — extracted so the mode logic is
     /// unit-testable without a visual tree. <b>Fixed</b> → every button at <paramref name="max"/>.
@@ -1691,10 +1689,6 @@ public partial class TaskbarView : UserControl
     /// icon-only down to the icon-only floor, dropping the label below
     /// the label-hide threshold.
     /// </summary>
-    /// <summary>Icon-only buttons never grow past this — a square-ish hit target, not a wide empty button.
-    /// Scales with the tier's glyph so a 32px Big icon gets a 56px slot, not a 40px one (bevel-c54t).</summary>
-    private static double IconOnlyMaxFor(int iconSize) => iconSize + 24;
-
     internal static (double Width, bool ShowLabel) ComputeButtonLayout(
         TaskbarButtonWidthMode mode, double available, int count, int rows, double max, int minButtonWidth,
         TaskbarButtonLabels labels = TaskbarButtonLabels.Auto, int iconSize = BaseTaskIconSize)
@@ -1814,8 +1808,6 @@ public partial class TaskbarView : UserControl
 
     // ── Menu-scoped key focus (bevel-vk4n) ───────────────────────────────
 
-    /// <summary>Marks a menu/popover the taskbar owns as open: on the first one, flip the window to allow
-    /// key focus so its keystrokes (arrows / Enter / Escape) land on the bar.</summary>
     /// <summary>
     /// bevel-psro: typing while the bar holds menu-scoped key focus jumps to the matching task button.
     /// Ignored while the Start menu is open — its search filter owns typing then. Real text input only,
@@ -1840,6 +1832,8 @@ public partial class TaskbarView : UserControl
         e.Handled = true;
     }
 
+    /// <summary>Marks a menu/popover the taskbar owns as open: on the first one, flip the window to allow
+    /// key focus so its keystrokes (arrows / Enter / Escape) land on the bar.</summary>
     internal void EnterMenuScope()
     {
         if (_menuScopeDepth++ == 0)

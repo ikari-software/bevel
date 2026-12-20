@@ -1,8 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
@@ -10,7 +5,6 @@ using Avalonia.Threading;
 using Bevel.Core.Search;
 using Bevel.Pal.Abstractions;
 using Bevel.Pal.Fake;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -502,7 +496,7 @@ public sealed class TabsSearchProviderTests
                     new AppTab(FakeTabProvider.TabApp, "1", 2, "Docs", "https://example.test/docs", FakeTabProvider.FaviconPng),
                     new AppTab(FakeTabProvider.TabApp, "2", 1, "Second Window Tab", "https://example.test/two"))
                 : null;
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model),
+        var menu = new StartMenu(programs: new StartMenuViewModel(model),
             runningTabBundleIds: () => new[] { FakeTabProvider.TabApp },
             warmTabs: warm,
             tabProvider: tabs);
@@ -566,7 +560,7 @@ public sealed class TabsSearchProviderTests
             id == FakeTabProvider.TabApp
                 ? RowsOf(new AppTab(FakeTabProvider.TabApp, "1", 1, "Docs", "https://example.test/docs"))
                 : null;
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model),
+        var menu = new StartMenu(programs: new StartMenuViewModel(model),
             runningTabBundleIds: () => new[] { FakeTabProvider.TabApp },
             warmTabs: warm,
             tabProvider: tabs);

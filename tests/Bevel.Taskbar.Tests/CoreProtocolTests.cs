@@ -1,5 +1,4 @@
 using Bevel.App.ShellCore;
-using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Xunit;
 

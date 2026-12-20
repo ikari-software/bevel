@@ -31,6 +31,23 @@ public class ExtensionHidingTest
         finally { ItemViewModel.HideKnownExtensions = false; }
     }
 
+    [Fact]
+    public void Sort_and_tiebreak_use_the_visible_name()
+    {
+        var file = Vm("report.txt");
+        var copy = Vm("report-1.txt");
+        var previous = ItemViewModel.HideKnownExtensions;
+        try
+        {
+            ItemViewModel.HideKnownExtensions = false;
+            Assert.True(ItemView.CompareItems(copy, file, ItemView.SortColumn.Name, asc: true) < 0);
+            ItemViewModel.HideKnownExtensions = true;
+            Assert.True(ItemView.CompareItems(file, copy, ItemView.SortColumn.Name, asc: true) < 0);
+            Assert.True(ItemView.CompareItems(file, copy, ItemView.SortColumn.Size, asc: true) < 0);
+        }
+        finally { ItemViewModel.HideKnownExtensions = previous; }
+    }
+
     private sealed class StubNode : IVfsNode
     {
         public StubNode(string name, VfsNodeKind kind) { DisplayName = name; Kind = kind; }

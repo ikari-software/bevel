@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using System.Linq;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;

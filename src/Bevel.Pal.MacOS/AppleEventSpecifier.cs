@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace Bevel.Pal.MacOS;
 
 // Platform-neutral parse of an Apple Event object specifier (08-os-interop.md §2.1.2). The native
@@ -45,7 +43,7 @@ public static partial class AppleEventInbound
             return new AeProperty(PropertyName(SendU32(seld, Sel("typeCodeValue"))));
 
         if (form == FourCC("name"))
-            return new AeByName(cls, NSStr(AppKitInterop.SendIntPtr(seld, Sel("stringValue"))) ?? "", container);
+            return new AeByName(cls, AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(seld, Sel("stringValue"))) ?? "", container);
 
         if (form == FourCC("indx"))
         {
@@ -70,7 +68,7 @@ public static partial class AppleEventInbound
         if (comparison == IntPtr.Zero) return null;
         var op = SendU32(DescFor(comparison, "relo"), Sel("enumCodeValue"));   // comparison operator
         var lhs = DescFor(comparison, "obj1");                                  // a property specifier
-        var value = NSStr(AppKitInterop.SendIntPtr(DescFor(comparison, "obj2"), Sel("stringValue"))) ?? "";
+        var value = AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(DescFor(comparison, "obj2"), Sel("stringValue"))) ?? "";
         var prop = SendU32(DescFor(lhs, "seld"), Sel("typeCodeValue"));
         return new AeWhose(WhoseKey(prop), CompareOp(op), value);
     }

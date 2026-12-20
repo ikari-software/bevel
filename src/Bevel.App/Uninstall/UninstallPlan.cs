@@ -21,7 +21,7 @@ internal sealed record UninstallAction(UninstallActionKind Kind, string Target, 
 /// </summary>
 internal sealed class UninstallEnvironment
 {
-    public const string BundleId = "pl.ikari.bevel";
+    public const string BundleId = Bevel.Core.AppInfo.BundleId;
     public const string HelperBundleId = "pl.ikari.bevel.helper";
 
     /// <summary><c>~/.config/bevel</c>: settings.db, shell.lock(+pid), sockets.</summary>

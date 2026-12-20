@@ -194,13 +194,7 @@ public sealed class MacOSThumbnailProvider : IThumbnailProvider
 
     private static IntPtr CreateBitmapContext(int w, int h)
     {
-        var colorSpace = CGColorSpaceCreateDeviceRGB();
-        if (colorSpace == IntPtr.Zero) return IntPtr.Zero;
-        // AlphaPremultipliedFirst (2) | ByteOrder32Little (2<<12): B,G,R,A premultiplied in memory —
-        // Avalonia's Bgra8888 + AlphaFormat.Premul, matching the icon path.
-        const uint bitmapInfo = 2u | (2u << 12);
-        var ctx = CGBitmapContextCreate(IntPtr.Zero, (nuint)w, (nuint)h, 8, (nuint)(w * 4), colorSpace, bitmapInfo);
-        CGColorSpaceRelease(colorSpace);
+        var ctx = CreateBgraPremulContext(w, h);
         // Previews are photographic content scaled down — interpolate at the highest quality the
         // rasterizer offers (never trade smoothness for "authenticity").
         if (ctx != IntPtr.Zero) CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);

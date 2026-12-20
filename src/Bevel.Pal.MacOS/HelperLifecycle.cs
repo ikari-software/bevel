@@ -144,9 +144,7 @@ public class HelperLifecycle : IHostedService, IDisposable
                     _logger.LogError(ex, "HelperLifecycle: helper (re)launch failed; retrying in {Delay}", retryDelay);
                     try { _host.Kill(); } catch { /* already gone */ }
                     if (await DelayOrCancelled(retryDelay, ct)) break;
-                    retryDelay = retryDelay < maxRetryDelay
-                        ? TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, maxRetryDelay.Ticks))
-                        : maxRetryDelay;
+                    retryDelay = TimeSpan.FromTicks(Math.Min(retryDelay.Ticks * 2, maxRetryDelay.Ticks));
                     continue;
                 }
             }

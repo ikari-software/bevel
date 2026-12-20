@@ -69,15 +69,28 @@ public sealed class ItemViewModel : INotifyPropertyChanged
         get
         {
             var name = _node.DisplayName;
-            if (!HideKnownExtensions || IsFolder) return name;
-            var ext = System.IO.Path.GetExtension(name);
-            // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
-            if (ext.Length <= 1 || ext.Length >= name.Length) return name;
-            return name[..^ext.Length];
+            return name[..VisibleLength(name, _node, HideKnownExtensions)];
         }
     }
+
+    // Compare the same text the view displays without allocating a substring per comparison.
+    internal static ReadOnlySpan<char> SortName(IVfsNode node, bool hideExtensions)
+    {
+        var name = node.DisplayName;
+        return name.AsSpan(0, VisibleLength(name, node, hideExtensions));
+    }
+
+    static int VisibleLength(string name, IVfsNode node, bool hideExtensions)
+    {
+        if (!hideExtensions || IsFolderNode(node)) return name.Length;
+        var ext = System.IO.Path.GetExtension(name.AsSpan());
+        // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
+        return ext.Length <= 1 || ext.Length >= name.Length ? name.Length : name.Length - ext.Length;
+    }
     public VfsNodeKind Kind => _node.Kind;
-    public bool IsFolder => _node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
+    public bool IsFolder => IsFolderNode(_node);
+    internal static bool IsFolderNode(IVfsNode node)
+        => node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
     public long? Size => _node.Size;
     public DateTimeOffset? Modified => _node.Modified;
     public string TypeDescription => _node.TypeDescription;

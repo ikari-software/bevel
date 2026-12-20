@@ -1,5 +1,6 @@
 using Bevel.App;
 using Bevel.App.Supervision;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -15,13 +16,8 @@ public sealed class RoleProcessSupervisorTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(20);
 
-    private static async Task WaitFor(Func<bool> condition, string because)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (!condition() && DateTime.UtcNow < deadline)
-            await Task.Delay(10);
-        Assert.True(condition(), because);
-    }
+    private static Task WaitFor(Func<bool> condition, string because)
+        => Settle.UntilAsync(condition, because, Timeout);
 
     /// <summary>Records start/kill order and counts; liveness is a mutable field a test flips to
     /// simulate a crash. Optionally throws on Start to exercise the crash-respawn backoff.</summary>

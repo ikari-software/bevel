@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
-using Bevel.ShellCore.Ipc;
 using Xunit;
 
 namespace Bevel.ShellCore.Ipc.Tests;

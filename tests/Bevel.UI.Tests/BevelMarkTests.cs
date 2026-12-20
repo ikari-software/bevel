@@ -1,7 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
-using Bevel.UI;
 using Xunit;
 using Path = Avalonia.Controls.Shapes.Path;
 

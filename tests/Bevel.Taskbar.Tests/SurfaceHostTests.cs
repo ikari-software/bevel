@@ -1,5 +1,4 @@
 using Avalonia.Automation;
-using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;

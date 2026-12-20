@@ -1,7 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
-using Avalonia.Interactivity;
 using Bevel.Core;
 using Bevel.Core.Vfs;
 using Bevel.UI;

@@ -1,4 +1,5 @@
 using Avalonia.Threading;
+using Xunit;
 
 namespace Bevel.TestSupport;
 
@@ -29,5 +30,16 @@ public static class Settle
                 throw new TimeoutException($"timed out waiting for {what}");
             Thread.Sleep(5);
         }
+    }
+
+    /// <summary>Polls, WITHOUT pumping the dispatcher, until <paramref name="condition"/> holds, then asserts
+    /// it — failing with <paramref name="because"/> once <paramref name="timeout"/> (default 10 s) has passed.
+    /// For subjects that run on the thread pool rather than the UI thread.</summary>
+    public static async Task UntilAsync(Func<bool> condition, string because, TimeSpan? timeout = null)
+    {
+        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(10));
+        while (!condition() && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+        Assert.True(condition(), because);
     }
 }

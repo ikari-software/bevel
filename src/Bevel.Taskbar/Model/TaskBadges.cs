@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;

@@ -28,28 +28,40 @@ public sealed class SortedItemList : IList, IReadOnlyList<ItemViewModel>, INotif
 
     public int IndexOf(ItemViewModel vm) => _items.IndexOf(vm);
 
-    /// <summary>One backward O(n+m) merge of the sorted current list with <paramref name="sortedBatch"/>,
+    /// <summary>One O(n+m) merge of the sorted current list with <paramref name="sortedBatch"/>,
     /// then a single Reset. Equal keys from the batch land after existing ones (stable).</summary>
     public void MergeSorted(List<ItemViewModel> sortedBatch, Comparison<ItemViewModel> cmp)
     {
         if (sortedBatch.Count == 0) return;
-        var merged = new List<ItemViewModel>(_items.Count + sortedBatch.Count);
-        int i = _items.Count - 1, j = sortedBatch.Count - 1;
-        while (i >= 0 && j >= 0)
-        {
-            if (cmp(_items[i], sortedBatch[j]) <= 0) merged.Add(sortedBatch[j--]);
-            else merged.Add(_items[i--]);
-        }
-        while (i >= 0) merged.Add(_items[i--]);
-        while (j >= 0) merged.Add(sortedBatch[j--]);
-        merged.Reverse();
-        ReplaceInternal(merged);
+        ReplaceInternal(Merge(_items, sortedBatch, cmp));
+    }
+
+    /// <summary>Keep arrivals visible while a worker is reordering the list. The owner must use
+    /// ReplaceAll to finish that sort before calling MergeSorted or InsertSorted again.</summary>
+    internal void AppendDuringSort(List<ItemViewModel> batch)
+    {
+        _items.AddRange(batch);
+        CollectionChanged?.Invoke(this, new NotifyCollectionChangedEventArgs(
+            NotifyCollectionChangedAction.Reset));
+    }
+
+    /// <summary>Merges two lists already sorted by <paramref name="cmp"/> in one O(n+m) pass; on equal keys
+    /// <paramref name="first"/>'s rows come first.</summary>
+    internal static List<T> Merge<T>(IReadOnlyList<T> first, IReadOnlyList<T> second, Comparison<T> cmp)
+    {
+        var merged = new List<T>(first.Count + second.Count);
+        int i = 0, j = 0;
+        while (i < first.Count && j < second.Count)
+            merged.Add(cmp(second[j], first[i]) < 0 ? second[j++] : first[i++]);
+        while (i < first.Count) merged.Add(first[i++]);
+        while (j < second.Count) merged.Add(second[j++]);
+        return merged;
     }
 
     /// <summary>Replace the whole contents with <paramref name="ordered"/> in one Reset.</summary>
     public void ReplaceAll(IReadOnlyList<ItemViewModel> ordered)
     {
-        ReplaceInternal(ordered.ToList());
+        ReplaceInternal(ordered as List<ItemViewModel> ?? ordered.ToList());
     }
 
     /// <summary>Clear the list in one Reset.</summary>

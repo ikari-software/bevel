@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using Bevel.Ipc;
 using Bevel.Ipc.V1;
 using Bevel.Pal.Abstractions;
 using Grpc.Core;
@@ -77,11 +76,7 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
     }
 
     public async ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-        => await EnumerateAsync(skipIcons: false, ct).ConfigureAwait(false);
-
-    /// <summary>Enumerate windows with an option to skip app icons (for lightweight polling).</summary>
-    public async ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(bool skipIcons, CancellationToken ct = default)
-        => await TrySeedWindowsAsync(skipIcons, ct).ConfigureAwait(false) ?? Array.Empty<ForeignWindow>();
+        => await TrySeedWindowsAsync(skipIcons: false, ct).ConfigureAwait(false) ?? Array.Empty<ForeignWindow>();
 
     /// <summary>Null = the helper could not be reached (disposed / WindowService Unavailable); a list (maybe
     /// empty) = the helper answered. <see cref="EnumerateAsync"/> folds the null into empty for its callers;
@@ -112,7 +107,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.ActivateAsync(new WindowRef { WindowId = id.Value },
@@ -121,7 +115,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.MinimizeAsync(new WindowRef { WindowId = id.Value },
@@ -130,7 +123,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.RestoreAsync(new WindowRef { WindowId = id.Value },
@@ -139,7 +131,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task RestoreAndActivateAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.RestoreAndActivateAsync(new WindowRef { WindowId = id.Value },
@@ -148,7 +139,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task CloseAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.CloseAsync(new WindowRef { WindowId = id.Value },
@@ -157,7 +147,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
 
     public async Task ZoomAsync(ForeignWindowId id, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         await ws.ZoomAsync(new WindowRef { WindowId = id.Value },
@@ -216,7 +205,6 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
     /// the next reconcile shows the window unmoved — but it is logged, not swallowed.</summary>
     public async Task MoveWindowToSpaceAsync(ForeignWindowId id, ulong spaceId, int ownerPid = 0, CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         var ws = GetWindowClient();
         using var cts = TimeoutScope(ct);
         var reply = await ws.MoveWindowToSpaceAsync(
@@ -260,10 +248,9 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
     public async Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null,
         CancellationToken ct = default)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(MacOSWindowManager));
         try
         {
-            var ws = GetWindowClient();
+            var ws = GetWindowClient();   // throws ObjectDisposedException when disposed (not caught below)
             var request = new RepositionRequest
             {
                 WindowId = id.Value,
@@ -377,47 +364,30 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
     /// the core's projection (upsert on every kind that carries a window, forget on Closed).</summary>
     internal void Apply(WindowChange.Types.Kind kind, ForeignWindow? w)
     {
+        if (w is null) return;
         switch (kind)
         {
-            case WindowChange.Types.Kind.Snapshot:
-                if (w is not null)
-                {
-                    _knownWindows[w.Id.Value] = w;
-                    WindowChanged?.Invoke(this, w);
-                }
-                break;
             case WindowChange.Types.Kind.Opened:
-                if (w is not null)
-                {
-                    _knownWindows[w.Id.Value] = w;
-                    WindowOpened?.Invoke(this, w);
-                }
+                _knownWindows[w.Id.Value] = w;
+                WindowOpened?.Invoke(this, w);
                 break;
             case WindowChange.Types.Kind.Closed:
-                if (w is not null)
-                {
-                    _knownWindows.Remove(w.Id.Value);
-                    WindowClosed?.Invoke(this, w);
-                }
+                _knownWindows.Remove(w.Id.Value);
+                WindowClosed?.Invoke(this, w);
                 break;
             case WindowChange.Types.Kind.Focused:
-                if (w is not null)
-                {
-                    _knownWindows[w.Id.Value] = w;
-                    WindowChanged?.Invoke(this, w);
-                    if (w.IsFocused)
-                        ForegroundChanged?.Invoke(this, w);
-                }
+                _knownWindows[w.Id.Value] = w;
+                WindowChanged?.Invoke(this, w);
+                if (w.IsFocused)
+                    ForegroundChanged?.Invoke(this, w);
                 break;
+            case WindowChange.Types.Kind.Snapshot:
             case WindowChange.Types.Kind.TitleChanged:
             case WindowChange.Types.Kind.Moved:
             case WindowChange.Types.Kind.Minimized:
             case WindowChange.Types.Kind.Deminimized:
-                if (w is not null)
-                {
-                    _knownWindows[w.Id.Value] = w;
-                    WindowChanged?.Invoke(this, w);
-                }
+                _knownWindows[w.Id.Value] = w;
+                WindowChanged?.Invoke(this, w);
                 break;
         }
     }

@@ -4,7 +4,6 @@ using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
-using Avalonia.Platform;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
@@ -78,7 +77,7 @@ public sealed class TaskbarWindow : BevelWindow
         // (Bevel.Metric.WindowContentBorder — a blue border on the sides+bottom below the caption) must NOT
         // wrap it. Zero it in the window's own resource scope so the ClassicWindow template resolves 0 here
         // while framed dialogs still get their frame.
-        Resources["Bevel.Metric.WindowContentBorder"] = new Avalonia.Thickness(0);
+        Resources[Bevel.UI.ThemeTokens.MetricWindowContentBorder] = new Avalonia.Thickness(0);
 
         // Let the background-opacity setting actually show through (bevel-cust.appearance): a transparent
         // window means RootGrid's translucent background composites over the desktop instead of an opaque
@@ -116,9 +115,7 @@ public sealed class TaskbarWindow : BevelWindow
         // The ClassicWindow theme sets MinHeight=50; without overriding it the taskbar
         // window is clamped to 50px (leaving a gray gap above the content). Lock the window
         // to exactly the taskbar height for the current row count.
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
+        LockHeightToRows();
 
         // Position at the bottom of the primary display.
         PositionAtPrimaryDisplayBottom();
@@ -153,26 +150,27 @@ public sealed class TaskbarWindow : BevelWindow
         var rebuilt = new Bevel.Taskbar.Components.BarGeometry(_rows);
         foreach (var (id, hgt) in _geometry.Contributions) rebuilt.SetContribution(id, hgt);
         _geometry = rebuilt;
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
-        PositionAtPrimaryDisplayBottom(); // re-anchors the bottom edge and sets Height
+        ReapplyMetrics();   // re-lock the height, re-anchor the bottom edge, refresh the band, raise RowsChanged
+    }
+
+    /// <summary>Re-applies the window height/anchor + work-area band — after a row-count change (the tail
+    /// of <see cref="SetRows"/>) or a per-button METRIC change, i.e. the button-size tier changed live
+    /// (bevel-cust; height derives from the new <see cref="TaskbarTheme.ButtonHeight"/>) — and re-raises
+    /// <see cref="RowsChanged"/> so the view re-runs its row layout at the new height.</summary>
+    public void ReapplyMetrics()
+    {
+        LockHeightToRows();
+        PositionAtPrimaryDisplayBottom();
         RecomputeWorkAreaBand();
         RowsChanged?.Invoke(_rows);
     }
 
-    /// <summary>Re-applies the window height/anchor + work-area band after a per-button METRIC change
-    /// that isn't a row-count change — i.e. the button-size tier changed live (bevel-cust). Mirrors
-    /// <see cref="SetRows"/>'s resize steps (height now derives from the new <see cref="TaskbarTheme.ButtonHeight"/>)
-    /// and re-raises <see cref="RowsChanged"/> so the view re-runs its row layout at the new height.</summary>
-    public void ReapplyMetrics()
+    /// <summary>Locks the window to exactly the taskbar height for the current row count.</summary>
+    private void LockHeightToRows()
     {
         var h = TaskbarTheme.HeightForRows(_rows);
         MinHeight = h;
         MaxHeight = h;
-        PositionAtPrimaryDisplayBottom();
-        RecomputeWorkAreaBand();
-        RowsChanged?.Invoke(_rows);
     }
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
@@ -280,9 +278,7 @@ public sealed class TaskbarWindow : BevelWindow
         // A shorter display may no longer fit the current row count; keep the bar within bounds.
         var previousRows = _rows;
         _rows = Math.Clamp(_rows, 1, MaxRows);
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
+        LockHeightToRows();
 
         PositionAtPrimaryDisplayBottom(); // re-anchor bottom edge + span the new full width
         RecomputeWorkAreaBand();          // refresh the band the mitigator reads
@@ -416,15 +412,15 @@ public sealed class TaskbarWindow : BevelWindow
         if (handle == IntPtr.Zero) return;
 
         // kCGMainMenuWindowLevel = 24; taskbar sits just below the menu bar.
-        TaskbarNative.SetWindowLevel(handle, TaskbarNative.CGMainMenuWindowLevel - 1);
+        MacObjC.SetWindowLevel(handle, TaskbarNative.CGMainMenuWindowLevel - 1);
         TaskbarNative.SetCanBecomeKeyWindow(handle, false);
         TaskbarNative.SetAcceptsMouseMovedEvents(handle, true);
         PopupHoverEnabler.Install();   // the bar's popups are separate NSWindows and need the same opt-in
-        TaskbarNative.SetCollectionBehavior(handle,
-            TaskbarNative.NSWindowCollectionBehaviorCanJoinAllSpaces |
-            TaskbarNative.NSWindowCollectionBehaviorStationary |
-            TaskbarNative.NSWindowCollectionBehaviorIgnoresCycle |
-            TaskbarNative.NSWindowCollectionBehaviorFullScreenAuxiliary);
+        MacObjC.SetCollectionBehavior(handle,
+            MacObjC.NSWindowCollectionBehaviorCanJoinAllSpaces |
+            MacObjC.NSWindowCollectionBehaviorStationary |
+            MacObjC.NSWindowCollectionBehaviorIgnoresCycle |
+            MacObjC.NSWindowCollectionBehaviorFullScreenAuxiliary);
     }
 
     /// <summary>Toggles the taskbar's always-on-top level live (bevel-cust.behavior). On → just below
@@ -440,7 +436,7 @@ public sealed class TaskbarWindow : BevelWindow
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
         if (handle == IntPtr.Zero) return;
-        TaskbarNative.SetWindowLevel(handle, onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0);
+        MacObjC.SetWindowLevel(handle, onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0);
     }
 
     // ── Menu-scoped key focus (bevel-vk4n) ───────────────────────────────
@@ -537,7 +533,7 @@ public sealed class TaskbarWindow : BevelWindow
 
     /// <summary>
     /// Positions the window at the bottom of the primary display, full-width,
-    /// with the themed taskbar height (30 logical px).
+    /// with the themed taskbar height for the current row count.
     /// </summary>
     private void PositionAtPrimaryDisplayBottom()
     {
@@ -570,7 +566,7 @@ public sealed class TaskbarWindow : BevelWindow
         // implement it), returned Zero, and left the taskbar at window level 0 — behind
         // ordinary windows and their drop shadows.
         var handle = ((TopLevel)this).TryGetPlatformHandle();
-        return handle is null ? IntPtr.Zero : TaskbarNative.ResolveWindow(handle.Handle);
+        return handle is null ? IntPtr.Zero : MacObjC.ResolveWindow(handle.Handle);
     }
 }
 
@@ -620,26 +616,15 @@ public static class TaskbarTheme
 }
 
 /// <summary>
-/// Minimal P/Invoke helpers for taskbar-specific AppKit calls on macOS.
-/// Mirrors Bevel.Desktop.NativeMac; U4/U5 centralize these into a shared
-/// AppKitInterop.cs once both are stable.
+/// Minimal P/Invoke helpers for taskbar-specific AppKit calls on macOS. The window-level calls the
+/// desktop window shares (resolve, level, collection behaviour) live in <see cref="MacObjC"/>.
 /// </summary>
 internal static class TaskbarNative
 {
     public const int CGMainMenuWindowLevel = 24; // kCGMainMenuWindowLevel
 
-    // NSWindowCollectionBehavior flags
-    public const int NSWindowCollectionBehaviorCanJoinAllSpaces = 1 << 0;
-    public const int NSWindowCollectionBehaviorStationary = 1 << 4;
-    public const int NSWindowCollectionBehaviorIgnoresCycle = 1 << 5;
-    public const int NSWindowCollectionBehaviorFullScreenAuxiliary = 1 << 17;
-
-
-    private static readonly IntPtr sel_setLevel;
     private static readonly IntPtr sel_setCanBecomeKeyWindow;
-    private static readonly IntPtr sel_setCollectionBehavior;
     private static readonly IntPtr sel_setAcceptsMouseMovedEvents;
-    private static readonly IntPtr sel_window;
     private static readonly IntPtr sel_respondsToSelector;
 
     [DllImport(MacObjC.ObjC, EntryPoint = "objc_msgSend")]
@@ -651,33 +636,10 @@ internal static class TaskbarNative
         // Windows/Linux and take down every caller (TypeInitializationException). All ObjC state
         // stays IntPtr.Zero off macOS and every use site already guards with IsMacOS().
         if (!OperatingSystem.IsMacOS()) return;
-        sel_setLevel = MacObjC.Sel("setLevel:");
         sel_setCanBecomeKeyWindow = MacObjC.Sel("setCanBecomeKeyWindow:");
-        sel_setCollectionBehavior = MacObjC.Sel("setCollectionBehavior:");
         sel_setAcceptsMouseMovedEvents = MacObjC.Sel("setAcceptsMouseMovedEvents:");
-        sel_window = MacObjC.Sel("window");
         sel_respondsToSelector = MacObjC.Sel("respondsToSelector:");
     }
-
-    /// <summary>
-    /// Resolves the NSWindow for a native handle. Avalonia hands back the content NSView on
-    /// macOS, but setLevel:/setCollectionBehavior: are NSWindow methods. If the object already
-    /// responds to setLevel: it is the window; otherwise fetch <c>[nsView window]</c>. Checking
-    /// respondsToSelector: first avoids "unrecognized selector" crashes across Avalonia versions
-    /// that might hand back the window directly.
-    /// </summary>
-    public static IntPtr ResolveWindow(IntPtr handle)
-    {
-        if (handle == IntPtr.Zero) return IntPtr.Zero;
-        if (MacObjC.SendByte_IntPtr(handle, sel_respondsToSelector, sel_setLevel) != 0)
-            return handle; // already an NSWindow
-        if (MacObjC.SendByte_IntPtr(handle, sel_respondsToSelector, sel_window) != 0)
-            return MacObjC.SendIntPtr(handle, sel_window); // NSView → its NSWindow
-        return IntPtr.Zero;
-    }
-
-    public static void SetWindowLevel(IntPtr nsWindow, int level)
-        => MacObjC.SendVoid_Int(nsWindow, sel_setLevel, level);
 
     public static void SetCanBecomeKeyWindow(IntPtr nsWindow, bool canBecomeKey)
     {
@@ -941,6 +903,4 @@ internal static class TaskbarNative
         if (st.Desc.IsAllocated) st.Desc.Free();
     }
 
-    public static void SetCollectionBehavior(IntPtr nsWindow, int behavior)
-        => MacObjC.SendVoid_Int(nsWindow, sel_setCollectionBehavior, behavior);
 }

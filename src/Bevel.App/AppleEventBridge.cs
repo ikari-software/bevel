@@ -30,7 +30,7 @@ public static class AppleEventBridge
         var registry = services.GetService<FileManagerWindowRegistry>();
 
         AppleEventInbound.Handler = request => _ = DispatchAsync(automation, resolver, known, request);
-        AppleEventInbound.QueryHandler = query => Answer(query, known, registry, resolver);
+        AppleEventInbound.QueryHandler = query => Answer(query, known, registry);
         // bevel-odf: path/window/selection queries arrive on a SUSPENDED event and are answered
         // asynchronously (off the UI thread) — windows/selection via the automation query, which
         // reaches live Filers in their own process through SpawningShellSurface.
@@ -43,7 +43,7 @@ public static class AppleEventBridge
     /// window count and selection are NOT inline — the PAL suspends those events and they are answered
     /// by <see cref="AnswerAsync"/> off the UI thread, unbounded (no more UiThreadEnumerationCap
     /// truncation, no more blocking the UI thread on a directory walk).</summary>
-    private static AeResult? Answer(AeQuery query, IKnownFolders known, FileManagerWindowRegistry? registry, AppleEventObjectResolver resolver)
+    private static AeResult? Answer(AeQuery query, IKnownFolders known, FileManagerWindowRegistry? registry)
     {
         // `exists <application property>` (home/desktop/…) is always true.
         if (query.Op == QueryOp.Exists && query.Kind != AeQueryKind.ResolvePaths)
@@ -112,7 +112,7 @@ public static class AppleEventBridge
                     };
                 }
             default:
-                return Answer(query, known, null, resolver);   // the five inline property kinds
+                return Answer(query, known, null);   // the five inline property kinds
         }
     }
 

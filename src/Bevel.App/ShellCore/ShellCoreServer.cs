@@ -160,7 +160,11 @@ public sealed class ShellCoreServer : IAsyncDisposable
         // SUM. They still start only after the windows seed, because that call is also the helper
         // readiness probe: apps and tray share the helper's connection, and apps has no retry budget of
         // its own, so running them against a half-connected helper would just degrade them to empty.
-        var appsSeed = SeedOrEmptyAsync(_apps.EnumerateInstalledAppsAsync, ct).AsTask();
+        // The installed-apps enumeration completes synchronously on both PALs (macOS walks the app folders
+        // and reads their plists; Windows walks the Start-menu shortcuts) and returns a completed ValueTask,
+        // so it goes to the pool explicitly — called directly, it ran to completion before the tray seed
+        // below even started.
+        var appsSeed = Task.Run(() => SeedOrEmptyAsync(_apps.EnumerateInstalledAppsAsync, ct).AsTask());
         // The tray retries "not yet" too, but only inside what is left of the SAME deadline — and not at all
         // when the window probe never got an answer: the helper is unreachable, and asking its tray service
         // would only spend more of the core's ready budget on the same verdict (withheld either way).

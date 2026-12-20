@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bevel.Pal.MacOS;
@@ -246,7 +245,7 @@ public static unsafe partial class AppleEventInbound
     static AeRequest BuildLaunch(IntPtr evt)
     {
         var direct = Send_u32(evt, Sel("paramDescriptorForKeyword:"), keyDirectObject);
-        var bundleId = direct == IntPtr.Zero ? null : NSStr(AppKitInterop.SendIntPtr(direct, Sel("stringValue")));
+        var bundleId = direct == IntPtr.Zero ? null : AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(direct, Sel("stringValue")));
         return new AeRequest(Verb.Launch, Array.Empty<string>(), Array.Empty<AeSpecifier>(), null, bundleId);
     }
 
@@ -260,7 +259,7 @@ public static unsafe partial class AppleEventInbound
         if (prdt != IntPtr.Zero)
         {
             var pnam = DescFor(prdt, "pnam");
-            if (pnam != IntPtr.Zero) name = NSStr(AppKitInterop.SendIntPtr(pnam, Sel("stringValue")));
+            if (pnam != IntPtr.Zero) name = AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(pnam, Sel("stringValue")));
         }
         return new AeRequest(Verb.Make, Array.Empty<string>(), Array.Empty<AeSpecifier>(), container, name);
     }
@@ -277,12 +276,5 @@ public static unsafe partial class AppleEventInbound
         if (bytes == IntPtr.Zero || len <= 0) return;
         var s = Marshal.PtrToStringUTF8(bytes, len);
         if (Uri.TryCreate(s, UriKind.Absolute, out var u) && u.IsFile) into.Add(u.LocalPath);
-    }
-
-    static string? NSStr(IntPtr nsString)
-    {
-        if (nsString == IntPtr.Zero) return null;
-        var utf8 = AppKitInterop.SendIntPtr(nsString, Sel("UTF8String"));
-        return utf8 == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(utf8);
     }
 }

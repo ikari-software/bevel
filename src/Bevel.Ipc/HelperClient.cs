@@ -110,11 +110,7 @@ public sealed class HelperClient : IDisposable
 
     /// <summary>Computes HMAC-SHA256(key, message) and returns the lowercase hex digest.</summary>
     internal static string ComputeHmac(string key, string message)
-    {
-        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(key));
-        var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
-        return Convert.ToHexStringLower(hash);
-    }
+        => Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(key), Encoding.UTF8.GetBytes(message)));
 
     /// <summary>Closes the gRPC channel.</summary>
     public void Disconnect()

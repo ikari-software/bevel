@@ -44,9 +44,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
 
     private readonly string[] _startMenuDirs;
     private readonly List<FileSystemWatcher> _watchers = new();
-    private readonly Lock _lock = new();
 
-    private IReadOnlyList<InstalledApp> _cachedInstalled = Array.Empty<InstalledApp>();
 
     private bool _watchersArmed;
     private bool _disposed;
@@ -107,9 +105,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             return ValueTask.FromResult<IReadOnlyList<InstalledApp>>(Array.Empty<InstalledApp>());
 
         EnsureWatchers();
-        var apps = EnumerateInstalledApps();
-        lock (_lock) { _cachedInstalled = apps; }
-        return ValueTask.FromResult(apps);
+        return ValueTask.FromResult(EnumerateInstalledApps());
     }
 
     /// <inheritdoc />
@@ -248,7 +244,6 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 if (!_disposed && OperatingSystem.IsWindows())
                 {
                     var apps = EnumerateInstalledApps();
-                    lock (_lock) { _cachedInstalled = apps; }
                     InstalledAppsChanged?.Invoke(this, apps);
                 }
             }

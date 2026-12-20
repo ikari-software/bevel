@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net.Sockets;
 using Bevel.App.ShellCore;
 using Bevel.Core.Vfs;

@@ -14,8 +14,6 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public sealed class LauncherControlTests : IDisposable
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
-    private static CancellationToken Ct => new CancellationTokenSource(Timeout).Token;
 
     private readonly string _socketPath;
     private readonly byte[] _nonce;

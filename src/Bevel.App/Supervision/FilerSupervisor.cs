@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Bevel.App.ShellCore;
 
 namespace Bevel.App.Supervision;

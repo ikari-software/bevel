@@ -1,4 +1,3 @@
-using Avalonia.Input;
 using Bevel.Core.Vfs;
 
 namespace Bevel.FileManager.FileOperations;

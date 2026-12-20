@@ -1,5 +1,4 @@
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -39,7 +38,7 @@ public class StartMenuTests
     {
         var opened = 0;
         var searched = 0;
-        var menu = new StartMenu(null, openSettings: () => opened++, openSearch: () => searched++);
+        var menu = new StartMenu(openSettings: () => opened++, openSearch: () => searched++);
 
         // Nothing is hidden — the former dead leaves are real now (bevel-x6pv).
         Assert.True(menu.FindControl<MenuItem>("SearchItem")!.IsVisible);
@@ -73,7 +72,7 @@ public class StartMenuTests
         window.Show();
 
         var menu = new StartMenu();
-        var t = menu.OpenAsync(button);
+        _ = menu.OpenAsync(button);
         Dispatcher.UIThread.RunJobs();
         Assert.True(menu.IsOpen);
 
@@ -132,7 +131,7 @@ public class StartMenuTests
     public void Quit_item_requests_graceful_shutdown()
     {
         var requested = false;
-        var menu = new StartMenu(null, null, () => requested = true);
+        var menu = new StartMenu(() => requested = true);
         var quitItem = menu.FindControl<MenuItem>("QuitItem");
 
         Assert.NotNull(quitItem);
@@ -146,7 +145,7 @@ public class StartMenuTests
     public void Restart_item_requests_clean_relaunch()
     {
         var requested = false;
-        var menu = new StartMenu(null, null, restart: () => requested = true);
+        var menu = new StartMenu(restart: () => requested = true);
         var restartItem = menu.FindControl<MenuItem>("RestartItem");
 
         Assert.NotNull(restartItem);
@@ -165,7 +164,7 @@ public class StartMenuTests
         model.StartProgramsAsync();
         Dispatcher.UIThread.RunJobs();
 
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
         var programsItem = menu.FindControl<MenuItem>("ProgramsItem");
 
         Assert.NotNull(programsItem);
@@ -179,7 +178,7 @@ public class StartMenuTests
     {
         var appEnv = new StubAppEnvironment(new InstalledApp("com.a", "Alpha", null));
         using var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
         var programsItem = menu.FindControl<MenuItem>("ProgramsItem");
         Assert.NotNull(programsItem);
 
@@ -206,7 +205,7 @@ public class StartMenuTests
         model.StartProgramsAsync();
         Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 1, "1 programs to load");
 
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
         menu.WireAllProgramsFlyoutForTest();
         Dispatcher.UIThread.RunJobs();
         var list = menu.AllProgramsList!;
@@ -256,7 +255,7 @@ public class StartMenuTests
     {
         var kinds = new List<LogoutKind>();
         var restarts = 0;
-        var menu = new StartMenu(null, quit: () => { }, restart: () => restarts++,
+        var menu = new StartMenu(quit: () => { }, restart: () => restarts++,
             session: k => { kinds.Add(k); return Task.CompletedTask; });
 
         var logOff = menu.FindControl<Button>("Blue2001LogOffButton")!;
@@ -271,7 +270,7 @@ public class StartMenuTests
     public void Luna_turn_off_opens_the_shut_down_dialog_not_a_direct_quit()
     {
         var quits = 0;
-        var menu = new StartMenu(null, quit: () => quits++, session: _ => Task.CompletedTask);
+        var menu = new StartMenu(quit: () => quits++, session: _ => Task.CompletedTask);
         var opened = 0;
         menu.ShutDownDialogRequested = () => opened++;
 
@@ -285,7 +284,7 @@ public class StartMenuTests
     public void Classic_log_off_and_shut_down_are_wired()
     {
         var kinds = new List<LogoutKind>();
-        var menu = new StartMenu(null, session: k => { kinds.Add(k); return Task.CompletedTask; });
+        var menu = new StartMenu(session: k => { kinds.Add(k); return Task.CompletedTask; });
         var opened = 0;
         menu.ShutDownDialogRequested = () => opened++;
 
@@ -300,7 +299,7 @@ public class StartMenuTests
     public void Without_a_session_log_off_is_disabled_and_os_choices_are_noops()
     {
         var restarts = 0;
-        var menu = new StartMenu(null, restart: () => restarts++);   // no session
+        var menu = new StartMenu(restart: () => restarts++);   // no session
 
         Assert.False(menu.FindControl<MenuItem>("LogOffItem")!.IsEnabled);
         Assert.False(menu.FindControl<Button>("Blue2001LogOffButton")!.IsEnabled);

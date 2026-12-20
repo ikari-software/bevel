@@ -1,5 +1,4 @@
 using Avalonia;
-using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Bevel.Core;

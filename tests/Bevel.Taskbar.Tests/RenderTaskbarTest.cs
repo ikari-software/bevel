@@ -3,11 +3,11 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
-using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -27,7 +27,7 @@ public class RenderTaskbarTest
         // Bind the view to the same shape the app uses: a TaskbarViewModel over a ShellModel.
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
-        var wm = new StubWindowManager();
+        var wm = new TestWindowManager { Capabilities = TestWindowManager.RepositionCapable };
 
         var view = new TaskbarView { DataContext = vm };
         var window = new TaskbarWindow(null, rows: 2) { Content = view };
@@ -59,7 +59,7 @@ public class RenderTaskbarTest
             Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
             var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
             var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
-            var wm = new StubWindowManager();
+            var wm = new TestWindowManager { Capabilities = TestWindowManager.RepositionCapable };
             var view = new TaskbarView { DataContext = vm };
             var window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
             window.Show();
@@ -125,7 +125,7 @@ public class RenderTaskbarTest
     {
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
-        var wm = new StubWindowManager();
+        var wm = new TestWindowManager { Capabilities = TestWindowManager.RepositionCapable };
 
         var view = new TaskbarView { DataContext = vm };
         var window = new TaskbarWindow(null, rows: 1) { Content = view };
@@ -157,27 +157,6 @@ public class RenderTaskbarTest
     }
 
     /// <summary>No-op window manager so TaskItemViewModel's activate command has a target.</summary>
-    private sealed class StubWindowManager : IWindowManager
-    {
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: TrayCapability.Mirrored,
-                Notes: Array.Empty<string>(), SupportsReposition: true);
-
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default) => Task.CompletedTask;
-
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
-    }
-
     /// <summary>A clock stopped at 21:47 UTC. The TIME ZONE is pinned too: GetLocalNow() would otherwise
     /// convert through TimeZoneInfo.Local, so the same instant would render as a different time in CI
     /// (UTC) than on a developer's machine, and the shot would look stale to whichever ran second.</summary>

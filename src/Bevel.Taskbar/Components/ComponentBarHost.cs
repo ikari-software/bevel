@@ -1,7 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Threading;
 using Bevel.Core.Components;
-using Bevel.Taskbar;
 
 namespace Bevel.Taskbar.Components;
 

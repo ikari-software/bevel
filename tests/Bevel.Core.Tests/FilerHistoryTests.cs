@@ -1,4 +1,3 @@
-using Bevel.Core;
 using Bevel.Core.Vfs;
 using Xunit;
 

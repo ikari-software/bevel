@@ -68,7 +68,7 @@ public class RenderStartMenuTest
         Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 2, "2 programs to load");
         Assert.Equal(2, model.Programs.Count);
 
-        var menu = new StartMenu(null, null, programs: vm);
+        var menu = new StartMenu(programs: vm);
         var content = (Control)menu.MenuPopupControl.Child!;
         menu.MenuPopupControl.Child = null;
 

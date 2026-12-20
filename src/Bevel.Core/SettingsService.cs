@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Bevel.Core.Components;
 using Microsoft.Data.Sqlite;
 
@@ -133,26 +132,12 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// <summary>
     /// Write current settings to the DB (blob + version bump) in a transaction — a whole-blob write that
     /// serializes whatever <see cref="Current"/> + overrides currently hold. Used for whole-object saves
-    /// (mostly tests, and the deliberate <c>CopyFrom</c> "revert to baseline"); the per-setting delta paths
-    /// (<see cref="UpdateAsync"/> / <see cref="UpdateThemeOverridesAsync"/>) go through
-    /// <see cref="MutateMergeAndSaveAsync"/> instead. Under core-owns-settings (bevel-6nve) the core is the
-    /// SOLE writer, so there is no concurrent peer to reconcile against.
+    /// (mostly tests, and the deliberate <c>CopyFrom</c> "revert to baseline"); it is the delta path
+    /// (<see cref="MutateMergeAndSaveAsync"/>) with no delta. Under core-owns-settings (bevel-6nve) the core
+    /// is the SOLE writer, so there is no concurrent peer to reconcile against.
     /// </summary>
-    public async Task SaveAsync(CancellationToken ct = default)
-    {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            var conn = await OpenAsync(ct).ConfigureAwait(false);
-            var json = SerializeRaw();
-            _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
-            await WritePassiveExportAsync(json, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+    public Task SaveAsync(CancellationToken ct = default)
+        => MutateMergeAndSaveAsync(static () => { }, ct);
 
     /// <summary>Update a single setting and persist. The delta MERGES onto the current in-memory state
     /// (see <see cref="MutateMergeAndSaveAsync"/>) — changing one key never drops the others.</summary>
@@ -286,13 +271,9 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// whole-blob replace. Reuses <see cref="MigrateRaw"/>/<see cref="ApplyRaw"/>/<see cref="SerializeRaw"/>;
     /// no serialization is duplicated.
     /// </summary>
-    public async Task ApplyPatchJsonAsync(string patchJson, CancellationToken ct = default)
-    {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
+    public Task ApplyPatchJsonAsync(string patchJson, CancellationToken ct = default)
+        => MutateMergeAndSaveAsync(() =>
         {
-            var conn = await OpenAsync(ct).ConfigureAwait(false);
-
             // Overlay the changed keys onto current state (a torn/blank patch degrades to no-op, matching
             // ParseRawOrDefault's "malformed yields defaults" contract). RFC 7386 JSON Merge Patch
             // semantics: a key whose value is JSON null is a DELETION (revert-to-default), so a peer can
@@ -306,15 +287,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
             MigrateRaw();   // a peer mid-upgrade may still carry an older-schema key set
             ApplyRaw();
-            var json = SerializeRaw();
-            _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
-            await WritePassiveExportAsync(json, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+        }, ct);
 
     // ── DB-free blob projection / diff (bevel-6nve): the reuse points a REMOTE peer decodes core
     //    snapshots and computes its write patches through, so the peer's projection stays byte-identical
@@ -533,6 +506,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("workAreaStrategy", _settings.WorkAreaStrategy.ToString(), d.WorkAreaStrategy.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("runAtLogin", _settings.RunAtLogin, d.RunAtLogin, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidth", _settings.TaskbarButtonWidth, d.TaskbarButtonWidth, SettingsJsonContext.Default.Int32);
+        SetOrPrune("taskbarPreviewWidth", _settings.TaskbarPreviewWidth, d.TaskbarPreviewWidth, SettingsJsonContext.Default.Int32);   // bevel-mzcg
+        SetOrPrune("taskbarPreviewHeight", _settings.TaskbarPreviewHeight, d.TaskbarPreviewHeight, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarStartMenuFrequentCount", _settings.TaskbarStartMenuFrequentCount, d.TaskbarStartMenuFrequentCount, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarStartMenuFrequentExcludeOpen", _settings.TaskbarStartMenuFrequentExcludeOpen, d.TaskbarStartMenuFrequentExcludeOpen, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidthMode", _settings.TaskbarButtonWidthMode.ToString(), d.TaskbarButtonWidthMode.ToString(), SettingsJsonContext.Default.String);
@@ -686,7 +661,6 @@ public sealed class SettingsService : ISettingsService, IDisposable
             _raw[SchemaVersionKey] = JsonSerializer.SerializeToElement(CurrentSchemaVersion, SettingsJsonContext.Default.Int32);
     }
 
-    /// <summary>Project <c>_raw</c> onto the typed model + per-theme overrides (defaults fill gaps).</summary>
     /// <summary>Deserialize the blob to the raw dict, falling back to defaults (empty) on a MALFORMED
     /// blob rather than throwing. A torn write or a hand-edited settings.db would otherwise throw
     /// JsonException out of LoadAsync — called via GetResult() before the UI starts — and hard-crash
@@ -716,6 +690,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }
     }
 
+    /// <summary>Project <c>_raw</c> onto the typed model + per-theme overrides (defaults fill gaps).</summary>
     private void ApplyRaw()
     {
         // Read together, not as two independent object-initializer lines: a corrupt "taskbarComponents"
@@ -739,18 +714,17 @@ public sealed class SettingsService : ISettingsService, IDisposable
             FilerLeftPaneWidth = GetInt("filerLeftPaneWidth") ?? 200,
             FilerBar = GetString("filerBar") is { } bar && ValidFilerBars.Contains(bar) ? bar : "None",
             DefaultViewMode = GetString("defaultViewMode") ?? "LargeIcons",
-            InfoPaneStyle = Enum.TryParse<InfoPaneStyle>(GetString("infoPaneStyle"), out var ips) ? ips : InfoPaneStyle.Auto,
-            WorkAreaStrategy = Enum.TryParse<WorkAreaStrategy>(GetString("workAreaStrategy"), out var was)
-                ? was : WorkAreaStrategy.Nudge,
+            InfoPaneStyle = GetEnum<InfoPaneStyle>("infoPaneStyle") ?? InfoPaneStyle.Auto,
+            WorkAreaStrategy = GetEnum<WorkAreaStrategy>("workAreaStrategy") ?? WorkAreaStrategy.Nudge,
             RunAtLogin = GetBool("runAtLogin") ?? false,
             TaskbarButtonWidth = GetInt("taskbarButtonWidth") ?? 160,
+            TaskbarPreviewWidth = GetInt("taskbarPreviewWidth") ?? 248,   // bevel-mzcg: was never read back
+            TaskbarPreviewHeight = GetInt("taskbarPreviewHeight") ?? 168,
             TaskbarStartMenuFrequentCount = GetInt("taskbarStartMenuFrequentCount") ?? 6,
             TaskbarStartMenuFrequentExcludeOpen = GetBool("taskbarStartMenuFrequentExcludeOpen") ?? true,
-            TaskbarButtonWidthMode = Enum.TryParse<TaskbarButtonWidthMode>(GetString("taskbarButtonWidthMode"), out var twm)
-                ? twm : TaskbarButtonWidthMode.ShrinkToFit,
+            TaskbarButtonWidthMode = GetEnum<TaskbarButtonWidthMode>("taskbarButtonWidthMode") ?? TaskbarButtonWidthMode.ShrinkToFit,
             TaskbarMinButtonWidth = GetInt("taskbarMinButtonWidth") ?? 80,
-            TaskbarButtonSize = Enum.TryParse<TaskbarButtonSize>(GetString("taskbarButtonSize"), out var tbs)
-                ? tbs : TaskbarButtonSize.Normal,
+            TaskbarButtonSize = GetEnum<TaskbarButtonSize>("taskbarButtonSize") ?? TaskbarButtonSize.Normal,
             TaskbarStacks = GetStringArray("taskbarStacks") ?? BevelSettings.DefaultStacks,
             FilerFavorites = GetStringArray("filerFavorites") ?? Array.Empty<string>(),
             FilerHistory = GetStringArray("filerHistory") ?? Array.Empty<string>(),
@@ -769,21 +743,15 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarStartLabel = GetString("taskbarStartLabel") ?? BevelSettings.DefaultStartLabel,
             // The legacy `taskbarGroupWindows` bool is folded into `taskbarGrouping` by migration 0→1
             // (bevel-4er2), so this only reads the current key.
-            TaskbarGrouping = Enum.TryParse<TaskbarGroupingMode>(GetString("taskbarGrouping"), out var tg)
-                ? tg : TaskbarGroupingMode.Never,
-            TaskbarButtonLabels = Enum.TryParse<TaskbarButtonLabels>(GetString("taskbarButtonLabels"), out var tbl)
-                ? tbl : TaskbarButtonLabels.Auto,
+            TaskbarGrouping = GetEnum<TaskbarGroupingMode>("taskbarGrouping") ?? TaskbarGroupingMode.Never,
+            TaskbarButtonLabels = GetEnum<TaskbarButtonLabels>("taskbarButtonLabels") ?? TaskbarButtonLabels.Auto,
             TaskbarMiddleClickCloses = GetBool("taskbarMiddleClickCloses") ?? true,
-            TaskbarReclickMinimize = Enum.TryParse<TaskbarReclickMinimize>(GetString("taskbarReclickMinimize"), out var trm)
-                ? trm : TaskbarReclickMinimize.Click,
-            // bevel-qb19 review: Enum.IsDefined rejects numeric out-of-range values ("99" parses
+            TaskbarReclickMinimize = GetEnum<TaskbarReclickMinimize>("taskbarReclickMinimize") ?? TaskbarReclickMinimize.Click,
+            // bevel-qb19 review: definedOnly rejects numeric out-of-range values ("99" parses
             // fine with TryParse alone and would stick as an undefined enum member).
-            TaskbarAttentionAnimation = Enum.TryParse<TaskbarAttentionAnimation>(GetString("taskbarAttentionAnimation"), out var taa)
-                && Enum.IsDefined(taa) ? taa : TaskbarAttentionAnimation.Pulse,
-            TaskbarAttentionDuration = Enum.TryParse<TaskbarAttentionDuration>(GetString("taskbarAttentionDuration"), out var tad)
-                && Enum.IsDefined(tad) ? tad : TaskbarAttentionDuration.Bounded,
-            TaskbarWindowSort = Enum.TryParse<TaskbarWindowSort>(GetString("taskbarWindowSort"), out var tws)
-                ? tws : TaskbarWindowSort.OpenOrder,
+            TaskbarAttentionAnimation = GetEnum<TaskbarAttentionAnimation>("taskbarAttentionAnimation", definedOnly: true) ?? TaskbarAttentionAnimation.Pulse,
+            TaskbarAttentionDuration = GetEnum<TaskbarAttentionDuration>("taskbarAttentionDuration", definedOnly: true) ?? TaskbarAttentionDuration.Bounded,
+            TaskbarWindowSort = GetEnum<TaskbarWindowSort>("taskbarWindowSort") ?? TaskbarWindowSort.OpenOrder,
             WindowlessAppsLast = GetBool("windowlessAppsLast") ?? false,
             TaskbarShowOtherSpaceWindows = GetBool("taskbarShowOtherSpaceWindows") ?? true,
             TaskbarFontSize = GetInt("taskbarFontSize") ?? 0,
@@ -823,6 +791,12 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }
     }
 
+    /// <summary>The enum stored under <paramref name="key"/>, or null when it is absent or does not parse.
+    /// <paramref name="definedOnly"/> also rejects a numeric string outside the enum ("99" parses fine with
+    /// TryParse alone and would stick as an undefined member).</summary>
+    private T? GetEnum<T>(string key, bool definedOnly = false) where T : struct, Enum
+        => Enum.TryParse<T>(GetString(key), out var v) && (!definedOnly || Enum.IsDefined(v)) ? v : null;
+
     private string? GetString(string key)
         => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.String
             ? el.GetString() : null;
@@ -833,7 +807,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     private int? GetInt(string key)
         => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.Number
-            ? el.GetInt32() : null;
+            && el.TryGetInt32(out var value) ? value : null;
 
     private string[]? GetStringArray(string key)
     {
@@ -1033,8 +1007,8 @@ public sealed class BevelSettings
 
     // ── Window buttons (bevel-cust.buttons) ─────────────────────────────────────────────────────
 
-    /// <summary>How an app's multiple windows collapse onto the taskbar. On first load, if this key is
-    /// absent, it is seeded from the legacy <c>taskbarGroupWindows</c> bool for back-compat (ApplyRaw).</summary>
+    /// <summary>How an app's multiple windows collapse onto the taskbar. A blob that predates this key is
+    /// seeded from the legacy <c>taskbarGroupWindows</c> bool by schema migration 0→1.</summary>
     public TaskbarGroupingMode TaskbarGrouping { get; set; } = TaskbarGroupingMode.Never;
 
     /// <summary>When a window button shows its label vs. just the icon.</summary>

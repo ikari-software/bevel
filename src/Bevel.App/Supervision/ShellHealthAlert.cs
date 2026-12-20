@@ -103,21 +103,29 @@ internal static class ShellHealthAlert
 
     internal static void ShowNative(string title, string body) => ShowNative(title, body, killOnTimeout: false);
 
+    /// <summary>An <c>osascript</c> <c>display dialog</c> with the given buttons clause, its output
+    /// captured so the caller can read back the button pressed.</summary>
+    private static ProcessStartInfo DisplayDialog(string title, string body, string buttons)
+    {
+        var psi = new ProcessStartInfo("/usr/bin/osascript")
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("-e");
+        psi.ArgumentList.Add(
+            "display dialog " + QuoteAppleScript(body)
+            + " with title " + QuoteAppleScript(title)
+            + " " + buttons);
+        return psi;
+    }
+
     private static void ShowNative(string title, string body, bool killOnTimeout)
     {
         if (OperatingSystem.IsMacOS())
         {
-            var psi = new ProcessStartInfo("/usr/bin/osascript")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add("-e");
-            psi.ArgumentList.Add(
-                "display dialog " + QuoteAppleScript(body)
-                + " with title " + QuoteAppleScript(title)
-                + " buttons {\"OK\"} default button 1");
+            var psi = DisplayDialog(title, body, "buttons {\"OK\"} default button 1");
             RunBounded(psi, TimeSpan.FromSeconds(15), killOnTimeout, out _);
             return;
         }
@@ -138,17 +146,7 @@ internal static class ShellHealthAlert
     {
         if (OperatingSystem.IsMacOS())
         {
-            var psi = new ProcessStartInfo("/usr/bin/osascript")
-            {
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            psi.ArgumentList.Add("-e");
-            psi.ArgumentList.Add(
-                "display dialog " + QuoteAppleScript(body)
-                + " with title " + QuoteAppleScript(title)
-                + " buttons {\"Quit Bevel\",\"Restart Bevel\"} default button 2");
+            var psi = DisplayDialog(title, body, "buttons {\"Quit Bevel\",\"Restart Bevel\"} default button 2");
             var ok = RunBounded(psi, TimeSpan.FromSeconds(15), killOnTimeout: false, out _, out var output);
             if (ok && output is not null)
             {

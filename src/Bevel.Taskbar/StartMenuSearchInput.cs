@@ -1,6 +1,4 @@
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -57,9 +55,8 @@ internal sealed class StartMenuSearchInput
     private readonly StartMenuSearchBody _body;
     private readonly StartMenuFilter _filter = new();
     private readonly ObservableCollection<ProgramItemViewModel> _searchResults = new();
-    // bevel-6sk6: the sectioned search session + the current Programs-section hits.
+    // bevel-6sk6: the sectioned search session.
     private SearchSession? _searchSession;
-    private IReadOnlyList<SearchHit> _programHits = Array.Empty<SearchHit>();
     // bevel-vtc6 review: the current hits of EVERY section — Enter must not launch the top hit when the
     // focused row is a hit of ANY section (a focused TAB row, not just a Programs row).
     private readonly Dictionary<string, IReadOnlyList<SearchHit>> _sectionHits = new(StringComparer.Ordinal);
@@ -298,7 +295,6 @@ internal sealed class StartMenuSearchInput
         _body.LunaResults.SetSection(sectionId, hits);
         if (sectionId == "programs")
         {
-            _programHits = hits;
             _searchResults.Clear();
             foreach (var h in hits)
                 if (h.Tag is ProgramItemViewModel p) _searchResults.Add(p);
@@ -327,7 +323,6 @@ internal sealed class StartMenuSearchInput
         _filter.Clear();
         _searchSession?.Clear();
         _searchResults.Clear();
-        _programHits = Array.Empty<SearchHit>();
         _sectionHits.Clear();
         _body.ClassicStrip.IsVisible = false;
         _body.LunaStrip.IsVisible = false;

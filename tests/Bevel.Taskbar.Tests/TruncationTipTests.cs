@@ -158,7 +158,7 @@ public class StartMenuTruncationTipTests
         try
         {
             Bevel.UI.ThemeService.Apply(Bevel.Core.ThemeIds.Blue2001);
-            var menu = new StartMenu(null, null,
+            var menu = new StartMenu(
                 queryUpdate: () => Task.FromResult((true, "10.20.30", true)));
             var button = new Button { Content = "Start" };
             var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };

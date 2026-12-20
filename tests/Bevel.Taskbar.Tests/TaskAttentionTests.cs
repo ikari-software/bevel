@@ -1,5 +1,6 @@
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -42,25 +43,6 @@ public sealed class TaskAttentionTests
         }
     }
 
-    private sealed class StubWindows : IWindowManager
-    {
-        public Capabilities Capabilities { get; } = new(true, TrayCapability.Mirrored, []);
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>([]);
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default)
-            => Task.CompletedTask;
-#pragma warning disable CS0067 // events never raised — the stub is event-silent
-        public event EventHandler<ForeignWindow>? WindowOpened;
-        public event EventHandler<ForeignWindow>? WindowClosed;
-        public event EventHandler<ForeignWindow>? WindowChanged;
-        public event EventHandler<ForeignWindow>? ForegroundChanged;
-#pragma warning restore CS0067
-    }
-
     private static ForeignWindow Win(long attentionAt = 0, bool focused = false, bool isAppPresence = false) => new(
         new ForeignWindowId(isAppPresence ? "app:com.example.app" : "w-1"),
         Title: "Doc",
@@ -84,7 +66,7 @@ public sealed class TaskAttentionTests
             ReduceMotion = reduceMotion,
         };
         var timer = new ManualAttentionTimer();
-        var vm = new TaskItemViewModel(w ?? Win(), new StubWindows(), attention: policy, attentionTimer: timer);
+        var vm = new TaskItemViewModel(w ?? Win(), new TestWindowManager(), attention: policy, attentionTimer: timer);
         return (vm, timer, policy);
     }
 
@@ -336,7 +318,7 @@ public sealed class TaskAttentionTests
             Duration = TaskbarAttentionDuration.Bounded,
         };
         var timer = new ManualAttentionTimer();
-        var child = new TaskItemViewModel(Win(), new StubWindows(), attention: policy, attentionTimer: timer);
+        var child = new TaskItemViewModel(Win(), new TestWindowManager(), attention: policy, attentionTimer: timer);
         var group = new TaskGroupViewModel("com.example.app");
         group.Windows.Add(child);
 

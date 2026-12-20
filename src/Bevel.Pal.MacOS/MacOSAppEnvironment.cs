@@ -20,7 +20,6 @@ public sealed class MacOSAppEnvironment : IAppEnvironment, IDisposable
     private readonly List<FileSystemWatcher> _watchers = new();
     private readonly Lock _lock = new();
 
-    private IReadOnlyList<InstalledApp> _cachedInstalled = Array.Empty<InstalledApp>();
     private IReadOnlyList<RunningApp> _cachedRunning = Array.Empty<RunningApp>();
 
     private bool _disposed;
@@ -119,12 +118,7 @@ public sealed class MacOSAppEnvironment : IAppEnvironment, IDisposable
         // Enable watchers on first query.
         EnableWatchers();
 
-        var apps = EnumerateInstalledApps();
-        lock (_lock)
-        {
-            _cachedInstalled = apps;
-        }
-        return ValueTask.FromResult(apps);
+        return ValueTask.FromResult(EnumerateInstalledApps());
     }
 
     /// <inheritdoc />
@@ -471,8 +465,7 @@ public sealed class MacOSAppEnvironment : IAppEnvironment, IDisposable
     {
         try
         {
-            var plist = Path.Combine(appPath, "Contents", "Info.plist");
-            if (!File.Exists(plist)) return null;
+            var plist = Path.Combine(appPath, "Contents", "Info.plist");   // missing → throws into the catch
             // ASCII suffices — the category token is ASCII; any other bytes decode to harmless chars.
             var text = System.Text.Encoding.ASCII.GetString(File.ReadAllBytes(plist));
             var m = System.Text.RegularExpressions.Regex.Match(text, @"public\.app-category\.([a-z-]+)");

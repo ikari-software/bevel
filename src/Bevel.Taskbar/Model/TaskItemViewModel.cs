@@ -59,7 +59,7 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
         IsAppPresence = w.IsAppPresence;
         // Bundle id for app-level actions (Quit). Prefer the explicit field; for a windowless entry the
         // id is "app:<bundle>", so parse it as a fallback.
-        BundleId = w.BundleId ?? (w.Id.Value.StartsWith("app:") ? w.Id.Value["app:".Length..] : null);
+        BundleId = w.BundleId ?? (w.Id.Value.StartsWith(TaskbarPins.AppIdPrefix) ? w.Id.Value[TaskbarPins.AppIdPrefix.Length..] : null);
         BundlePath = w.BundlePath;
         Pid = w.Pid;
         Update(w);
