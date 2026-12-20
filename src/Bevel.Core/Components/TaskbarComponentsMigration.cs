@@ -14,6 +14,12 @@ public static class TaskbarComponentTypes
     public const string Clock = "run.bevel.clock";
     public const string ShowDesktop = "run.bevel.show-desktop";
     public const string Spacer = "run.bevel.spacer";
+    public const string QuickLaunch = "run.bevel.quick-launch";
+    public const string WebLink = "run.bevel.web-link";
+    public const string Location = "run.bevel.location";
+    public const string Folder = "run.bevel.folder";
+    public const string Status = "run.bevel.status";
+    public const string Activity = "run.bevel.activity";
 }
 
 /// <summary>
@@ -45,7 +51,7 @@ public static class TaskbarComponentsMigration
     /// <see cref="ComponentInstance.NewId"/>'s 12-lowercase-hex-character shape because these ids are
     /// persisted into user settings — changing the length later would itself be a migration.
     /// </summary>
-    private static string DeterministicId(string typeId, int ordinal)
+    internal static string DeterministicId(string typeId, int ordinal)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{typeId}:{ordinal}"));
         return Convert.ToHexStringLower(hash)[..12];

@@ -23,6 +23,24 @@ public sealed class SettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Concurrent_pin_reorder_rejects_stale_patch_without_losing_new_pins()
+    {
+        using var store = new SettingsService(_dir);
+        await store.LoadAsync();
+        await store.UpdateAsync(s => s.TaskbarPinnedApps = ["com.a", "com.b"]);
+        string before = store.SnapshotJson();
+        var copy = store.Current.Clone();
+        copy.TaskbarPinnedApps = ["com.b", "com.a"];
+        copy.TaskbarAnchorPins = true;
+        var patch = SettingsService.ComputeMergePatch(before,
+            SettingsService.SerializeBlob(copy, new Dictionary<string, ThemeOverrides>()));
+        await store.UpdateAsync(s => s.TaskbarPinnedApps = ["com.a", "com.new", "com.b"]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyPatchJsonAsync(patch));
+        Assert.False(store.Current.TaskbarAnchorPins);
+        Assert.Equal(["com.a", "com.new", "com.b"], store.Current.TaskbarPinnedApps);
+    }
+
+    [Fact]
     public async Task Theme_overrides_round_trip_under_their_theme_key()
     {
         var service = new SettingsService(_dir);
@@ -355,6 +373,8 @@ public sealed class SettingsServiceTests : IDisposable
     {
         [nameof(BevelSettings.ThemeId)] = ThemeIds.Pastel,
         [nameof(BevelSettings.FilerBar)] = "Folders",
+        [nameof(BevelSettings.TaskbarTrayPolicies)] = new[] { "org.example.tray=Priority" },
+        [nameof(BevelSettings.TaskbarLaunchSlots)] = new[] { TaskbarLaunchKeys.Catalog(@"C:\Tools\Profile.lnk") },
         [nameof(BevelSettings.TaskbarPinnedApps)] = new[] { "com.apple.Safari" },   // a bundle id, never a path
     };
 
