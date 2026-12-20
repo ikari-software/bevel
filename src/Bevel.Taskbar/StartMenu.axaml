@@ -189,6 +189,10 @@
                     <Style Selector="Button.lunarow:focus-visible TextBlock">
                         <Setter Property="Foreground" Value="White" />
                     </Style>
+                    <!-- A hovered row's white text must not bleed onto its tooltip. -->
+                    <Style Selector="ToolTip TextBlock">
+                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.InfoText}" />
+                    </Style>
                     <Style Selector="Button.footer">
                         <Setter Property="Background" Value="Transparent" />
                         <Setter Property="BorderThickness" Value="0" />
@@ -318,7 +322,7 @@
                     </Border>
 
                     <!-- Body: pinned (left, white) + places (right, pale-blue) -->
-                    <Grid ColumnDefinitions="*,158" Background="{DynamicResource Bevel.Brush.StartMenuPlacesColumn}">
+                    <Grid x:Name="Blue2001Columns" ColumnDefinitions="*,158" Background="{DynamicResource Bevel.Brush.StartMenuPlacesColumn}">
                         <!-- Left column: inset white rounded rectangle with blue on the left and around it -->
                         <Border Grid.Column="0" Margin="7,6,3,6" CornerRadius="4" ClipToBounds="True"
                                 Background="{DynamicResource Bevel.Brush.StartMenuPinnedColumn}">
@@ -343,7 +347,7 @@
                                 <ItemsControl x:Name="Blue2001Pinned">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate x:DataType="tb:ProgramItemViewModel">
-                                            <Button Classes="lunarow" Command="{Binding LaunchCommand}"
+                                            <Button Classes="lunarow" Command="{Binding LaunchCommand}" ContextRequested="OnProgramPinMenu"
                                                     Click="OnBlue2001ProgramClick">
                                                 <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                                                     <!-- Icon slot: a neutral rounded tile shows while the real
@@ -507,7 +511,7 @@
                                 </StackPanel>
                             </Button>
                             <Button x:Name="Blue2001RestartButton" Classes="lunarow" Click="OnRestartClick">
-                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Grid ColumnDefinitions="Auto,*,Auto">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuLogOffIcon}">
                                         <!-- All four session glyphs are authored in ONE shared 24x24 grid (matched size, circle
                                              centred at 12,12) and rendered through a fixed 24-Canvas in the Viewbox, so the GRID maps
@@ -521,11 +525,12 @@
                                             </Canvas>
                                         </Viewbox>
                                     </Border>
-                                    <TextBlock x:Name="Blue2001RestartText" Text="Restart Bevel" Classes="place" />
-                                    <Border x:Name="Blue2001UpdateBadge" Width="8" Height="8" CornerRadius="4"
+                                    <TextBlock x:Name="Blue2001RestartText" Grid.Column="1" Margin="8,0,0,0"
+                                               Text="Restart Bevel" Classes="place" TextWrapping="Wrap" />
+                                    <Border x:Name="Blue2001UpdateBadge" Grid.Column="2" Margin="8,0,0,0" Width="8" Height="8" CornerRadius="4"
                                             Background="{DynamicResource Bevel.Brush.Highlight}" IsVisible="False"
                                             VerticalAlignment="Center" />
-                                </StackPanel>
+                                </Grid>
                             </Button>
                             <Button Classes="lunarow" Click="OnQuitClick">
                                 <StackPanel Orientation="Horizontal" Spacing="8">

@@ -554,6 +554,14 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 if (trays.Count == 0) return;
 
                 _priorVisible ??= trays.Exists(IsWindowVisible);
+                _priorAppBarState ??= GetAppBarState();
+                if (!_claimed && !WriteMarker(_priorVisible.Value, _priorAppBarState ?? 0))
+                {
+                    _priorVisible = null;
+                    _priorAppBarState = null;
+                    return;
+                }
+                _claimed = true;
                 foreach (var hwnd in trays)
                     ShowWindow(hwnd, SW_HIDE);
 
@@ -571,11 +579,8 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 // global, user-visible setting, so the PRIOR state is captured and restored on release
                 // and on crash-heal, exactly like the bar's visibility. It is also invisible to the user
                 // while we hold the claim, since Shell_TrayWnd is hidden anyway.
-                _priorAppBarState ??= GetAppBarState();
                 SetAppBarState(ABS_AUTOHIDE);
 
-                _claimed = true;
-                WriteMarker(_priorVisible ?? true, _priorAppBarState ?? 0);
                 // Now that nothing is re-asserting it, drop any leftover AppBar inset so our bar can sit
                 // on the physical bottom.
                 _desktop?.ResetWorkAreasToFull();
@@ -665,15 +670,18 @@ public sealed class WindowsDockController : IDockController, IDisposable
         return null;
     }
 
-    private static void WriteMarker(bool priorVisible, int priorAppBarState)
+    private static bool WriteMarker(bool priorVisible, int priorAppBarState)
     {
         try
         {
             Directory.CreateDirectory(MarkerDir);
-            File.WriteAllText(MarkerFile,
+            string temporary = MarkerFile + ".tmp";
+            File.WriteAllText(temporary,
                 $"{{\"priorVisible\":{(priorVisible ? "true" : "false")},\"priorAppBarState\":{priorAppBarState}}}");
+            File.Move(temporary, MarkerFile, overwrite: true);
+            return true;
         }
-        catch { /* best-effort */ }
+        catch { return false; }
     }
 
     /// <summary>The native taskbar's ABM_GETSTATE flags as they were before we claimed the edge, from

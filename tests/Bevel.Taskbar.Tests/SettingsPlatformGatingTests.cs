@@ -37,7 +37,14 @@ public class SettingsPlatformGatingTests
                Path.GetTempPath(), "bevel-tests", Guid.NewGuid().ToString("n"))).FullName);
 
     private static OnboardingWindow Build(PermissionState perms, bool dockAvailable, TrayCapability trayMode)
-        => new(ScratchSettings(), new TestPermissionBroker(perms), null, new Dock(dockAvailable), new TestPlatform { Capabilities = new(Available: true, TrayMode: trayMode, Notes: []) });
+    {
+        var platform = new TestPlatform
+        {
+            Capabilities = new(Available: true, TrayMode: trayMode, Notes: [],
+                SupportsWorkspaceFilter: dockAvailable)
+        };
+        return new(ScratchSettings(), new TestPermissionBroker(perms), null, new Dock(dockAvailable), platform, platform);
+    }
 
     /// The permission probe is async and fire-and-forget, so settle the dispatcher before asserting.
     private static async Task Settle()
@@ -59,6 +66,8 @@ public class SettingsPlatformGatingTests
         Assert.False(w.PermRowAccessibility.IsVisible);
         Assert.False(w.PermRowScreenRecording.IsVisible);
         Assert.False(w.WorkAreaSection.IsVisible);   // no Dock to have a strategy about
+        Assert.False(w.TrayTab.IsVisible);
+        Assert.False(w.OtherSpacesCheck.IsVisible);
         Assert.False(w.TraySection.IsVisible);       // nothing to consolidate when the tray is ours
     }
 
@@ -72,6 +81,21 @@ public class SettingsPlatformGatingTests
         Assert.True(w.PermRowScreenRecording.IsVisible);
         Assert.True(w.WorkAreaSection.IsVisible);
         Assert.True(w.TraySection.IsVisible);
+        Assert.True(w.TrayTab.IsVisible);
+        Assert.True(w.OtherSpacesCheck.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void Workspace_filter_follows_the_window_provider_independently_of_the_tray()
+    {
+        var tray = new TestPlatform { Capabilities = new(true, TrayCapability.Authoritative, []) };
+        var windows = new TestWindowManager
+        {
+            Capabilities = new(true, TrayCapability.Authoritative, [], SupportsWorkspaceFilter: true)
+        };
+        var w = new OnboardingWindow(ScratchSettings(), tray: tray, windows: windows);
+        Assert.True(w.OtherSpacesCheck.IsVisible);
+        Assert.False(w.TrayTab.IsVisible);
     }
 
     [AvaloniaFact]

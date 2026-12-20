@@ -1,0 +1,150 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using Bevel.Core;
+
+namespace Bevel.Taskbar;
+
+public partial class TaskbarView
+{
+    private TaskbarEdge _edge;
+    private TaskbarAlignment _alignment;
+    private bool IsVertical => TaskbarPlacement.Vertical(_edge);
+    private readonly DispatcherTimer _concealTimer = new() { Interval = TimeSpan.FromMilliseconds(650) };
+
+    private void ApplyPlacement(BevelSettings settings)
+    {
+        _edge = settings.TaskbarEdge;
+        _alignment = settings.TaskbarAlignment;
+        _window?.SetPlacement(_edge, settings.TaskbarAutoHide, settings.TaskbarReplaceExplorer);
+        bool side = IsVertical;
+        RootGrid.ColumnDefinitions = new ColumnDefinitions(side ? "*" : "Auto,*,Auto");
+        RootGrid.RowDefinitions = new RowDefinitions(side ? "Auto,*,Auto" : "*");
+        Grid.SetRow(TaskStrip, side ? 1 : 0);
+        Grid.SetColumn(TaskStrip, side ? 0 : 1);
+        Grid.SetRow(TrayArea, side ? 2 : 0);
+        Grid.SetColumn(TrayArea, side ? 0 : 2);
+        foreach (var element in new[] { TaskbarBg, ResizeGrip, TopLine })
+        {
+            Grid.SetColumnSpan(element, side ? 1 : 3);
+            Grid.SetRowSpan(element, side ? 3 : 1);
+        }
+        StartButton.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        StartButton.HorizontalContentAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        StartButton.Height = side ? Math.Max(34, Metrics.ButtonHeight) : double.NaN;
+        StartLabelText.IsVisible = !side && !string.IsNullOrEmpty(StartLabelText.Text);
+        SyncStartDivider();
+        TrayDivider.IsVisible = !side;
+        TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;
+        TrayArea.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+        TrayArea.Margin = side ? new Thickness(0, 3) : new Thickness(0, 1, 2, 1);
+        ShowDesktopButton.Width = side ? 60 : 10;
+        ShowDesktopButton.Height = side ? Metrics.ButtonHeight : double.NaN;
+        ShowDesktopSideLabel.IsVisible = side;
+        ShowDesktopButton.Margin = side ? new Thickness(0, 1) : new Thickness(4, 1, 0, 1);
+        _vm?.Tray.Configure(side ? 1 : _trayOverflowCap, _trayIconSize);
+        ResizeGrip.Width = side ? 4 : double.NaN;
+        ResizeGrip.Height = side ? double.NaN : 4;
+        ResizeGrip.Cursor = new Cursor(side ? StandardCursorType.SizeWestEast : StandardCursorType.SizeNorthSouth);
+        ResizeGrip.VerticalAlignment = side ? VerticalAlignment.Stretch :
+            _edge == TaskbarEdge.Top ? VerticalAlignment.Bottom : VerticalAlignment.Top;
+        ResizeGrip.HorizontalAlignment = !side ? HorizontalAlignment.Stretch :
+            _edge == TaskbarEdge.Left ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+        if (TrayOverflowButton.Flyout is Flyout tray) tray.Placement = PopupDirection;
+        OverflowChevrons.Orientation = side ? Orientation.Horizontal : Orientation.Vertical;
+        OverflowChevrons.Width = side ? 40 : 16;
+        OverflowChevrons.Height = side ? 26 : double.NaN;
+        OverflowChevrons.VerticalAlignment = side ? VerticalAlignment.Bottom : VerticalAlignment.Stretch;
+        ScrollUpBtn.Width = ScrollDownBtn.Width = side ? 20 : double.NaN;
+        ScrollUpBtn.Height = ScrollDownBtn.Height = side ? 24 : 14;
+        OverflowList.VerticalAlignment = side ? VerticalAlignment.Bottom : VerticalAlignment.Center;
+        OverflowList.Margin = side ? new Thickness(0, 0, 43, 2) : new Thickness(0, 0, 20, 0);
+        WindowButtonScroller.Offset = default;
+        SetToolLimit();
+        ApplyRowLayout();
+        QueueLayout();
+        ArmConceal();
+    }
+
+    private void LayoutVertical(double width)
+    {
+        if (_vm == null || width < 4 || TaskStrip.Bounds.Height <= 0) return;
+        // A live edge switch still reports the previous horizontal viewport until arrange.
+        // Never start a side-button transition at that full display width.
+        if (_window is { } bar && width > bar.ThicknessDip) return;
+        var height = TaskStrip.Bounds.Height;
+        int perPage = Math.Max(1, (int)Math.Floor(height / Metrics.RowHeight));
+        _vm.SetCapacity(perPage);
+        var count = _vm.Items.Count(w => !w.IsClosing);
+        double used = count * Metrics.RowHeight;
+        height -= ReserveOverflow(used > height + .5);
+        AlignStrip(width, used < height ? used : null);
+        bool label = _buttonLabels == TaskbarButtonLabels.Always ||
+            (_buttonLabels != TaskbarButtonLabels.IconOnly && width >= 110);
+        foreach (var button in PinButtons()) button.Present(Math.Floor(width - 1), label, immediate: true);
+    }
+
+    private double ReserveOverflow(bool needed)
+    {
+        double extent = !needed ? 0 : IsVertical ? 28 : 42;
+        WindowButtonScroller.Margin = IsVertical ? new Thickness(0, 0, 0, extent) : new Thickness(0, 0, extent, 0);
+        return extent;
+    }
+
+    private void AlignStrip(double width, double? height)
+    {
+        bool align = _alignment != TaskbarAlignment.Leading;
+        WindowButtonArea.Width = !IsVertical && align ? Math.Ceiling(width) : double.NaN;
+        WindowButtonArea.Height = IsVertical && align && height != null ? height.Value : double.NaN;
+        WindowButtonArea.HorizontalAlignment = IsVertical || !align ? HorizontalAlignment.Stretch :
+            _alignment == TaskbarAlignment.Center ? HorizontalAlignment.Center : HorizontalAlignment.Right;
+        WindowButtonArea.VerticalAlignment = !IsVertical || !align ? VerticalAlignment.Top :
+            _alignment == TaskbarAlignment.Center ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+    }
+
+    private void WireReveal()
+    {
+        _concealTimer.Tick += (_, _) => { _concealTimer.Stop(); ConcealIfIdle(); };
+        PointerEntered += (_, _) => Reveal();
+        PointerExited += (_, _) => ArmConceal();
+        DragDrop.SetAllowDrop(this, true);
+        // Avalonia drag events bubble. Keep listening when a task button rejects the drop.
+        AddHandler(DragDrop.DragOverEvent, (_, _) => Reveal(), RoutingStrategies.Bubble, true);
+        AddHandler(DragDrop.DragLeaveEvent, (_, _) => ArmConceal(), RoutingStrategies.Bubble, true);
+        AddHandler(DragDrop.DropEvent, (_, _) => ArmConceal(), RoutingStrategies.Bubble, true);
+        WireFlyoutScope(RootGrid.ContextFlyout);
+        WireFlyoutScope(StartButton.ContextFlyout);
+    }
+
+    internal void Reveal()
+    {
+        _concealTimer.Stop();
+        _window?.SetConcealed(false);
+    }
+
+    private void ArmConceal()
+    {
+        _concealTimer.Stop();
+        if (_window?.AutoHide == true && this.IsAttachedToVisualTree()) _concealTimer.Start();
+    }
+
+    internal void ConcealIfIdle()
+    {
+        if (_window?.AutoHide != true || IsPointerOver || _keyboardActive || _menuScopeDepth != 0 ||
+            _pinDrag != null || _resizing || _startMenu?.IsOpen == true) return;
+        HideTaskbarTooltip();
+        _window.SetConcealed(true);
+    }
+
+    internal void ShowRevealStrip(bool collapsed)
+    {
+        RootGrid.IsVisible = !collapsed;
+        RevealStrip.IsVisible = collapsed;
+        if (!collapsed) QueueLayout();
+    }
+}

@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Windows.Input;
 using Avalonia;
 using Avalonia.Layout;
+using Bevel.Core;
 using Avalonia.Media.Imaging;
 
 namespace Bevel.Taskbar;
@@ -21,8 +22,9 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     private double _opacity = 1;
     private bool _showLabel = true;
 
-    public TaskGroupViewModel(string appId)
+    public TaskGroupViewModel(string appId, string? groupKey = null)
     {
+        GroupKey = groupKey ?? "g:" + appId;
         AppId = appId;
         DisplayName = TaskbarGrouping.DisplayName(appId);
 
@@ -46,6 +48,7 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     /// that carries one — members of a group share one app, so any non-null path is the app's.</summary>
     public string? BundlePath => Windows.FirstOrDefault(w => w.BundlePath is not null)?.BundlePath;
 
+    internal string GroupKey { get; }
     public string AppId { get; }
     public string DisplayName { get; }
 
@@ -104,7 +107,10 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     public bool HasBadge => !string.IsNullOrEmpty(BadgeText);
 
     /// <summary>Accessible summary for the group button.</summary>
-    public string StatusText => HasBadge
+    public OperationIndicator Progress => OperationIndicator.For(Windows.SelectMany(w => w.Operations).ToArray());
+    public string StatusText => Progress is { Visible: true } running
+        ? $"{DisplayName} — {Count} windows, {running.Description} (click to choose)"
+        : HasBadge
         ? $"{DisplayName} — {Count} windows, {BadgeText} unread (click to choose)"
         : $"{DisplayName} — {Count} windows (click to choose)";
 
@@ -179,6 +185,11 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
             OnPropertyChanged(nameof(IconSource));
         else if (e.PropertyName is nameof(TaskItemViewModel.BadgeText))
             RaiseBadge();
+        else if (e.PropertyName is nameof(TaskItemViewModel.Progress))
+        {
+            OnPropertyChanged(nameof(Progress));
+            OnPropertyChanged(nameof(StatusText));
+        }
         else if (e.PropertyName is nameof(TaskItemViewModel.AttentionVisual))
             OnPropertyChanged(nameof(AttentionVisual));
     }
@@ -194,6 +205,7 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     private void RaiseAggregates()
     {
         OnPropertyChanged(nameof(Count));
+        OnPropertyChanged(nameof(Progress));
         OnPropertyChanged(nameof(Label));
         OnPropertyChanged(nameof(IconSource));
         OnPropertyChanged(nameof(IsFocused));

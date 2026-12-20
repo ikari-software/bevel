@@ -29,6 +29,97 @@ namespace Bevel.Taskbar.Tests;
 [Collection("TaskbarTheme")]
 public class TaskbarAccessibilityTests
 {
+    [Fact]
+    public void Shortcuts_reject_conflicts_reserved_keys_and_corrupt_preferences()
+    {
+        var map = new TaskbarShortcuts();
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.F6, KeyModifiers.Shift));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.F4, KeyModifiers.Alt));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.R, KeyModifiers.Meta));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.D1, KeyModifiers.None));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.C, KeyModifiers.Control));
+        Assert.Empty(map.Save());
+        Assert.Null(map.TryAssign(BarAction.Find, Key.F9, KeyModifiers.None));
+        Assert.Null(map.TryAssign(BarAction.Windows, Key.F, KeyModifiers.Control));
+        var restored = new TaskbarShortcuts(map.Save());
+        Assert.Equal(BarAction.Find, restored.Match(Key.F9, KeyModifiers.None));
+        Assert.Equal(BarAction.Windows, restored.Match(Key.F, KeyModifiers.Control));
+        Assert.Empty(new TaskbarShortcuts(["Windows=F6=Shift"]).Save());
+        Assert.Empty(new TaskbarShortcuts(["Find=F9=None", "Run=Space=None"]).Save());
+    }
+
+    [AvaloniaFact]
+    public void Custom_entry_and_tab_traversal_skip_hidden_Start_and_release_the_bar()
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        var settings = TestSettings.NoStacks(new BevelSettings
+        {
+            TaskbarShowStart = false, TaskbarShortcuts = ["Windows=F9=None"]
+        });
+        view.Initialize(settings);
+        var host = new TaskbarWindow { Content = view };
+        model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("31"), "Notes", "app", false, false,
+            default), new NoopWindowManager()));
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var task = view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>().Single();
+            void Press(Control target, Key key) =>
+                target.RaiseEvent(new KeyEventArgs { Key = key, RoutedEvent = InputElement.KeyDownEvent });
+            Press(view, Key.F6);
+            Assert.False(host.IsKeyFocusAllowed);
+            Press(view, Key.F9);
+            Assert.True(task.IsFocused);
+            Press(task, Key.Tab);
+            Assert.True(view.FindControl<StackPanel>("TrayArea")!.IsKeyboardFocusWithin);
+            Press(view, Key.Tab);
+            Assert.True(task.IsFocused);
+            Press(task, Key.Escape);
+            Assert.False(host.IsKeyFocusAllowed);
+        }
+        finally { host.Close(); }
+    }
+    [AvaloniaFact]
+    public void Keyboard_scope_reaches_last_window_and_clock_and_exits_without_reactivating_a_button()
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var manager = new NoopWindowManager();
+        var view = new TaskbarView { DataContext = vm };
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        for (int i = 0; i < 20; i++)
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("w" + i), "Window " + i,
+                "App", false, false, default), manager) { Width = 140, Opacity = 1 });
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(window.IsKeyFocusAllowed);
+            view.BeginKeyboard();
+            Assert.True(window.IsKeyFocusAllowed);
+            var buttons = view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>().ToArray();
+            Assert.Equal(20, buttons.Length);
+            Assert.True(buttons[0].IsFocused);
+            void Press(Control target, Key key) =>
+                target.RaiseEvent(new KeyEventArgs { Key = key, RoutedEvent = InputElement.KeyDownEvent });
+            Press(buttons[0], Key.End);
+            Assert.True(buttons[19].IsFocused);
+            Press(buttons[19], Key.Home);
+            Assert.True(buttons[0].IsFocused);
+            Press(buttons[0], Key.Escape);
+            Assert.False(window.IsKeyFocusAllowed);
+            view.BeginKeyboard(true);
+            Assert.True(window.IsKeyFocusAllowed);
+            Assert.True(view.FindControl<StackPanel>("TrayArea")!.IsKeyboardFocusWithin);
+            view.EndKeyboard();
+            Assert.False(window.IsKeyFocusAllowed);
+        }
+        finally { window.Close(); }
+    }
+
     // ── (a) Key controls are focusable and named ─────────────────────────
 
     [AvaloniaFact]

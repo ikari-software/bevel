@@ -47,7 +47,8 @@ public static class TaskButtonMenu
 
     /// <summary>bevel-s5x: a per-app jump-list entry (header + action) for the button menu — the
     /// view supplies them via Build's appActions parameter: bundle id in, actions out.</summary>
-    public sealed record TaskMenuAction(string Header, Action Invoke);
+    public sealed record TaskMenuAction(string Header, Action Invoke, string? Group = null,
+        string? Hint = null);
 
     /// <summary>bevel-44vg: one "Move to Space ▶" row — a Mission Control Space the window can be
     /// moved onto. The view supplies the list (fetched before the menu opens, like tabs) only when the
@@ -62,13 +63,14 @@ public static class TaskButtonMenu
         Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
         Action<string>? onShowInFinder = null,
         Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
-        IReadOnlyList<SpaceMenuRow>? spaces = null)
+        IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
+        Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
     {
         // dc is passed in (not re-read from button.DataContext): the caller captured it before an
         // async tab prefetch and has verified the button still binds it — re-reading here would
         // reopen the race the caller just closed.
         if (Build(dc, tabs, tabProvider, onActivateForeign, onActivationFailed, appActions, onShowInFinder,
-                isPinned, onTogglePin, spaces) is not { } flyout) return null;
+                isPinned, onTogglePin, spaces, launchKey, shiftPin, pinOrder) is not { } flyout) return null;
         flyout.ShowAt(button);   // anchored (not showAtPointer) — steadier light-dismiss coverage
         return flyout;
     }
@@ -86,7 +88,8 @@ public static class TaskButtonMenu
         Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
         Action<string>? onShowInFinder = null,
         Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
-        IReadOnlyList<SpaceMenuRow>? spaces = null)
+        IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
+        Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
     {
         var model = Describe(dc);
         if (model is null) return null;
@@ -101,14 +104,21 @@ public static class TaskButtonMenu
         // the bundle id (AppId is only a display name).
         if (appActions?.Invoke(model.BundleId) is { Count: > 0 } actions)
         {
-            foreach (var action in actions)
+            foreach (var section in actions.GroupBy(a => a.Group))
             {
-                var captured = action;
-                items.Add(new MenuItem
+                var rows = new List<MenuItem>();
+                foreach (var action in section)
                 {
-                    Header = action.Header,
-                    Command = new AsyncRelayCommand(() => { captured.Invoke(); return Task.CompletedTask; })
-                });
+                    var item = new MenuItem
+                    {
+                        Header = action.Header,
+                        Command = new AsyncRelayCommand(() => { action.Invoke(); return Task.CompletedTask; })
+                    };
+                    if (action.Hint != null) ToolTip.SetTip(item, action.Hint);
+                    rows.Add(item);
+                }
+                if (section.Key is null) items.AddRange(rows);
+                else items.Add(new MenuItem { Header = section.Key, ItemsSource = rows });
             }
             items.Add(new Separator());
         }
@@ -117,9 +127,9 @@ public static class TaskButtonMenu
         // group, and a windowless pinned button. The key is normalized (an "app:" prefix is stripped) and
         // validated: a path-shaped id is never keyed, never persisted, never launched. Omitted when the
         // app can't be keyed (no valid bundle id) or the caller wired no hooks — never a dead verb.
-        var pinKey = TaskbarPins.NormalizeKey(model.BundleId);
+        var pinKey = launchKey ?? TaskbarPins.NormalizeKey(model.BundleId);
         if (isPinned is not null && onTogglePin is not null
-            && TaskbarPins.IsValidBundleId(pinKey))
+            && TaskbarLaunchKeys.Valid(pinKey))
         {
             var captured = pinKey!;
             var pinnedAtBuild = isPinned(captured);
@@ -136,8 +146,24 @@ public static class TaskButtonMenu
                     return Task.CompletedTask;
                 })
             });
+            if (pinnedAtBuild && shiftPin != null && pinOrder is { Count: > 1 })
+            {
+                foreach (int direction in new[] { -1, 1 })
+                    items.Add(new MenuItem
+                    {
+                        Header = direction < 0 ? "Move pin _earlier" : "Move pin _later",
+                        IsEnabled = captured != (direction < 0 ? pinOrder[0] : pinOrder[^1]),
+                        Command = new AsyncRelayCommand(() =>
+                        {
+                            if (isPinned(captured)) shiftPin(captured, direction);
+                            return Task.CompletedTask;
+                        })
+                    });
+            }
             items.Add(new Separator());
         }
+
+        if (dc is TaskItemViewModel { IsLauncher: true }) return new MenuFlyout { ItemsSource = items };
 
         if (model.Windows.Count > 0)
         {

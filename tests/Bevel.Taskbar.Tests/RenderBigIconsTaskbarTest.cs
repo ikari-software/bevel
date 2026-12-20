@@ -82,7 +82,7 @@ public class RenderBigIconsTaskbarTest
             // no strip rebuild — the DynamicResource token re-measures the existing Images.
             view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarButtonSize = TaskbarButtonSize.Large }));
             Dispatcher.UIThread.RunJobs();
-            Assert.Equal(24, TaskbarTheme.TaskIconSize);
+            Assert.Equal(16, TaskbarTheme.TaskIconSize); // live density stays local
             var large = IconSlots(view);
             Assert.NotEmpty(large);
             Assert.All(large, w => Assert.Equal(24, w));
@@ -119,12 +119,12 @@ public class RenderBigIconsTaskbarTest
             view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarButtonSize = TaskbarButtonSize.Big, TaskbarRows = 2 }));
             Dispatcher.UIThread.RunJobs();
 
-            Assert.True(TaskbarTheme.HeightForRows(1) > normal1);
-            Assert.True(TaskbarTheme.HeightForRows(2) > normal2);
+            Assert.True(window.Geometry.HeightForRows(1) > normal1);
+            Assert.True(window.Geometry.HeightForRows(2) > normal2);
             // ReapplyMetrics pins the window to the ONE height authority (HeightForRows) and refreshes the
             // work-area band from it — no forked height maths for the big tier.
-            Assert.Equal(TaskbarTheme.HeightForRows(2), window.MinHeight);
-            Assert.Equal(TaskbarTheme.HeightForRows(2), window.MaxHeight);
+            Assert.Equal(window.Geometry.Height, window.MinHeight);
+            Assert.Equal(window.Geometry.Height, window.MaxHeight);
         }
         finally { TaskbarTheme.Configure(TaskbarButtonSize.Normal); }
     }

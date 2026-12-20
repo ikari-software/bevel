@@ -22,6 +22,7 @@ namespace Bevel.App;
 /// </remarks>
 public sealed class FileManagerWindowFactory
 {
+    private readonly ShellCore.FilerActivityPublisher? _publisher;
     private readonly VfsRoot _vfsRoot;
     private readonly ISettingsService _settings;
     private readonly IConflictHandler _conflictHandler;
@@ -32,8 +33,9 @@ public sealed class FileManagerWindowFactory
 
     public FileManagerWindowFactory(VfsRoot vfsRoot, ISettingsService settings, IConflictHandler conflictHandler,
         FileManagerWindowRegistry registry, IFileOpener fileOpener, IIconProvider icons,
-        IThumbnailProvider thumbnails)
+        IThumbnailProvider thumbnails, ShellCore.FilerActivityPublisher? publisher = null)
     {
+        _publisher = publisher;
         _vfsRoot = vfsRoot;
         _settings = settings;
         _conflictHandler = conflictHandler;
@@ -74,6 +76,7 @@ public sealed class FileManagerWindowFactory
         // Navigate ONCE to the requested folder (bevel-hvce): the old path navigated to Home in
         // SetController and then again here, wasting a cold Home enumeration on the fresh window.
         window.SetController(controller, startDirectory);
+        _publisher?.Attach(window);
 
         if (show)
         {

@@ -35,6 +35,9 @@ public sealed class ComponentSlot
     /// component to content sizing (spec §4.2's one-greedy rule); reading <c>type.Sizing</c> here
     /// instead silently discarded that demotion and let two greedy components both lay out greedy.
     /// </param>
+    internal static ComponentSlot Local(ComponentInstance instance, Control control) =>
+        new(instance.InstanceId, instance.TypeId, inert: false, control);
+
     public static ComponentSlot Live(
         ComponentInstance inst, ComponentManifest type, ComponentState state, ComponentSizing effectiveSizing)
     {

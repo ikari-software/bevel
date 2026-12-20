@@ -380,6 +380,144 @@ public sealed class ShellModelTests
             $"capture should be bounded by the caller deadline, took {sw.ElapsedMilliseconds}ms");
     }
 
+    [AvaloniaFact]
+    public async Task Desktop_restores_only_acknowledged_observed_minimizations_in_the_same_lifetime()
+    {
+        var manager = new StubWindowManager { ThrowOnMinimizeId = "refused" };
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        model.Desktop.ObservationLimit = TimeSpan.Zero;
+        ForeignWindow Live(string id) => Window(id, id) with { Pid = 84 };
+        foreach (var w in new[] { Live("keep"), Live("refused"), Live("ignored"), Live("manual"), Live("reused"),
+                 Live("min") with { IsMinimized = true }, Live("full") with { IsFullscreen = true },
+                 Live("elsewhere") with { IsOnOtherSpace = true }, Live("app") with { IsAppPresence = true } })
+            model.Windows.Add(new TaskItemViewModel(w, manager));
+        TaskItemViewModel Item(string id) => model.Windows.Single(x => x.Id.Value == id);
+        manager.Minimized = id =>
+        {
+            if (id != "ignored") Item(id).Update(Live(id) with { IsMinimized = true });
+        };
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["minimize:keep", "minimize:ignored", "minimize:manual", "minimize:reused"], manager.Actions);
+        Assert.Equal("Restore windows", model.Desktop.Label);
+        Item("manual").Update(Live("manual"));
+        Item("manual").Update(Live("manual") with { IsMinimized = true });
+        Item("reused").Update(Live("reused") with { IsMinimized = true, Pid = 85 });
+        model.Windows.Add(new TaskItemViewModel(Live("new"), manager));
+        manager.Actions.Clear();
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["restore:keep"], manager.Actions);
+        Assert.Equal("Show desktop", model.Desktop.Label);
+    }
+
+    [AvaloniaFact]
+    public async Task Desktop_coalesces_reentry_and_forgets_the_batch_when_the_connection_is_lost()
+    {
+        var manager = new StubWindowManager();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        var w = Window("a", "A") with { Pid = 12 };
+        var item = new TaskItemViewModel(w, manager);
+        model.Windows.Add(item);
+        var first = model.Desktop.ToggleAsync();
+        await model.Desktop.ToggleAsync();
+        Assert.Single(manager.Actions);
+        model.Desktop.Invalidate();
+        item.Update(w with { IsMinimized = true });
+        await first;
+        Assert.Equal("Show desktop", model.Desktop.Label);
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["minimize:a"], manager.Actions);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Desktop_timeout_preserves_the_remaining_restore_targets(bool restoring)
+    {
+        var manager = new StubWindowManager();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        model.Desktop.BatchLimit = TimeSpan.FromMilliseconds(500);
+        model.Desktop.ObservationLimit = TimeSpan.Zero;
+        ForeignWindow Live(string id) => Window(id, id) with { Pid = 84 };
+        foreach (var id in new[] { "first", "slow", "last" })
+            model.Windows.Add(new TaskItemViewModel(Live(id), manager));
+        manager.Minimized = id => model.Windows.Single(w => w.Id.Value == id)
+            .Update(Live(id) with { IsMinimized = true });
+        if (!restoring) manager.HangOnMinimizeId = "slow";
+        await model.Desktop.ToggleAsync();
+
+        if (restoring)
+        {
+            manager.HangOnRestoreId = "slow";
+            manager.Actions.Clear();
+            await model.Desktop.ToggleAsync();
+            Assert.Equal(["restore:first", "restore:slow"], manager.Actions);
+            manager.HangOnRestoreId = null;
+        }
+        else
+        {
+            Assert.Equal(["minimize:first", "minimize:slow"], manager.Actions);
+        }
+
+        Assert.Equal("Restore windows", model.Desktop.Label);
+        manager.Actions.Clear();
+        await model.Desktop.ToggleAsync();
+
+        Assert.Equal(restoring ? ["restore:last", "restore:slow"] : new[] { "restore:first" }, manager.Actions);
+        Assert.Equal("Show desktop", model.Desktop.Label);
+    }
+
+    [AvaloniaFact]
+    public async Task Desktop_restores_an_observed_minimize_when_its_reply_times_out()
+    {
+        var manager = new StubWindowManager { HangOnMinimizeId = "slow", MinimizeBeforeHang = true };
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        model.Desktop.BatchLimit = TimeSpan.FromMilliseconds(500);
+        var window = Window("slow", "Slow") with { Pid = 84 };
+        var item = new TaskItemViewModel(window, manager);
+        model.Windows.Add(item);
+        manager.Minimized = _ => item.Update(window with { IsMinimized = true });
+
+        await model.Desktop.ToggleAsync();
+
+        Assert.Equal("Restore windows", model.Desktop.Label);
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["minimize:slow", "restore:slow"], manager.Actions);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Desktop_restores_other_windows_even_when_a_target_keeps_failing(bool stalls)
+    {
+        var manager = new StubWindowManager();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        model.Desktop.BatchLimit = TimeSpan.FromMilliseconds(500);
+        ForeignWindow Live(string id) => Window(id, id) with { Pid = 84 };
+        foreach (var id in new[] { "slow", "other" })
+            model.Windows.Add(new TaskItemViewModel(Live(id), manager));
+        manager.Minimized = id => model.Windows.Single(w => w.Id.Value == id)
+            .Update(Live(id) with { IsMinimized = true });
+        await model.Desktop.ToggleAsync();
+        if (stalls) manager.HangOnRestoreId = "slow";
+        else manager.ThrowOnRestoreId = "slow";
+
+        manager.Actions.Clear();
+        await model.Desktop.ToggleAsync();
+        if (stalls)
+        {
+            Assert.Equal(["restore:slow"], manager.Actions);
+            Assert.Equal("Restore windows", model.Desktop.Label);
+            manager.Actions.Clear();
+            await model.Desktop.ToggleAsync();
+            Assert.Equal(["restore:other", "restore:slow"], manager.Actions);
+        }
+        else
+        {
+            Assert.Equal(["restore:slow", "restore:other"], manager.Actions);
+        }
+        Assert.Equal("Show desktop", model.Desktop.Label);
+    }
+
     private sealed class StubWindowManager : IWindowManager
     {
         public IReadOnlyList<ForeignWindow> Live { get; set; } = [];
@@ -398,19 +536,27 @@ public sealed class ShellModelTests
         }
 
         public string? ThrowOnMinimizeId { get; set; }
+        public string? HangOnMinimizeId { get; set; }
+        public bool MinimizeBeforeHang { get; set; }
+        public string? HangOnRestoreId { get; set; }
+        public string? ThrowOnRestoreId { get; set; }
+        public Action<string>? Minimized { get; set; }
 
         public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default)
         {
             if (id.Value == ThrowOnMinimizeId)
                 throw new InvalidOperationException("stub minimize failure");
             Actions.Add($"minimize:{id.Value}");
-            return Task.CompletedTask;
+            bool hang = id.Value == HangOnMinimizeId;
+            if (!hang || MinimizeBeforeHang) Minimized?.Invoke(id.Value);
+            return hang ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
         }
 
         public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default)
         {
             Actions.Add($"restore:{id.Value}");
-            return Task.CompletedTask;
+            if (id.Value == ThrowOnRestoreId) throw new InvalidOperationException("stub restore failure");
+            return id.Value == HangOnRestoreId ? Task.Delay(Timeout.Infinite, ct) : Task.CompletedTask;
         }
         public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default) => Task.CompletedTask;

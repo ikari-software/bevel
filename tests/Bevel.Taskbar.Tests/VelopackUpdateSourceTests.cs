@@ -73,4 +73,51 @@ public class VelopackUpdateSourceTests
             try { Directory.Delete(dir, recursive: true); } catch { }
         }
     }
+
+    [Theory]
+    [InlineData("0.4.2", false)]
+    [InlineData("0.4.2+1defc267cd70426ca99a238a08fc78bd056bf630", false)]
+    [InlineData("0.4.2.0", false)]
+    [InlineData("0.4.3", false)]
+    [InlineData("0.4.2-rc.1", true)]
+    [InlineData("0.4.1+abc", true)]
+    public async Task Published_full_release_and_installed_stamp_use_the_same_version_rules(
+        string current, bool expected)
+    {
+        var result = await CheckFeed(current, ("0.4.2", "Full"));
+        Assert.Equal(expected, result.Available);
+        Assert.Equal(expected ? "0.4.2" : null, result.Version);
+    }
+
+    [Fact]
+    public async Task Selects_the_newest_stable_full_package_even_when_the_feed_is_unordered()
+    {
+        var result = await CheckFeed("0.4.2+abc",
+            ("0.4.1", "Full"), ("0.4.3", "Full"), ("0.4.5", "Delta"),
+            ("0.5.0-beta.1", "Full"), ("0.4.4", "Full"));
+        Assert.True(result.Available);
+        Assert.Equal("0.4.4", result.Version);
+    }
+
+    private static async Task<UpdateAvailability> CheckFeed(string current, params (string Version, string Type)[] assets)
+    {
+        // Use the real Velopack parser and the GitHub release asset shape. A hand-built
+        // System.Version("0.4.2") would miss the fourth component Velopack fills in.
+        var dir = Directory.CreateTempSubdirectory("bevel-releases-");
+        try
+        {
+            var json = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                Assets = assets.Select(x => new
+                {
+                    PackageId = "BevelDesktop", x.Version, x.Type,
+                    FileName = $"BevelDesktop-{x.Version}-{x.Type}.nupkg", Size = 100
+                })
+            });
+            foreach (var channel in new[] { "osx-arm64", "osx-x64", "linux-x64", "win-x64" })
+                await File.WriteAllTextAsync(Path.Combine(dir.FullName, $"releases.{channel}-stable.json"), json);
+            return await new VelopackUpdateSource().CheckAsync(dir.FullName, current, CancellationToken.None);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
 }

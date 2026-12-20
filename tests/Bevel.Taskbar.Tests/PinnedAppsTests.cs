@@ -1,4 +1,7 @@
 using System.Collections.ObjectModel;
+using Avalonia;
+using Avalonia.Input;
+using Avalonia.Headless;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
@@ -19,6 +22,74 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public class PinnedAppsTests
 {
+    [AvaloniaTheory]
+    [InlineData(@"C:\Menu\Editor.lnk", @"C:\Program Files\Editor\Editor.exe")]
+    [InlineData("Example_123!Editor", "Example_123!Editor")]
+    public async Task Catalog_pin_round_trips_rejoins_and_launches_only_the_original_installed_target(
+        string shortcut, string owner)
+    {
+        var wm = new RecordingWm();
+        var apps = new RecordingAppEnv();
+        var settings = new StubSettings();
+        using var model = new ShellModel(wm, apps, null, usage: TestUsage.Scratch());
+        model.Start();
+        apps.Installed.Add(new InstalledApp(shortcut, "Editor", null, WindowAppId: owner));
+        apps.RaiseInstalledAppsChanged();
+        Dispatcher.UIThread.RunJobs();
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
+        var real = Win("w1", "Editor", owner, wm);
+        model.Windows.Add(real);
+        var key = Assert.IsType<string>(vm.PinKeyFor(real));
+        Assert.True(TaskbarLaunchKeys.IsCatalog(key));
+        await vm.TogglePinAsync(key);
+        Assert.Empty(settings.Current.TaskbarPinnedApps);
+        var blob = SettingsService.SerializeBlob(settings.Current, new Dictionary<string, ThemeOverrides>());
+        Assert.DoesNotContain("Editor", blob);
+        Assert.Equal(key, Assert.Single(TaskbarLaunchKeys.Read(SettingsService.ProjectBlob(blob).Settings)));
+        Assert.Same(real, Assert.Single(vm.Items));
+        model.Windows.Clear();
+        var pin = Assert.IsType<TaskItemViewModel>(Assert.Single(vm.Items));
+        Assert.Equal("Editor", pin.Title);
+        pin.ActivateCommand.Execute(null);
+        Assert.Equal(shortcut, Assert.Single(apps.Launched));
+        apps.Installed.Clear();
+        apps.RaiseInstalledAppsChanged();
+        Dispatcher.UIThread.RunJobs();
+        pin.ActivateCommand.Execute(null);
+        Assert.Single(apps.Launched);
+        await vm.TogglePinAsync(key);
+        Assert.Empty(vm.Items);
+    }
+
+    [AvaloniaFact]
+    public async Task Two_profiles_with_the_same_title_and_target_remain_distinct_and_never_steal_a_window()
+    {
+        var wm = new RecordingWm();
+        var apps = new RecordingAppEnv();
+        using var model = new ShellModel(wm, apps, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        model.Start();
+        const string exe = @"C:\Tools\Browser.exe";
+        foreach (var id in new[] { @"C:\Menu\Profile A.lnk", @"C:\Menu\Profile B.lnk" })
+        {
+            apps.Installed.Add(new InstalledApp(id, "Browser", null, WindowAppId: exe));
+            apps.RaiseInstalledAppsChanged();
+            Dispatcher.UIThread.RunJobs();
+            await vm.TogglePinAsync(TaskbarLaunchKeys.Catalog(id));
+        }
+        var real = Win("1", "Browser", exe, wm);
+        model.Windows.Add(real);
+        Assert.Null(vm.PinKeyFor(real));
+        Assert.Equal(3, vm.Items.Count);
+        await vm.TogglePinAsync(TaskbarLaunchKeys.Catalog("not installed"));
+        await vm.TogglePinAsync("catalog:bad");
+        Assert.Equal(2, vm.PinnedApps.Count);
+        var dup = Win("2", "Browser", @"C:\Other\Browser.exe", wm);
+        model.Windows.Add(dup);
+        vm.SetGrouping(TaskbarGroupingMode.Always);
+        Assert.Empty(vm.Items.OfType<TaskGroupViewModel>());
+    }
+
     private sealed class RecordingWm : IWindowManager
     {
         public List<string> Activated { get; } = new();
@@ -43,6 +114,18 @@ public class PinnedAppsTests
     {
         public List<string> Launched { get; } = new();
         public List<InstalledApp> Installed { get; } = new();
+
+        // On Windows a saved bundle ID must resolve in the live catalog before it can launch.
+        // Go through the same enumeration as Start so the tests also exercise the catalog index.
+        public void LoadCatalog(ShellModel model, params string[] ids)
+        {
+            Installed.AddRange(ids.Select(id => new InstalledApp(id, id, null)));
+            model.StartProgramsAsync();
+            Bevel.TestSupport.Settle.Until(() => model.Programs.Count == ids.Length, "installed pin targets");
+            foreach (var id in ids)
+                Assert.Equal(id, model.ResolveCatalog(TaskbarLaunchKeys.Catalog(id))?.AppId);
+        }
+
         public ValueTask<IReadOnlyList<RunningApp>> GetRunningAppsAsync(CancellationToken ct = default)
             => ValueTask.FromResult<IReadOnlyList<RunningApp>>([]);
         public ValueTask<IReadOnlyList<InstalledApp>> EnumerateInstalledAppsAsync(CancellationToken ct = default)
@@ -224,6 +307,125 @@ public class PinnedAppsTests
         Assert.Equal(new[] { "app:com.music" }, wm.Activated);
     }
 
+    [AvaloniaFact]
+    public async Task Anchors_survive_group_transitions_and_rebase_on_latest_order()
+    {
+        var wm = new RecordingWm();
+        using var model = new ShellModel(wm, new RecordingAppEnv(), null, usage: TestUsage.Scratch());
+        using var settings = new StubSettings();
+        settings.Current.TaskbarPinnedApps = ["com.a", "com.b"];
+        settings.Current.TaskbarAnchorPins = true;
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
+        string?[] Keys() => vm.Items.Select(vm.PinKeyForItem).ToArray();
+        model.Windows.Add(Win("other", "Other", "com.x", wm));
+        Assert.Equal(["com.a", "com.b", "com.x"], Keys());
+        var first = Win("w1", "B", "com.b", wm);
+        model.Windows.Add(first);
+        Assert.Same(first, vm.Items[1]);
+        var second = Win("w2", "B", "com.b", wm);
+        model.Windows.Add(second);
+        Assert.Equal(["com.a", "com.b", "com.x", "com.b"], Keys());
+        vm.SetGrouping(TaskbarGroupingMode.Always);
+        Assert.Equal(2, Assert.IsType<TaskGroupViewModel>(vm.Items[1]).Count);
+        settings.Current.TaskbarPinnedApps = ["com.c", "com.a", "com.b"];
+        await vm.MovePinAsync("com.a", "com.b", after: true);
+        Assert.Equal(["com.c", "com.b", "com.a", "com.x"], Keys());
+        settings.Current.TaskbarLocked = true;
+        await vm.ShiftPinAsync("com.b", 1);
+        Assert.Equal(["com.c", "com.b", "com.a"], vm.PinnedApps);
+        model.Windows.Remove(first);
+        Assert.Same(second, vm.Items[1]);
+        model.Windows.Remove(second);
+        Assert.True(Assert.IsType<TaskItemViewModel>(vm.Items[1]).IsLauncher);
+    }
+
+    [AvaloniaFact]
+    public void Drag_and_keyboard_reorder_pins_without_launching_and_numbers_use_saved_order()
+    {
+        var apps = new RecordingAppEnv();
+        using var model = new ShellModel(new RecordingWm(), apps, null, usage: TestUsage.Scratch());
+        apps.LoadCatalog(model, "com.a", "com.b", "com.c");
+        using var settings = new StubSettings();
+        settings.Current.TaskbarPinnedApps = ["com.a", "com.b", "com.c"];
+        settings.Current.TaskbarAnchorPins = true;
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(settings.Current);
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            TaskButton Button(string id) => view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>()
+                .Single(x => vm.PinKeyForItem(x.DataContext) == id);
+            Point At(TaskButton button, double fraction) => button.TranslatePoint(
+                new Point(button.Bounds.Width * fraction, button.Bounds.Height / 2), window)!.Value;
+            // Disable grow-in transitions so this drag always starts on a stationary strip.
+            foreach (var b in view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>()) b.Transitions = null;
+            using var frame = window.CaptureRenderedFrame();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            var from = At(Button("com.a"), .5);
+            var to = At(Button("com.c"), .8);
+            window.MouseMove(from);
+            Assert.True((window.InputHitTest(from) as Visual)?.FindAncestorOfType<TaskButton>(includeSelf: true) == Button("com.a"),
+                $"Unexpected hit {window.InputHitTest(from)} at {from} bounds {Button("com.a").Bounds} opacity {Button("com.a").Opacity}");
+            window.MouseDown(from, MouseButton.Left);
+            to = At(Button("com.c"), .9);
+            window.MouseMove(to);
+            window.MouseUp(to, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(["com.b", "com.c", "com.a"], vm.PinnedApps);
+            Assert.Empty(apps.Launched);
+            view.BeginKeyboard();
+            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.P, KeyModifiers = KeyModifiers.Control,
+                RoutedEvent = InputElement.KeyDownEvent });
+            Assert.Equal("1", Button("com.b").SlotNumber);
+            Assert.Equal("3", Button("com.a").SlotNumber);
+            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.Right, KeyModifiers = KeyModifiers.Control,
+                RoutedEvent = InputElement.KeyDownEvent });
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(["com.c", "com.b", "com.a"], vm.PinnedApps);
+            Assert.Equal("1", Button("com.c").SlotNumber);
+            Assert.Equal("2", Button("com.b").SlotNumber);
+            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.D1, RoutedEvent = InputElement.KeyDownEvent });
+            Assert.Equal(["com.c"], apps.Launched);
+            Assert.Null(Button("com.b").SlotNumber);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task Jump_list_is_bounded_honors_privacy_and_only_dispatches_live_directories()
+    {
+        using var store = new StubSettings();
+        var opened = new List<Bevel.Core.Vfs.VfsPath>();
+        var here = Bevel.Core.Vfs.VfsPath.Home;
+        var bad = new Bevel.Core.Vfs.VfsPath("file", Path.Combine(here.Value, "missing_&_" + Guid.NewGuid()));
+        store.Current.FilerHistory = [FilerHistory.Entry(here, DateTimeOffset.UtcNow),
+            FilerHistory.Entry(bad, DateTimeOffset.UtcNow), "9223372036854775807|" + here,
+            "2|vfs://https/example.com", "0|vfs://file/../relative"];
+        IReadOnlyList<TaskButtonMenu.TaskMenuAction> Rows() => FilerDestinations.Actions(store, opened.Add);
+        Assert.DoesNotContain(Rows(), r => r.Group == "_Recent folders");
+        Rows().Single(r => r.Header.StartsWith("Show recent")).Invoke();
+        var recent = Rows().Where(r => r.Group == "_Recent folders").ToArray();
+        Assert.Equal(2, recent.Length);
+        Assert.Contains("__&__", recent[0].Header);
+        await FilerDestinations.OpenAsync(bad, opened.Add);
+        Assert.Empty(opened);
+        await FilerDestinations.OpenAsync(here, opened.Add);
+        Assert.Equal(here, Assert.Single(opened));
+        Rows().Single(r => r.Group == "Pin to Favorites" && r.Hint == here.Value).Invoke();
+        Assert.Equal(here.ToString(), Assert.Single(store.Current.FilerFavorites));
+        Rows().Single(r => r.Header.StartsWith("Stop recording")).Invoke();
+        Assert.DoesNotContain(Rows(), r => r.Group == "_Recent folders");
+        Assert.Contains(Rows(), r => r.Group == "_Favorites" && r.Hint == here.Value);
+        Rows().Single(r => r.Header == "Clear Filer history").Invoke();
+        Assert.Empty(store.Current.FilerHistory);
+        Rows().Single(r => r.Group == "Remove from Favorites").Invoke();
+        Assert.Empty(store.Current.FilerFavorites);
+    }
+
     // ── View-model + settings plumbing ──────────────────────────────────
 
     [AvaloniaFact]
@@ -232,6 +434,7 @@ public class PinnedAppsTests
         var wm = new RecordingWm();
         var appEnv = new RecordingAppEnv();
         using var model = new ShellModel(wm, appEnv, null, usage: TestUsage.Scratch());
+        appEnv.LoadCatalog(model, "com.pinned");
         var settings = new StubSettings();
         using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
         Dispatcher.UIThread.RunJobs();
@@ -321,11 +524,27 @@ public class PinnedAppsTests
     // ── bevel-be86 review fixes ─────────────────────────────────────────
 
     [AvaloniaFact]
+    public async Task Legacy_bundle_ids_require_an_installed_match_on_Windows()
+    {
+        var apps = new RecordingAppEnv();
+        using var model = new ShellModel(new RecordingWm(), apps, null, usage: TestUsage.Scratch());
+        apps.LoadCatalog(model, "com.other");
+
+        await model.LaunchPinnedAppAsync("com.unknown");
+
+        // Windows would interpret an unlisted ID as a shell command. The bundle launcher
+        // on other platforms can resolve a valid ID independently of the installed list.
+        if (OperatingSystem.IsWindows()) Assert.Empty(apps.Launched);
+        else Assert.Equal("com.unknown", Assert.Single(apps.Launched));
+    }
+
+    [AvaloniaFact]
     public void Path_shaped_pin_is_refused_at_the_launch_sink_and_app_prefix_is_stripped()
     {
         var wm = new RecordingWm();
         var appEnv = new RecordingAppEnv();
         using var model = new ShellModel(wm, appEnv, null, usage: TestUsage.Scratch());
+        appEnv.LoadCatalog(model, "com.valid", "com.prefixed");
 
         // A path-shaped key never reaches IAppEnvironment.LaunchAsync (bevel-318a invariant).
         model.CreatePinnedItem("/Applications/Evil.app").ActivateCommand.Execute(null);

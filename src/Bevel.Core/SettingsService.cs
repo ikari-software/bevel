@@ -144,7 +144,15 @@ public sealed class SettingsService : ISettingsService, IDisposable
     public Task UpdateAsync(Action<BevelSettings> update, CancellationToken ct = default)
         // Re-read the _settings FIELD on each apply (not a captured local) so the delta always lands on the
         // live instance, even if a reload swapped it out from under us.
-        => MutateMergeAndSaveAsync(() => update(_settings), ct);
+        => MutateMergeAndSaveAsync(() =>
+        {
+            var prior = _settings.TaskbarStacks;
+            var components = _settings.TaskbarComponents;
+            update(_settings);
+            if (!prior.AsSpan().SequenceEqual(_settings.TaskbarStacks) && ReferenceEquals(components, _settings.TaskbarComponents))
+                TaskbarLayout.SetStacks(_settings, _settings.TaskbarStacks);
+            TaskbarLayout.Upgrade(_settings);
+        }, ct);
 
     /// <summary>Update <paramref name="themeId"/>'s whitelisted overrides and persist, merging onto the
     /// current in-memory state.</summary>
@@ -279,14 +287,39 @@ public sealed class SettingsService : ISettingsService, IDisposable
             // semantics: a key whose value is JSON null is a DELETION (revert-to-default), so a peer can
             // express "this knob went back to its default" — which prunes to an absent key — through the
             // same changed-keys patch instead of only ever adding/overwriting.
-            foreach (var (key, value) in ParseRawOrDefault(patchJson))
+            var changes = ParseRawOrDefault(patchJson);
+            // Arrays are replaced as a unit. Refuse a stale ordering before touching ANY key in
+            // this edit. Peers re-apply the gesture to the latest slot list, preserving other pins.
+            if (changes.Remove("$expectedPins", out var expectedPins) &&
+                !JsonElement.DeepEquals(expectedPins, JsonSerializer.SerializeToElement(
+                    TaskbarLaunchKeys.Read(_settings), SettingsJsonContext.Default.StringArray)))
+                throw new InvalidOperationException("Taskbar pins changed");
+            if (changes.Remove("$expectedTray", out var expectedTray) &&
+                !JsonElement.DeepEquals(expectedTray, JsonSerializer.SerializeToElement(
+                    _settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray)))
+                throw new InvalidOperationException("Tray preferences changed");
+            if (changes.Remove("$expectedLayout", out var expectedLayout) &&
+                !JsonElement.DeepEquals(expectedLayout, JsonSerializer.SerializeToElement(
+                    _settings.TaskbarComponents, SettingsJsonContext.Default.ComponentInstanceArray)))
+                throw new InvalidOperationException("Taskbar layout changed. Reopen Properties and try again.");
+            // The stored schema may already be current when an older peer sends an hours edit.
+            // Normalize the patch itself so this edit can replace or reset the stored minutes.
+            if (changes.Remove("updateCheckIntervalHours", out var legacyInterval) &&
+                !changes.ContainsKey("updateCheckIntervalMinutes"))
+            {
+                if (legacyInterval.ValueKind == JsonValueKind.Null)
+                    changes["updateCheckIntervalMinutes"] = NullJson;
+                else if (TryReadLegacyUpdateHours(legacyInterval, out var hours))
+                    changes["updateCheckIntervalMinutes"] = hours == 8 ? NullJson : UpdateHoursAsMinutes(hours);
+            }
+            foreach (var (key, value) in changes)
             {
                 if (value.ValueKind == JsonValueKind.Null) _raw.Remove(key);
                 else _raw[key] = value;
             }
 
             MigrateRaw();   // a peer mid-upgrade may still carry an older-schema key set
-            ApplyRaw();
+            ApplyRaw(oldPeerStacks: changes.ContainsKey("taskbarStacks") && !changes.ContainsKey("taskbarComponents"));
         }, ct);
 
     // ── DB-free blob projection / diff (bevel-6nve): the reuse points a REMOTE peer decodes core
@@ -382,6 +415,14 @@ public sealed class SettingsService : ISettingsService, IDisposable
         foreach (var key in before.Keys)
             if (!after.ContainsKey(key))
                 patch[key] = NullJson;              // removed → RFC 7386 null = delete
+        if (patch.ContainsKey("taskbarTrayPolicies"))
+            patch["$expectedTray"] = JsonSerializer.SerializeToElement(
+                ProjectBlob(beforeBlob).Settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
+        if (patch.ContainsKey("taskbarComponents") && before.TryGetValue("taskbarComponents", out var expectedLayout))
+            patch["$expectedLayout"] = expectedLayout;
+        if (patch.ContainsKey("taskbarPinnedApps") || patch.ContainsKey("taskbarLaunchSlots"))
+            patch["$expectedPins"] = JsonSerializer.SerializeToElement(TaskbarLaunchKeys.Read(
+                ProjectBlob(beforeBlob).Settings), SettingsJsonContext.Default.StringArray);
         return JsonSerializer.Serialize(patch, SettingsJsonContext.Default.DictionaryStringJsonElement);
     }
 
@@ -535,9 +576,31 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("taskbarTrayOverflowCap", _settings.TaskbarTrayOverflowCap, d.TaskbarTrayOverflowCap, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarTrayIconSize", _settings.TaskbarTrayIconSize, d.TaskbarTrayIconSize, SettingsJsonContext.Default.Int32);
         SetOrPrune("updateFeedUrl", _settings.UpdateFeedUrl, d.UpdateFeedUrl, SettingsJsonContext.Default.String);
-        SetOrPrune("updateCheckIntervalHours", _settings.UpdateCheckIntervalHours, d.UpdateCheckIntervalHours, SettingsJsonContext.Default.Int32);
+        SetOrPrune("updateCheckIntervalMinutes", _settings.UpdateCheckIntervalMinutes, d.UpdateCheckIntervalMinutes, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarConsolidateMenuBar", _settings.TaskbarConsolidateMenuBar, d.TaskbarConsolidateMenuBar, SettingsJsonContext.Default.Boolean);
         SetOrPrune("startBadgeFullDetail", _settings.StartBadgeFullDetail, d.StartBadgeFullDetail, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarLaunchSlots.Length == 0) _raw.Remove("taskbarLaunchSlots");
+        else _raw["taskbarLaunchSlots"] = JsonSerializer.SerializeToElement(_settings.TaskbarLaunchSlots, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarAnchorPins", _settings.TaskbarAnchorPins, d.TaskbarAnchorPins, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarWheelCycle", _settings.TaskbarWheelCycle, d.TaskbarWheelCycle, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarShowOverview", _settings.TaskbarShowOverview, d.TaskbarShowOverview, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarRecentFolders", _settings.TaskbarRecentFolders, d.TaskbarRecentFolders, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("filerRememberHistory", _settings.FilerRememberHistory, d.FilerRememberHistory, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarEdge", _settings.TaskbarEdge.ToString(), d.TaskbarEdge.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAlignment", _settings.TaskbarAlignment.ToString(), d.TaskbarAlignment.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarDisplayMode", _settings.TaskbarDisplayMode.ToString(), d.TaskbarDisplayMode.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAutoHide", _settings.TaskbarAutoHide, d.TaskbarAutoHide, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarTrayPolicies.Length == 0) _raw.Remove("taskbarTrayPolicies");
+        else _raw["taskbarTrayPolicies"] = JsonSerializer.SerializeToElement(_settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarReplaceExplorer", _settings.TaskbarReplaceExplorer, d.TaskbarReplaceExplorer, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarQuiet", _settings.TaskbarQuiet, d.TaskbarQuiet, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarClockTimeZones.Length == 0) _raw.Remove("taskbarClockTimeZones");
+        else _raw["taskbarClockTimeZones"] = JsonSerializer.SerializeToElement(_settings.TaskbarClockTimeZones, SettingsJsonContext.Default.StringArray);
+        if (_settings.TaskbarShortcuts.Length == 0) _raw.Remove("taskbarShortcuts");
+        else _raw["taskbarShortcuts"] = JsonSerializer.SerializeToElement(_settings.TaskbarShortcuts, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarTrayLiveCapture", _settings.TaskbarTrayLiveCapture, d.TaskbarTrayLiveCapture, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarTrayExclusions.Length == 0) _raw.Remove("taskbarTrayExclusions");
+        else _raw["taskbarTrayExclusions"] = JsonSerializer.SerializeToElement(_settings.TaskbarTrayExclusions, SettingsJsonContext.Default.StringArray);
         SetOrPrune("taskbarLocked", _settings.TaskbarLocked, d.TaskbarLocked, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarAlwaysOnTop", _settings.TaskbarAlwaysOnTop, d.TaskbarAlwaysOnTop, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarShowDesktopButton", _settings.TaskbarShowDesktopButton, d.TaskbarShowDesktopButton, SettingsJsonContext.Default.Boolean);
@@ -588,7 +651,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     /// <summary>Current settings-blob schema version. Bump ONLY when a stored key is renamed, re-shaped,
     /// or removed (adding a key needs no bump); each bump adds one <see cref="Migrations"/> entry.</summary>
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private const string SchemaVersionKey = "schemaVersion";
 
@@ -647,7 +710,27 @@ public sealed class SettingsService : ISettingsService, IDisposable
             }
             raw.Remove("filerFoldersOpen");
         },
+        // 2 → 3: most profiles omit the old eight-hour default. Carry over custom intervals,
+        // preferring an explicit minutes value if both keys are present.
+        raw =>
+        {
+            if (raw.Remove("updateCheckIntervalHours", out var value)
+                && !raw.ContainsKey("updateCheckIntervalMinutes")
+                && TryReadLegacyUpdateHours(value, out var hours) && hours != 8)
+            {
+                raw["updateCheckIntervalMinutes"] = UpdateHoursAsMinutes(hours);
+            }
+        },
     };
+
+    private static bool TryReadLegacyUpdateHours(JsonElement value, out int hours)
+    {
+        hours = 0;
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out hours) && hours > 0;
+    }
+
+    private static JsonElement UpdateHoursAsMinutes(int hours) =>
+        JsonSerializer.SerializeToElement(Math.Min(hours, 7 * 24) * 60, SettingsJsonContext.Default.Int32);
 
     /// <summary>Upgrades <c>_raw</c> in place from its stored schema version to
     /// <see cref="CurrentSchemaVersion"/>. A blob from a NEWER app (version &gt; current) is left untouched —
@@ -691,7 +774,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
     }
 
     /// <summary>Project <c>_raw</c> onto the typed model + per-theme overrides (defaults fill gaps).</summary>
-    private void ApplyRaw()
+    private void ApplyRaw(bool oldPeerStacks = false)
     {
         // Read together, not as two independent object-initializer lines: a corrupt "taskbarComponents"
         // must force the version marker back to 0 too, or it would be indistinguishable from a
@@ -760,27 +843,33 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarTrayOverflowCap = GetInt("taskbarTrayOverflowCap") ?? 8,
             TaskbarTrayIconSize = GetInt("taskbarTrayIconSize") ?? 16,
             UpdateFeedUrl = GetString("updateFeedUrl") ?? BevelSettings.DefaultUpdateFeedUrl,
-            UpdateCheckIntervalHours = GetInt("updateCheckIntervalHours")
-                ?? Updates.UpdateCheckPolicy.DefaultIntervalHours,
+            UpdateCheckIntervalMinutes = GetInt("updateCheckIntervalMinutes")
+                ?? Updates.UpdateCheckPolicy.DefaultIntervalMinutes,
             TaskbarConsolidateMenuBar = GetBool("taskbarConsolidateMenuBar") ?? false,
             StartBadgeFullDetail = GetBool("startBadgeFullDetail") ?? false,
+            TaskbarLaunchSlots = TaskbarLaunchKeys.Sanitize(GetStringArray("taskbarLaunchSlots")),
+            TaskbarAnchorPins = GetBool("taskbarAnchorPins") ?? false,
+            TaskbarWheelCycle = GetBool("taskbarWheelCycle") ?? false,
+            TaskbarShowOverview = GetBool("taskbarShowOverview") ?? false,
+            TaskbarRecentFolders = GetBool("taskbarRecentFolders") ?? false,
+            FilerRememberHistory = GetBool("filerRememberHistory") ?? true,
+            TaskbarEdge = GetEnum<TaskbarEdge>("taskbarEdge") ?? TaskbarEdge.Bottom,
+            TaskbarAlignment = GetEnum<TaskbarAlignment>("taskbarAlignment") ?? TaskbarAlignment.Leading,
+            TaskbarDisplayMode = GetEnum<TaskbarDisplayMode>("taskbarDisplayMode") ?? TaskbarDisplayMode.Primary,
+            TaskbarAutoHide = GetBool("taskbarAutoHide") ?? false,
+            TaskbarTrayPolicies = TrayPolicy.Sanitize(GetStringArray("taskbarTrayPolicies")),
+            TaskbarReplaceExplorer = GetBool("taskbarReplaceExplorer") ?? false,
+            TaskbarQuiet = GetBool("taskbarQuiet") ?? false,
+            TaskbarClockTimeZones = GetStringArray("taskbarClockTimeZones")?.Where(id => id is { Length: > 0 and <= 128 } && !id.Any(char.IsControl)).Distinct().Take(2).ToArray() ?? Array.Empty<string>(),
+            TaskbarShortcuts = GetStringArray("taskbarShortcuts")?.Where(s => s is { Length: > 0 and <= 80 }).Take(12).ToArray() ?? Array.Empty<string>(),
+            TaskbarTrayLiveCapture = GetBool("taskbarTrayLiveCapture") ?? true,
+            TaskbarTrayExclusions = TrayPolicy.Exclusions(GetStringArray("taskbarTrayExclusions")),
             TaskbarLocked = GetBool("taskbarLocked") ?? false,
             TaskbarAlwaysOnTop = GetBool("taskbarAlwaysOnTop") ?? true,
             TaskbarShowDesktopButton = GetBool("taskbarShowDesktopButton") ?? false,
         };
 
-        // One-time fold of the legacy flat taskbar keys (bevel-aqr7). Gated on the VERSION marker,
-        // not on emptiness: an empty list is a legitimate user choice, and re-migrating it every
-        // start would silently resurrect components they removed. Placed here — inside ApplyRaw,
-        // the single "project the raw blob into the typed model" chokepoint shared by LoadAsync,
-        // ReloadIfChangedAsync, ApplyPatchJsonAsync and the static ProjectBlob/TryProjectBlob — so
-        // the migration runs through the exact same pipeline every caller uses, with the settings
-        // object still local to this method and not yet published to any caller.
-        if (_settings.TaskbarComponentsVersion == 0)
-        {
-            _settings.TaskbarComponents = TaskbarComponentsMigration.BuildDefaultList(_settings);
-            _settings.TaskbarComponentsVersion = 1;
-        }
+        TaskbarLayout.Upgrade(_settings, oldPeerStacks);
 
         _themeOverrides.Clear();
         foreach (var (key, el) in _raw)
@@ -850,7 +939,10 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }
         try
         {
-            return el.Deserialize(SettingsJsonContext.Default.ComponentInstanceArray);
+            var list = el.Deserialize(SettingsJsonContext.Default.ComponentInstanceArray);
+            corrupt = list == null || list.Any(i => i == null || string.IsNullOrWhiteSpace(i.TypeId) ||
+                string.IsNullOrWhiteSpace(i.InstanceId) || i.Settings.Values.Any(v => v == null));
+            return corrupt ? null : list;
         }
         catch (JsonException)
         {
@@ -1090,9 +1182,8 @@ public sealed class BevelSettings
     /// (the policy treats an empty URL as off); a non-empty custom URL wins.</summary>
     public string UpdateFeedUrl { get; set; } = DefaultUpdateFeedUrl;
 
-    /// <summary>How often to ask, in hours. Clamped to 1..168 when used; the check never applies anything
-    /// mid-session (UPD-01), it only notices.</summary>
-    public int UpdateCheckIntervalHours { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalHours;
+    /// <summary>How often to check in minutes. The shell only installs on an explicit restart.</summary>
+    public int UpdateCheckIntervalMinutes { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalMinutes;
 
     /// <summary>Strategy C (bevel-7hf4): hide the real macOS menu bar and consolidate its items into
     /// Bevel's tray. Off (default) keeps today's mirror behaviour.</summary>
@@ -1100,6 +1191,23 @@ public sealed class BevelSettings
 
     // ── Behavior (bevel-cust.behavior) ──────────────────────────────────────────────────────────
 
+    public string[] TaskbarLaunchSlots { get; set; } = Array.Empty<string>();
+    public bool TaskbarAnchorPins { get; set; }
+    public bool TaskbarWheelCycle { get; set; }
+    public bool TaskbarShowOverview { get; set; }
+    public bool TaskbarRecentFolders { get; set; }
+    public bool FilerRememberHistory { get; set; } = true;
+    public TaskbarEdge TaskbarEdge { get; set; } = TaskbarEdge.Bottom;
+    public TaskbarAlignment TaskbarAlignment { get; set; } = TaskbarAlignment.Leading;
+    public TaskbarDisplayMode TaskbarDisplayMode { get; set; } = TaskbarDisplayMode.Primary;
+    public bool TaskbarAutoHide { get; set; }
+    public string[] TaskbarTrayPolicies { get; set; } = Array.Empty<string>();
+    public bool TaskbarReplaceExplorer { get; set; }
+    public bool TaskbarQuiet { get; set; }
+    public string[] TaskbarClockTimeZones { get; set; } = Array.Empty<string>();
+    public string[] TaskbarShortcuts { get; set; } = Array.Empty<string>();
+    public bool TaskbarTrayLiveCapture { get; set; } = true;
+    public string[] TaskbarTrayExclusions { get; set; } = Array.Empty<string>();
     /// <summary>Locked taskbar can't be resized (the row-resize gripper is hidden), Win-style.</summary>
     public bool TaskbarLocked { get; set; }
 
@@ -1140,6 +1248,11 @@ public sealed class BevelSettings
         FilerFavorites = (string[])other.FilerFavorites.Clone();
         FilerHistory = (string[])other.FilerHistory.Clone();
         FilerFolderViews = (string[])other.FilerFolderViews.Clone();
+        TaskbarLaunchSlots = (string[])other.TaskbarLaunchSlots.Clone();
+        TaskbarTrayPolicies = (string[])other.TaskbarTrayPolicies.Clone();
+        TaskbarClockTimeZones = (string[])other.TaskbarClockTimeZones.Clone();
+        TaskbarShortcuts = (string[])other.TaskbarShortcuts.Clone();
+        TaskbarTrayExclusions = (string[])other.TaskbarTrayExclusions.Clone();
         TaskbarPinnedApps = (string[])other.TaskbarPinnedApps.Clone();
         TaskbarComponents = Array.ConvertAll(other.TaskbarComponents, i => i.DeepClone());
     }
@@ -1305,3 +1418,7 @@ public sealed class ThemeOverrides
     /// <summary>Chrome spec §8: pixel-authentic hard edge bands instead of Smooth gradients.</summary>
     public bool? CrispBevels { get; set; }
 }
+
+public enum TaskbarEdge { Bottom, Top, Left, Right }
+public enum TaskbarAlignment { Leading, Center, Trailing }
+public enum TaskbarDisplayMode { Primary, All, Local, PrimaryAndLocal }

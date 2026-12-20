@@ -36,10 +36,10 @@ internal sealed class VelopackUpdatePreparer : IUpdatePreparer
             {
                 var manager = CreateManager(Bevel.Core.BevelSettings.DefaultUpdateFeedUrl);
                 if (!manager.IsInstalled) return null;
-                var pending = manager.UpdatePendingRestart;
+                var pending = VelopackUpdatePackage.Pending(manager);
                 return pending is null
                     ? null
-                    : new UpdateAvailability(true, pending.Version?.ToString(), Ready: true);
+                    : new UpdateAvailability(true, pending.Version.ToNormalizedString(), Ready: true);
             }
             catch { return null; }
         }

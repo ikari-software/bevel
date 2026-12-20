@@ -104,12 +104,13 @@ public class TaskbarGroupingTests
     }
 
     [Fact]
-    public void Projector_whenfull_groups_only_once_the_window_count_passes_the_threshold()
+    public void Projector_whenfull_uses_the_measured_capacity_and_expands_again()
     {
-        // 8 same-app windows — at/under the WhenFull threshold → still one button each.
+        // With space for eight windows, the ninth folds. More space releases it.
         var src = new ObservableCollection<TaskItemViewModel>();
         for (var i = 0; i < 8; i++) src.Add(Win($"c{i}", "com.chrome"));
         using var proj = new TaskbarItemsProjector(src, mode: TaskbarGroupingMode.WhenFull);
+        proj.SetCapacity(8);
         Assert.Equal(8, proj.Items.Count);
         Assert.All(proj.Items, i => Assert.IsType<TaskItemViewModel>(i));
 
@@ -117,6 +118,33 @@ public class TaskbarGroupingTests
         src.Add(Win("c8", "com.chrome"));
         var group = Assert.IsType<TaskGroupViewModel>(Assert.Single(proj.Items));
         Assert.Equal(9, group.Count);
+        proj.SetCapacity(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 1600, 1, 160, 80, TaskbarButtonLabels.Always));
+        Assert.Equal(9, proj.Items.Count);
+    }
+
+    [Fact]
+    public void Measured_grouping_filters_spaces_accounts_for_pins_and_folds_only_the_largest_group()
+    {
+        var src = new ObservableCollection<TaskItemViewModel> { Win("1", "A"), Win("2", "A"),
+            Win("3", "B"), Win("4", "B"), Win("5", "B") };
+        using var projector = new TaskbarItemsProjector(src, TaskbarGroupingMode.WhenFull);
+        projector.SetShowOtherSpaces(false);
+        for (int i = 0; i < 5; i++)
+            src.Add(new TaskItemViewModel(new ForeignWindow(new("hidden" + i), "other", "A",
+                false, false, default, IsOnOtherSpace: true), Wm));
+        projector.SetCapacity(5);
+        Assert.Equal(5, projector.Items.Count);
+        projector.SetPinnedApps(["com.closed"], id => Win(id, id));
+        Assert.Equal("B", Assert.Single(projector.Items.OfType<TaskGroupViewModel>()).AppId);
+        Assert.Equal(4, projector.Items.Count);
+        var narrow = TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 1, 160, 80, TaskbarButtonLabels.Always);
+        Assert.Equal(3, narrow);
+        projector.SetCapacity(narrow);
+        Assert.Equal(2, projector.Items.OfType<TaskGroupViewModel>().Count());
+        projector.SetCapacity(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 2, 160, 80, TaskbarButtonLabels.Always));
+        Assert.Equal(6, projector.Items.Count);
+        Assert.Equal(1, TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.Fixed, 260, 1, 160, 80, TaskbarButtonLabels.Auto));
+        Assert.True(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 1, 160, 80, TaskbarButtonLabels.IconOnly) > narrow);
     }
 
     [Fact]

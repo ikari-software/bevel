@@ -82,16 +82,16 @@ public class UpdateCheckTests
     // ── Guard rails ──────────────────────────────────────────────────────
 
     [Theory]
-    [InlineData(0, 1)]        // a mistyped 0 would be a hot loop against someone's server
-    [InlineData(-5, 1)]
-    [InlineData(8, 8)]
-    [InlineData(100000, 168)] // a week ceiling keeps "enabled" meaningful
-    public void The_interval_is_clamped_to_something_sane(int configured, int expectedHours)
-        => Assert.Equal(TimeSpan.FromHours(expectedHours), UpdateCheckPolicy.ClampInterval(configured));
+    [InlineData(0, 30)]        // a mistyped 0 would be a hot loop against someone's server
+    [InlineData(-5, 30)]
+    [InlineData(45, 45)]
+    [InlineData(100000, 10080)] // a week ceiling keeps "enabled" meaningful
+    public void The_interval_is_clamped_to_something_sane(int configured, int expectedMinutes)
+        => Assert.Equal(TimeSpan.FromMinutes(expectedMinutes), UpdateCheckPolicy.ClampInterval(configured));
 
     [Fact]
-    public void The_default_interval_is_eight_hours()
-        => Assert.Equal(8, UpdateCheckPolicy.DefaultIntervalHours);
+    public void The_default_interval_is_thirty_minutes()
+        => Assert.Equal(30, UpdateCheckPolicy.DefaultIntervalMinutes);
 
     [Theory]
     [InlineData(0.0, 0)]

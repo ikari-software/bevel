@@ -4,6 +4,9 @@ using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
 
+public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge);
+
+
 /// <summary>
 /// Work-area overlap mitigation engine (U12, Nudge strategy). Shrinks ZOOMED and TILED windows whose
 /// bottom edge crosses into the taskbar band so they sit above it, via IWindowManager.RepositionAsync.
@@ -73,7 +76,7 @@ public sealed class WorkAreaMitigator : IDisposable
 
     private readonly IWindowManager _windowManager;
     private readonly ISettingsService _settings;
-    private readonly Func<PalRect?> _taskbarBand;
+    private readonly Func<IReadOnlyList<TaskbarReservation>> _reservations;
     private readonly TimeProvider _time;
     private readonly TimeSpan _rateLimit = TimeSpan.FromSeconds(2);
     // The last correction we attempted per window: the offending frame we saw (Source) and when.
@@ -101,8 +104,14 @@ public sealed class WorkAreaMitigator : IDisposable
     /// (<see cref="TaskbarGeometry.ZoomArea"/>); only windows shaped like it are corrected.</param>
     public WorkAreaMitigator(IWindowManager windowManager, ISettingsService settings,
         Func<PalRect?> taskbarBand, Func<PalRect?> zoomArea, TimeProvider? timeProvider = null)
+        : this(windowManager, settings, () =>
+            taskbarBand() is { } band && zoomArea() is { } area
+                ? [new TaskbarReservation(band, area, TaskbarEdge.Bottom)] : [], timeProvider) { }
+
+    public WorkAreaMitigator(IWindowManager windowManager, ISettingsService settings,
+        Func<IReadOnlyList<TaskbarReservation>> reservations, TimeProvider? timeProvider = null)
     {
-        _zoomArea = zoomArea;
+        _reservations = reservations;
         _windowManager = windowManager;
         // Read geometry from the core's projection where there IS one (bevel-ougs). This engine runs a
         // 3s safety poll AND a pass 100ms after every window open/change/focus event AND a verify pass
@@ -113,12 +122,10 @@ public sealed class WorkAreaMitigator : IDisposable
         // itself the window source doesn't implement the interface and we use the ordinary enumerate.
         _projected = windowManager as IProjectedWindowSource;
         _settings = settings;
-        _taskbarBand = taskbarBand;
         _time = timeProvider ?? TimeProvider.System;
     }
 
     private readonly IProjectedWindowSource? _projected;
-    private readonly Func<PalRect?> _zoomArea;
 
     /// <summary>Count of window enumerations this engine has issued, split by source. Lets a test
     /// assert that the mitigator stops driving helper passes without reaching into the transport.</summary>
@@ -226,7 +233,9 @@ public sealed class WorkAreaMitigator : IDisposable
     /// </summary>
     internal async Task<int> MitigateOnceAsync(CancellationToken ct = default)
     {
-        if (_taskbarBand() is not { } band || _zoomArea() is not { } zoomArea) return 0;
+        var bars = _reservations();
+        if (bars.Count == 0) return 0;
+        var areas = bars.Select(r => r.Zoom).ToArray();
 
         var windows = await ReadWindowsAsync(ct);
         var live = new HashSet<string>(windows.Count);
@@ -237,6 +246,7 @@ public sealed class WorkAreaMitigator : IDisposable
             var id = w.Id.Value;
             live.Add(id);
 
+            var (band, zoomArea, edge) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
             if (!IsCandidate(w) || !IsZoomShaped(w.Bounds, zoomArea) || !Overlaps(w.Bounds, band))
             {
                 // Clear of the band (or gone from view): whatever we last attempted for this window
@@ -249,8 +259,8 @@ public sealed class WorkAreaMitigator : IDisposable
             if (IsRepositionFight(id, w.Bounds)) continue;
 
             // Shrink the window so its bottom edge sits on the band's top edge.
-            var newHeight = band.Y - w.Bounds.Y;
-            if (newHeight < MinUsableHeight) continue; // never squash a window into unusability
+            var corrected = TaskbarPlacement.Exclude(w.Bounds, band, edge);
+            if (corrected.Height < MinUsableHeight || corrected.Width < 1 || corrected == w.Bounds) continue; // never squash a window into unusability
 
             // Record the attempt BEFORE the await, and keep going on failure (bevel-v9vr). One
             // window's reposition must not end the pass: the reposition RPC throws for windows AX
@@ -265,7 +275,7 @@ public sealed class WorkAreaMitigator : IDisposable
                 // Compare-and-set (bevel-tm1n): the target's x/y/width come from this snapshot, which can be
                 // stale (a pre-warmed Filer is built hidden across the band, then shown centred). Passing
                 // the snapshot's frame makes the move land only if the window is still there.
-                await _windowManager.RepositionAsync(w.Id, w.Bounds with { Height = newHeight }, w.Bounds, ct);
+                await _windowManager.RepositionAsync(w.Id, corrected, w.Bounds, ct);
                 repositioned++;
             }
             catch (OperationCanceledException) { throw; }  // our own cancellation — end the pass

@@ -21,6 +21,14 @@ namespace Bevel.Taskbar;
 /// </summary>
 public sealed class ShellModel : IDisposable
 {
+    private TrayFeed? _trayFeed;
+    internal TrayFeed? SharedTray(ISystemTrayHost? host)
+    {
+        if (host == null) return null;
+        if (_trayFeed == null || _trayFeed.IsDisposed) _trayFeed = new TrayFeed(host);
+        return _trayFeed;
+    }
+
     private readonly IWindowManager? _windows;
     private readonly IAppEnvironment? _appEnv;
     private readonly IconLoader _icons;
@@ -43,6 +51,9 @@ public sealed class ShellModel : IDisposable
 
     /// <summary>Open foreign windows, one entry per taskbar button. UI-thread-owned.</summary>
     public ObservableCollection<TaskItemViewModel> Windows { get; } = new();
+    public DesktopToggle Desktop { get; }
+    public ActivityCenter Activity { get; }
+    internal bool CanArrange => _windows?.Capabilities.SupportsReposition == true;
 
     /// <summary>Installed applications for the Start menu's Programs cascade. UI-thread-owned.</summary>
     public ObservableCollection<ProgramItemViewModel> Programs { get; } = new();
@@ -106,13 +117,19 @@ public sealed class ShellModel : IDisposable
         IShellConnectionStatus? connection = null, ProgramUsageStore? usage = null,
         IAppBadgeSource? badges = null)
     {
+        Desktop = new DesktopToggle(Windows);
+        Activity = new ActivityCenter(Windows);
         _windows = windows;
         _appEnv = appEnv;
         _icons = new IconLoader(icons);
         _connection = connection;
         _usage = usage ?? new ProgramUsageStore();
         _badges = badges;
-        Programs.CollectionChanged += (_, _) => { if (_programsBatchDepth == 0) RecomputeFrequent(); };
+        Programs.CollectionChanged += (_, _) =>
+        {
+            _catalog = null;
+            if (_programsBatchDepth == 0) RecomputeFrequent();
+        };
     }
 
     // bevel-ujx8(2): while a Programs batch (one Reconcile) is running, each CollectionChanged event
@@ -354,7 +371,7 @@ public sealed class ShellModel : IDisposable
     /// anything that changed during the outage immediately. Fires off a transport thread.</summary>
     private void OnConnectionChanged(object? sender, bool connected)
     {
-        if (!connected) return;
+        if (!connected) { Post(Desktop.Invalidate); return; }
         var wait = Volatile.Read(ref _reconcileWait);
         if (wait is null) return;
         try { wait.Cancel(); } catch (ObjectDisposedException) { /* loop advanced past this wait */ }
@@ -581,6 +598,7 @@ public sealed class ShellModel : IDisposable
     /// pins resolve by exact bundle-id / bundle-path match only.</summary>
     private string? PinnedIconPath(string bundleId)
     {
+        if (TaskbarLaunchKeys.IsCatalog(bundleId)) return ResolveCatalog(bundleId)?.IconPath;
         if (_bundlePathById.TryGetValue(bundleId, out var learned)) return learned;
         var app = Programs.FirstOrDefault(p =>
             string.Equals(p.AppId, bundleId, StringComparison.Ordinal));
@@ -594,7 +612,7 @@ public sealed class ShellModel : IDisposable
     public TaskItemViewModel CreatePinnedItem(string bundleId)
     {
         if (_pinnedByBundle.TryGetValue(bundleId, out var existing)) return existing;
-        var name = TaskbarGrouping.DisplayName(bundleId);
+        var name = LauncherTitle(bundleId);
         var w = new ForeignWindow(
             Id: new ForeignWindowId(TaskbarPins.AppIdPrefix + bundleId),
             Title: name,
@@ -619,15 +637,23 @@ public sealed class ShellModel : IDisposable
     /// IAppEnvironment.LaunchAsync — LSOpen/ShellExecute would open any rooted path or arbitrary
     /// string. Best-effort like every PAL fire-and-forget here, but a refusal/failure is logged
     /// visibly (not swallowed silently).</summary>
-    private async Task LaunchPinnedAppAsync(string bundleId)
+    internal async Task LaunchPinnedAppAsync(string bundleId)
     {
         if (_appEnv is null) return;
+        if (TaskbarLaunchKeys.IsCatalog(bundleId))
+        {
+            // The persisted token cannot be passed to a launcher. Only this live catalog supplies the ID.
+            if (ResolveCatalog(bundleId) is { } target) await _appEnv.LaunchAsync(target.AppId);
+            return;
+        }
         var key = TaskbarPins.NormalizeKey(bundleId);
         if (!TaskbarPins.IsValidBundleId(key))
         {
             TaskbarLog.Warn($"PinnedApp.Launch REFUSED non-bundle-id key '{bundleId}' (launch sink takes bundle ids only)");
             return;
         }
+        // A legacy macOS key must never be treated as an executable name by ShellExecute.
+        if (OperatingSystem.IsWindows() && ResolveCatalog(TaskbarLaunchKeys.Catalog(key!)) == null) return;
         try { await _appEnv.LaunchAsync(key!); }
         catch (Exception ex) { TaskbarLog.Warn($"PinnedApp.Launch failed for '{key}': {ex.GetType().Name}: {ex.Message}"); }
     }
@@ -662,7 +688,10 @@ public sealed class ShellModel : IDisposable
     {
         LearnBundlePath(w);   // bevel-be86: a window that appears can teach a pinned sibling its path
         vm.Revive();
+        var priorOwner = vm.Pid;
         vm.Update(w);
+        if (priorOwner != vm.Pid) Activity.RefreshTargets();
+        Desktop.Refresh();
         // Retry a still-missing icon. A window first enumerated before its app icon was ready arrives
         // with IconPng == null, so CreateItem's LoadWindowIcon no-op'd and the button was created blank —
         // and nothing re-attempted it, leaving it icon-less for life (the intermittent "lost" icon).
@@ -854,8 +883,55 @@ public sealed class ShellModel : IDisposable
     {
         if (_disposed) return;
         foreach (var vm in _pinnedByBundle.Values)
-            if (vm.IconSource is null && vm.BundleId is { } b)
-                LoadPinnedIcon(vm, b);
+        {
+            if (vm.BundleId is not { } b) continue;
+            if (TaskbarLaunchKeys.IsCatalog(b))
+            {
+                vm.RefreshLauncher(LauncherTitle(b));
+                if (ResolveCatalog(b) == null) vm.IconSource = null;
+            }
+            if (vm.IconSource is null) LoadPinnedIcon(vm, b);
+        }
+        CatalogChanged?.Invoke();
+    }
+
+    internal event Action? CatalogChanged;
+    private Dictionary<string, ProgramItemViewModel>? _catalog;
+    private readonly Dictionary<string, string?> _owners = new(StringComparer.OrdinalIgnoreCase);
+    private void EnsureCatalog()
+    {
+        if (_catalog != null) return;
+        _catalog = new(StringComparer.Ordinal);
+        _owners.Clear();
+        foreach (var program in Programs)
+        {
+            _catalog.TryAdd(program.CatalogKey, program);
+            string owner = program.WindowAppId ?? program.AppId;
+            if (!_owners.TryAdd(owner, program.CatalogKey) && _owners[owner] != program.CatalogKey)
+                _owners[owner] = null;
+        }
+    }
+
+    internal ProgramItemViewModel? ResolveCatalog(string key)
+    {
+        EnsureCatalog();
+        return _catalog!.GetValueOrDefault(key);
+    }
+
+    internal string LauncherTitle(string key) => TaskbarLaunchKeys.IsCatalog(key)
+        ? ResolveCatalog(key)?.DisplayName ?? (ProgramsLoaded ? "App unavailable" : "Loading app…")
+        : TaskbarGrouping.DisplayName(key);
+
+    internal string? ResolvePin(TaskItemViewModel window)
+    {
+        if (window.IsLauncher) return window.BundleId;
+        if (TaskbarPins.IsValidBundleId(window.BundleId)) return window.BundleId;
+        // A shortcut's executable is evidence of ownership, never a launch command. Two profiles
+        // backed by one executable are ambiguous. Keep both launchers independent in that case.
+        var id = window.BundleId ?? window.BundlePath;
+        if (string.IsNullOrEmpty(id)) return null;
+        EnsureCatalog();
+        return _owners.GetValueOrDefault(id);
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────
@@ -870,6 +946,8 @@ public sealed class ShellModel : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Desktop.Invalidate();
+        Activity.Dispose();
 
         _cts?.Cancel();
         _cts?.Dispose();

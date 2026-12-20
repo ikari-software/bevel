@@ -7,17 +7,30 @@ namespace Bevel.Taskbar;
 /// <see cref="ShellModel"/>. The menu binds <see cref="Programs"/> (populated off-thread at
 /// startup) so it opens instantly; each item renders its icon lazily on realization.
 /// </summary>
-public sealed class StartMenuViewModel : ObservableObject
+public sealed class StartMenuViewModel : ObservableObject, IDisposable
 {
     public StartMenuViewModel(ShellModel model)
     {
         Model = model;
+        WindowSource = () => model.Windows;
         // Re-raise the model's one-shot loaded latch as a property change so the menu can swap its
         // "(Loading…)" placeholder for "(No programs found)" without reaching into ShellModel.
-        model.ProgramsLoadedChanged += () => OnPropertyChanged(nameof(ProgramsLoaded));
+        model.ProgramsLoadedChanged += OnProgramsLoaded;
+    }
+
+    private void OnProgramsLoaded() => OnPropertyChanged(nameof(ProgramsLoaded));
+    public void Dispose()
+    {
+        Model.ProgramsLoadedChanged -= OnProgramsLoaded;
+        WindowSource = () => [];
+        OnSelectWindow = null;
+        Taskbar = null;
     }
 
     public ShellModel Model { get; }
+    internal TaskbarViewModel? Taskbar { get; set; }
+    internal Func<IEnumerable<TaskItemViewModel>> WindowSource { get; set; }
+    internal Action? OnSelectWindow { get; set; }
 
     public ObservableCollection<ProgramItemViewModel> Programs => Model.Programs;
 

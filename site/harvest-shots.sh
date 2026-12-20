@@ -33,7 +33,10 @@ TB=tests/Bevel.Taskbar.Tests/Bevel.Taskbar.Tests.csproj
 FM=tests/Bevel.FileManager.Tests/Bevel.FileManager.Tests.csproj
 
 PRODUCED=""
-produced() { PRODUCED="$PRODUCED $1"; }
+produced() {
+  [ -s "$OUT/$1" ] || { echo "expected a rendered $1 — did the test selector change?" >&2; exit 1; }
+  PRODUCED="$PRODUCED $1"
+}
 
 run() { # run <csproj> <filter>  — env comes from the caller
   dotnet test "$1" --filter "$2" -v q --nologo >"$TMP/log" 2>&1 || { cat "$TMP/log"; exit 1; }
@@ -63,10 +66,15 @@ BEVEL_RENDER_OUT="$OUT/startmenu-industrial1999.png" \
 produced "startmenu-industrial1999.png"
 
 echo "==> Start menu, type-to-search"
-# Pin win2000: the theory also covers luna, and both wrote the same path (last writer won).
+# Pin one theme. Both cases write to the same output path.
 BEVEL_RENDER_OUT="$OUT/startmenu-search.png" \
-  run "$TB" "FullyQualifiedName~Render_searching_start_menu_to_png&DisplayName~win2000"
+  run "$TB" "FullyQualifiedName~Render_searching_start_menu_to_png&DisplayName~industrial1999"
 produced "startmenu-search.png"
+
+echo "==> taskbar calendar"
+BEVEL_TASKBAR_SHOTS="$TMP/taskbar" run "$TB" "FullyQualifiedName~RenderTaskbarFeaturesTest"
+cp "$TMP/taskbar/blue2001-calendar.png" "$OUT/taskbar-calendar.png"
+produced "taskbar-calendar.png"
 
 echo "==> flat + pastel skin tiles"
 # The page's two newest tiles were hand-copied out of the design-review renders in 46b8e2d and

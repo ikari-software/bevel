@@ -40,6 +40,8 @@ public static class FilerHistory
             if (bar <= 0) continue;
             if (!long.TryParse(entry[..bar], System.Globalization.NumberStyles.Integer,
                     System.Globalization.CultureInfo.InvariantCulture, out var ms)) continue;
+            if (ms < DateTimeOffset.MinValue.ToUnixTimeMilliseconds() ||
+                ms > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()) continue;
             if (!VfsPath.TryParse(entry[(bar + 1)..], out var path)) continue;
             visits.Add(new FilerVisit(DateTimeOffset.FromUnixTimeMilliseconds(ms), path));
         }

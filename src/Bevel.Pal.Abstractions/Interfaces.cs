@@ -20,6 +20,20 @@ public interface IWindowManager
     async ValueTask<IReadOnlyList<ForeignWindow>?> TrySeedWindowsAsync(CancellationToken ct = default)
         => await EnumerateAsync(ct).ConfigureAwait(false);
 
+    /// <summary>Submit once against a validated live target. Completion only confirms dispatch.
+    /// The caller still has to observe the new window state before recording an undo.</summary>
+    Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default) => request.Action switch
+    {
+        LiveWindowAction.Minimize => MinimizeAsync(request.Id, ct),
+        LiveWindowAction.Restore => RestoreAsync(request.Id, ct),
+        LiveWindowAction.RestoreAndActivate => RestoreAndActivateAsync(request.Id, ct),
+        LiveWindowAction.Activate => ActivateAsync(request.Id, ct),
+        LiveWindowAction.Close => CloseAsync(request.Id, ct),
+        LiveWindowAction.Reposition when request.Bounds is { } bounds
+            => RepositionAsync(request.Id, bounds, request.ExpectedBounds, ct),
+        _ => throw new ArgumentOutOfRangeException(nameof(request))
+    };
+
     Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default);
     Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default);
     Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default);

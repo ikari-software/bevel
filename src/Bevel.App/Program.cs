@@ -77,11 +77,10 @@ internal static class Program
             Environment.Exit(0);
         }
 
-        // bevel-ym0 / bevel-4b2v (UPD-01): Velopack startup hook. It applies a pending update and
-        // installs the locator; in a dev/portable run it is a no-op. Every role process calls Main,
-        // so this covers launcher/core/taskbar/filer here (the fast paths above deliberately skip it).
-        try { VelopackApp.Build().Run(); }
-        catch { /* an update-apply failure must never block launch; the next launch retries */ }
+        // Every role needs its Velopack locator. Only a whole-shell launch may auto-apply a
+        // pending package. Opening a Filer or respawning a peer must never swap files mid-session.
+        try { VelopackApp.Build().SetAutoApplyOnStartup(role == ShellRole.Launcher).Run(); }
+        catch { /* an update failure must never block launch */ }
 
         // bevel-4b2v: Velopack shortcuts cannot pass arguments, so the installed app creates the
         // Start-menu 'Restore Windows Explorer shell' entry (Bevel.App.exe --restore-shell) itself.
@@ -226,20 +225,25 @@ internal static class Program
         // BEVEL_DEBUG_WINDOWS=1 mirror (Kiro/Nessie focus hunt): persist the helper's window
         // diagnostics in the diag log — its stderr is the only AX-level witness we have.
         Bevel.Pal.MacOS.HelperDiagnostics.DebugLine += line => RestartDiag.Log($"helper: {line}");
-        // Start hosted services — for Core that's HelperLifecycle, which brings up the Swift helper the
-        // window manager talks to. Non-blocking; the helper degrades gracefully if it can't start.
+        var services = host.Services;
+        // The helper inherits the core process environment. Install privacy preferences before
+        // its first launch, including a replacement helper started by the crash supervisor.
+        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
+        settings.LoadAsync().GetAwaiter().GetResult();
+        if (OperatingSystem.IsMacOS())
+        {
+            var exclusions = Bevel.Core.TrayPolicy.Exclusions(settings.Current.TaskbarTrayExclusions);
+            if (exclusions.Length > 0)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_DENY", string.Join(",",
+                    new[] { Environment.GetEnvironmentVariable("BEVEL_TRAY_DENY") }.Concat(exclusions)));
+            if (!settings.Current.TaskbarTrayLiveCapture)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_CAPTURE", "0");
+        }
         host.Start();
 
-        var services = host.Services;
         var windows = services.GetRequiredService<Bevel.Pal.Abstractions.IWindowManager>();
         var apps = services.GetRequiredService<Bevel.Pal.Abstractions.IAppEnvironment>();
         var tray = services.GetRequiredService<Bevel.Pal.Abstractions.ISystemTrayHost>();
-
-        // The core is the sole opener of settings.db (core-owns-settings, bevel-6nve): load it here so the
-        // server can hand every UI process a settings snapshot on connect and apply their write patches as
-        // the single writer. Blocking is safe — this is the headless core's main thread, no dispatcher.
-        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
-        settings.LoadAsync().GetAwaiter().GetResult();
 
         // Warm the window + tray streams BEFORE the server enumerates (same ordering as all-in-one):
         // the polls subscribe to the helper and prime the first enumerate.
@@ -458,7 +462,7 @@ internal static class Program
         const int RestartAckFlushMs = 50;
 
         // Control server: the taskbar's quit/restart buttons arrive here and fan out to the whole shell.
-        var control = new UdsMessageServer(controlSocket, controlNonce, async (_, payload, ct) =>
+        var control = new UdsMessageServer(controlSocket, controlNonce, async (_clientId, payload, ct) =>
         {
             if (payload.Length >= 1)
             {
@@ -473,7 +477,7 @@ internal static class Program
                         // back and, with only stderr logging, nothing is recorded. Reply first, restart
                         // on a background task, swallow EVERYTHING: the launcher must survive RestartAll.
                         RestartDiag.Log("launcher: received RestartAll → ack + scheduling restart");
-                        Task.Run(async () =>
+                        _ = Task.Run(async () =>
                         {
                             try
                             {
@@ -505,29 +509,16 @@ internal static class Program
                             RestartDiag.Log("launcher: ApplyUpdate payload undecodable — NACK");
                             return new byte[] { 0 };
                         }
-                        RestartDiag.Log("launcher: received ApplyUpdate → ack + scheduling update apply");
-                        Task.Run(() =>
+                        if (!Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
                         {
-                            try
-                            {
-                                if (Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
-                                {
-                                    // Ack has flushed; let Update.exe arm, then tear the shell down.
-                                    Thread.Sleep(RestartAckFlushMs);
-                                    StopShell();
-                                }
-                                else
-                                {
-                                    RestartDiag.Log("launcher: update not applied — falling back to RestartAll");
-                                    var relaunching = supervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-                                    if (!relaunching)
-                                        filerSupervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                RestartDiag.Log($"launcher: ApplyUpdate failed ({ex.GetType().Name}: {ex.Message}); launcher stays up");
-                            }
+                            RestartDiag.Log("launcher: update not armed — NACK, shell stays up");
+                            return new byte[] { 0 };
+                        }
+                        // Reply before teardown kills the requesting taskbar.
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(RestartAckFlushMs, CancellationToken.None).ConfigureAwait(false);
+                            StopShell();
                         });
                         break;
                     case LauncherControl.Command.RestartCore:

@@ -3,7 +3,7 @@ using Velopack;
 namespace Bevel.App.Updates;
 
 /// <summary>
-/// The launcher side of UPD-03 (bevel-ym0): download if needed, tell Velopack's updater to wait for
+/// The launcher side of UPD-03 (bevel-ym0): tell Velopack's updater to wait for
 /// this process to exit, then let the launcher's normal ordered teardown run.
 ///
 /// This is deliberately called from the launcher, not a UI child: the launcher is the process whose
@@ -12,13 +12,8 @@ namespace Bevel.App.Updates;
 /// </summary>
 internal static class VelopackUpdateApplier
 {
-    /// <summary>How long the launcher will wait for the click-before-download fallback before giving up
-    /// and restarting normally. A background feed request has no user waiting on it; this path does.</summary>
-    internal static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(2);
-
-    /// <summary>Returns true once the updater has been armed; the caller must then stop the shell and
-    /// exit. False means "no applicable update" (dev/portable, no package, or a failure) and the caller
-    /// should fall back to a normal restart.</summary>
+    /// <summary>Only stop the shell once the updater is armed. A stale offer or an apply failure
+    /// leaves the current session running.</summary>
     public static bool TryApply(string feedUrl, string[] restartArgs, Action<string>? log = null)
     {
         if (string.IsNullOrWhiteSpace(feedUrl))
@@ -37,15 +32,12 @@ internal static class VelopackUpdateApplier
                 return false;
             }
 
-            // The core normally pre-downloads. If it has not, the launcher is the last chance — but the
-            // user is already waiting on a restart, so bound the fallback instead of hanging the shell.
-            using var deadline = new CancellationTokenSource(DownloadDeadline);
-            var pending = VelopackUpdatePackage
-                .EnsurePendingAsync(manager, deadline.Token, log)
-                .GetAwaiter().GetResult();
+            // Core must have verified the package before the UI can offer it. Recheck on disk
+            // before stopping anything, without another network request or download on click.
+            var pending = VelopackUpdatePackage.Pending(manager);
             if (pending is null)
             {
-                log?.Invoke("update: click-before-download did not produce a package");
+                log?.Invoke("update: no newer package pending");
                 return false;
             }
 
@@ -54,11 +46,6 @@ internal static class VelopackUpdateApplier
             manager.WaitExitThenApplyUpdates(pending, silent: false, restart: true, restartArgs);
             log?.Invoke($"update: armed {pending.Version} for apply-on-exit");
             return true;
-        }
-        catch (OperationCanceledException)
-        {
-            log?.Invoke($"update: click-before-download exceeded {DownloadDeadline.TotalMinutes:0} min; restarting normally");
-            return false;
         }
         catch (Exception ex)
         {

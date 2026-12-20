@@ -13,14 +13,11 @@ namespace Bevel.Core.Updates;
 /// </summary>
 public static class UpdateCheckPolicy
 {
-    /// <summary>Default cadence. Frequent enough to notice a release the day it lands, rare enough that a
-    /// fleet of shells is not a load source.</summary>
-    public const int DefaultIntervalHours = 8;
+    public const int DefaultIntervalMinutes = 30;
 
-    /// <summary>Clamp for the configured interval: an hour floor stops a mistyped setting turning into a
-    /// hot loop against someone's server, and a week ceiling keeps "enabled" meaningful.</summary>
-    public static TimeSpan ClampInterval(int hours) =>
-        TimeSpan.FromHours(Math.Clamp(hours, 1, 24 * 7));
+    /// <summary>Bound the interval to half an hour through one week.</summary>
+    public static TimeSpan ClampInterval(int minutes) =>
+        TimeSpan.FromMinutes(Math.Clamp(minutes, 30, 7 * 24 * 60));
 
     /// <summary>Checking requires somewhere to check. An empty feed URL is the disabled state; the
     /// default settings URL is the GitHub release repo (bevel-ym0), so a normal install checks without

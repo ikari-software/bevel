@@ -193,6 +193,7 @@ public static class CompositionRoot
         services.AddSingleton<IPermissionBroker, Pal.MacOS.MacOSPermissionBroker>();
         // Opening a document is a purely local `open`(1) spawn — no shell-core proxy, every role direct.
         services.AddSingleton<IFileOpener, Pal.MacOS.MacOSFileOpener>();
+        services.AddSingleton<ISystemControls, Pal.MacOS.MacOSSystemControls>();
         services.AddSingleton<IAudioPlayback, Pal.MacOS.MacOSAudioPlayback>();
         services.AddSingleton<IDockController, Pal.MacOS.MacOSDockController>();
         services.AddSingleton<IVolumeLabelSource, Pal.MacOS.MacOSVolumeLabelSource>();
@@ -284,6 +285,7 @@ public static class CompositionRoot
 
         services.AddSingleton<IPermissionBroker, Pal.Windows.WindowsPermissionBroker>();
         services.AddSingleton<IFileOpener, Pal.Windows.WindowsFileOpener>();
+        services.AddSingleton<ISystemControls, Pal.Windows.WindowsSystemControls>();
         services.AddSingleton<IAudioPlayback, Pal.Windows.WindowsAudioPlayback>();
         services.AddSingleton<IDockController>(sp => new Pal.Windows.WindowsDockController(
             sp.GetRequiredService<Pal.Windows.WindowsDesktopEnvironment>()));
@@ -393,6 +395,8 @@ public static class CompositionRoot
         // Filers. Both reuse the shell-core UDS transport + HMAC-nonce auth (FilerControlEndpoint).
         if (role is ShellRole.Filer)
         {
+            if (services.Any(d => d.ServiceType == typeof(ShellCore.ShellCoreClient)))
+                services.AddSingleton<ShellCore.FilerActivityPublisher>();
             services.AddHostedService<FilerControlServer>();
             // Parked pre-warm (bevel-t48y): the --park Filer's hidden window waits on this host for
             // the launcher's Show dial. Non-Filer roles never register it (the server isn't hosted).

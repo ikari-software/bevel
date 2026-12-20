@@ -7,6 +7,23 @@ namespace Bevel.Taskbar;
 /// everywhere else. No AppKit, no I/O — unit-testable headless.</summary>
 public static class WindowArranger
 {
+    public static IReadOnlyList<PalRect> Grid(PalRect area, int count)
+    {
+        if (count < 1) return [];
+        int columns = (int)Math.Ceiling(Math.Sqrt(count));
+        int rows = (count + columns - 1) / columns;
+        var result = new List<PalRect>(count);
+        foreach (var row in TileHorizontally(area, rows))
+            result.AddRange(TileVertically(row, Math.Min(columns, count - result.Count)));
+        return result;
+    }
+
+    public static IReadOnlyList<PalRect> Half(PalRect area, int count, bool right)
+    {
+        var half = TileVertically(area, 2)[right ? 1 : 0];
+        return TileHorizontally(half, count);
+    }
+
     /// <summary>Classic cascade: each window offset by a fixed step from the previous, wrapped across
     /// rows so every rect stays inside the area.</summary>
     public static IReadOnlyList<PalRect> Cascade(PalRect area, int count)

@@ -114,7 +114,7 @@ internal sealed class StartMenuSearchInput
     /// <summary>The query typed so far (empty when no search is running).</summary>
     public string SearchQuery => _filter.Query;
 
-    /// <summary>The ranked matches currently shown, best first.</summary>
+    /// <summary>The program results, best first. The visible count also includes windows and tabs.</summary>
     public IReadOnlyList<ProgramItemViewModel> SearchResults => _searchResults;
 
     /// <summary>Raised after the query changed (a typed character or Backspace).</summary>
@@ -198,7 +198,7 @@ internal sealed class StartMenuSearchInput
     private void WireSearchSession()
     {
         if (_vm is null) return;
-        var providers = new List<ISearchProvider> { new AppsSearchProvider(_vm.Model) };
+        var providers = new List<ISearchProvider> { new AppsSearchProvider(_vm.Model), new WindowsSearchProvider(_vm) };
         // bevel-vtc6: the Tabs section rides the same session when the host handed over the tab plumbing.
         if (_runningTabBundleIds is not null && _warmTabs is not null && _tabProvider is not null)
             providers.Add(new TabsSearchProvider(_runningTabBundleIds, _warmTabs, _tabProvider));
@@ -239,7 +239,7 @@ internal sealed class StartMenuSearchInput
     /// Enter's rule while a search is running: launch the top match — UNLESS the keystroke came from a row
     /// that is itself one of the matches, i.e. the user arrowed focus onto it, in which case that row's own
     /// activation is the right thing and the search stays out of the way. The focused row is checked
-    /// against EVERY section's hits (Programs AND Tabs — a focused TAB row must not launch the TopHit
+    /// against EVERY section's hits (programs, windows and tabs — a focused TAB row must not launch the TopHit
     /// either), not just the Programs section.
     ///
     /// Exposed on the host because it is the only honestly testable form of the rule: headless Avalonia
@@ -304,7 +304,7 @@ internal sealed class StartMenuSearchInput
 
     private void UpdateSearchStrip()
     {
-        var n = _searchResults.Count;
+        var n = _sectionHits.Values.Sum(section => section.Count);
         var count = n switch { 0 => "no matches", 1 => "1 match", _ => $"{n} matches" };
         _body.ClassicStrip.Query = _filter.Query;
         _body.ClassicStrip.CountText = count;

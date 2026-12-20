@@ -9,7 +9,7 @@ namespace Bevel.Taskbar.Components;
 /// normalizer, layout panel, health budget and bar geometry stop being islands and become the bar
 /// (spec §9). A component failing anywhere in here costs its own slot and nothing else.
 /// </summary>
-public sealed class ComponentBarHost
+public sealed partial class ComponentBarHost
 {
     private readonly ComponentRegistry _registry;
     private readonly ComponentHealth _health;

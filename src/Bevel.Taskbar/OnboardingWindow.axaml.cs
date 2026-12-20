@@ -7,6 +7,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
+using Bevel.Core.Components;
 using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
@@ -19,7 +20,12 @@ namespace Bevel.Taskbar;
 public partial class OnboardingWindow : Bevel.UI.BevelWindow
 {
     private readonly ISettingsService _settings;
-    private BevelSettings? _baseline;   // settings at open (or last Apply); Cancel reverts to this
+    private readonly PropertySheetEdits _edits = new();
+    private async Task EditPropertiesAsync(Action<BevelSettings> edit)
+    {
+        await _edits.EditAsync(_settings, edit);
+        ApplyBtn.IsEnabled = _edits.IsDirty;
+    }
     private readonly IPermissionBroker? _permissionBroker;
     private readonly IShellSession? _shellSession;
     private readonly IDockController? _dock;
@@ -52,7 +58,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     /// <see cref="TrayCapability.Mirrored"/> (macOS can only mirror someone else's bar — Windows shells
     /// own the tray protocol outright, so there is nothing to consolidate).</para>
     /// </summary>
-    private void HidePlatformInapplicableSections()
+    private void HidePlatformInapplicableSections(IWindowManager? windows)
     {
         // The Dock strategy exists only where a Dock does.
         if (_dock is not null && !_dock.Capabilities.Available)
@@ -60,7 +66,10 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
         // Consolidating a menu bar into the tray is meaningless unless the tray MIRRORS another bar.
         if (_tray is not null && _tray.Capabilities.TrayMode != TrayCapability.Mirrored)
-            TraySection.IsVisible = false;
+            TrayTab.IsVisible = TraySection.IsVisible = false;
+
+        // A provider that only enumerates the current desktop has nothing extra to list.
+        if (windows != null) OtherSpacesCheck.IsVisible = windows.Capabilities.SupportsWorkspaceFilter;
 
         if (_permissionBroker is null) return;
 
@@ -99,7 +108,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     }
 
     public OnboardingWindow(ISettingsService settings, IPermissionBroker? permissionBroker = null,
-        IShellSession? shellSession = null, IDockController? dock = null, ISystemTrayHost? tray = null)
+        IShellSession? shellSession = null, IDockController? dock = null, ISystemTrayHost? tray = null,
+        IWindowManager? windows = null)
     {
         InitializeComponent();
         _settings = settings;
@@ -107,14 +117,17 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         _shellSession = shellSession;
         _dock = dock;
         _tray = tray;
-        HidePlatformInapplicableSections();
+        HidePlatformInapplicableSections(windows);
 
         foreach (var (_, display) in Bevel.UI.ThemeService.Themes)
             ThemeCombo.Items.Add(display);
         FontFamilyCombo.Items.Add("(Theme default)");
         foreach (var family in Bevel.UI.FontService.Families)
             FontFamilyCombo.Items.Add(family);
+        WireTools();
+        WireShortcuts();
         LoadSettings();
+        WireArrangements();
         StartPermissionPoll();
         _ = ReconcileRunAtLoginAsync();
         ExportCrashLogsBtn.Click += OnExportCrashLogs;
@@ -134,8 +147,18 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         ReclickMinimizeCombo.SelectionChanged += OnReclickMinimizeChanged;
         AttentionAnimationCombo.SelectionChanged += OnAttentionAnimationChanged;
         AttentionDurationCombo.SelectionChanged += OnAttentionDurationChanged;
-        ShowStartCheck.IsCheckedChanged += (_, _) => PersistStart();
-        StartLabelBox.TextChanged += (_, _) => PersistStart();
+        ShowStartCheck.IsCheckedChanged += async (_, _) =>
+        {
+            bool show = ShowStartCheck.IsChecked ?? true;
+            await PersistAndApply(s => s.TaskbarShowStart = show);
+        };
+        // TextChanging is synchronous. TextChanged may arrive after LoadSettings finishes,
+        // making a value used to initialize the control look like a user edit.
+        StartLabelBox.TextChanging += async (_, _) =>
+        {
+            string label = StartLabelBox.Text ?? "";
+            await PersistAndApply(s => s.TaskbarStartLabel = label);
+        };
         FrequentCountSlider.ValueChanged += OnFrequentCountChanged;
         ExcludeOpenCheck.IsCheckedChanged += OnExcludeOpenChanged;   // bevel-xrx6
         ButtonSizeCombo.SelectionChanged += OnButtonSizeChanged;
@@ -148,55 +171,103 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         Clock24Check.IsCheckedChanged += OnClockChanged;
         ClockSecondsCheck.IsCheckedChanged += OnClockChanged;
         ClockDateCheck.IsCheckedChanged += OnClockChanged;
-        FontSizeSlider.ValueChanged += OnAppearanceSliderChanged;
-        OpacitySlider.ValueChanged += OnAppearanceSliderChanged;
-        BgColorBox.TextChanged += (_, _) => PersistAppearance();
+        ZoneOne.Loaded += PopulateClockZones;
+        // The font slider displays 11 for the stored "use theme" value of zero. Only
+        // explicitly moving that slider can turn the default into an override.
+        FontSizeSlider.ValueChanged += async (_, e) =>
+        {
+            int font = (int)Math.Round(e.NewValue);
+            FontSizeValue.Text = $"{font} pt";
+            await PersistAndApply(s => s.TaskbarFontSize = font);
+        };
+        OpacitySlider.ValueChanged += async (_, e) =>
+        {
+            int opacity = (int)Math.Round(e.NewValue);
+            OpacityValue.Text = $"{opacity} %";
+            await PersistAndApply(s => s.TaskbarOpacity = opacity);
+        };
+        BgColorBox.TextChanging += async (_, _) =>
+        {
+            string color = BgColorBox.Text ?? "";
+            await PersistAndApply(s => s.TaskbarBackgroundColor = color);
+        };
         ThemeCombo.SelectionChanged += OnThemeChanged;
         PreviewThemeButton.Click += OnPreviewTheme;
         FontFamilyCombo.SelectionChanged += OnFontFamilyChanged;
+        LiveTrayCheck.IsCheckedChanged += async (_, _) =>
+        {
+            var live = LiveTrayCheck.IsChecked == true;
+            if (live != _settings.Current.TaskbarTrayLiveCapture)
+                await PersistAndApply(s => s.TaskbarTrayLiveCapture = live);
+        };
+        TrayExclusions.LostFocus += async (_, _) => await SaveExclusions();
+        TrayExclusions.KeyDown += async (_, e) =>
+        {
+            if (e.Key != Avalonia.Input.Key.Enter) return;
+            e.Handled = true;
+            await SaveExclusions();
+        };
         TrayCapSlider.ValueChanged += OnTraySliderChanged;
         TrayIconSizeSlider.ValueChanged += OnTraySliderChanged;
         ConsolidateCheck.IsCheckedChanged += OnConsolidateChanged;
         LockCheck.IsCheckedChanged += OnBehaviorChanged;
         AlwaysOnTopCheck.IsCheckedChanged += OnBehaviorChanged;
+        EdgeCombo.SelectionChanged += OnPlacementChanged;
+        AlignmentCombo.SelectionChanged += OnPlacementChanged;
+        DisplayCombo.SelectionChanged += OnPlacementChanged;
+        ReplaceExplorerCheck.IsVisible = OperatingSystem.IsWindows();
+        ReplaceExplorerCheck.IsCheckedChanged += OnNavigationChanged;
+        AutoHideCheck.IsCheckedChanged += OnNavigationChanged;
+        AnchorPinsCheck.IsCheckedChanged += OnNavigationChanged;
+        WheelCycleCheck.IsCheckedChanged += OnNavigationChanged;
+        OverviewCheck.IsCheckedChanged += OnNavigationChanged;
         ShowDesktopCheck.IsCheckedChanged += OnBehaviorChanged;
         foreach (var (permission, row) in PermRows)
             row.GrantRequested += (_, _) => OnGrantPermission(permission);
-        UpdateIntervalHours.ValueChanged += OnUpdateIntervalChanged;
+        UpdateIntervalMinutes.ValueChanged += OnUpdateIntervalChanged;
 
-        // OK / Cancel / Apply. Snapshot now (state is clean here — handlers just got wired, no changes yet).
-        _baseline = _settings.Current.Clone();
-        OkBtn.Click += (_, _) => Close();
+        OkBtn.Click += async (_, _) =>
+        {
+            await _edits.FinishAsync(_settings, cancel: false);
+            Close();
+        };
         CancelBtn.Click += OnCancel;
         ApplyBtn.Click += OnApply;
         _settings.Changed += OnSettingsChanged;
         Closed += (_, _) => _settings.Changed -= OnSettingsChanged;
     }
 
-    /// <summary>Any settings mutation dirties the sheet, enabling Apply. Marshalled to the UI thread since
-    /// Changed can be raised off it (persist runs async).</summary>
-    private void OnSettingsChanged() =>
-        Avalonia.Threading.Dispatcher.UIThread.Post(() => ApplyBtn.IsEnabled = true);
-
-    private void OnApply(object? sender, RoutedEventArgs e)
+    // External snapshots can arrive on the transport thread. Only this sheet's edits enable Apply.
+    private void OnSettingsChanged() => Dispatcher.UIThread.Post(() =>
     {
-        _baseline = _settings.Current.Clone();   // commit current as the new revert baseline
+        RefreshPinList();
+        RefreshStacksList();
+    });
+
+    private async void OnApply(object? sender, RoutedEventArgs e)
+    {
+        await _edits.FinishAsync(_settings, cancel: false);
         ApplyBtn.IsEnabled = false;
     }
 
     private async void OnCancel(object? sender, RoutedEventArgs e)
     {
-        if (_baseline is { } b)
+        try
         {
-            try { await _settings.UpdateAsync(s => s.CopyFrom(b)); }
-            catch (Exception ex) { Console.Error.WriteLine($"[settings] cancel revert failed: {ex.Message}"); }
-            // Re-apply the live visual services from the snapshot (they aren't driven by ApplyLive).
-            Bevel.UI.ThemeService.Apply(b.ThemeId);
-            Bevel.UI.ThemeVariants.Apply(b);
-            Bevel.UI.FontService.Apply(b.UiFontFamily);
-            ApplyLive?.Invoke(_settings.Current);
-            BuildThemeOptions();   // resync the subpanel to the reverted theme + options
+            await _edits.FinishAsync(_settings, cancel: true);
         }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed("Revert taskbar properties", ex);
+            SaveStatus.Text = "Could not undo changes. Try again.";
+            return;
+        }
+        var current = _settings.Current;
+        _pinBar?.RefreshPinSettings(current);
+        Bevel.UI.ThemeService.Apply(current.ThemeId);
+        Bevel.UI.ThemeVariants.Apply(current);
+        Bevel.UI.FontService.Apply(current.UiFontFamily);
+        ApplyLive?.Invoke(current);
         Close();
     }
 
@@ -204,7 +275,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         var s = _settings.Current;
         RunAtLoginCheck.IsChecked = s.RunAtLogin;
-        UpdateIntervalHours.Value = s.UpdateCheckIntervalHours;
+        UpdateIntervalMinutes.Value = s.UpdateCheckIntervalMinutes;
         RefreshUpdateStatus();
 
         WASNudge.IsChecked = s.WorkAreaStrategy == WorkAreaStrategy.Nudge;
@@ -264,6 +335,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         BgColorBox.Text = s.TaskbarBackgroundColor;
 
         ConsolidateCheck.IsChecked = s.TaskbarConsolidateMenuBar;
+        LiveTrayCheck.IsChecked = s.TaskbarTrayLiveCapture;
+        TrayExclusions.Text = string.Join(", ", s.TaskbarTrayExclusions);
         TrayCapSlider.Value = s.TaskbarTrayOverflowCap;
         TrayCapValue.Text = $"{s.TaskbarTrayOverflowCap} boxes / row";
         TrayIconSizeSlider.Value = s.TaskbarTrayIconSize;
@@ -271,6 +344,14 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
         LockCheck.IsChecked = s.TaskbarLocked;
         AlwaysOnTopCheck.IsChecked = s.TaskbarAlwaysOnTop;
+        EdgeCombo.SelectedIndex = (int)s.TaskbarEdge;
+        AlignmentCombo.SelectedIndex = (int)s.TaskbarAlignment;
+        DisplayCombo.SelectedIndex = (int)s.TaskbarDisplayMode;
+        ReplaceExplorerCheck.IsChecked = s.TaskbarReplaceExplorer;
+        AutoHideCheck.IsChecked = s.TaskbarAutoHide;
+        AnchorPinsCheck.IsChecked = s.TaskbarAnchorPins;
+        WheelCycleCheck.IsChecked = s.TaskbarWheelCycle;
+        OverviewCheck.IsChecked = s.TaskbarShowOverview;
         ShowDesktopCheck.IsChecked = s.TaskbarShowDesktopButton;
     }
 
@@ -339,7 +420,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
             : rb == WASDockShim ? WorkAreaStrategy.DockShim
             : WorkAreaStrategy.None;
 
-        await _settings.UpdateAsync(s => s.WorkAreaStrategy = strategy);
+        await EditPropertiesAsync(s => s.WorkAreaStrategy = strategy);
     }
 
     private async void OnRunAtLoginChanged(object? sender, RoutedEventArgs e)
@@ -347,7 +428,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         if (_suppressRunAtLogin) return;
         if (RunAtLoginCheck.IsChecked is not { } enabled) return;
 
-        await _settings.UpdateAsync(s => s.RunAtLogin = enabled);
+        await EditPropertiesAsync(s => s.RunAtLogin = enabled);
 
         // Actually (un)register with the OS (SMAppService via the PAL) — not just persist the flag.
         if (_shellSession is not null)
@@ -428,24 +509,41 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         }
     }
 
-    /// <summary>Persist a settings mutation and push it live, guarding the disk/SQLite I/O so a write
-    /// failure logs instead of crashing the process out of one of these async-void handlers (review:
-    /// reliability). Single seam for every dialog handler's persist-then-apply (was duplicated ~9x).</summary>
-    // ── Stacks tab (bevel-dw5) ──────────────────────────────────────
-
+    // Keep selections by identity. A peer can insert or reorder a stack while the folder
+    // chooser is open or a previous edit is queued. A stale list index can name a different item.
     private void RefreshStacksList()
     {
-        StacksList.ItemsSource = _settings.Current.TaskbarStacks.ToArray();
+        var selected = StacksList.SelectedItem as string;
+        var paths = _settings.Current.TaskbarStacks;
+        if (!StacksList.Items.OfType<string>().SequenceEqual(paths))
+        {
+            StacksList.ItemsSource = paths.ToArray();
+            if (selected != null) StacksList.SelectedItem = selected;
+        }
         UpdateStackButtons();
+        RefreshTools();
+    }
+
+    private async Task EditStackAsync(Func<string[], string[]> change)
+    {
+        await PersistAndApply(s =>
+        {
+            if (!ToolbarEditor.CanEdit(s)) return;
+            var next = change(s.TaskbarStacks);
+            if (!ReferenceEquals(next, s.TaskbarStacks)) TaskbarLayout.SetStacks(s, next);
+        });
+        RefreshStacksList();
     }
 
     private void UpdateStackButtons()
     {
         var count = StacksList.Items.Count;
         var i = StacksList.SelectedIndex;
-        StackRemoveButton.IsEnabled = i >= 0 && i < count;
-        StackUpButton.IsEnabled = i > 0;
-        StackDownButton.IsEnabled = i >= 0 && i < count - 1;
+        bool unlocked = Bevel.Core.Components.ToolbarEditor.CanEdit(_settings.Current);
+        StackAddButton.IsEnabled = unlocked;
+        StackRemoveButton.IsEnabled = unlocked && i >= 0 && i < count;
+        StackUpButton.IsEnabled = unlocked && i > 0;
+        StackDownButton.IsEnabled = unlocked && i >= 0 && i < count - 1;
     }
 
     private void OnStacksSelectionChanged(object? sender, SelectionChangedEventArgs e) => UpdateStackButtons();
@@ -461,36 +559,23 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         });
         var path = picked.Count > 0 ? picked[0].TryGetLocalPath() : null;
         if (path is null) return;
-        var current = _settings.Current.TaskbarStacks;
-        var next = StackListEditor.Add(current, path);
-        if (ReferenceEquals(next, current)) return;   // duplicate/blank — nothing to persist
-        await PersistAndApply(s => s.TaskbarStacks = next);
-        RefreshStacksList();
-        StacksList.SelectedIndex = StacksList.Items.Count - 1;
+        await EditStackAsync(list => StackListEditor.Add(list, path));
+        StacksList.SelectedItem = path;
     }
 
     private async void OnStackRemove(object? sender, RoutedEventArgs e)
     {
-        var i = StacksList.SelectedIndex;
-        var current = _settings.Current.TaskbarStacks;
-        var next = StackListEditor.Remove(current, i);
-        if (ReferenceEquals(next, current)) return;
-        await PersistAndApply(s => s.TaskbarStacks = next);
-        RefreshStacksList();
+        if (StacksList.SelectedItem is string path)
+            await EditStackAsync(list => StackListEditor.Remove(list, Array.IndexOf(list, path)));
     }
 
     private async void OnStackMoveUp(object? sender, RoutedEventArgs e) => await MoveStack(-1);
     private async void OnStackMoveDown(object? sender, RoutedEventArgs e) => await MoveStack(1);
 
-    private async System.Threading.Tasks.Task MoveStack(int delta)
+    private async Task MoveStack(int delta)
     {
-        var i = StacksList.SelectedIndex;
-        var current = _settings.Current.TaskbarStacks;
-        var next = StackListEditor.Move(current, i, delta);
-        if (ReferenceEquals(next, current)) return;
-        await PersistAndApply(s => s.TaskbarStacks = next);
-        RefreshStacksList();
-        StacksList.SelectedIndex = i + delta;
+        if (StacksList.SelectedItem is string path)
+            await EditStackAsync(list => StackListEditor.Move(list, Array.IndexOf(list, path), delta));
     }
 
     private async void OnPreviewWidthChanged(object? sender, Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e)
@@ -513,12 +598,14 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         try
         {
-            await _settings.UpdateAsync(mutate);
+            await EditPropertiesAsync(mutate);
+            SaveStatus.Text = "";
             ApplyLive?.Invoke(_settings.Current);
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[settings] persist failed (swallowed): {ex.Message}");
+            SaveStatus.Text = "Could not save. Try again.";
+            TaskbarLog.Swallowed("Save taskbar properties", ex);
         }
     }
 
@@ -623,14 +710,6 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     /// <summary>Start show/caption both persist here (TextChanged fires per keystroke — the equality
     /// guard keeps it from thrashing the DB on no-op edits).</summary>
-    private async void PersistStart()
-    {
-        var show = ShowStartCheck.IsChecked ?? true;
-        var label = StartLabelBox.Text ?? "";
-        if (_settings.Current.TaskbarShowStart == show && _settings.Current.TaskbarStartLabel == label) return;
-        await PersistAndApply(s => { s.TaskbarShowStart = show; s.TaskbarStartLabel = label; });
-    }
-
     private async void OnExcludeOpenChanged(object? sender, RoutedEventArgs e)
     {
         var v = ExcludeOpenCheck.IsChecked ?? true;
@@ -704,6 +783,34 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     /// <summary>All four clock toggles funnel here: persist the set, then push it onto the live clock
     /// via <see cref="ApplyLive"/> so the change is visible immediately.</summary>
+    private async void PopulateClockZones(object? sender, RoutedEventArgs e)
+    {
+        ZoneOne.Loaded -= PopulateClockZones;
+        try
+        {
+            var zones = await Task.Run(() => TimeZoneInfo.GetSystemTimeZones().Select(z => z.Id)
+                .Append(TimeZoneInfo.Utc.Id).Distinct().OrderBy(id => id, StringComparer.CurrentCulture).ToList());
+            var selected = _settings.Current.TaskbarClockTimeZones;
+            foreach (var id in selected) if (!zones.Contains(id)) zones.Add(id);
+            zones.Insert(0, "None");
+            ZoneOne.ItemsSource = zones;
+            ZoneTwo.ItemsSource = zones;
+            ZoneOne.SelectedIndex = Math.Max(0, zones.IndexOf(selected.ElementAtOrDefault(0) ?? ""));
+            ZoneTwo.SelectedIndex = Math.Max(0, zones.IndexOf(selected.ElementAtOrDefault(1) ?? ""));
+            ZoneOne.IsEnabled = ZoneTwo.IsEnabled = true;
+            ZoneOne.SelectionChanged += SaveClockZones;
+            ZoneTwo.SelectionChanged += SaveClockZones;
+        }
+        catch (Exception ex) { TaskbarLog.Swallowed("Load time zones", ex); }
+    }
+
+    private async void SaveClockZones(object? sender, SelectionChangedEventArgs e)
+    {
+        var ids = new[] { ZoneOne, ZoneTwo }.Where(box => box.SelectedIndex > 0)
+            .Select(box => box.SelectedItem).OfType<string>().Distinct().ToArray();
+        await PersistAndApply(s => s.TaskbarClockTimeZones = ids);
+    }
+
     private async void OnClockChanged(object? sender, RoutedEventArgs e)
     {
         var show = ShowClockCheck.IsChecked ?? true;
@@ -766,7 +873,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         if (_settings.Current.ThemeId == id) return;
         var pos = CaptureDialogPosition();
         Bevel.UI.ThemeService.Apply(id);   // live reskin
-        try { await _settings.UpdateAsync(s => s.ThemeId = id); }
+        try { await EditPropertiesAsync(s => s.ThemeId = id); }
         catch (Exception ex) { Console.Error.WriteLine($"[settings] theme persist failed: {ex.Message}"); }
         // Apply the new theme's own appearance variant (colour scheme / colour+gloss) and clear the
         // others, then rebuild the options subpanel so it shows what THIS theme contributes.
@@ -828,7 +935,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         var id = option.Choices[idx].Id;
         if (option.Get(_settings.Current) == id) return;
         var pos = CaptureDialogPosition();
-        try { await _settings.UpdateAsync(s => option.Set(s, id)); }
+        try { await EditPropertiesAsync(s => option.Set(s, id)); }
         catch (Exception ex) { Console.Error.WriteLine($"[settings] theme option persist failed: {ex.Message}"); return; }
         Bevel.UI.ThemeVariants.Apply(_settings.Current);   // live recolour in this process
         RestoreDialogPosition(pos);
@@ -843,33 +950,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         var family = idx == 0 ? "" : Bevel.UI.FontService.Families[idx - 1];
         if (_settings.Current.UiFontFamily == family) return;
         Bevel.UI.FontService.Apply(family);   // live reskin
-        try { await _settings.UpdateAsync(s => s.UiFontFamily = family); }
+        try { await EditPropertiesAsync(s => s.UiFontFamily = family); }
         catch (Exception ex) { Console.Error.WriteLine($"[settings] font persist failed: {ex.Message}"); }
-    }
-
-    private void OnAppearanceSliderChanged(object? sender, Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e)
-    {
-        FontSizeValue.Text = $"{(int)Math.Round(FontSizeSlider.Value)} pt";
-        OpacityValue.Text = $"{(int)Math.Round(OpacitySlider.Value)} %";
-        PersistAppearance();
-    }
-
-    /// <summary>Font size / opacity / tint all persist here (sliders + textbox fire continuously —
-    /// the equality guard keeps a drag from thrashing the DB).</summary>
-    private async void PersistAppearance()
-    {
-        var font = (int)Math.Round(FontSizeSlider.Value);
-        var opacity = (int)Math.Round(OpacitySlider.Value);
-        var color = BgColorBox.Text ?? "";
-        if (_settings.Current.TaskbarFontSize == font
-            && _settings.Current.TaskbarOpacity == opacity
-            && _settings.Current.TaskbarBackgroundColor == color) return;
-        await PersistAndApply(s =>
-        {
-            s.TaskbarFontSize = font;
-            s.TaskbarOpacity = opacity;
-            s.TaskbarBackgroundColor = color;
-        });
     }
 
     private async void OnConsolidateChanged(object? sender, RoutedEventArgs e)
@@ -878,6 +960,26 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         if (_settings.Current.TaskbarConsolidateMenuBar == on) return;
         // Persist; TaskbarViewModel's settings subscription drives the actual hide/reveal (U8).
         await PersistAndApply(s => s.TaskbarConsolidateMenuBar = on);
+    }
+
+    private async Task SaveExclusions()
+    {
+        var input = (TrayExclusions.Text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries |
+            StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var rules = TrayPolicy.Exclusions(input);
+        TrayExclusionError.IsVisible = rules.Length != input.Length;
+        if (TrayExclusionError.IsVisible)
+        {
+            TrayExclusionError.Text = "Use up to 64 names of at most 128 characters each. Changes haven’t been saved.";
+            return;
+        }
+        if (_settings.Current.TaskbarTrayExclusions.SequenceEqual(rules)) return;
+        await PersistAndApply(s => s.TaskbarTrayExclusions = rules);
+        if (!_settings.Current.TaskbarTrayExclusions.SequenceEqual(rules))
+        {
+            TrayExclusionError.Text = "Couldn’t save tray exclusions.";
+            TrayExclusionError.IsVisible = true;
+        }
     }
 
     private void OnTraySliderChanged(object? sender, Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e)
@@ -899,6 +1001,30 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         await PersistAndApply(s => { s.TaskbarTrayOverflowCap = cap; s.TaskbarTrayIconSize = size; });
     }
 
+    private async void OnPlacementChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingArrangement || sender is not ComboBox { SelectedIndex: >= 0 } combo) return;
+        int choice = combo.SelectedIndex;
+        if (sender == EdgeCombo) await PersistAndApply(s => s.TaskbarEdge = (TaskbarEdge)choice);
+        else if (sender == AlignmentCombo) await PersistAndApply(s => s.TaskbarAlignment = (TaskbarAlignment)choice);
+        else if (sender == DisplayCombo) await PersistAndApply(s => s.TaskbarDisplayMode = (TaskbarDisplayMode)choice);
+    }
+
+    private async void OnNavigationChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_syncingArrangement) return;
+        if (sender == ReplaceExplorerCheck)
+            await PersistAndApply(s => s.TaskbarReplaceExplorer = ReplaceExplorerCheck.IsChecked == true);
+        else if (sender == AutoHideCheck)
+            await PersistAndApply(s => s.TaskbarAutoHide = AutoHideCheck.IsChecked == true);
+        else if (sender == AnchorPinsCheck)
+            await PersistAndApply(s => s.TaskbarAnchorPins = AnchorPinsCheck.IsChecked == true);
+        else if (sender == WheelCycleCheck)
+            await PersistAndApply(s => s.TaskbarWheelCycle = WheelCycleCheck.IsChecked == true);
+        else if (sender == OverviewCheck)
+            await PersistAndApply(s => s.TaskbarShowOverview = OverviewCheck.IsChecked == true);
+    }
+
     private async void OnBehaviorChanged(object? sender, RoutedEventArgs e)
     {
         var locked = LockCheck.IsChecked ?? false;
@@ -913,6 +1039,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
             s.TaskbarAlwaysOnTop = onTop;
             s.TaskbarShowDesktopButton = showDesktop;
         });
+        RefreshStacksList();
     }
 
     private void OnGrantPermission(ShellPermission permission)
@@ -949,11 +1076,11 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     private async void OnUpdateIntervalChanged(object? sender, NumericUpDownValueChangedEventArgs e)
     {
-        if (UpdateIntervalHours.Value is not { } v) return;
+        if (UpdateIntervalMinutes.Value is not { } v) return;
 
-        // Clamp through the policy so a mistyped value cannot become a hot loop (1h floor, 1 week cap).
-        var clamped = (int)Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval((int)v).TotalHours;
-        await _settings.UpdateAsync(s => s.UpdateCheckIntervalHours = clamped);
+        // Clamp through the policy so a mistyped value cannot become a hot loop (30 min floor, 1 week cap).
+        var clamped = (int)Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval((int)v).TotalMinutes;
+        await EditPropertiesAsync(s => s.UpdateCheckIntervalMinutes = clamped);
         RefreshUpdateStatus();
     }
 
@@ -961,7 +1088,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         var s = _settings.Current;
         UpdateStatusText.Text = Bevel.Core.Updates.UpdateCheckPolicy.IsEnabled(s.UpdateFeedUrl)
-            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalHours).TotalHours:0} h. Use Start ▸ Restart to update when one is ready."
+            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalMinutes).TotalMinutes:0} minutes. Use Start ▸ Restart to update when one is ready."
             : "Automatic update checks are off in this build.";
     }
 

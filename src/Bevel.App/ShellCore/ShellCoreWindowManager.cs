@@ -45,7 +45,8 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
     // proxy reports them verbatim. The literal stays only as the pre-snapshot fallback.
     private volatile Capabilities? _forwarded;
     public Capabilities Capabilities => _forwarded ??
-        new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
+        new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(),
+            SupportsReposition: true, SupportsWorkspaceFilter: OperatingSystem.IsMacOS());
 
     /// <summary>Test seam: awaited after the pull's reply arrives and before it is merged — lets a test land a
     /// close delta deterministically in that window.</summary>
@@ -127,6 +128,15 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
            ?? Array.Empty<ForeignWindow>();
 
     public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Activate, id, ct);
+    // A drag that has ended or a Show Desktop session that was interrupted is never replayable.
+    public async Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var result = await _core.SendLiveAsync(new CoreCommand(CoreCommandKind.ApplyLiveWindow, LiveWindow: request), ct)
+            .ConfigureAwait(false);
+        if (!result.Ok) throw new InvalidOperationException(result.Error);
+    }
+
     public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Minimize, id, ct);
     public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Restore, id, ct);
     public Task RestoreAndActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.RestoreAndActivate, id, ct);

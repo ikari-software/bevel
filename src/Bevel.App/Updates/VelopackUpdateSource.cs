@@ -43,12 +43,9 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
 
         try
         {
-            // The stamp is "x.y.z+sha" (or a dev "0.0.0-dev"); System.Version cannot parse either,
-            // so compare the numeric core and let Velopack order the feed.
-            var currentText = currentVersion;
-            var cut = currentText.IndexOfAny(new[] { '+', '-' });
-            if (cut >= 0) currentText = currentText[..cut];
-            if (!Version.TryParse(currentText, out var currentVer))
+            // Match UpdateManager's SemVer comparison. System.Version would treat the installed
+            // 0.4.2+sha (revision -1) as older than the feed's normalized 0.4.2.0 (revision 0).
+            if (!Velopack.SemanticVersion.TryParse(currentVersion, out var currentVer))
                 return UpdateAvailability.None;
 
             VelopackSource source = CreateSourceFor(feedUrl);
@@ -58,16 +55,12 @@ internal sealed class VelopackUpdateSource : Bevel.Core.Updates.IUpdateSource
             if (feed?.Assets is not { Length: > 0 } assets)
                 return UpdateAvailability.None;
 
-            // The feed is ordered newest-first; the first asset is the latest release.
-            var latest = assets[0];
-            var feedVer = latest.Version?.Version;
-            if (feedVer is not null && currentVer < feedVer)
-            {
-                return new UpdateAvailability(
-                    Available: true,
-                    Version: feedVer.ToString(),
-                    Notes: latest.NotesMarkdown);
-            }
+            var latest = assets
+                .Where(asset => string.Equals(asset.PackageId, AppId, StringComparison.OrdinalIgnoreCase)
+                    && VelopackUpdatePackage.IsNewerFullPackage(asset, currentVer))
+                .MaxBy(asset => asset.Version);
+            if (latest is not null)
+                return new UpdateAvailability(true, latest.Version.ToNormalizedString(), latest.NotesMarkdown);
             return UpdateAvailability.None;
         }
         catch (OperationCanceledException)
