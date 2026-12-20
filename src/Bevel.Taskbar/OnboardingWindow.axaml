@@ -118,9 +118,9 @@
                             <StackPanel Orientation="Horizontal" Spacing="6">
                                 <TextBlock Text="Check for updates every"
                                            FontSize="11" VerticalAlignment="Center" />
-                                <NumericUpDown x:Name="UpdateIntervalHours"
-                                               Minimum="1" Maximum="168" Width="64" FontSize="11" />
-                                <TextBlock Text="hours"
+                                <NumericUpDown x:Name="UpdateIntervalMinutes"
+                                               Minimum="30" Maximum="10080" Increment="30" Width="80" FontSize="11" />
+                                <TextBlock Text="minutes"
                                            FontSize="11" VerticalAlignment="Center" />
                             </StackPanel>
                             <TextBlock x:Name="UpdateStatusText"

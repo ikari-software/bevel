@@ -43,6 +43,18 @@ tray mirroring needs Screen Recording.
 Right-click the taskbar edge for **Taskbar settings** (icon size, grouping,
 themes, tray behaviour, and more).
 
+### Updates
+
+A Velopack installation checks for updates every 30 minutes by default. Change
+the interval in **Taskbar settings ▸ General ▸ Updates**. On macOS, automatic
+updates require the Velopack package installer. If you installed from the DMG,
+download a newer DMG to upgrade.
+
+A dot on Start means a newer version has downloaded. Open Start to see the
+version beside **Restart to update**, or hover over Start or the restart entry
+to compare the installed and offered versions. Select **Restart to update**
+when you are ready to restart Bevel.
+
 ## 4. The Filer (file manager)
 
 Open the Filer from the Start menu or with `bevelctl open ~`. Features: tabs,

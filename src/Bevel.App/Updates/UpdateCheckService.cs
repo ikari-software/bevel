@@ -48,10 +48,25 @@ internal sealed class UpdateCheckService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var wakePoll = TimeSpan.FromMinutes(1);
         while (!stoppingToken.IsCancellationRequested)
         {
+            var settings = _settings.Current;
+            var feed = settings.UpdateFeedUrl;
+            var interval = settings.UpdateCheckIntervalMinutes;
             var wait = await CheckIfDueAsync(stoppingToken).ConfigureAwait(false);
-            await Sleep(wait, stoppingToken).ConfigureAwait(false);
+            // A monotonic timer may pause while a laptop sleeps. Recheck the wall deadline and
+            // live settings at least once a minute, without contacting the feed or reading disk.
+            var deadline = _time.GetUtcNow() + wait;
+            while (!stoppingToken.IsCancellationRequested && wait > TimeSpan.Zero
+                && _settings.Current.UpdateFeedUrl == feed
+                && _settings.Current.UpdateCheckIntervalMinutes == interval)
+            {
+                await Sleep(wait < wakePoll ? wait : wakePoll, stoppingToken).ConfigureAwait(false);
+                var remaining = deadline - _time.GetUtcNow();
+                if (remaining > wait) break; // wall clock jumped backwards
+                wait = remaining;
+            }
         }
     }
 
@@ -61,69 +76,55 @@ internal sealed class UpdateCheckService : BackgroundService
     internal async Task<TimeSpan> CheckIfDueAsync(CancellationToken ct)
     {
         var current = _settings.Current;
-        var interval = UpdateCheckPolicy.ClampInterval(current.UpdateCheckIntervalHours);
+        var interval = UpdateCheckPolicy.ClampInterval(current.UpdateCheckIntervalMinutes);
         var feed = current.UpdateFeedUrl;
-
-        // Re-read on the interval so switching the feed on/off does not require a restart — that is how
-        // every other live setting behaves.
-        if (!UpdateCheckPolicy.IsEnabled(feed))
+        if (!UpdateCheckPolicy.IsEnabled(feed) || _preparer is { CanApply: false })
         {
             Latest = UpdateAvailability.None;
             return interval;
         }
 
-        // A dev/portable/DMG build cannot apply a package; do not phone home just to hide the answer.
-        if (_preparer is { CanApply: false })
-        {
-            Latest = UpdateAvailability.None;
-            return interval;
-        }
+        // A verified, locally downloaded package survives core restarts and offline feed checks.
+        var pending = _preparer?.Pending;
+        if (pending is not null || Latest?.Ready == true)
+            Latest = pending ?? UpdateAvailability.None;
 
-        // The last answer is in-memory, but a downloaded package is on disk. After a core restart the
-        // not-due branch below would otherwise hide a package that is already waiting for a restart.
-        if (_preparer?.Pending is { } pending) Latest = pending;
-
-        var now = _time.GetUtcNow();
-        var wait = UpdateCheckPolicy.DelayUntilDue(now, _state.LastCheck, interval);
+        var lastCheck = _state.LastCheck;
+        var wait = UpdateCheckPolicy.DelayUntilDue(_time.GetUtcNow(), lastCheck, interval);
         if (wait > TimeSpan.Zero) return wait;
 
-        // Jitter only before an actually-due check, so a fleet installed from one release does not arrive
-        // at the feed together.
-        await Sleep(UpdateCheckPolicy.Jitter(interval, _random()), ct).ConfigureAwait(false);
-        if (ct.IsCancellationRequested) return interval;
+        // Spread first launches, without adding jitter to every thirty-minute interval.
+        if (lastCheck is null)
+            await Sleep(UpdateCheckPolicy.Jitter(interval, _random()), ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested || _settings.Current.UpdateFeedUrl != feed) return interval;
 
+        var started = _time.GetUtcNow();
         try
         {
             var availability = await _source
                 .CheckAsync(feed, BuildStamp.VersionString(), ct)
                 .ConfigureAwait(false);
 
-            if (availability.Available && _preparer is not null)
+            if (pending is null && availability.Available && _preparer is not null
+                && _settings.Current.UpdateFeedUrl == feed
+                && await _preparer.PrepareAsync(feed, ct).ConfigureAwait(false))
             {
-                var ready = false;
-                try
-                {
-                    ready = await _preparer.PrepareAsync(feed, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch { ready = false; /* not ready — the next check retries */ }
-                availability = availability with { Ready = ready };
+                // A release can change between the metadata check and Velopack's download.
+                // Advertise the actual package we can apply, never the unverified feed version.
+                pending = _preparer.Pending;
             }
-
-            Latest = availability;
+            Latest = pending ?? availability with { Ready = false };
         }
-        catch (OperationCanceledException) { return interval; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return interval; }
         catch (Exception)
         {
-            // Never surface a check failure: "we could not ask" must look like "nothing new", not like
-            // something the user has to act on.
-            Latest = UpdateAvailability.None;
+            Latest = pending ?? UpdateAvailability.None;
         }
 
-        // Recorded even on failure, so an unreachable feed is retried on the interval rather than on
-        // every loop iteration.
-        _state.Record(_time.GetUtcNow());
-        return interval;
+        if (_settings.Current.UpdateFeedUrl != feed) Latest = UpdateAvailability.None;
+        // Count from request start, even on failure. A slow download should not drift the cadence.
+        _state.Record(started);
+        return UpdateCheckPolicy.DelayUntilDue(_time.GetUtcNow(), started, interval);
     }
 
     private async Task Sleep(TimeSpan delay, CancellationToken ct)

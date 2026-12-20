@@ -27,7 +27,7 @@ internal static class LauncherControl
         CloseDesktop = 5, // terminate + de-supervise the desktop child (Start ▸ Hide Desktop)
         QueryDesktop = 6, // ask whether the desktop child is running; reply byte is 1 (up) / 0 (down)
         SpawnFiler = 7,   // open a Filer window (bevel-t48y): payload = [flags][openPath][NUL][selectPath?]
-        ApplyUpdate = 8,  // download/apply the pending update, then restart the whole shell (bevel-ym0):
+        ApplyUpdate = 8,  // apply the pending update, then restart the whole shell (bevel-ym0):
                           // payload = [verb][utf8 feedUrl]
     }
 
@@ -118,8 +118,7 @@ internal static class LauncherControl
             : null;
 
     /// <summary>Child side: ask the launcher to apply the downloaded update and restart the whole
-    /// shell. False when unsupervised/unreachable (dev or all-in-one); the caller falls back to a
-    /// plain restart or no-op.</summary>
+    /// shell. False when unsupervised, unreachable or the updater could not arm.</summary>
     public static bool TryApplyUpdate(string feedUrl)
         => !string.IsNullOrWhiteSpace(feedUrl) && TrySendPayload(EncodeApplyUpdate(feedUrl));
 

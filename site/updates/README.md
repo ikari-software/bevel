@@ -10,6 +10,10 @@ https://github.com/ikari-software/bevel
 `VelopackUpdateSource` maps a `github.com` URL to Velopack's `GithubSource`, which reads
 `releases.<channel>.json` from the latest release and downloads the `.nupkg` assets from that release.
 
+The core checks every 30 minutes by default. Set `updateCheckIntervalMinutes` to a value
+from 30 to 10080, or set `updateFeedUrl` to an empty string to disable checks.
+Only a newer full package that Velopack has downloaded and verified appears in Start.
+
 `https://bevel.run/updates` mirrors the same `releases.<channel>.json` files for visibility. It is
 **not** a usable download source on its own: the JSON stores only `FileName`, so a web source would
 look for the `.nupkg` next to the JSON on Deno Deploy, where the packages are deliberately not

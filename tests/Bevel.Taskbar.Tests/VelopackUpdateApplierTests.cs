@@ -1,4 +1,5 @@
 using Bevel.App.Updates;
+using Velopack;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -26,5 +27,22 @@ public class VelopackUpdateApplierTests
         // network. The exact diagnostic depends on where Velopack rejects the manager.
         Assert.False(VelopackUpdateApplier.TryApply(
             "https://example.test/releases", Array.Empty<string>()));
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("0.4.1", false)]
+    [InlineData("0.4.2.0", false)]
+    [InlineData("0.4.3-beta", false)]
+    [InlineData("0.4.3", true)]
+    public void Only_a_newer_pending_full_release_can_arm_the_launcher(string? version, bool expected)
+    {
+        var current = SemanticVersion.Parse("0.4.2");
+        var package = version is null ? null : new VelopackAsset
+        {
+            Version = SemanticVersion.Parse(version),
+            Type = VelopackAssetType.Full
+        };
+        Assert.Equal(expected, VelopackUpdatePackage.IsNewerFullPackage(package, current));
     }
 }

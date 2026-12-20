@@ -78,20 +78,14 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Start ▸ "Restart to update" (bevel-ym0): ask the launcher to apply the pending Velopack
-    /// package and restart the whole shell. Unsupervised (dev/all-in-one) or no feed: fall back to a
-    /// plain restart rather than silently doing nothing.
+    /// Start ▸ "Restart to update" (bevel-ym0). Keep the launcher round-trip off the UI thread.
+    /// If arming fails or the launcher disappears, leave the session running.
     /// </summary>
     public static void RequestApplyUpdate(string feedUrl)
     {
-        if (Supervision.LauncherControl.TryApplyUpdate(feedUrl))
-        {
-            RestartDiag.Log("RequestApplyUpdate: launcher-control send=true → update armed, shell will restart");
-            return;
-        }
-
-        RestartDiag.Log("RequestApplyUpdate: no launcher/feed → falling back to a plain restart");
-        RequestRestart();
+        _ = Task.Run(() => RestartDiag.Log(Supervision.LauncherControl.TryApplyUpdate(feedUrl)
+            ? "RequestApplyUpdate: update armed, shell will restart"
+            : "RequestApplyUpdate: no acknowledgement, leaving the shell running"));
     }
 
     /// <summary>

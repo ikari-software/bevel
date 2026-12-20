@@ -162,7 +162,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         ShowDesktopCheck.IsCheckedChanged += OnBehaviorChanged;
         foreach (var (permission, row) in PermRows)
             row.GrantRequested += (_, _) => OnGrantPermission(permission);
-        UpdateIntervalHours.ValueChanged += OnUpdateIntervalChanged;
+        UpdateIntervalMinutes.ValueChanged += OnUpdateIntervalChanged;
 
         // OK / Cancel / Apply. Snapshot now (state is clean here — handlers just got wired, no changes yet).
         _baseline = _settings.Current.Clone();
@@ -204,7 +204,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         var s = _settings.Current;
         RunAtLoginCheck.IsChecked = s.RunAtLogin;
-        UpdateIntervalHours.Value = s.UpdateCheckIntervalHours;
+        UpdateIntervalMinutes.Value = s.UpdateCheckIntervalMinutes;
         RefreshUpdateStatus();
 
         WASNudge.IsChecked = s.WorkAreaStrategy == WorkAreaStrategy.Nudge;
@@ -949,11 +949,11 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     private async void OnUpdateIntervalChanged(object? sender, NumericUpDownValueChangedEventArgs e)
     {
-        if (UpdateIntervalHours.Value is not { } v) return;
+        if (UpdateIntervalMinutes.Value is not { } v) return;
 
-        // Clamp through the policy so a mistyped value cannot become a hot loop (1h floor, 1 week cap).
-        var clamped = (int)Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval((int)v).TotalHours;
-        await _settings.UpdateAsync(s => s.UpdateCheckIntervalHours = clamped);
+        // Clamp through the policy so a mistyped value cannot become a hot loop (30 min floor, 1 week cap).
+        var clamped = (int)Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval((int)v).TotalMinutes;
+        await _settings.UpdateAsync(s => s.UpdateCheckIntervalMinutes = clamped);
         RefreshUpdateStatus();
     }
 
@@ -961,7 +961,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         var s = _settings.Current;
         UpdateStatusText.Text = Bevel.Core.Updates.UpdateCheckPolicy.IsEnabled(s.UpdateFeedUrl)
-            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalHours).TotalHours:0} h. Use Start ▸ Restart to update when one is ready."
+            ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalMinutes).TotalMinutes:0} minutes. Use Start ▸ Restart to update when one is ready."
             : "Automatic update checks are off in this build.";
     }
 

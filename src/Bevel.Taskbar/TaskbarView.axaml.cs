@@ -25,7 +25,6 @@ public partial class TaskbarView : UserControl
     private Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;  // bevel-ij3n
     private Action? _applyUpdate;   // bevel-ym0: apply the pending package + restart
     private DispatcherTimer? _updateBadgeTimer;
-    private bool _updateBadgeRefresh;
     /// Targeted repair for a lost core link: respawn only the shell-core process (the launcher owns it).
     /// Null when unsupervised — the repair menu then offers only the whole-shell restart.
     private Action? _restartCore;
@@ -783,7 +782,8 @@ public partial class TaskbarView : UserControl
             warmTabs: EnsureTabPrefetch,
             tabProvider: _tabProvider,
             queryUpdate: _queryUpdate,
-            applyUpdate: _applyUpdate);
+            applyUpdate: _applyUpdate,
+            updateBadgeChanged: ShowStartUpdateBadge);
         // The menu hosts its content in a Popup, which only opens once attached to a visual tree
         // (it needs a TopLevel). It contributes no layout size, so parenting it in the taskbar
         // grid is invisible but is what lets the Start menu appear on screen.
@@ -917,19 +917,12 @@ public partial class TaskbarView : UserControl
         QueueLayout();
     }
 
-    /// <summary>bevel-ij3n: a subtle Start-button dot while a downloaded update is waiting for a
-    /// restart. Polled slowly (the core's own check cadence is hours); the Start menu itself re-pulls
-    /// labels on every open. Failure is silent — an update check must never disturb the bar.</summary>
+    /// <summary>Poll the local core cache, never the network. The menu also refreshes on open.</summary>
     private void StartUpdatePoll()
     {
-        if (_queryUpdate is null)
-        {
-            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = false;
-            return;
-        }
-
-        RefreshStartUpdateBadge();
-        _updateBadgeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+        if (_queryUpdate is null) return;
+        _ = _startMenu?.RefreshUpdateBadgeAsync();
+        _updateBadgeTimer ??= new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
         if (!_updateBadgeTimer.IsEnabled)
         {
             _updateBadgeTimer.Tick += OnUpdateBadgeTick;
@@ -937,27 +930,12 @@ public partial class TaskbarView : UserControl
         }
     }
 
-    private void OnUpdateBadgeTick(object? sender, EventArgs e) => RefreshStartUpdateBadge();
+    private void OnUpdateBadgeTick(object? sender, EventArgs e) => _ = _startMenu?.RefreshUpdateBadgeAsync();
 
-    private async void RefreshStartUpdateBadge()
+    private void ShowStartUpdateBadge(string? version)
     {
-        if (_queryUpdate is null || _updateBadgeRefresh) return;
-        _updateBadgeRefresh = true;
-        try
-        {
-            var (available, version, ready) = await _queryUpdate().ConfigureAwait(true);
-            if (StartUpdateBadge is not null) StartUpdateBadge.IsVisible = ready;
-            var tip = !available
-                ? null
-                : !ready
-                    ? "Update available"
-                    : string.IsNullOrEmpty(version)
-                        ? "Restart to update"
-                        : $"Restart to update to v{version}";
-            ToolTip.SetTip(StartButton, tip);
-        }
-        catch { /* a failed check must never break the bar */ }
-        finally { _updateBadgeRefresh = false; }
+        StartUpdateBadge.IsVisible = version is not null;
+        UpdateTip.Set(StartButton, version, PlacementMode.Top);
     }
 
     protected override void OnUnloaded(RoutedEventArgs e)

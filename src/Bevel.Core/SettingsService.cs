@@ -535,7 +535,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("taskbarTrayOverflowCap", _settings.TaskbarTrayOverflowCap, d.TaskbarTrayOverflowCap, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarTrayIconSize", _settings.TaskbarTrayIconSize, d.TaskbarTrayIconSize, SettingsJsonContext.Default.Int32);
         SetOrPrune("updateFeedUrl", _settings.UpdateFeedUrl, d.UpdateFeedUrl, SettingsJsonContext.Default.String);
-        SetOrPrune("updateCheckIntervalHours", _settings.UpdateCheckIntervalHours, d.UpdateCheckIntervalHours, SettingsJsonContext.Default.Int32);
+        SetOrPrune("updateCheckIntervalMinutes", _settings.UpdateCheckIntervalMinutes, d.UpdateCheckIntervalMinutes, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarConsolidateMenuBar", _settings.TaskbarConsolidateMenuBar, d.TaskbarConsolidateMenuBar, SettingsJsonContext.Default.Boolean);
         SetOrPrune("startBadgeFullDetail", _settings.StartBadgeFullDetail, d.StartBadgeFullDetail, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarLocked", _settings.TaskbarLocked, d.TaskbarLocked, SettingsJsonContext.Default.Boolean);
@@ -588,7 +588,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     /// <summary>Current settings-blob schema version. Bump ONLY when a stored key is renamed, re-shaped,
     /// or removed (adding a key needs no bump); each bump adds one <see cref="Migrations"/> entry.</summary>
-    public const int CurrentSchemaVersion = 2;
+    public const int CurrentSchemaVersion = 3;
 
     private const string SchemaVersionKey = "schemaVersion";
 
@@ -646,6 +646,19 @@ public sealed class SettingsService : ISettingsService, IDisposable
                     raw.Remove("filerBar");
             }
             raw.Remove("filerFoldersOpen");
+        },
+        // 2 → 3: most profiles omit the old eight-hour default. Carry over custom intervals,
+        // preferring an explicit minutes value if both keys are present.
+        raw =>
+        {
+            if (raw.Remove("updateCheckIntervalHours", out var value)
+                && !raw.ContainsKey("updateCheckIntervalMinutes")
+                && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var hours)
+                && hours is > 0 and not 8)
+            {
+                raw["updateCheckIntervalMinutes"] = JsonSerializer.SerializeToElement(
+                    Math.Min(hours, 7 * 24) * 60, SettingsJsonContext.Default.Int32);
+            }
         },
     };
 
@@ -760,8 +773,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarTrayOverflowCap = GetInt("taskbarTrayOverflowCap") ?? 8,
             TaskbarTrayIconSize = GetInt("taskbarTrayIconSize") ?? 16,
             UpdateFeedUrl = GetString("updateFeedUrl") ?? BevelSettings.DefaultUpdateFeedUrl,
-            UpdateCheckIntervalHours = GetInt("updateCheckIntervalHours")
-                ?? Updates.UpdateCheckPolicy.DefaultIntervalHours,
+            UpdateCheckIntervalMinutes = GetInt("updateCheckIntervalMinutes")
+                ?? Updates.UpdateCheckPolicy.DefaultIntervalMinutes,
             TaskbarConsolidateMenuBar = GetBool("taskbarConsolidateMenuBar") ?? false,
             StartBadgeFullDetail = GetBool("startBadgeFullDetail") ?? false,
             TaskbarLocked = GetBool("taskbarLocked") ?? false,
@@ -1090,9 +1103,8 @@ public sealed class BevelSettings
     /// (the policy treats an empty URL as off); a non-empty custom URL wins.</summary>
     public string UpdateFeedUrl { get; set; } = DefaultUpdateFeedUrl;
 
-    /// <summary>How often to ask, in hours. Clamped to 1..168 when used; the check never applies anything
-    /// mid-session (UPD-01), it only notices.</summary>
-    public int UpdateCheckIntervalHours { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalHours;
+    /// <summary>How often to check in minutes. The shell only installs on an explicit restart.</summary>
+    public int UpdateCheckIntervalMinutes { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalMinutes;
 
     /// <summary>Strategy C (bevel-7hf4): hide the real macOS menu bar and consolidate its items into
     /// Bevel's tray. Off (default) keeps today's mirror behaviour.</summary>

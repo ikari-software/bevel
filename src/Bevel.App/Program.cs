@@ -77,11 +77,10 @@ internal static class Program
             Environment.Exit(0);
         }
 
-        // bevel-ym0 / bevel-4b2v (UPD-01): Velopack startup hook. It applies a pending update and
-        // installs the locator; in a dev/portable run it is a no-op. Every role process calls Main,
-        // so this covers launcher/core/taskbar/filer here (the fast paths above deliberately skip it).
-        try { VelopackApp.Build().Run(); }
-        catch { /* an update-apply failure must never block launch; the next launch retries */ }
+        // Every role needs its Velopack locator. Only a whole-shell launch may auto-apply a
+        // pending package. Opening a Filer or respawning a peer must never swap files mid-session.
+        try { VelopackApp.Build().SetAutoApplyOnStartup(role == ShellRole.Launcher).Run(); }
+        catch { /* an update failure must never block launch */ }
 
         // bevel-4b2v: Velopack shortcuts cannot pass arguments, so the installed app creates the
         // Start-menu 'Restore Windows Explorer shell' entry (Bevel.App.exe --restore-shell) itself.
@@ -458,7 +457,7 @@ internal static class Program
         const int RestartAckFlushMs = 50;
 
         // Control server: the taskbar's quit/restart buttons arrive here and fan out to the whole shell.
-        var control = new UdsMessageServer(controlSocket, controlNonce, async (_, payload, ct) =>
+        var control = new UdsMessageServer(controlSocket, controlNonce, async (_clientId, payload, ct) =>
         {
             if (payload.Length >= 1)
             {
@@ -473,7 +472,7 @@ internal static class Program
                         // back and, with only stderr logging, nothing is recorded. Reply first, restart
                         // on a background task, swallow EVERYTHING: the launcher must survive RestartAll.
                         RestartDiag.Log("launcher: received RestartAll → ack + scheduling restart");
-                        Task.Run(async () =>
+                        _ = Task.Run(async () =>
                         {
                             try
                             {
@@ -505,29 +504,16 @@ internal static class Program
                             RestartDiag.Log("launcher: ApplyUpdate payload undecodable — NACK");
                             return new byte[] { 0 };
                         }
-                        RestartDiag.Log("launcher: received ApplyUpdate → ack + scheduling update apply");
-                        Task.Run(() =>
+                        if (!Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
                         {
-                            try
-                            {
-                                if (Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
-                                {
-                                    // Ack has flushed; let Update.exe arm, then tear the shell down.
-                                    Thread.Sleep(RestartAckFlushMs);
-                                    StopShell();
-                                }
-                                else
-                                {
-                                    RestartDiag.Log("launcher: update not applied — falling back to RestartAll");
-                                    var relaunching = supervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-                                    if (!relaunching)
-                                        filerSupervisor.RestartAllAsync(CancellationToken.None).GetAwaiter().GetResult();
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                RestartDiag.Log($"launcher: ApplyUpdate failed ({ex.GetType().Name}: {ex.Message}); launcher stays up");
-                            }
+                            RestartDiag.Log("launcher: update not armed — NACK, shell stays up");
+                            return new byte[] { 0 };
+                        }
+                        // Reply before teardown kills the requesting taskbar.
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(RestartAckFlushMs, CancellationToken.None).ConfigureAwait(false);
+                            StopShell();
                         });
                         break;
                     case LauncherControl.Command.RestartCore:

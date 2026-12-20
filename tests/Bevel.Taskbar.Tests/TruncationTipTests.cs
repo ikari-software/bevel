@@ -145,51 +145,98 @@ public class TruncationTipTests : IDisposable
     }
 }
 
-/// <summary>The reported case end to end: the Luna menu's restart row with an update offered cuts the
-/// version off, and highlighting it shows the whole label.</summary>
+/// <summary>Even when the whole version fits, pointer and keyboard users get the version change.</summary>
 [Collection("TaskbarTheme")]
 public class StartMenuTruncationTipTests
 {
-    [AvaloniaFact]
-    public async Task Luna_restart_to_update_row_shows_the_version_when_highlighted()
+    [AvaloniaTheory]
+    [InlineData(Bevel.Core.ThemeIds.Industrial1999)]
+    [InlineData(Bevel.Core.ThemeIds.Blue2001)]
+    [InlineData(Bevel.Core.ThemeIds.Flat)]
+    [InlineData(Bevel.Core.ThemeIds.Pastel)]
+    public async Task Restart_shows_a_complete_version_and_a_tooltip_on_hover_and_keyboard(string theme)
     {
-        var saved = TruncationTip.OpenDelay;
-        TruncationTip.OpenDelay = TimeSpan.Zero;
+        var originalTheme = Bevel.UI.ThemeService.Current;
+        var button = new Button { Content = "Start" };
+        var host = new Window { Content = button };
+        var window = new Window { SystemDecorations = SystemDecorations.None, SizeToContent = SizeToContent.WidthAndHeight };
         try
         {
-            Bevel.UI.ThemeService.Apply(Bevel.Core.ThemeIds.Blue2001);
+            Bevel.UI.ThemeService.Apply(theme);
+            bool ready = true;
             var menu = new StartMenu(
-                queryUpdate: () => Task.FromResult((true, "10.20.30", true)));
-            var button = new Button { Content = "Start" };
-            var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
+                queryUpdate: () => Task.FromResult((true, (string?)"10.20.30", ready)));
             host.Show();
             Dispatcher.UIThread.RunJobs();
             await menu.OpenAsync(button);
             Dispatcher.UIThread.RunJobs();
             menu.Close();
 
-            // Popups do not lay out headless; host the popup content (with the behaviour on its root) in a window.
+            // Popups do not lay out headless. Keep the real popup content and its styles.
             var content = (Control)menu.MenuPopupControl.Child!;
             menu.MenuPopupControl.Child = null;
-            var window = new Window { SystemDecorations = SystemDecorations.None, SizeToContent = SizeToContent.WidthAndHeight, Content = content };
+            window.Content = content;
             window.Show();
             Dispatcher.UIThread.RunJobs();
 
-            var row = content.GetVisualDescendants().OfType<Button>().Single(b => b.Name == "Blue2001RestartButton");
-            Assert.Equal("Restart to update (v10.20.30)", TruncationTip.FullTextIfTruncated(row));
+            var classic = theme == Bevel.Core.ThemeIds.Industrial1999;
+            var row = content.GetVisualDescendants().OfType<Control>()
+                .Single(c => c.Name == (classic ? "RestartItem" : "Blue2001RestartButton"));
+            Assert.True(row.IsEffectivelyVisible);
+            Assert.Null(TruncationTip.FullTextIfTruncated(row));
+            var label = row.GetVisualDescendants().OfType<TextBlock>().Single(t => t.Text?.Contains("10.20.30") == true);
+            Assert.Single(label.TextLayout.TextLines);
+            var expected = $"Restart to update Bevel from v{BevelVersion.Display} to v10.20.30";
+            Assert.Equal(expected, ToolTip.GetTip(row));
+            Assert.Equal(expected, Avalonia.Automation.AutomationProperties.GetHelpText(row));
+
+            var columns = menu.FindControl<Grid>("Blue2001Columns")!;
+            double left = columns.ColumnDefinitions[0].ActualWidth;
+            if (!classic)
+            {
+                Assert.True(columns.ColumnDefinitions[1].ActualWidth > 158);
+                Assert.True(menu.Blue2001UpdateBadgeVisible);
+            }
+
+            ToolTip.SetShowDelay(row, 0);
+            window.MouseMove(row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value);
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(ToolTip.GetIsOpen(row), $"Hover failed on {theme}");
+            window.MouseMove(new Point(2, 2));
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(ToolTip.GetIsOpen(row));
 
             row.Focus(NavigationMethod.Directional);
             Dispatcher.UIThread.RunJobs();
-            Assert.True(ToolTip.GetIsOpen(row));
-            Assert.Equal("Restart to update (v10.20.30)", ToolTip.GetTip(row));
+            Assert.True(ToolTip.GetIsOpen(row), $"Keyboard failed on {theme}");
 
-            window.Close();
-            host.Close();
+            ready = false;
+            await menu.RefreshUpdateBadgeAsync();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Null(ToolTip.GetTip(row));
+            Assert.False(ToolTip.GetIsOpen(row));
+            if (!classic)
+            {
+                Assert.Equal(158, columns.ColumnDefinitions[1].ActualWidth);
+                Assert.Equal(left, columns.ColumnDefinitions[0].ActualWidth);
+
+                // On a narrow display only grow to the available width, then wrap the label.
+                var normalWidth = window.Bounds.Width;
+                menu.MenuPopupControl.MaxWidth = normalWidth + 20;
+                ready = true;
+                await menu.RefreshUpdateBadgeAsync();
+                Dispatcher.UIThread.RunJobs();
+                Assert.Equal(normalWidth + 20, window.Bounds.Width);
+                Assert.Equal(left, columns.ColumnDefinitions[0].ActualWidth);
+                Assert.True(label.TextLayout.TextLines.Count > 1);
+                Assert.False(TruncationTip.IsTruncated(label));
+            }
         }
         finally
         {
-            TruncationTip.OpenDelay = saved;
-            Bevel.UI.ThemeService.Apply(Bevel.Core.ThemeIds.Industrial1999);
+            window.Close();
+            host.Close();
+            Bevel.UI.ThemeService.Apply(originalTheme);
         }
     }
 }

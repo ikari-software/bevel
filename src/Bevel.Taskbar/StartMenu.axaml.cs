@@ -35,7 +35,10 @@ public partial class StartMenu : UserControl
     private readonly Action _restart;
     private readonly Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;
     private readonly Action? _applyUpdate;
-    private bool _updateAvailable;
+    private readonly Action<string?>? _updateBadgeChanged;
+    private bool _refreshingUpdate;
+    private string? _updateVersion;
+    private readonly double _normalPlacesWidth;
     private readonly Action _openSettings;
     private readonly Action<VfsPath> _openFolder;
     private readonly Action _openSearch;
@@ -71,7 +74,8 @@ public partial class StartMenu : UserControl
         // bevel-ij3n: pull the core's update-availability answer when the menu opens.
         Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
         // bevel-ym0: apply the downloaded package and restart the shell.
-        Action? applyUpdate = null)
+        Action? applyUpdate = null,
+        Action<string?>? updateBadgeChanged = null)
     {
         InitializeComponent();
         _programsVm = programs;
@@ -104,6 +108,9 @@ public partial class StartMenu : UserControl
         _restart = restart ?? (() => { });
         _queryUpdate = queryUpdate;
         _applyUpdate = applyUpdate;
+        _updateBadgeChanged = updateBadgeChanged;
+        _normalPlacesWidth = Blue2001Columns.ColumnDefinitions[1].Width.Value;
+        Blue2001Layout.Loaded += (_, _) => SizeUpdateColumn();
         _openSettings = openSettings ?? (() => { });
         _openFolder = openFolder ?? (_ => { });
         _openSearch = openSearch ?? (() => { });
@@ -153,8 +160,8 @@ public partial class StartMenu : UserControl
         _searchInput.ClearSearch();   // every open starts on the unfiltered menu (bevel-cezo)
         _searchInput.WarmTabs();      // bevel-vtc6: hot tab cache before the first keystroke
         RefreshDesktopLabel();
-        RefreshUpdateBadge();         // bevel-ij3n: pull update availability, relabel Restart if newer
         MenuPopup.PlacementTarget = placementTarget;
+        _ = RefreshUpdateBadgeAsync();
         MenuPopup.IsOpen = true;
         // Move keyboard focus INTO the menu so arrow keys work immediately (bevel-vk4n). The popup is a
         // separate visual tree with its own TopLevel that only exists once open, so focusing is posted
@@ -647,34 +654,53 @@ public partial class StartMenu : UserControl
         RestartOrUpdate();
     }
 
-    /// <summary>bevel-ij3n: on menu open, ask the core whether an update is available. If so, relabel
-    /// the Restart item to "Restart to update (vX.Y.Z)" so the user knows a restart applies it.
-    /// Never throws — a failed query just leaves the default label.</summary>
-    private async void RefreshUpdateBadge()
+    /// <summary>One local IPC query feeds both menu layouts and the Start button. Only an already
+    /// downloaded package earns a restart offer. A disconnected core clears any stale offer.</summary>
+    internal async Task RefreshUpdateBadgeAsync()
     {
-        if (_queryUpdate is null) return;
+        if (_queryUpdate is null || _refreshingUpdate) return;
+        _refreshingUpdate = true;
+        string? version = null;
         try
         {
-            var (available, version, _) = await _queryUpdate();
-            _updateAvailable = available;
-
-            // Relabel both skins' restart entry. A not-yet-downloaded update still offers the action;
-            // the launcher downloads it before restarting (the core normally pre-downloads).
-            var classic = available && !string.IsNullOrEmpty(version)
-                ? $"Restart to _update (v{version})"
-                : "_Restart Bevel";
-            var luna = available && !string.IsNullOrEmpty(version)
-                ? $"Restart to update (v{version})"
-                : "Restart Bevel";
-            if (RestartItem is not null) RestartItem.Header = classic;
-            if (Blue2001RestartText is not null) Blue2001RestartText.Text = luna;
-            if (Blue2001UpdateBadge is not null) Blue2001UpdateBadge.IsVisible = available;
-
-            // The Start-button dot is driven by TaskbarView's own poll; this menu-open pass refreshes
-            // the labels. Whether the package is already downloaded only changes the latency, not the
-            // action: the launcher downloads it if it is not pending yet.
+            var state = await _queryUpdate();
+            if (state.Available && state.Ready && !string.IsNullOrWhiteSpace(state.Version))
+                version = state.Version;
         }
-        catch { /* update check failure must never break the menu */ }
+        catch { /* the core may be restarting */ }
+        finally { _refreshingUpdate = false; }
+
+        if (_updateVersion == version) return;
+        _updateVersion = version;
+        RestartItem.Header = version is null ? "_Restart Bevel" : $"Restart to _update (v{version})";
+        Blue2001RestartText.Text = version is null ? "Restart Bevel" : $"Restart to update (v{version})";
+        Blue2001UpdateBadge.IsVisible = version is not null;
+        UpdateTip.Set(RestartItem, version);
+        UpdateTip.Set(Blue2001RestartButton, version);
+        _updateBadgeChanged?.Invoke(version);
+        SizeUpdateColumn();
+    }
+
+    private void SizeUpdateColumn()
+    {
+        if (!Blue2001Layout.IsVisible || !Blue2001Layout.IsLoaded) return;
+        // Width remains the theme's unmodified dynamic resource. Increase the right column and
+        // the panel minimum by the same amount, preserving the width of pinned apps on the left.
+        var normalWidth = Blue2001Layout.Width;
+        var available = MenuPopup.MaxWidth;
+        if (MenuPopup.PlacementTarget is { } anchor
+            && TopLevel.GetTopLevel(anchor)?.Screens?.ScreenFromVisual(anchor) is { } screen)
+            available = Math.Min(available, Math.Floor(screen.WorkingArea.Width / screen.Scaling));
+        Blue2001Layout.MaxWidth = available;
+        var extra = 0d;
+        if (_updateVersion is not null && double.IsFinite(normalWidth))
+        {
+            Blue2001RestartButton.Measure(Size.Infinity);
+            var needed = Math.Ceiling(Blue2001RestartButton.DesiredSize.Width) - _normalPlacesWidth;
+            extra = Math.Clamp(needed, 0, Math.Max(0, available - normalWidth));
+        }
+        Blue2001Columns.ColumnDefinitions[1].Width = new GridLength(_normalPlacesWidth + extra);
+        Blue2001Layout.MinWidth = extra > 0 ? normalWidth + extra : 0;
     }
 
     /// <summary>Test seam (bevel-ij3n): the labels both skins show for the restart/update entry.</summary>
@@ -686,7 +712,7 @@ public partial class StartMenu : UserControl
     /// is the normal shell restart.</summary>
     private void RestartOrUpdate()
     {
-        if (_updateAvailable && _applyUpdate is not null) _applyUpdate();
+        if (_updateVersion is not null) _applyUpdate?.Invoke();
         else _restart();
     }
 

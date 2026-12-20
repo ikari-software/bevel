@@ -63,6 +63,31 @@ public sealed class SettingsMigrationTests : IDisposable
         Assert.Equal("Always", root.GetProperty("taskbarGrouping").GetString());
     }
 
+    [Theory]
+    [InlineData(null, null, 30)]
+    [InlineData(8, null, 30)]
+    [InlineData(2, null, 120)]
+    [InlineData(int.MaxValue, null, 10080)]
+    [InlineData(1, 45, 45)]
+    public async Task Updates_default_to_half_an_hour_and_keep_custom_cadence_and_opt_out(
+        int? hours, int? minutes, int expected)
+    {
+        var old = new Dictionary<string, object> { ["schemaVersion"] = 2, ["updateFeedUrl"] = "" };
+        if (hours.HasValue) old["updateCheckIntervalHours"] = hours.Value;
+        if (minutes.HasValue) old["updateCheckIntervalMinutes"] = minutes.Value;
+        SeedLegacyJson(JsonSerializer.Serialize(old));
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        Assert.Equal(expected, service.Current.UpdateCheckIntervalMinutes);
+        Assert.Empty(service.Current.UpdateFeedUrl);
+        await service.SaveAsync();
+
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.False(doc.RootElement.TryGetProperty("updateCheckIntervalHours", out _));
+        Assert.Equal(expected != 30, doc.RootElement.TryGetProperty("updateCheckIntervalMinutes", out _));
+        Assert.Equal(expected, SettingsService.ProjectBlob(ExportedBlob()).Settings.UpdateCheckIntervalMinutes);
+    }
+
     [Fact]
     public async Task Filer_folders_open_true_migrates_to_the_folders_bar()
     {
@@ -74,7 +99,7 @@ public sealed class SettingsMigrationTests : IDisposable
 
         Assert.Equal("Folders", service.Current.FilerBar);
         using var doc = JsonDocument.Parse(ExportedBlob());
-        Assert.Equal(2, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(SettingsService.CurrentSchemaVersion, doc.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.Equal("Folders", doc.RootElement.GetProperty("filerBar").GetString());
         Assert.False(doc.RootElement.TryGetProperty("filerFoldersOpen", out _));
     }
