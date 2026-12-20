@@ -1,4 +1,3 @@
-using Bevel.Core;
 using Xunit;
 
 namespace Bevel.Core.Tests;

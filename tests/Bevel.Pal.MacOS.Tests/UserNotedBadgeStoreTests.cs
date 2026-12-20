@@ -1,4 +1,3 @@
-using Bevel.Pal.MacOS;
 using Microsoft.Data.Sqlite;
 using Xunit;
 

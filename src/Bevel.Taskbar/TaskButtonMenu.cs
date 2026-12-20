@@ -1,6 +1,3 @@
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows.Input;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
@@ -349,7 +346,7 @@ public static class TaskButtonMenu
             Height = 12,
             CornerRadius = new Avalonia.CornerRadius(2),
             Background = new Avalonia.Media.SolidColorBrush(color),
-            BorderBrush = Avalonia.Application.Current?.FindResource("Bevel.Brush.ButtonShadow") as Avalonia.Media.IBrush
+            BorderBrush = Avalonia.Application.Current?.FindResource(Bevel.UI.ThemeTokens.BrushButtonShadow) as Avalonia.Media.IBrush
                 ?? Avalonia.Media.Brushes.Gray,
             BorderThickness = new Avalonia.Thickness(1),
         };

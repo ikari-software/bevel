@@ -1,7 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.Components;
 using Bevel.FileManager.FileOperations;
 using Xunit;

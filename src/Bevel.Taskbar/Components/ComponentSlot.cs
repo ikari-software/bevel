@@ -76,7 +76,7 @@ public sealed class ComponentSlot
             // Visible, and themed — never a hardcoded colour. Bevel.Brush.ButtonShadow is the
             // existing sunken-edge token, so the placeholder reads as a recess in the bar.
             BorderThickness = new Avalonia.Thickness(1),
-            [!Border.BorderBrushProperty] = new DynamicResourceExtension("Bevel.Brush.ButtonShadow"),
+            [!Border.BorderBrushProperty] = new DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonShadow),
             [!Border.BackgroundProperty] = new DynamicResourceExtension("Bevel.Brush.TrayWell"),
             // Tab-reachable, so a keyboard user can discover the failure and read its tooltip.
             Focusable = true,

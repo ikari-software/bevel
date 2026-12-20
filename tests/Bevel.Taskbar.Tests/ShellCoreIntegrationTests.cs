@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using Bevel.App.ShellCore;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -29,13 +30,8 @@ public sealed class ShellCoreIntegrationTests
 
     private static string NewConfigDir() => Path.Combine(Path.GetTempPath(), $"bvlset-{Guid.NewGuid():N}");
 
-    private static async Task WaitFor(Func<bool> condition, string because)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (!condition() && DateTime.UtcNow < deadline)
-            await Task.Delay(15);
-        Assert.True(condition(), because);
-    }
+    private static Task WaitFor(Func<bool> condition, string because)
+        => Settle.UntilAsync(condition, because, Timeout);
 
     private static ForeignWindow Win(string id, string title, bool focused = false) =>
         new(new ForeignWindowId(id), title, AppId: "com.example." + id, IsMinimized: false,

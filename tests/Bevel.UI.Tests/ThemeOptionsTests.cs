@@ -2,7 +2,6 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
-using Bevel.UI;
 using Classic.Avalonia.Theme;
 using Xunit;
 

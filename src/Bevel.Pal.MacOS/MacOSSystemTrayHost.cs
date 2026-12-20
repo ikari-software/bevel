@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using Bevel.Ipc;
 using Bevel.Ipc.V1;
 using Bevel.Pal.Abstractions;
 using Grpc.Core;

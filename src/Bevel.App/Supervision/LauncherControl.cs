@@ -127,30 +127,7 @@ internal static class LauncherControl
     /// first byte is 1 (bevel-t48y: a verb handler may NACK with 0). Unsupervised or unreachable →
     /// false, so callers fall back to in-process behaviour — never a throw, never a long block.</summary>
     private static bool TrySendPayload(ReadOnlyMemory<byte> payload)
-    {
-        var socketPath = Environment.GetEnvironmentVariable(SocketEnv);
-        var token = Environment.GetEnvironmentVariable(TokenEnv);
-        if (string.IsNullOrEmpty(socketPath) || string.IsNullOrEmpty(token))
-            return false;
-
-        try
-        {
-            var nonce = Convert.FromHexString(token);
-            // Task.Run detaches from any UI SynchronizationContext so the blocking wait can't deadlock.
-            return Task.Run(async () =>
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await using var client = new UdsMessageClient(socketPath, nonce, "launcher");
-                await client.ConnectAsync(cts.Token).ConfigureAwait(false);
-                var reply = await client.RequestAsync(payload.ToArray(), cts.Token).ConfigureAwait(false);
-                return reply.Length >= 1 && reply[0] == 1;
-            }).GetAwaiter().GetResult();
-        }
-        catch
-        {
-            return false; // launcher gone / socket stale — caller falls back to in-process behaviour
-        }
-    }
+        => SendRaw(payload) is { Length: >= 1 } reply && reply[0] == 1;
 
     /// <summary>
     /// Child side: ask the launcher whether the desktop child is currently supervised/running.
@@ -161,27 +138,34 @@ internal static class LauncherControl
     /// caller for up to the timeout, so callers on the UI thread MUST invoke this off the UI thread.
     /// </summary>
     public static bool? QueryDesktopRunning()
+        => SendRaw(new[] { (byte)Command.QueryDesktop }) is { } reply ? reply.Length >= 1 && reply[0] == 1 : null;
+
+    /// <summary>Sends <paramref name="payload"/> over the launcher's control socket and returns the reply,
+    /// or null when unsupervised (no control env) or the launcher is unreachable (gone, stale socket, the
+    /// 3 s bound) — never a throw. Runs the exchange on a pool thread, so the blocking wait cannot deadlock
+    /// on a UI SynchronizationContext, but the caller still blocks for up to the bound.</summary>
+    private static byte[]? SendRaw(ReadOnlyMemory<byte> payload)
     {
         var socketPath = Environment.GetEnvironmentVariable(SocketEnv);
         var token = Environment.GetEnvironmentVariable(TokenEnv);
         if (string.IsNullOrEmpty(socketPath) || string.IsNullOrEmpty(token))
-            return null; // unsupervised (all-in-one / no launcher) — caller degrades to a default
+            return null;
 
         try
         {
             var nonce = Convert.FromHexString(token);
+            // Task.Run detaches from any UI SynchronizationContext so the blocking wait can't deadlock.
             return Task.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 await using var client = new UdsMessageClient(socketPath, nonce, "launcher");
                 await client.ConnectAsync(cts.Token).ConfigureAwait(false);
-                var reply = await client.RequestAsync(new[] { (byte)Command.QueryDesktop }, cts.Token).ConfigureAwait(false);
-                return (bool?)(reply.Length >= 1 && reply[0] == 1);
+                return await client.RequestAsync(payload, cts.Token).ConfigureAwait(false);
             }).GetAwaiter().GetResult();
         }
         catch
         {
-            return null; // launcher gone / socket stale — treat as "unknown", caller shows the default label
+            return null; // launcher gone / socket stale — each caller's fallback applies
         }
     }
 }

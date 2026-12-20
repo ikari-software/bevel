@@ -1,6 +1,4 @@
-using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Bevel.Core;
@@ -36,7 +34,7 @@ public class RenderBlue2001StartMenuTest
             var vm = new StartMenuViewModel(model);
             Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
-            var menu = new StartMenu(null, null, programs: vm);
+            var menu = new StartMenu(programs: vm);
 
             // A button hosted in a window gives OpenAsync a valid placement target; opening runs the
             // theme-based layout selection (Luna visible, pinned column bound) before we detach.
@@ -105,7 +103,7 @@ public class RenderBlue2001StartMenuTest
             var vm = new StartMenuViewModel(model);
             Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 2, "2 programs to load");
 
-            var menu = new StartMenu(null, null, programs: vm);
+            var menu = new StartMenu(programs: vm);
             var button = new Button();
             var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
             host.Show();

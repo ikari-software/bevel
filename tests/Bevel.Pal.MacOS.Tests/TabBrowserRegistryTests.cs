@@ -1,4 +1,3 @@
-using Bevel.Pal.MacOS;
 using Xunit;
 
 namespace Bevel.Pal.MacOS.Tests;

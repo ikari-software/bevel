@@ -5,7 +5,6 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
-using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;

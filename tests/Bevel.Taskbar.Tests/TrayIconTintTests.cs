@@ -3,8 +3,6 @@ using Avalonia;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Avalonia.Platform;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

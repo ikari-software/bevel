@@ -1,7 +1,6 @@
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
 using Bevel.Pal.Abstractions;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

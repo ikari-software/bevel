@@ -1,5 +1,4 @@
 using Avalonia.Controls;
-using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Bevel.Core;
@@ -36,7 +35,7 @@ public class RenderStartMenuSearchTest
             model.StartProgramsAsync();
             Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
-            var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+            var menu = new StartMenu(programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
             var placement = new Window { SystemDecorations = SystemDecorations.None, Content = button };
             placement.Show();

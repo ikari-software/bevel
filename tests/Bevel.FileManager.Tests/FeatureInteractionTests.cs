@@ -1,18 +1,13 @@
 using System.Collections;
-using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
-using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.Components;
 using Bevel.FileManager.FileOperations;
 using Xunit;
@@ -184,28 +179,6 @@ public sealed class FeatureInteractionTests : IDisposable
             Assert.Equal(expected, (int)Field(restored, "_leftPaneWidth")!);
         }
         finally { Directory.Delete(cfg, recursive: true); }
-    }
-
-    // ── History ───────────────────────────────────────────────────────────
-    [AvaloniaFact]
-    public void History_flyout_lists_visited_folders_current_is_bold_and_clicking_jumps()
-    {
-        var (win, controller, _) = BuildWindow(_dir);
-        controller.NavigateTo(new VfsPath("file", _sub));         // history now includes _dir then _sub
-        DispatcherPump.PumpUntil(() => Rows(win).SequenceEqual(new[] { "deep-apple.txt" }));
-
-        var flyout = (MenuFlyout)Call(win, "BuildHistoryFlyout")!;
-        var items = flyout.Items.Cast<MenuItem>().ToList();
-
-        Assert.True(items.Count >= 2);
-        Assert.Equal(FontWeight.Bold, items[^1].FontWeight);      // current directory (sub) is bold
-        Assert.All(items.Take(items.Count - 1), i => Assert.Equal(FontWeight.Normal, i.FontWeight));
-
-        var dirLabel = new VfsPath("file", _dir).FileName;
-        var dirItem = items.Single(i => (string)i.Header! == dirLabel);
-        dirItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-
-        Assert.Equal(_dir, controller.CurrentDirectory.Value);    // jumped back to _dir
     }
 
     // ── New Window ─────────────────────────────────────────────────────────

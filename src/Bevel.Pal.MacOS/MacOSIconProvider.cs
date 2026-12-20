@@ -81,16 +81,7 @@ public sealed class MacOSIconProvider : IIconProvider
             if (cgImage == IntPtr.Zero)
                 return null;
 
-            var colorSpace = CGColorSpaceCreateDeviceRGB();
-            if (colorSpace == IntPtr.Zero)
-                return null;
-
-            // AlphaPremultipliedFirst (2) | ByteOrder32Little (2<<12): B,G,R,A in memory,
-            // premultiplied — matches Avalonia's Bgra8888 + AlphaFormat.Premul.
-            const uint bitmapInfo = 2u | (2u << 12);
-            var ctx = CGBitmapContextCreate(
-                IntPtr.Zero, (nuint)size, (nuint)size, 8, (nuint)(size * 4), colorSpace, bitmapInfo);
-            CGColorSpaceRelease(colorSpace);
+            var ctx = CreateBgraPremulContext(size, size);
             if (ctx == IntPtr.Zero)
                 return null;
 

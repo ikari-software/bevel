@@ -5,7 +5,6 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.LogicalTree;
-using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.Components;

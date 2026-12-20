@@ -1,5 +1,4 @@
 using Bevel.Core;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

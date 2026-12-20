@@ -84,7 +84,7 @@ public sealed class VirtualizingWrapPanelTests
     [AvaloniaFact]
     public void RightToLeft_mirrors_horizontal_placement()
     {
-        var (_, p, items) = Host(3, 80, 60, Orientation.Horizontal, 320, 1000, rtl: true);
+        var (_, _, items) = Host(3, 80, 60, Orientation.Horizontal, 320, 1000, rtl: true);
 
         // First item hugs the right edge; subsequent items march leftward.
         Assert.Equal(320 - 80, items.ContainerFromIndex(0)!.Bounds.X);   // rightmost slot

@@ -1,8 +1,6 @@
 using System.Reactive.Linq;
 using Avalonia.Controls;
 using Avalonia.Input;
-using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.Components;
@@ -63,9 +61,6 @@ public partial class FileManagerWindow : BevelWindow
     private readonly Dispatcher _uiDispatcher = Dispatcher.UIThread;
     private IDisposable? _watcherSubscription;
     private CancellationTokenSource? _watcherDebounceCts;
-
-    private static VfsPath HomePath =>
-        new("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 
     private VfsPath CurrentPath => _controller?.CurrentDirectory ?? VfsPath.Root("file");
 
@@ -154,8 +149,7 @@ public partial class FileManagerWindow : BevelWindow
         WireMenuBar();
 
         // Tab strip (bevel-6j9): New Tab / switch / close. Ctrl+T / Ctrl+W are wired in
-        // OnWindowKeyDown below; the MenuBar already carries a "New Tab" item (Ctrl+T) but
-        // exposes no public accessor for it yet — see FileManagerWindowFactory/MenuBar spec.
+        // OnWindowKeyDown below, and File > New Tab in WireMenuBar.
         TabStrip.NewTabRequested += NewTab;
         TabStrip.TabSelected += SwitchToTabId;
         TabStrip.TabCloseRequested += CloseTabId;
@@ -180,8 +174,6 @@ public partial class FileManagerWindow : BevelWindow
     private readonly FolderTreeView FolderTree = new();
     private readonly FavoritesBar _favoritesBar = new();
     private readonly HistoryBar _historyBar = new();
-    internal FavoritesBar FavoritesBarForTest => _favoritesBar;
-    internal HistoryBar HistoryBarForTest => _historyBar;
     private readonly Dictionary<FilerBarKind, MenuItem> _barMenuItems = new();
     /// <summary>The one SearchPane; hosted by the Search bar (bevel-o6cc child 4). Kept as a field
     /// so existing tests and the window's search code have the same seam as before.</summary>
@@ -271,7 +263,7 @@ public partial class FileManagerWindow : BevelWindow
         var ct = _searchCts.Token;
 
         SearchPane.SetStatus("Searching...");
-        var results = new List<IVfsNode>();
+        var resultCount = 0;
         ItemView.ResetItems();
         var batch = new List<IVfsNode>(64);
         try
@@ -281,7 +273,7 @@ public partial class FileManagerWindow : BevelWindow
                 // A match already in flight when the search was cancelled (pane closed, new query,
                 // navigation) must not paint: it would replace the refreshed listing with stale results.
                 if (ct.IsCancellationRequested) return;
-                results.Add(node);
+                resultCount++;
                 batch.Add(node);
                 if (batch.Count == 64)
                 {
@@ -293,7 +285,7 @@ public partial class FileManagerWindow : BevelWindow
         catch (OperationCanceledException) { return; }
         if (ct.IsCancellationRequested) return;
         if (batch.Count > 0) ItemView.AddItems(batch.ToArray());
-        SearchPane.SetResultCount(results.Count);
+        SearchPane.SetResultCount(resultCount);
     }
 
     private bool _infoPaneOff;
@@ -312,11 +304,15 @@ public partial class FileManagerWindow : BevelWindow
         // Clamp a persisted width against the live window so a value saved in a wide window can't crush the
         // item view in a narrower one. Bounds is 0 before the first layout — skip until it has been measured.
         if (ContentGrid.Bounds.Width > 0)
-            _leftPaneWidth = System.Math.Clamp(_leftPaneWidth, LeftPaneMinWidth,
-                System.Math.Max(LeftPaneMinWidth, (int)ContentGrid.Bounds.Width - MinItemViewWidth));
+            _leftPaneWidth = System.Math.Clamp(_leftPaneWidth, LeftPaneMinWidth, MaxLeftPaneWidth());
         ContentGrid.ColumnDefinitions[0].Width = showLeft ? new GridLength(_leftPaneWidth) : new GridLength(0);
         ContentGrid.ColumnDefinitions[1].Width = showLeft ? new GridLength(4) : new GridLength(0);
     }
+
+    /// <summary>The widest the left pane may get: a usable item view stays on the right, and the result
+    /// is never below the pane minimum.</summary>
+    private int MaxLeftPaneWidth()
+        => System.Math.Max(LeftPaneMinWidth, (int)ContentGrid.Bounds.Width - MinItemViewWidth);
 
     private void OnSplitterPressed(object? sender, Avalonia.Input.PointerPressedEventArgs e)
     {
@@ -330,9 +326,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         if (!_draggingSplitter) return;
         var delta = e.GetPosition(ContentGrid).X - _dragStartX;
-        // Keep a usable item view on the right, and never below the pane minimum.
-        var max = System.Math.Max(LeftPaneMinWidth, (int)ContentGrid.Bounds.Width - MinItemViewWidth);
-        _leftPaneWidth = System.Math.Clamp(_dragStartWidth + (int)delta, LeftPaneMinWidth, max);
+        _leftPaneWidth = System.Math.Clamp(_dragStartWidth + (int)delta, LeftPaneMinWidth, MaxLeftPaneWidth());
         ContentGrid.ColumnDefinitions[0].Width = new GridLength(_leftPaneWidth);
     }
 
@@ -428,7 +422,7 @@ public partial class FileManagerWindow : BevelWindow
         MenuBar.GoBack.Click += (_, _) => _controller?.GoBack();
         MenuBar.GoForward.Click += (_, _) => _controller?.GoForward();
         MenuBar.GoUp.Click += (_, _) => _controller?.GoUp();
-        MenuBar.GoHome.Click += (_, _) => NavigateTo(HomePath);
+        MenuBar.GoHome.Click += (_, _) => NavigateTo(VfsPath.Home);
         MenuBar.GoMyComputer.Click += (_, _) => NavigateTo(VfsPath.Root("computer"));
 
         // Favorites (bevel-4pgk): the saved list rebuilds every time the submenu opens.
@@ -487,7 +481,7 @@ public partial class FileManagerWindow : BevelWindow
     /// second nav superseded it (bevel-hvce). Passing the start dir here fires a single load.</summary>
     public void SetController(FileManagerController controller, VfsPath? startDirectory)
     {
-        var start = startDirectory ?? HomePath;
+        var start = startDirectory ?? VfsPath.Home;
         var stripId = TabStrip.AddTab(LabelFor(start));
         var session = new TabSession { Controller = controller, StripId = stripId };
         _tabs.Add(session);
@@ -516,13 +510,12 @@ public partial class FileManagerWindow : BevelWindow
     /// history, selection, clipboard, and undo stack — mirroring FileManagerWindowFactory's
     /// per-window construction. Uses <see cref="Bevel.FileManager.FileOperations.DefaultConflictHandler"/>
     /// directly (the same concrete handler the app's DI container registers today) since the
-    /// window has no other seam to obtain one; see the INTEGRATION note for a future
-    /// SetConflictHandler hook if that ever needs to vary per window.
+    /// window has no other seam to obtain one.
     /// </summary>
     public void NewTab()
     {
         if (_vfsRoot is null) return;
-        var startDir = _activeTab?.Controller.CurrentDirectory ?? HomePath;
+        var startDir = _activeTab?.Controller.CurrentDirectory ?? VfsPath.Home;
 
         var fileOps = new FileOperationService(_vfsRoot, new DefaultConflictHandler());
         var controller = new FileManagerController(_vfsRoot, fileOps);
@@ -666,8 +659,7 @@ public partial class FileManagerWindow : BevelWindow
     }
 
     private void SetTreeRoot(VfsRoot root)
-        => FolderTree.SetRoot(root,
-            () => new EnumerateOptions { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false });
+        => FolderTree.SetRoot(root, CurrentEnumerateOptions);
 
     /// <summary>Lazily populates a tree node's folder children on first expand. The listing is read on
     /// the pool (<see cref="VfsBatchReader"/> via <see cref="FolderTreeLoader"/>) and lands here one
@@ -677,8 +669,7 @@ public partial class FileManagerWindow : BevelWindow
     internal Task ExpandTreeNodeAsync(TreeViewItem node)
     {
         if (_vfsRoot is null) return Task.CompletedTask;
-        var options = new EnumerateOptions { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };
-        return FolderTreeView.ExpandNodeAsync(node, _vfsRoot, options, onCreate: null,
+        return FolderTreeView.ExpandNodeAsync(node, _vfsRoot, CurrentEnumerateOptions(), onCreate: null,
             _treeCts?.Token ?? CancellationToken.None);
     }
 
@@ -733,12 +724,18 @@ public partial class FileManagerWindow : BevelWindow
             _ = OpenFileAsync(local!);
     }
 
-    private async System.Threading.Tasks.Task OpenFileAsync(string localPath)
+    private System.Threading.Tasks.Task OpenFileAsync(string localPath)
+        => RunOpenerAsync("Cannot Open File", o => o.OpenPathAsync(localPath));
+
+    /// <summary>Runs one file-opener call, reporting a failure in a message box titled
+    /// <paramref name="errorTitle"/>.</summary>
+    private async System.Threading.Tasks.Task RunOpenerAsync(
+        string errorTitle, Func<Bevel.Pal.Abstractions.IFileOpener, System.Threading.Tasks.Task> call)
     {
-        try { await _fileOpener!.OpenPathAsync(localPath); }
+        try { await call(_fileOpener!); }
         catch (Exception ex)
         {
-            await new Components.MessageDialog("Cannot Open File", ex.Message).ShowDialog(this);
+            await new Components.MessageDialog(errorTitle, ex.Message).ShowDialog(this);
         }
     }
 
@@ -753,14 +750,8 @@ public partial class FileManagerWindow : BevelWindow
             _ = PreviewFileAsync(local!);
     }
 
-    private async System.Threading.Tasks.Task PreviewFileAsync(string localPath)
-    {
-        try { await _fileOpener!.PreviewAsync(localPath); }
-        catch (Exception ex)
-        {
-            await new Components.MessageDialog("Cannot Preview", ex.Message).ShowDialog(this);
-        }
-    }
+    private System.Threading.Tasks.Task PreviewFileAsync(string localPath)
+        => RunOpenerAsync("Cannot Preview", o => o.PreviewAsync(localPath));
 
     /// <summary>Resolves a VFS path to the on-disk path the local file opener needs (the provider's
     /// effective path, or a file-scheme path's own value), or null when it maps to nothing native.</summary>
@@ -783,23 +774,11 @@ public partial class FileManagerWindow : BevelWindow
         return await _fileOpener.GetHandlersAsync(local!);
     }
 
-    private async System.Threading.Tasks.Task OpenWithAsync(string localPath, string appPath)
-    {
-        try { await _fileOpener!.OpenWithAsync(localPath, appPath); }
-        catch (Exception ex)
-        {
-            await new Components.MessageDialog("Cannot Open File", ex.Message).ShowDialog(this);
-        }
-    }
+    private System.Threading.Tasks.Task OpenWithAsync(string localPath, string appPath)
+        => RunOpenerAsync("Cannot Open File", o => o.OpenWithAsync(localPath, appPath));
 
-    private async System.Threading.Tasks.Task RevealAsync(string localPath)
-    {
-        try { await _fileOpener!.RevealAsync(localPath); }
-        catch (Exception ex)
-        {
-            await new Components.MessageDialog("Cannot Reveal", ex.Message).ShowDialog(this);
-        }
-    }
+    private System.Threading.Tasks.Task RevealAsync(string localPath)
+        => RunOpenerAsync("Cannot Reveal", o => o.RevealAsync(localPath));
 
     // ── Navigation (thin delegators to the controller) ─────────────────
 
@@ -909,7 +888,6 @@ public partial class FileManagerWindow : BevelWindow
         {
             System.Diagnostics.Trace.TraceWarning($"favorite rename failed: {ex.GetType().Name}: {ex.Message}");
         }
-        _favoritesBar.Refresh();
         RefreshFavorites();
         _controller.Refresh();
     }
@@ -973,18 +951,48 @@ public partial class FileManagerWindow : BevelWindow
     private const int UiCoalesceRows = 8192;
     private const int UiFlushBudgetMs = 16;
 
+    /// <summary>Cancels the listing in flight and starts a new one's token. The superseded source is disposed:
+    /// it was leaked per navigation (ce-review).</summary>
+    private CancellationToken NewEnumerationToken()
+    {
+        _enumerateCts?.Cancel();
+        _enumerateCts?.Dispose();
+        _enumerateCts = new CancellationTokenSource();
+        return _enumerateCts.Token;
+    }
+
     private EnumerateOptions CurrentEnumerateOptions()
         => new() { IncludeHidden = _settings?.Current.ShowHiddenFiles ?? false };
+
+    /// <summary>The listing failures a load reports in the status bar instead of letting them escape its
+    /// async-void caller and crash the process (bevel-y67f): a protected directory, a path (typed into the
+    /// address bar, or on an ejected volume) that no longer exists, or an I/O failure mid-enumeration.</summary>
+    private static bool IsListingFault(System.Exception ex) =>
+        ex is System.UnauthorizedAccessException
+           or System.IO.DirectoryNotFoundException
+           or System.IO.FileNotFoundException
+           or System.IO.IOException
+           or System.Security.SecurityException;
+
+    /// <summary>Says why the listing failed — unless the load was superseded: its message would land on
+    /// the newer folder.</summary>
+    private void ReportListingFault(System.Exception ex, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return;
+        StatusBar.ShowMessage(ex switch
+        {
+            System.UnauthorizedAccessException => "Access is denied.",
+            System.IO.DirectoryNotFoundException or System.IO.FileNotFoundException => "This folder no longer exists.",
+            _ => "This folder can't be opened.",
+        });
+    }
 
     private async System.Threading.Tasks.Task LoadDirectory(VfsPath path)
     {
         if (_vfsRoot is null) return;
 
         _loadedPath = path;
-        _enumerateCts?.Cancel();
-        _enumerateCts?.Dispose();   // the superseded source was leaked per navigation (ce-review)
-        _enumerateCts = new CancellationTokenSource();
-        var ct = _enumerateCts.Token;
+        var ct = NewEnumerationToken();
 
         ItemView.ResetItems();
         StatusBar.UpdateObjectCount(0);
@@ -1090,24 +1098,9 @@ public partial class FileManagerWindow : BevelWindow
                 // instead of silently emptying the list (bevel-lkib).
                 StatusBar.ShowMessage("This location isn't available.");
             }
-            catch (System.Exception ex) when (
-                ex is System.UnauthorizedAccessException
-                   or System.IO.DirectoryNotFoundException
-                   or System.IO.FileNotFoundException
-                   or System.IO.IOException
-                   or System.Security.SecurityException)
+            catch (System.Exception ex) when (IsListingFault(ex))
             {
-                // A protected directory, a path typed into the address bar that no longer exists, or
-                // an I/O failure mid-enumeration. Surface it in the status bar instead of letting it
-                // escape LoadDirectory's async void caller and crash the process (bevel-y67f).
-                // Not for a superseded load, though: its message would land on the newer folder.
-                if (!ct.IsCancellationRequested)
-                    StatusBar.ShowMessage(ex switch
-                    {
-                        System.UnauthorizedAccessException => "Access is denied.",
-                        System.IO.DirectoryNotFoundException or System.IO.FileNotFoundException => "This folder no longer exists.",
-                        _ => "This folder can't be opened.",
-                    });
+                ReportListingFault(ex, ct);
             }
 
             ct.ThrowIfCancellationRequested();
@@ -1134,10 +1127,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         _infoPath = path;
         _infoCount = count;
-        var name = path.Scheme == "computer" ? "My Computer"
-            : path.IsRoot ? path.Scheme.ToUpperInvariant()
-            : path.FileName;
-        InfoPane.Title = name;
+        InfoPane.Title = LabelFor(path);
         InfoPane.Description = path.Scheme switch
         {
             "computer" => "Displays the drives and folders on your computer.",
@@ -1155,7 +1145,7 @@ public partial class FileManagerWindow : BevelWindow
     private void RefreshInfoPaneLinks()
     {
         InfoPane.ClearLinks();
-        InfoPane.AddLink("My Documents", () => NavigateTo(HomePath));
+        InfoPane.AddLink("My Documents", () => NavigateTo(VfsPath.Home));
         InfoPane.AddLink("My Computer", () => NavigateTo(VfsPath.Root("computer")));
         foreach (var fav in _settings?.Current.FilerFavorites ?? Array.Empty<string>())
         {
@@ -1290,31 +1280,6 @@ public partial class FileManagerWindow : BevelWindow
         try { await _controller.NewFileAsync(); }
         catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"New file failed: {ex.Message}"); }
         finally { _controller.Refresh(); }
-    }
-
-    /// <summary>Drop a MenuFlyout of the navigation history under the History button; clicking
-    /// an entry jumps there without corrupting the stack (see FileManagerController.JumpToHistory).</summary>
-    private void ShowHistoryFlyout(Control anchor) => BuildHistoryFlyout()?.ShowAt(anchor);
-
-    /// <summary>Builds the History dropdown from the controller's visited-folder list (current
-    /// one bold); each item jumps there via JumpToHistory. Separated from ShowAt so it can be
-    /// unit-tested without a rendered anchor. Null when there's no controller.</summary>
-    private MenuFlyout? BuildHistoryFlyout()
-    {
-        if (_controller is null) return null;
-        var flyout = new MenuFlyout { Placement = PlacementMode.BottomEdgeAlignedLeft };
-        foreach (var entry in _controller.HistoryMenu)
-        {
-            var item = new MenuItem
-            {
-                Header = entry.Label,
-                FontWeight = entry.Index == _controller.HistoryPosition ? FontWeight.Bold : FontWeight.Normal,
-            };
-            var idx = entry.Index;
-            item.Click += (_, _) => _controller.JumpToHistory(idx);
-            flyout.Items.Add(item);
-        }
-        return flyout;
     }
 
     // File > Move To / Copy To Folder: pick a destination via the Browse-For-Folder dialog,
@@ -1737,10 +1702,7 @@ public partial class FileManagerWindow : BevelWindow
         if (_vfsRoot is null) return;
         if (!ItemView.HasItems) { await LoadDirectory(path); return; }
 
-        _enumerateCts?.Cancel();
-        _enumerateCts?.Dispose();
-        _enumerateCts = new CancellationTokenSource();
-        var ct = _enumerateCts.Token;
+        var ct = NewEnumerationToken();
 
         // A diff needs the complete new set, so buffer every batch; the read itself runs on the pool
         // (bevel-so27) and only the cheap append resumes here.
@@ -1763,24 +1725,11 @@ public partial class FileManagerWindow : BevelWindow
             // Unknown scheme — surface it instead of a silent empty list (bevel-lkib).
             StatusBar.ShowMessage("This location isn't available.");
         }
-        catch (System.Exception ex) when (
-            ex is System.UnauthorizedAccessException
-               or System.IO.DirectoryNotFoundException
-               or System.IO.FileNotFoundException
-               or System.IO.IOException
-               or System.Security.SecurityException)
+        catch (System.Exception ex) when (IsListingFault(ex))
         {
-            // Same guard LoadDirectory got in bevel-y67f, missing on this sibling path: a watcher
-            // reload / F5 after the folder's volume is ejected would otherwise escape this async
-            // void and crash the process (ce-review: reliability, anchor 100). A superseded reload
-            // stays silent — its message would land on the newer listing.
-            if (!ct.IsCancellationRequested)
-                StatusBar.ShowMessage(ex switch
-                {
-                    System.UnauthorizedAccessException => "Access is denied.",
-                    System.IO.DirectoryNotFoundException or System.IO.FileNotFoundException => "This folder no longer exists.",
-                    _ => "This folder can't be opened.",
-                });
+            // Same guard as LoadDirectory (bevel-y67f): a watcher reload / F5 after the folder's volume is
+            // ejected would otherwise escape this async void and crash the process (ce-review: reliability).
+            ReportListingFault(ex, ct);
             return;
         }
 

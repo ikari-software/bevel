@@ -49,13 +49,8 @@ public sealed class CoreWindowTrafficTests
         new(new ForeignWindowId(id), title, "App", IsMinimized: false, IsFocused: false,
             Bounds: new PalRect(0, 0, 800, 600), IconPng: icon, BundleId: "com.example." + id);
 
-    private static async Task WaitFor(Func<bool> condition, string because)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (!condition() && DateTime.UtcNow < deadline)
-            await Task.Delay(15);
-        Assert.True(condition(), because);
-    }
+    private static Task WaitFor(Func<bool> condition, string because)
+        => Settle.UntilAsync(condition, because, Timeout);
 
     private sealed class Pal : TestPlatform
     {

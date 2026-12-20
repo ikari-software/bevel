@@ -3,7 +3,6 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using Bevel.Pal.Abstractions;
-using Bevel.Pal.Windows;
 using Xunit;
 
 namespace Bevel.Pal.Windows.Tests;

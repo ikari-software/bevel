@@ -271,16 +271,17 @@ public static class Blue2001VariantService
         _injected.Clear();
         _owner = res;
 
-        foreach (var s in Surfaces)
+        // Every override goes in through Put, so Clear() can take exactly these keys back out.
+        void Put(object key, object value)
         {
-            res[s.Key] = BuildBrush(s, xform, g, variant);
-            _injected.Add(s.Key);
-        }
-        foreach (var (key, hex) in ColorTokens)
-        {
-            res[key] = xform.Apply(Hex(hex));
+            res[key] = value;
             _injected.Add(key);
         }
+
+        foreach (var s in Surfaces)
+            Put(s.Key, BuildBrush(s, xform, g, variant));
+        foreach (var (key, hex) in ColorTokens)
+            Put(key, xform.Apply(Hex(hex)));
 
         // Selection highlight must stay saturated enough to read on the beige field for ALL variants — a
         // light variant's uniform lightening (Silver) lifts #316AC5 to ~L0.72, ghosting the selected radio
@@ -297,10 +298,8 @@ public static class Blue2001VariantService
         var barBase = xform.Apply(Hex("2054BE"));
         var onChrome = ToHsl(barBase).L > 0.52 ? Hex("16171F") : Hex("EAF2FF");
         var onChromeBrush = new SolidColorBrush(onChrome);
-        res["Bevel.Brush.TrayText"] = onChromeBrush;           // tray arrows, clock, task-button + chevron text
-        _injected.Add("Bevel.Brush.TrayText");
-        res[Classic.CommonControls.SystemColors.ActiveCaptionTextBrushKey] = onChromeBrush;   // caption title
-        _injected.Add(Classic.CommonControls.SystemColors.ActiveCaptionTextBrushKey);
+        Put("Bevel.Brush.TrayText", onChromeBrush);           // tray arrows, clock, task-button + chevron text
+        Put(Classic.CommonControls.SystemColors.ActiveCaptionTextBrushKey, onChromeBrush);   // caption title
 
         // White specular sheen overlays for the glossy controls, scaled by the gloss axis: Gloss brings
         // back the strong wet "Royale" sheen the matte design dropped; Hybrid keeps the restrained sheen;
@@ -311,11 +310,9 @@ public static class Blue2001VariantService
             Blue2001Gloss.Gloss => ((byte)0xB0, (byte)0x34),
             _ => ((byte)0x60, (byte)0x14), // Hybrid (current)
         };
-        res["Blue2001.Brush.Gloss"] = VSheen((sheenTop, 0.0), (sheenMid, 0.5), ((byte)0x00, 1.0));
-        _injected.Add("Blue2001.Brush.Gloss");
+        Put("Blue2001.Brush.Gloss", VSheen((sheenTop, 0.0), (sheenMid, 0.5), ((byte)0x00, 1.0)));
         var capTop = g switch { Blue2001Gloss.Matte => (byte)0x28, Blue2001Gloss.Gloss => (byte)0xCE, _ => (byte)0xA0 };
-        res["Bevel.Brush.CaptionButtonGloss"] = VSheen((capTop, 0.0), ((byte)0x10, 1.0));
-        _injected.Add("Bevel.Brush.CaptionButtonGloss");
+        Put("Bevel.Brush.CaptionButtonGloss", VSheen((capTop, 0.0), ((byte)0x10, 1.0)));
 
         _appliedColor = color;
         _appliedGloss = gloss;

@@ -1,6 +1,5 @@
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;

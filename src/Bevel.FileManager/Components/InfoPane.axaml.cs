@@ -7,7 +7,6 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Bevel.Core;
 using Bevel.UI;
-using Bevel.UI.Blue2001;
 using ShapePath = Avalonia.Controls.Shapes.Path;
 
 namespace Bevel.FileManager.Components;

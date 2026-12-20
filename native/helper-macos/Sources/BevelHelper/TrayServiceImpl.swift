@@ -190,6 +190,25 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         _ = moveItemTargeted(windowID: windowID, pid: pid, to: dropPoint, targetWindowID: ctrlWin)
     }
 
+    /// The CGWindowList entry's bounds as a CGRect, when present and well-formed.
+    private func cgWindowFrame(_ w: [String: Any]) -> CGRect? {
+        guard let bd = w[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        return CGRect(dictionaryRepresentation: bd as CFDictionary)
+    }
+
+    /// Menu-bar band for status-item windows: pinned near the top, menu-bar-ish height, narrow.
+    /// (Distinct from AxTrayMerge.isInMenuBarBand.)
+    private func isStatusItemBand(_ r: CGRect) -> Bool {
+        r.origin.y <= 40 && r.height >= 8 && r.height <= 40 && r.width >= 8 && r.width <= 400
+    }
+
+    private func pixelRect(_ r: CGRect) -> Bevel_Helper_V1_PixelRect {
+        var pr = Bevel_Helper_V1_PixelRect()
+        pr.x = Int32(r.origin.x); pr.y = Int32(r.origin.y)
+        pr.width = Int32(r.width); pr.height = Int32(r.height)
+        return pr
+    }
+
     /// The app-side BevelTrayControl status item's frame + window number (by window name), even when the
     /// expanded control itself sits on-screen and everything left of it is hidden.
     private func controlWindow() -> (CGRect, Int)? {
@@ -197,8 +216,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowName as String] as? String) == "BevelTrayControl" {
             if let num = w[kCGWindowNumber as String] as? Int,
-               let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary) { return (r, num) }
+               let r = cgWindowFrame(w) { return (r, num) }
         }
         return nil
     }
@@ -211,8 +229,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
               let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowNumber as String] as? Int) == num {
-            if let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 { return (r, num) }
+            if let r = cgWindowFrame(w), r.origin.y <= 40 { return (r, num) }
         }
         return nil
     }
@@ -224,8 +241,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowName as String] as? String) == "Clock" {
             if let num = w[kCGWindowNumber as String] as? Int,
-               let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 { return (r, num) }
+               let r = cgWindowFrame(w), r.origin.y <= 40 { return (r, num) }
         }
         return nil
     }
@@ -456,9 +472,8 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                       && ($0[kCGWindowOwnerPID as String] as? Int) == expectedPID
                       && ($0[kCGWindowLayer as String] as? Int) == statusWindowLayer
               }),
-              let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-              rect.origin.y <= 40, rect.height >= 8, rect.height <= 40, rect.width >= 8, rect.width <= 400 else {
+              let rect = cgWindowFrame(w),
+              isStatusItemBand(rect) else {
             return false
         }
         let point = CGPoint(x: rect.midX, y: rect.midY)
@@ -577,12 +592,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         for w in windows {
             guard let layer = w[kCGWindowLayer as String] as? Int, layer == statusWindowLayer else { continue }
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID, pid != parentPID else { continue }
-            guard let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+            guard let rect = cgWindowFrame(w) else { continue }
 
             // Menu-bar band: pinned near the top with a menu-bar-ish height; status items are narrow.
-            guard rect.origin.y <= 40, rect.height >= 8, rect.height <= 40,
-                  rect.width >= 8, rect.width <= 400 else { continue }
+            guard isStatusItemBand(rect) else { continue }
 
             let windowNumber = (w[kCGWindowNumber as String] as? Int) ?? 0
             // Every in-band status window is a twin, INCLUDING the ones dropped just below (our own ◂
@@ -628,10 +641,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
             item.ownerBundleID = identity.bundleID
             item.ownerName = displayName
             item.tooltip = displayName
-            var pr = Bevel_Helper_V1_PixelRect()
-            pr.x = Int32(rect.origin.x); pr.y = Int32(rect.origin.y)
-            pr.width = Int32(rect.width); pr.height = Int32(rect.height)
-            item.bounds = pr
+            item.bounds = pixelRect(rect)
             item.iconPng = identity.icon
             item.isLive = false   // limited mode (§5.5) until SCK capture (M3-B)
             found.append((rect.origin.x, item))
@@ -653,10 +663,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
             item.ownerBundleID = bundleID
             item.ownerName = name
             item.tooltip = name
-            var pr = Bevel_Helper_V1_PixelRect()
-            pr.x = Int32(a.frame.origin.x); pr.y = Int32(a.frame.origin.y)
-            pr.width = Int32(a.frame.width); pr.height = Int32(a.frame.height)
-            item.bounds = pr
+            item.bounds = pixelRect(a.frame)
             item.iconPng = cachedAppIconPNG(bundleID: bundleID)   // limited mode: no window to capture
             item.isLive = false
             found.append((a.frame.origin.x, item))
@@ -681,8 +688,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         var rows: [(Double, String)] = []
         for w in wins {
             guard (w[kCGWindowLayer as String] as? Int) == statusWindowLayer,
-                  let bd = w[kCGWindowBounds as String] as? [String: Any],
-                  let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 else { continue }
+                  let r = cgWindowFrame(w), r.origin.y <= 40 else { continue }
             let owner = (w[kCGWindowOwnerName as String] as? String) ?? "?"
             let name = (w[kCGWindowName as String] as? String) ?? ""
             let on = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
@@ -1168,19 +1174,6 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         let points = 32.0                                   // the tray-size slider's maximum
         let pixels = Int((points * scale).rounded())
-        let target = NSSize(width: points, height: points)
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
-            return Data()
-        }
-        rep.size = target
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        icon.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .png, properties: [:]) ?? Data()
+        return renderIconPNG(icon, pixels: pixels, points: CGFloat(points))
     }
 }

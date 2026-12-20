@@ -48,7 +48,7 @@ public static class TaskbarComponentsMigration
     private static string DeterministicId(string typeId, int ordinal)
     {
         var hash = SHA256.HashData(Encoding.UTF8.GetBytes($"{typeId}:{ordinal}"));
-        return Convert.ToHexString(hash)[..12].ToLowerInvariant();
+        return Convert.ToHexStringLower(hash)[..12];
     }
 
     public static ComponentInstance[] BuildDefaultList(BevelSettings s)

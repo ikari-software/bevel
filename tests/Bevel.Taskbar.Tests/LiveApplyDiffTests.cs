@@ -1,6 +1,4 @@
-using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
-using Avalonia.Threading;
 using Bevel.Core;
 using Xunit;
 
@@ -21,7 +19,6 @@ public class LiveApplyDiffTests
         
         // Get the clock from the view
         var clock = view.ClockControl;
-        var initialCount = clock.ConfigureCount;
 
         // First apply
         var s1 = settings.Clone();
@@ -49,7 +46,6 @@ public class LiveApplyDiffTests
         view.Initialize(settings);
         
         var clock = view.ClockControl;
-        var initialCount = clock.ConfigureCount;
 
         // Apply initial state
         view.ApplyLiveSettings(settings);

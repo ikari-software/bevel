@@ -1,7 +1,5 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using System.Diagnostics;
-using System.IO;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Core;
@@ -251,11 +249,13 @@ public sealed class ShellModel : IDisposable
     // runs on the UI thread, so no two kicks can interleave between the check and the set.
     private bool _programsStarted;
 
-    private void OnInstalledAppsChanged(object? _, IReadOnlyList<InstalledApp> apps) => Post(() =>
+    /// <summary>UI thread. Diffs <see cref="Programs"/> in place against <paramref name="apps"/>, keyed by
+    /// app id: a re-enumeration (app installed/removed) keeps every surviving item's view-model — and so its
+    /// menu container, loaded icon and the menu's scroll position — instead of a Clear() that rebuilds them
+    /// all. Batched, so CreateProgram's per-app MarkSeen writes collapse to one file write and the per-item
+    /// CollectionChanged events recompute FrequentPrograms once, not per app.</summary>
+    private void ReconcilePrograms(IReadOnlyList<InstalledApp> apps)
     {
-        if (_disposed) return;
-        // Batch so CreateProgram's per-app MarkSeen writes collapse to one file write, not one per app,
-        // and so the per-item CollectionChanged events recompute FrequentPrograms once, not per app.
         using (_usage.BeginBatch())
         using (BeginProgramsBatch())
             ObservableReconciler.Reconcile(
@@ -263,6 +263,12 @@ public sealed class ShellModel : IDisposable
                 keyOf: vm => vm.AppId,
                 sourceKeyOf: a => a.AppId,
                 create: CreateProgram);
+    }
+
+    private void OnInstalledAppsChanged(object? _, IReadOnlyList<InstalledApp> apps) => Post(() =>
+    {
+        if (_disposed) return;
+        ReconcilePrograms(apps);
         MarkProgramsLoaded();
         // bevel-be86 review: retry pinned icon loads on EVERY installed-apps change, not only the
         // one-shot ProgramsLoaded latch — an app installed (or first enumerated) after startup must
@@ -293,8 +299,6 @@ public sealed class ShellModel : IDisposable
         {
             try
             {
-                // Skip icons for the reconcile poll to avoid ~1KB/window IPC overhead (bevel-tnii).
-                // TODO: skipIcons parameter not yet implemented in IWindowManager
                 var live = await _windows!.EnumerateAsync(ct).ConfigureAwait(false);
                 // Unread badges ride the same backstop tick (bevel-ijln). Read off-thread — on macOS
                 // this walks the Dock's accessibility tree, a synchronous cross-process hop — and pass
@@ -428,15 +432,13 @@ public sealed class ShellModel : IDisposable
             return;
         }
 
-        if (_focusedWindowId is not null && liveIds.Contains(_focusedWindowId))
-            ApplyExclusiveFocus(_focusedWindowId);
-        else if (_focusedWindowId is not null)
-            ApplyExclusiveFocus(null);
+        if (_focusedWindowId is not null)
+            ApplyExclusiveFocus(liveIds.Contains(_focusedWindowId) ? _focusedWindowId : null);
     }
 
     private void OnWindowOpened(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowOpened {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowOpened {Meta(w)}");
         Upsert(w);
         if (w.IsFocused)
             ApplyExclusiveFocus(w.Id.Value);
@@ -445,13 +447,13 @@ public sealed class ShellModel : IDisposable
     /// <summary>Title/minimize/frame updates only — focus is not applied here.</summary>
     private void OnWindowChanged(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowChanged {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowChanged {Meta(w)}");
         Upsert(w);
     });
 
     private void OnForegroundChanged(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=ForegroundChanged {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=ForegroundChanged {Meta(w)}");
         Upsert(w);
         if (w.IsFocused)
             ApplyExclusiveFocus(w.Id.Value);
@@ -470,7 +472,7 @@ public sealed class ShellModel : IDisposable
     /// <summary>UI thread. Exactly one taskbar button may appear pressed at a time.</summary>
     private void ApplyExclusiveFocus(string? focusedId)
     {
-        if (_focusedWindowId != focusedId)
+        if (TaskbarLog.IsEnabled && _focusedWindowId != focusedId)
         {
             var title = Find(focusedId ?? "")?.Title ?? "(none)";
             TaskbarLog.Debug($"FOCUS -> id={focusedId ?? "(null)"} title='{title}'");
@@ -483,7 +485,7 @@ public sealed class ShellModel : IDisposable
 
     private void OnWindowClosed(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowClosed {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowClosed {Meta(w)}");
         if (_focusedWindowId == w.Id.Value)
             ApplyExclusiveFocus(null);
         Remove(w.Id.Value);
@@ -500,7 +502,7 @@ public sealed class ShellModel : IDisposable
             ApplyUpdate(vm, w);
         else if (_windows is not null)
         {
-            TaskbarLog.Debug($"ADD button (Upsert) {Meta(w)} -> count {Windows.Count + 1}");
+            if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"ADD button (Upsert) {Meta(w)} -> count {Windows.Count + 1}");
             Windows.Add(CreateItem(w));
         }
         RecomputeOpenAppKeys();   // bevel-xrx6: open-app set may have changed → frequent column
@@ -594,7 +596,7 @@ public sealed class ShellModel : IDisposable
         if (_pinnedByBundle.TryGetValue(bundleId, out var existing)) return existing;
         var name = TaskbarGrouping.DisplayName(bundleId);
         var w = new ForeignWindow(
-            Id: new ForeignWindowId("app:" + bundleId),
+            Id: new ForeignWindowId(TaskbarPins.AppIdPrefix + bundleId),
             Title: name,
             AppId: name,
             IsMinimized: false,
@@ -813,17 +815,7 @@ public sealed class ShellModel : IDisposable
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         if (_disposed) return;
-                        // Diff in place, keyed by bundle id: a re-enumeration (app installed/removed) keeps
-                        // every surviving item's view-model — and therefore its menu container, its loaded
-                        // icon and the menu's scroll position — instead of a Clear() that rebuilds them all.
-                        // Batch the per-app MarkSeen writes into one file write for the whole populate.
-                        using (_usage.BeginBatch())
-                        using (BeginProgramsBatch())
-                            ObservableReconciler.Reconcile(
-                                Programs, apps,
-                                keyOf: vm => vm.AppId,
-                                sourceKeyOf: a => a.AppId,
-                                create: CreateProgram);
+                        ReconcilePrograms(apps);
                     });
                     break;
                 }

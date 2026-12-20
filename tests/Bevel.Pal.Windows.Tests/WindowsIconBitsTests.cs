@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using Bevel.Pal.Windows;
 using Xunit;
 
 namespace Bevel.Pal.Windows.Tests;

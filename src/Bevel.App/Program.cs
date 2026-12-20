@@ -375,8 +375,6 @@ internal static class Program
             .Select(r => (IRoleProcess)new RoleProcess(r, CreateRoleStartInfo(r, args, childEnv)))
             .ToArray();
 
-        // A leftover quit marker / heartbeat from a previous session must not suppress crash-respawn
-        // or look like a live child this boot.
         // The stop latch exists BEFORE the supervisor so the skew hook can close over it: a
         // VersionSkew verdict means the RUNNING launcher predates the on-disk bundle (children
         // always respawn from the current bundle, so only the launcher side can be stale). One
@@ -389,10 +387,7 @@ internal static class Program
             processes,
             pollInterval: ShellHealthMonitor.SupervisorTick,   // the tick the ready timeout counts in
             coreReadyProbe: ct => CoreSocketProbe.WaitUntilServingAsync(coreSocket, coreNonce, TimeSpan.FromSeconds(5), ct),
-            // bevel-fy9z: supervisor steps go to BOTH stderr AND the durable restart trace —
-            // on an installed (/Applications) build stderr goes nowhere, which is exactly how a
-            // launcher dying inside RestartAllAsync left no trace.
-            log: msg => { Console.Error.WriteLine($"[launcher] {msg}"); RestartDiag.Log(msg); },
+            log: LauncherLog,
             onLauncherStale: () =>
             {
                 launcherStale = true;
@@ -433,7 +428,7 @@ internal static class Program
         // children, in that order. Everything above only builds objects and sets this process's env.
         if (IncumbentProbe.Gate(controlSocket, coreSocket,
                 IncumbentProbe.RecoverScriptPath(AppContext.BaseDirectory),
-                log: msg => { Console.Error.WriteLine($"[launcher] {msg}"); RestartDiag.Log(msg); },
+                log: LauncherLog,
                 alert: ShellHealthAlert.ShowNativeThenKill,
                 clearQuitMarker: () => { QuitRequest.Clear(); RoleHeartbeatStore.ClearAll(); },
                 spawnChildren: () => supervisor.StartAsync().GetAwaiter().GetResult()) is { } standDownExit)
@@ -450,6 +445,15 @@ internal static class Program
         // instances would clobber the single Filer slot and phantom-gap the health monitor).
         var filerSupervisor = new FilerSupervisor(args, childEnv, log: msg => RestartDiag.Log(msg));
         filerSupervisor.Start();
+
+        // The whole-shell stop: latch BOTH supervisors closed before waking the main thread for the
+        // ordered teardown below, so neither can respawn a child that exits during it (bevel-ply).
+        void StopShell()
+        {
+            supervisor.RequestStop();
+            filerSupervisor.RequestStop();
+            stop.Set();
+        }
 
         const int RestartAckFlushMs = 50;
 
@@ -510,9 +514,7 @@ internal static class Program
                                 {
                                     // Ack has flushed; let Update.exe arm, then tear the shell down.
                                     Thread.Sleep(RestartAckFlushMs);
-                                    supervisor.RequestStop();
-                                    filerSupervisor.RequestStop();
-                                    stop.Set();
+                                    StopShell();
                                 }
                                 else
                                 {
@@ -534,9 +536,7 @@ internal static class Program
                         // Latch BEFORE waking the waiter — without RequestStop the monitor can
                         // respawn a child that exits during teardown, and Quit looks like Restart
                         // (bevel-0md2 / the bevel-ply race on the quit path only).
-                        supervisor.RequestStop();
-                        filerSupervisor.RequestStop();
-                        stop.Set();
+                        StopShell();
                         break;
                     // Desktop Show/Hide toggle (bevel-gdie): spawn/kill the --role=desktop child on demand.
                     // The factory re-uses CreateRoleStartInfo so the runtime desktop inherits the EXACT same
@@ -623,9 +623,9 @@ internal static class Program
         // .NET terminates the launcher before it can reap its children, orphaning the whole shell.
         // RequestStop() latches the supervisor closed SYNCHRONOUSLY here so it can't respawn a child that
         // exited on its own SIGTERM before the async teardown runs (bevel-ply).
-        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); });
-        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); });
-        using var winStop = Supervision.WindowsShutdownSignal.Register(() => { supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); }); // bevel-ncfp.2
+        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; StopShell(); });
+        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; StopShell(); });
+        using var winStop = Supervision.WindowsShutdownSignal.Register(StopShell); // bevel-ncfp.2
         stop.Wait();
 
         // Ordered teardown off the thread pool (no lingering sync context — bevel-fu5): kill every child
@@ -692,9 +692,7 @@ internal static class Program
             childArgs.AddRange(extraChildArgs);
 
         var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-        startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-            ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-            : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+        UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
         foreach (var (key, value) in env)
             startInfo.Environment[key] = value;
@@ -747,9 +745,7 @@ internal static class Program
 
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, args);
-            startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-                ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-                : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 startInfo = CreateDetachedMacOSStartInfo(startInfo);
@@ -765,10 +761,26 @@ internal static class Program
         }
     }
 
+    /// <summary>A child runs from the entry assembly's directory (a dotnet-hosted DLL) or else from the
+    /// executable's; the working directory is left as is when neither yields one.</summary>
+    private static void UseInstallDirectory(ProcessStartInfo startInfo, string? processPath, string? entryAssemblyPath)
+        => startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
+            ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
+            : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+
+    /// <summary>Launcher supervision steps go to BOTH stderr AND the durable restart trace (bevel-fy9z):
+    /// on an installed build stderr goes nowhere, which is exactly how a launcher dying inside
+    /// RestartAllAsync left no trace.</summary>
+    private static void LauncherLog(string msg)
+    {
+        Console.Error.WriteLine($"[launcher] {msg}");
+        RestartDiag.Log(msg);
+    }
+
     /// <summary>Builds a filer child's argv from the parent's own: the parent's args minus the
     /// filer-scoped switches, plus <c>--role=filer</c> and the open target (and find mode / reveal-select
-    /// when given). ONE argv builder shared by the in-process fallback (<see cref="SpawnFiler"/>) and —
-    /// bevel-t48y — the launcher's supervised spawn, so both paths construct identical children.</summary>
+    /// when given). Used by the unsupervised spawn (<see cref="SpawnFiler"/>); the launcher's supervised
+    /// spawn composes its children through <see cref="CreateRoleStartInfo"/> instead (bevel-t48y).</summary>
     internal static IReadOnlyList<string> BuildFilerArgs(
         IEnumerable<string> parentArgs, string filePath, bool search = false, string? selectPath = null)
     {
@@ -806,9 +818,7 @@ internal static class Program
         {
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-            startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-                ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-                : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
             // DIRECT start — never the /bin/sh + nohup detach (bevel-t48y): a detached child loses
             // the spawning app's TCC identity (Accessibility grants stop applying to its windows)

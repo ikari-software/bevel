@@ -1,5 +1,3 @@
-using System.Collections.Generic;
-using System.Linq;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
@@ -10,7 +8,6 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Avalonia.Platform;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
@@ -52,14 +49,11 @@ public partial class StartMenu : UserControl
     /// this host wires them and forwards the public surface below.</summary>
     private readonly StartMenuSearchInput _searchInput;
 
-    public StartMenu() : this(null, null) { }
+    public StartMenu() : this(quit: null) { }
 
-    // appEnv/iconProvider are still accepted for call-site compatibility but are no longer used
-    // here: the Programs cascade is fed by the bound StartMenuViewModel (ShellModel owns the
-    // off-thread enumeration + icon loading), not enumerated in-place by the menu.
+    // The Programs cascade is fed by the bound StartMenuViewModel (ShellModel owns the off-thread
+    // enumeration + icon loading), not enumerated in-place by the menu.
     public StartMenu(
-        IAppEnvironment? appEnv,
-        IIconProvider? iconProvider = null,
         Action? quit = null,
         Action? restart = null,
         StartMenuViewModel? programs = null,
@@ -334,7 +328,7 @@ public partial class StartMenu : UserControl
         };
         // Full-row Luna selection on hover; colours come from the theme tokens (resolved live), matching
         // the XAML Button.lunarow hover. Re-apply the themed foreground binding on exit.
-        row.PointerEntered += (_, _) => { row.Background = ThemedBrush("Bevel.Brush.Highlight", Brushes.RoyalBlue); label.Foreground = Brushes.White; };
+        row.PointerEntered += (_, _) => { row.Background = ThemedBrush(Bevel.UI.ThemeTokens.BrushHighlight, Brushes.RoyalBlue); label.Foreground = Brushes.White; };
         row.PointerExited += (_, _) => { row.Background = Brushes.Transparent; label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceText"); };
         row.PointerPressed += (_, _) =>
         {
@@ -554,7 +548,13 @@ public partial class StartMenu : UserControl
     private void OnLogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
-        if (_session is not null) _ = _session(LogoutKind.LogOut);
+        RunSession(LogoutKind.LogOut);
+    }
+
+    /// <summary>Fires an OS session action (bevel-4vce); a no-op without a session seam (tests, no PAL).</summary>
+    private void RunSession(LogoutKind kind)
+    {
+        if (_session is not null) _ = _session(kind);
     }
 
     private void OnShutDownClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }
@@ -627,7 +627,7 @@ public partial class StartMenu : UserControl
         "pictures" => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)),
         "music"    => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyMusic)),
         "documents" => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
-        _ => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)),
+        _ => VfsPath.Home,
     };
     private void OnBlue2001SettingsClick(object? sender, RoutedEventArgs e) { Close(); OpenSystemSettings(); }   // Control Panel → OS settings
     private void OnBlue2001BevelSettingsClick(object? sender, RoutedEventArgs e) { Close(); _openSettings(); }   // Bevel Settings
@@ -637,7 +637,7 @@ public partial class StartMenu : UserControl
     private void OnBlue2001LogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
-        if (_session is not null) _ = _session(LogoutKind.LogOut);   // bevel-4vce: was _restart() — a lie
+        RunSession(LogoutKind.LogOut);   // bevel-4vce: was _restart() — a lie
     }
 
     private void OnBlue2001TurnOffClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }
@@ -745,10 +745,10 @@ public partial class StartMenu : UserControl
         {
             case ShutDownAction.QuitBevel: _quit(); break;
             case ShutDownAction.RestartBevel: _restart(); break;
-            case ShutDownAction.Lock: if (_session is not null) _ = _session(LogoutKind.Lock); break;
-            case ShutDownAction.LogOff: if (_session is not null) _ = _session(LogoutKind.LogOut); break;
-            case ShutDownAction.RestartComputer: if (_session is not null) _ = _session(LogoutKind.Restart); break;
-            case ShutDownAction.ShutDown: if (_session is not null) _ = _session(LogoutKind.Shutdown); break;
+            case ShutDownAction.Lock: RunSession(LogoutKind.Lock); break;
+            case ShutDownAction.LogOff: RunSession(LogoutKind.LogOut); break;
+            case ShutDownAction.RestartComputer: RunSession(LogoutKind.Restart); break;
+            case ShutDownAction.ShutDown: RunSession(LogoutKind.Shutdown); break;
         }
     }
 

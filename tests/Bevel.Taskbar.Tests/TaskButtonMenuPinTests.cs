@@ -1,10 +1,7 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -18,26 +15,9 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public class TaskButtonMenuPinTests
 {
-    private sealed class NullWm : IWindowManager
-    {
-        public Capabilities Capabilities { get; } = new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>());
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(System.Threading.CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAndActivateAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened;
-        public event EventHandler<ForeignWindow>? WindowClosed;
-        public event EventHandler<ForeignWindow>? WindowChanged;
-        public event EventHandler<ForeignWindow>? ForegroundChanged;
-    }
-
     private static TaskItemViewModel Vm(string? bundleId, string id = "w1") =>
         new(new ForeignWindow(new ForeignWindowId(id), "Fake App", "Fake", false, false, default,
-            BundleId: bundleId), new NullWm());
+            BundleId: bundleId), new TestWindowManager());
 
     private static MenuItem? PinItem(MenuFlyout? flyout) =>
         (flyout?.ItemsSource as IEnumerable<object>)?.OfType<MenuItem>()
@@ -113,7 +93,7 @@ public class TaskButtonMenuPinTests
         // must offer Unpin, not Pin.
         var pinned = new TaskItemViewModel(
             new ForeignWindow(new ForeignWindowId("app:com.fake"), "Fake", "Fake", false, false, default,
-                IsAppPresence: true, BundleId: "com.fake"), new NullWm());
+                IsAppPresence: true, BundleId: "com.fake"), new TestWindowManager());
 
         var flyout = TaskButtonMenu.Build(pinned, null, null,
             isPinned: b => b == "com.fake", onTogglePin: _ => { });

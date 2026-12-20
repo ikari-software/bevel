@@ -1,5 +1,3 @@
-using Bevel.Pal.MacOS;
-
 namespace Bevel.Pal.MacOS.Tests;
 
 /// <summary>

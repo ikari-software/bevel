@@ -1,4 +1,3 @@
-using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Core;
 using Bevel.Core.Components;

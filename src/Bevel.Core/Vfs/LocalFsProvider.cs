@@ -1,6 +1,5 @@
 using System.Reactive.Subjects;
 using System.Runtime.InteropServices;
-using System.Text.RegularExpressions;
 
 namespace Bevel.Core.Vfs;
 
@@ -13,11 +12,7 @@ public sealed partial class LocalFsProvider : IVfsProvider
     private readonly string _trashDirectory;
 
     public LocalFsProvider(string? trashDirectory = null)
-        => _trashDirectory = trashDirectory ?? DefaultTrashDirectory();
-
-    /// <summary>The macOS user Trash (~/.Trash). Overridable for tests/other roots.</summary>
-    private static string DefaultTrashDirectory()
-        => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash");
+        => _trashDirectory = trashDirectory ?? TrashProvider.DefaultTrashDirectory();   // overridable for tests/other roots
 
     public string Scheme => "file";
 
@@ -93,11 +88,11 @@ public sealed partial class LocalFsProvider : IVfsProvider
             return null;
         }
 
-            // On macOS/Unix a leading-dot name is hidden by convention even without the Hidden
-            // attribute (.git, .DS_Store, dotfiles) — honour that too, gated by the same flag.
-            var isHidden = attrs.HasFlag(System.IO.FileAttributes.Hidden) || name.StartsWith('.');
-            var isSystem = attrs.HasFlag(System.IO.FileAttributes.System);
-            var isDir = attrs.HasFlag(System.IO.FileAttributes.Directory);
+        // On macOS/Unix a leading-dot name is hidden by convention even without the Hidden
+        // attribute (.git, .DS_Store, dotfiles) — honour that too, gated by the same flag.
+        var isHidden = attrs.HasFlag(System.IO.FileAttributes.Hidden) || name.StartsWith('.');
+        var isSystem = attrs.HasFlag(System.IO.FileAttributes.System);
+        var isDir = attrs.HasFlag(System.IO.FileAttributes.Directory);
 
         if (isHidden && !options.IncludeHidden) return null;
         if (isSystem && !options.IncludeSystem) return null;
@@ -107,17 +102,18 @@ public sealed partial class LocalFsProvider : IVfsProvider
         if (isDir) caps |= VfsCapabilities.CreateChild | VfsCapabilities.MoveTarget | VfsCapabilities.Watchable;
         else caps |= VfsCapabilities.Trash;
 
-        var iconKey = isDir ? IconKey.Folder() : IconKey.File(Path.GetExtension(name));
+        var ext = Path.GetExtension(name);   // once per entry: this runs for every row of a 100k listing
+        var iconKey = isDir ? IconKey.Folder() : IconKey.File(ext);
         // A bundle is a folder whose icon IS its identity (.app on macOS; .exe/.lnk for the Windows
         // PAL), so point the themes at the native image instead of a generic type glyph (bevel-ioxx).
-        if (IsNativeIcon(name)) iconKey = iconKey with { NativeRef = entry };
+        if (IsNativeIcon(ext)) iconKey = iconKey with { NativeRef = entry };
 
         var node = new LazyFsNode
         {
             Path = childPath, FullPath = entry,
             DisplayName = name, Kind = kind,
             MightHaveChildren = isDir,
-            TypeDescription = isDir ? "File folder" : FileTypeDescription.ForExtension(Path.GetExtension(name)),
+            TypeDescription = isDir ? "File folder" : FileTypeDescription.ForExtension(ext),
             IconKey = iconKey, Caps = caps,
             // Hand over the FileSystemInfo the directory read already produced, so Size/Modified/
             // Created/Accessed/Attributes read from it instead of paying Directory.Exists + a fresh
@@ -217,19 +213,16 @@ public sealed partial class LocalFsProvider : IVfsProvider
         if (isDir) caps |= VfsCapabilities.CreateChild | VfsCapabilities.MoveTarget | VfsCapabilities.Watchable;
         else caps |= VfsCapabilities.Trash;
         var iconKey = isDir ? IconKey.Folder() : IconKey.File(info.Extension);
-        if (IsNativeIcon(info.Name)) iconKey = iconKey with { NativeRef = fullPath };
+        if (IsNativeIcon(Path.GetExtension(info.Name))) iconKey = iconKey with { NativeRef = fullPath };
         return new LocalFsNode(vfsPath, info, kind, caps, iconKey);
     }
 
     /// <summary>Kinds whose icon is the file's identity rather than its type: macOS app bundles (a
     /// directory with a .app name) and, for the Windows PAL, executables and shortcuts (bevel-ioxx).</summary>
-    private static bool IsNativeIcon(string name)
-    {
-        var ext = Path.GetExtension(name);
-        return ext.Equals(".app", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".exe", StringComparison.OrdinalIgnoreCase)
-            || ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsNativeIcon(string extension)
+        => extension.Equals(".app", StringComparison.OrdinalIgnoreCase)
+        || extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+        || extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>Lazy-loading VFS node. Stat (size, modified) deferred to first access.</summary>

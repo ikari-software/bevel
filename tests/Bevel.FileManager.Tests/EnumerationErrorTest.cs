@@ -3,7 +3,6 @@ using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Xunit;
 
 namespace Bevel.FileManager.Tests;

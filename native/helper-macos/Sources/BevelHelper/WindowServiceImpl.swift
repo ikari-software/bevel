@@ -1018,36 +1018,38 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     ) -> String? {
         let pid = pid_t(win.pid)
         let hasAX = pass.axMap[cgID] != nil
-        let gates: [() -> String?] = [
-            // A zero-area layer-0 window is a system overlay / off-screen scaffolding, not a user
-            // window. Minimized windows are exempt (they may report no on-screen frame).
-            { (win.frame.width <= 0 || win.frame.height <= 0) && !win.isMinimized ? "zero-frame" : nil },
-            // Every genuine user window exposes a title (AX or CG); the flood of title-less layer-0
-            // windows (30px strips, 1x1/64x64/500x500 placeholders) are not real windows.
-            { win.title.isEmpty && !win.isMinimized ? "no-title hasAX=\(hasAX)" : nil },
-            // bevel-2hk9: a TITLED but tiny ON-SCREEN window with no AX element is Electron-style
-            // scaffolding, not a user window — Beeper keeps a 10x10 shadow window (cg=16747) that
-            // sails past the on-screen gate and becomes a second taskbar button. Real small
-            // panels (136x32) expose an AX element, so they are exempt via hasAX. The gate is
-            // scoped to on-screen entries: hasAX is also false for windows on OTHER Spaces
-            // (AX lists only the current Space), and those must stay listed so activation can
-            // switch to them — offscreenGhostReason gate 4 owns that decision, not this one.
-            { self.tinyNoAXReason(width: Int(win.frame.width), height: Int(win.frame.height),
-                                 hasAX: hasAX, isMinimized: win.isMinimized,
-                                 isOnScreen: (entry[kCGWindowIsOnscreen as String] as? Bool) == true) },
-            // Costly (a WindowServer round-trip per off-screen window), so it runs AFTER the cheap gates
-            // above have already dropped the flood of title-less / zero-area ghosts.
-            { self.offscreenGhostReason(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces,
-                                        appAXAnswered: pass.axAnsweredPIDs.contains(pid)) },
-            // Bevel hosts shell chrome AND ordinary apps (Filer) in the parent process: drop only
-            // the reserved chrome surfaces and transient Avalonia popups, never the whole PID.
-            { self.isShellChrome(pid: pid, title: win.title) ? "shell-chrome title='\(win.title)'" : nil },
-            { self.isBevelTransient(
-                pid: pid, cgID: cgID, axMap: pass.axMap, isMinimized: win.isMinimized,
-                frameWidth: Int(win.frame.width), frameHeight: Int(win.frame.height))
-                ? "bevel-transient title='\(win.title)'" : nil },
-        ]
-        for gate in gates { if let reason = gate() { return reason } }
+        // A zero-area layer-0 window is a system overlay / off-screen scaffolding, not a user
+        // window. Minimized windows are exempt (they may report no on-screen frame).
+        if (win.frame.width <= 0 || win.frame.height <= 0) && !win.isMinimized { return "zero-frame" }
+        // Every genuine user window exposes a title (AX or CG); the flood of title-less layer-0
+        // windows (30px strips, 1x1/64x64/500x500 placeholders) are not real windows.
+        if win.title.isEmpty && !win.isMinimized { return "no-title hasAX=\(hasAX)" }
+        // bevel-2hk9: a TITLED but tiny ON-SCREEN window with no AX element is Electron-style
+        // scaffolding, not a user window — Beeper keeps a 10x10 shadow window (cg=16747) that
+        // sails past the on-screen gate and becomes a second taskbar button. Real small
+        // panels (136x32) expose an AX element, so they are exempt via hasAX. The gate is
+        // scoped to on-screen entries: hasAX is also false for windows on OTHER Spaces
+        // (AX lists only the current Space), and those must stay listed so activation can
+        // switch to them — offscreenGhostReason gate 4 owns that decision, not this one.
+        if let reason = tinyNoAXReason(width: Int(win.frame.width), height: Int(win.frame.height),
+                                       hasAX: hasAX, isMinimized: win.isMinimized,
+                                       isOnScreen: (entry[kCGWindowIsOnscreen as String] as? Bool) == true) {
+            return reason
+        }
+        // Costly (a WindowServer round-trip per off-screen window), so it runs AFTER the cheap gates
+        // above have already dropped the flood of title-less / zero-area ghosts.
+        if let reason = offscreenGhostReason(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces,
+                                             appAXAnswered: pass.axAnsweredPIDs.contains(pid)) {
+            return reason
+        }
+        // Bevel hosts shell chrome AND ordinary apps (Filer) in the parent process: drop only
+        // the reserved chrome surfaces and transient Avalonia popups, never the whole PID.
+        if isShellChrome(pid: pid, title: win.title) { return "shell-chrome title='\(win.title)'" }
+        if isBevelTransient(
+            pid: pid, cgID: cgID, axMap: pass.axMap, isMinimized: win.isMinimized,
+            frameWidth: Int(win.frame.width), frameHeight: Int(win.frame.height)) {
+            return "bevel-transient title='\(win.title)'"
+        }
         return nil
     }
 
@@ -1289,27 +1291,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // 64x64 is the sweet spot: the taskbar button is 16pt = 32px on a 2x display (48px on 3x), so 64
         // gives a crisp source with headroom (downscaled, never upscaled — 16px looked blocky on Retina),
         // yet each PNG is only ~4-8 KB and icons are cached per bundle id, so the aggregate stays tiny.
-        let target = NSSize(width: 64, height: 64)
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: 64, pixelsHigh: 64,
-            bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0, bitsPerPixel: 0
-        ) else {
-            return Data()
-        }
-        rep.size = target
-
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        icon.draw(in: NSRect(origin: .zero, size: target),
-                  from: .zero, operation: .copy, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
-
-        return rep.representation(using: .png, properties: [:]) ?? Data()
+        return renderIconPNG(icon, pixels: 64, points: 64)
     }
 
     // MARK: - AXUIElement correlation
@@ -1347,6 +1329,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         entries: [[String: Any]]
     ) -> (map: [CGWindowID: AXUIElement], answered: Set<pid_t>) {
         var map: [CGWindowID: AXUIElement] = [:]
+        // Always equal to Set(map.keys): maintained on every insert instead of rebuilt per fallback.
+        var claimed = Set<CGWindowID>()
         var answered = Set<pid_t>()
 
         // Group CG candidates by owner PID for the frame-comparison fallback. Only same-PID
@@ -1389,6 +1373,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 let mapResult = _AXUIElementGetWindow(axWin, &cgId)
                 if mapResult == .success, cgId != 0 {
                     map[cgId] = axWin
+                    claimed.insert(cgId)
                     mapped += 1
                     continue
                 }
@@ -1399,9 +1384,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                    let matched = frameMatchedCGID(
                        axFrame: axFrame,
                        candidates: candidates,
-                       claimed: Set(map.keys)
+                       claimed: claimed
                    ) {
                     map[matched] = axWin
+                    claimed.insert(matched)
                     viaFrame += 1
                 } else {
                     unmapped += 1
@@ -2317,7 +2303,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// bevel-restart.log even without BEVEL_DEBUG_WINDOWS (HelperProcessHost).
     private func reportResolution(_ pass: SnapshotPass, forReconcile: Bool) {
         let picture = OwnerLookupReport.picture(pass.resolution)
-        let listedPIDs = Set(pass.entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+        // Only the reconcile pass prunes the owner cache, so only it needs the listed-PID set.
+        let listedPIDs: Set<pid_t> = forReconcile
+            ? Set(pass.entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }) : []
 
         // Passes can overlap (poll task, post-Space-switch queue, gRPC calls): decide under the lock,
         // write outside it.

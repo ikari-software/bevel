@@ -34,6 +34,9 @@ public readonly record struct VfsPath
     /// <summary>The root of a scheme (empty value).</summary>
     public static VfsPath Root(string scheme) => new(scheme, "");
 
+    /// <summary>The user's home folder (<c>file:</c> scheme).</summary>
+    public static VfsPath Home => new("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
     /// <summary>True when this path is the root of its scheme.</summary>
     public bool IsRoot => Value.Length == 0 || Value == "/";
 

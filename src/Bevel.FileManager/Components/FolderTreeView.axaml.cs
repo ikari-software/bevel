@@ -54,8 +54,8 @@ public partial class FolderTreeView : UserControl
 
         var desktop = MakeNode("Desktop", null);
         desktop.IsExpanded = true;
-        _nodes[HomePath] = MakeNode("Home", HomePath);
-        desktop.Items.Add(_nodes[HomePath]);
+        _nodes[VfsPath.Home] = MakeNode("Home", VfsPath.Home);
+        desktop.Items.Add(_nodes[VfsPath.Home]);
 
         var computerPath = VfsPath.Root("computer");
         var computer = MakeNode("My Computer", computerPath);
@@ -127,9 +127,6 @@ public partial class FolderTreeView : UserControl
             onCreate?.Invoke(item, child.Path);
             return item;
         }, ct);
-
-    private static VfsPath HomePath =>
-        new("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
 
     private TreeViewItem MakeNode(string header, VfsPath? path)
     {

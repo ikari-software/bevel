@@ -1,5 +1,4 @@
 using Bevel.Ipc;
-using Bevel.Pal.MacOS;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 

@@ -469,7 +469,7 @@ public class StartMenuSearchTests
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(4, model.Programs.Count);
 
-            var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+            var menu = new StartMenu(programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
             var host = new Window
             {

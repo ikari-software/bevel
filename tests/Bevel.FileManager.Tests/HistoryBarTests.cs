@@ -1,7 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.LogicalTree;
-using Avalonia.VisualTree;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Core.Vfs;

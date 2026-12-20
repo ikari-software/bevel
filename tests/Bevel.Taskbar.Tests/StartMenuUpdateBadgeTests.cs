@@ -17,7 +17,6 @@ public class StartMenuUpdateBadgeTests
     public async Task A_newer_release_relabels_both_restart_entries()
     {
         var menu = new StartMenu(
-            null, null,
             queryUpdate: () => Task.FromResult((true, "9.9.9", true)));
 
         var button = new Button { Content = "Start" };
@@ -40,7 +39,6 @@ public class StartMenuUpdateBadgeTests
     public async Task No_update_keeps_the_plain_restart_labels()
     {
         var menu = new StartMenu(
-            null, null,
             queryUpdate: () => Task.FromResult((false, (string?)null, false)));
 
         var button = new Button { Content = "Start" };

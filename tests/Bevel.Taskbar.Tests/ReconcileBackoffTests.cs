@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using Bevel.Pal.Abstractions;
-using Bevel.Taskbar;
 using Bevel.TestSupport;
 using Xunit;
 

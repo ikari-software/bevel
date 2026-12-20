@@ -1,5 +1,4 @@
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.FileOperations;
 using Xunit;
 

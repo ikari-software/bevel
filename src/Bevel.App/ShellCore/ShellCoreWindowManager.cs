@@ -60,8 +60,6 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
                 if (e.WindowCapabilities is { } caps) _forwarded = caps;   // bevel-mhvu: forward verbatim
                 if (e.Windows is null) break;
             {
-                // (fall through to the snapshot merge below)
-
                 // A snapshot is authoritative (bevel-wheq): close what it omits, open what is new, and update
                 // what was already known. Re-opening every existing window on every snapshot/reconnect flashed
                 // all buttons as new (bevel-adu8) — but a known window's title/minimize/focus may have changed

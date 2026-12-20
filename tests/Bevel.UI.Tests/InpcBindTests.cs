@@ -1,9 +1,7 @@
 using System.ComponentModel;
-using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
-using Bevel.UI;
 using Xunit;
 
 namespace Bevel.UI.Tests;

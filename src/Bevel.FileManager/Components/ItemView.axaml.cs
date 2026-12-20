@@ -2,7 +2,6 @@ using System.Diagnostics;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
@@ -10,10 +9,8 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
-using Bevel.FileManager.FileOperations;
 using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
@@ -362,14 +359,6 @@ public partial class ItemView : UserControl
 
     // ── Templates ─────────────────────────────────────────────────────
 
-
-    static TextBlock Label(string text, int maxW = 0) => new()
-    {
-        Text = text, FontSize = 11,
-        MaxWidth = maxW > 0 ? maxW : double.MaxValue,
-        TextTrimming = TextTrimming.CharacterEllipsis,
-    };
-
     // Win2000 selection: the filename label gets a Highlight-coloured bar with HighlightText text; the
     // icon is left un-highlighted, exactly like classic Filer. The colours are NOT brush objects resolved
     // here: the name cell carries the "namecell" class (plus "selected", bound to IsSelected) and the
@@ -527,6 +516,11 @@ public partial class ItemView : UserControl
 
     // ── Rebuild ───────────────────────────────────────────────────────
 
+    void ResetSelectionState()
+    {
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+    }
+
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
     public void ResetItems()
     {
@@ -534,7 +528,7 @@ public partial class ItemView : UserControl
         _nameSizer.Reset();
         FitListColumns(reset: true);
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        ResetSelectionState();
         // A new listing: drop the previous folder's decoded previews (bevel-ioxx).
         _previewLoader = _thumbnailProvider is null && _iconLoader is null
             ? null
@@ -645,7 +639,7 @@ public partial class ItemView : UserControl
     void RebuildItems()
     {
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        ResetSelectionState();
         _nameSizer.Reset();
         _pinnedToReadingStart = true;
         if (Items != null)
@@ -679,19 +673,14 @@ public partial class ItemView : UserControl
         if (_sortCol == col && _sortAsc == ascending) return;
         _sortCol = col;
         _sortAsc = ascending;
-        _ = SortAsync();
-        RefreshSortIndicators();
-        SortChanged?.Invoke();
+        ApplySortChange();
     }
 
     void OnHeaderClick(object? sender, PointerPressedEventArgs e)
     {
         if (sender is not TextBlock tb || tb.Tag is not string ts
             || !Enum.TryParse<SortColumn>(ts, out var col)) return;
-        _sortAsc = _sortCol == col ? !_sortAsc : true;
-        _sortCol = col;
-        _ = SortAsync(); RefreshSortIndicators();
-        SortChanged?.Invoke();
+        ToggleSort(col);
         e.Handled = true;
     }
 
@@ -707,8 +696,20 @@ public partial class ItemView : UserControl
             "date" => SortColumn.Modified,
             _ => SortColumn.Name,
         };
+        ToggleSort(col);
+    }
+
+    /// <summary>Sort by <paramref name="col"/>, flipping the direction when it is already the sort column
+    /// (a fresh column starts ascending) — the Details header and Arrange Icons behaviour.</summary>
+    void ToggleSort(SortColumn col)
+    {
         _sortAsc = _sortCol == col ? !_sortAsc : true;
         _sortCol = col;
+        ApplySortChange();
+    }
+
+    void ApplySortChange()
+    {
         _ = SortAsync();
         RefreshSortIndicators();
         SortChanged?.Invoke();
@@ -1293,14 +1294,13 @@ public partial class ItemView : UserControl
 
         double axisDelta = layout.Horizontal ? Math.Abs(y - off.Y) : Math.Abs(x - off.X);
         double axisViewport = layout.Horizontal ? vp.Height : vp.Width;
+        _scrollAnim?.Cancel();
         if (!smooth)
         {
-            _scrollAnim?.Cancel();
             ItemsScroller.Offset = new Vector(x, y);
             return;
         }
 
-        _scrollAnim?.Cancel();
         var cts = _scrollAnim = new CancellationTokenSource();
         var start = off;
         var target = new Vector(x, y);
@@ -1342,13 +1342,18 @@ public partial class ItemView : UserControl
     /// <summary>Begin inline rename of the single selected item (F2, or the Rename menu item).</summary>
     public void BeginRenameSelected() => BeginRename();
 
+    Control? RealizedContainerOf(ItemViewModel vm)
+    {
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+            if (c is Control ctl && ctl.DataContext == vm) return ctl;
+        return null;
+    }
+
     void BeginRename()
     {
         if (SelectedItem is null || _selected.Count != 1) return;
         var vm = SelectedItem;
-        Control? host = null;
-        foreach (var c in ItemsPresenter.GetRealizedContainers())
-            if (c is Control ctl && ctl.DataContext == vm) { host = ctl; break; }
+        var host = RealizedContainerOf(vm);
         if (host is null)
         {
             // bevel-rzz: the row is outside the realized window (huge folder). Scroll to it, force a
@@ -1357,8 +1362,7 @@ public partial class ItemView : UserControl
             if (idx < 0) return;
             ScrollToIndex(idx, smooth: false);
             UpdateLayout();
-            foreach (var c in ItemsPresenter.GetRealizedContainers())
-                if (c is Control ctl && ctl.DataContext == vm) { host = ctl; break; }
+            host = RealizedContainerOf(vm);
             if (host is null) return;
         }
         var tb = host.FindDescendantOfType<TextBlock>();
@@ -1387,7 +1391,7 @@ public partial class ItemView : UserControl
 
         // Commit through the controller (which drives FileOperationService); the optimistic
         // EditName is only a visual echo until the directory reloads with the real name.
-        // Compare against RealName — the box was seeded with RealName (line ~864), not the possibly
+        // Compare against RealName — the box was seeded with RealName (BeginRename), not the possibly
         // extension-hidden DisplayName. Comparing to DisplayName fired a spurious rename when the
         // name was left unchanged, and DROPPED a real "x.txt"→"x" edit (ce-review: correctness).
         if (commit && !string.IsNullOrWhiteSpace(newName)

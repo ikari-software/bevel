@@ -6,7 +6,6 @@ using Bevel.Core;
 using Bevel.Core.Vfs;
 using Bevel.Desktop;
 using Bevel.FileManager;
-using Bevel.FileManager.FileOperations;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Bevel.App;
@@ -57,12 +56,6 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Requests a clean shutdown followed by relaunch. Under a launcher this fans out to EVERY process
-    /// (each re-execs the current binary, so the whole shell comes back on the latest build). Standalone,
-    /// Program performs the in-place relaunch after the host stops, so the old helper and shell windows
-    /// cannot overlap the new version.
-    /// </summary>
-    /// <summary>
     /// Targeted repair for a lost core link (bevel-corepulse): ask the launcher to respawn ONLY the
     /// shell-core process. That rebinds <c>core.sock</c>, which is what a peer needs to reconnect — a
     /// core whose socket path was unlinked keeps running and serving nobody, so the taskbar shows no
@@ -101,6 +94,12 @@ public partial class App : Application
         RequestRestart();
     }
 
+    /// <summary>
+    /// Requests a clean shutdown followed by relaunch. Under a launcher this fans out to EVERY process
+    /// (each re-execs the current binary, so the whole shell comes back on the latest build). Standalone,
+    /// Program performs the in-place relaunch after the host stops, so the old helper and shell windows
+    /// cannot overlap the new version.
+    /// </summary>
     public static void RequestRestart()
     {
         if (Supervision.LauncherControl.TrySend(Supervision.LauncherControl.Command.RestartAll))
@@ -300,8 +299,6 @@ public partial class App : Application
         }
     }
 
-    /// <summary>Persist the taskbar row count off a resize drag. async void, guarded — a SaveAsync
-    /// fault must not surface as an unobserved task exception (ce-review: reliability).</summary>
     /// <summary>Fire-and-forget session start, OBSERVED (bevel-j5mr). A start waits for its link's Hello to
     /// be answered and rethrows that Hello's failure (the link dropped mid-Hello, or the core never answered
     /// within the bound) where it used to return quietly. Not fatal: the reconnect supervisor re-Hellos on
@@ -315,6 +312,8 @@ public partial class App : Application
         }
     }
 
+    /// <summary>Persist the taskbar row count off a resize drag. async void, guarded — a SaveAsync
+    /// fault must not surface as an unobserved task exception (ce-review: reliability).</summary>
     private static async void PersistRows(ISettingsService settings, int rows)
     {
         try { await settings.UpdateAsync(s => s.TaskbarRows = rows); }
@@ -371,16 +370,14 @@ public partial class App : Application
         // The view can't resolve PAL services itself (ARCH-03), so hand them over here; the window
         // manager's reconciliation poll is what feeds the window-button list. The window-button strip
         // binds to the background ShellModel via TaskbarViewModel (bevel-d2z) — set as DataContext
-        // before Show() so the view picks it up on load. Initialize still hands the Start menu its
-        // app-env + icon provider (and the max button width); the window list no longer flows through it.
+        // before Show() so the view picks it up on load; the window list no longer flows through
+        // Initialize, which hands over the settings and the shell-command callbacks.
         var taskbarView = new Taskbar.TaskbarView
         {
             DataContext = services.GetRequiredService<Taskbar.TaskbarViewModel>(),
         };
         taskbarView.Initialize(
             settings.Current,
-            services.GetService<Bevel.Pal.Abstractions.IAppEnvironment>(),
-            services.GetService<Bevel.Pal.Abstractions.IIconProvider>(),
             quit: RequestExit,
             restart: RequestRestart,
             // Only offered when a launcher is actually there to respawn the core; otherwise the repair
@@ -506,10 +503,6 @@ public partial class App : Application
         }
     }
 
-    /// <summary>Filer surface: the initial file-manager window (opened at the user's home) plus
-    /// the Ctrl+N new-window wiring. Built via the shared factory so the SAME object graph the
-    /// modules register drives the running app (VfsRoot with file + computer providers, settings,
-    /// file operations).</summary>
     /// <summary>Opens a Bevel Filer window at <paramref name="path"/>. In the single-process shell the
     /// filer surface lives in THIS process, so open in-process; in a split launch the taskbar has no
     /// filer surface, so spawn the file manager as its own --role=filer process (correct window +
@@ -579,6 +572,10 @@ public partial class App : Application
             SpawnFilerSupervised(services, home, search: true);
     }
 
+    /// <summary>Filer surface: the initial file-manager window (opened at the user's home) plus
+    /// the Ctrl+N new-window wiring. Built via the shared factory so the SAME object graph the
+    /// modules register drives the running app (VfsRoot with file + computer providers, settings,
+    /// file operations).</summary>
     private static void CreateFilerSurface(
         IServiceProvider services, IClassicDesktopStyleApplicationLifetime desktop)
     {
@@ -609,7 +606,7 @@ public partial class App : Application
             .FirstOrDefault(a => a.StartsWith("--open-path=", StringComparison.OrdinalIgnoreCase));
         var startPath = !string.IsNullOrEmpty(openArg)
             ? new VfsPath("file", openArg.Substring("--open-path=".Length))
-            : new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            : VfsPath.Home;
         var fm = factory.Create(startPath, show: !parked);
         if (parked)
             services.GetRequiredService<ParkedFilerWindowHost>().SetWindow(fm);
@@ -639,9 +636,7 @@ public partial class App : Application
         // It instead raises this static event with the directory the new window should
         // open at (its current directory); every window's request is served by the same
         // factory, reusing the shared VfsRoot/SettingsService with fresh per-window
-        // navigation/undo state. (Cross-process Ctrl+N — spawning a new filer PROCESS — is
-        // wired in the supervision phase; in-process spawning stays correct within the filer
-        // process.) New Tab (Ctrl+T) is out of scope.
+        // navigation/undo state.
         FileManagerWindow.NewWindowRequested += path => factory.Create(path);
         // No Filer heartbeat writes (bevel-t48y, supervisor-only liveness): N filer instances would
         // clobber the single ShellRole.Filer slot in RoleHeartbeatStore — the FilerSupervisor reads

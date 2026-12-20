@@ -1,10 +1,8 @@
 using Avalonia.Headless.XUnit;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
-using Bevel.Taskbar;
 using Bevel.TestSupport;
 using Xunit;
 

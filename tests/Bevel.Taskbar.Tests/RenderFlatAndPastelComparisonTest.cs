@@ -1,10 +1,8 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
-using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Layout;
-using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -181,7 +179,7 @@ public class RenderFlatAndPastelComparisonTest
         var vm = new StartMenuViewModel(model);
         Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
-        var menu = new StartMenu(null, null, programs: vm);
+        var menu = new StartMenu(programs: vm);
         var button = new Button { Content = "Start" };
         var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
         host.Show();
