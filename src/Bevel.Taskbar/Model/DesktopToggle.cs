@@ -8,9 +8,12 @@ public sealed class DesktopToggle : ObservableObject
 {
     private readonly ObservableCollection<TaskItemViewModel> _windows;
     private readonly List<Target> _restore = [];
+    private readonly HashSet<Target> _restoreRetries = [];
     private CancellationTokenSource? _operation;
+    private bool _invalidated;
     private bool _canRestore;
     private int _skipped;
+    internal TimeSpan BatchLimit { get; set; } = TimeSpan.FromSeconds(12);
     internal TimeSpan ObservationLimit { get; set; } = TimeSpan.FromMilliseconds(2400);
 
     private sealed record Target(TaskItemViewModel Item, long Revision, bool Focused)
@@ -45,14 +48,22 @@ public sealed class DesktopToggle : ObservableObject
 
     internal void Refresh()
     {
-        if (_restore.Count != 0 && _restore.RemoveAll(x => !x.Eligible(_windows, true)) > 0)
+        if (PruneRestoreTargets())
             Publish();
+    }
+
+    private bool PruneRestoreTargets()
+    {
+        _restoreRetries.RemoveWhere(t => !t.Eligible(_windows, true));
+        return _restore.RemoveAll(t => !t.Eligible(_windows, true)) > 0;
     }
 
     internal void Invalidate()
     {
+        _invalidated = true;
         _operation?.Cancel();
         _restore.Clear();
+        _restoreRetries.Clear();
         _skipped = 0;
         Publish();
     }
@@ -60,16 +71,18 @@ public sealed class DesktopToggle : ObservableObject
     public async Task ToggleAsync()
     {
         if (_operation != null) return;
-        using var batch = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        using var batch = new CancellationTokenSource(BatchLimit);
         _operation = batch;
+        _invalidated = false;
         _skipped = 0;
+        var sent = new List<Target>();
         try
         {
             // An obsolete restore request must never turn into a fresh minimize operation.
             if (_restore.Count > 0)
             {
-                var targets = _restore.OrderBy(x => x.Focused).ToArray();
-                _restore.Clear();
+                // Give windows that have never been tried a chance before a slow target's retry.
+                var targets = _restore.OrderBy(_restoreRetries.Contains).ThenBy(x => x.Focused).ToArray();
                 foreach (var target in targets)
                 {
                     batch.Token.ThrowIfCancellationRequested();
@@ -78,10 +91,27 @@ public sealed class DesktopToggle : ObservableObject
                         !targets.Any(t => t.Item == w));
                     var action = target.Focused && !moved
                         ? LiveWindowAction.RestoreAndActivate : LiveWindowAction.Restore;
-                    try { await target.Item.ApplyLiveAsync(action, batch.Token, preserveFocus: moved); }
+                    try
+                    {
+                        await target.Item.ApplyLiveAsync(action, batch.Token, preserveFocus: moved);
+                        _restore.Remove(target);
+                        _restoreRetries.Remove(target);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (!_invalidated && _restore.Contains(target) && !_restoreRetries.Add(target))
+                        {
+                            _restore.Remove(target);
+                            _restoreRetries.Remove(target);
+                            _skipped++;
+                        }
+                        batch.Token.ThrowIfCancellationRequested();
+                    }
                     catch (Exception e) when (!batch.IsCancellationRequested)
                     {
                         TaskbarLog.Swallowed("Restore desktop", e);
+                        _restore.Remove(target);
+                        _restoreRetries.Remove(target);
                         _skipped++;
                     }
                 }
@@ -91,7 +121,6 @@ public sealed class DesktopToggle : ObservableObject
             var candidates = _windows.Where(w => w.IsLocalWindow && !w.IsMinimized &&
                     !w.ObservedMinimized && (w.Pid > 0 || !string.IsNullOrEmpty(w.BundleId)))
                 .Select(w => new Target(w, w.ObservationRevision, w.IsFocused)).ToArray();
-            var sent = new List<Target>();
             foreach (var target in candidates)
             {
                 batch.Token.ThrowIfCancellationRequested();
@@ -100,6 +129,12 @@ public sealed class DesktopToggle : ObservableObject
                 {
                     await target.Item.ApplyLiveAsync(LiveWindowAction.Minimize, batch.Token);
                     sent.Add(target);
+                }
+                catch (OperationCanceledException)
+                {
+                    // The request may have reached the host before its reply timed out.
+                    sent.Add(target);
+                    batch.Token.ThrowIfCancellationRequested();
                 }
                 catch (Exception e) when (!batch.IsCancellationRequested)
                 {
@@ -114,13 +149,19 @@ public sealed class DesktopToggle : ObservableObject
             while (sent.Any(t => t.Eligible(_windows, false)) &&
                    Environment.TickCount64 - start < ObservationLimit.TotalMilliseconds)
                 await Task.Delay(35, batch.Token);
-            batch.Token.ThrowIfCancellationRequested();
-            _restore.AddRange(sent.Where(t => t.Eligible(_windows, true)));
-            _skipped += sent.Count - _restore.Count;
         }
-        catch (Exception) when (batch.IsCancellationRequested) { _restore.Clear(); }
+        catch (Exception) when (batch.IsCancellationRequested) { }
         finally
         {
+            // A deadline can expire after earlier actions took effect. Preserve their observed
+            // transitions, but never carry recovery state across explicit invalidation.
+            if (!_invalidated)
+            {
+                PruneRestoreTargets();
+                var confirmed = sent.Where(t => t.Eligible(_windows, true)).ToArray();
+                _restore.AddRange(confirmed);
+                _skipped += sent.Count - confirmed.Length;
+            }
             _operation = null;
             Publish();
         }

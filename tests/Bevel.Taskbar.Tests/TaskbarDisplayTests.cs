@@ -210,19 +210,20 @@ public sealed class TaskbarDisplayTests
     private sealed class Positioner : Bevel.TestSupport.TestWindowManager
     {
         public readonly Dictionary<ForeignWindowId, TaskItemViewModel> Live = new();
-        public ForeignWindowId? Fail, Ignore;
+        public ForeignWindowId? Fail, Ignore, Hang;
+        public bool RepositionBeforeHang;
         public Positioner() => Capabilities = RepositionCapable;
         public override Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null,
             CancellationToken ct = default)
         {
             if (id == Fail) throw new InvalidOperationException("Unsupported");
-            if (id != Ignore)
+            if (id != Ignore && (id != Hang || RepositionBeforeHang))
             {
                 var item = Live[id];
                 Assert.Equal(item.Bounds, expected);
                 item.Update(Item(id.Value, bounds));
             }
-            return base.RepositionAsync(id, bounds, expected, ct);
+            return id == Hang ? Task.Delay(Timeout.Infinite, ct) : base.RepositionAsync(id, bounds, expected, ct);
         }
     }
 
@@ -267,6 +268,92 @@ public sealed class TaskbarDisplayTests
         Assert.Equal(2, manager.Repositions.Count);
         view.Layouts.Invalidate();
         Assert.False(view.Layouts.CanReverse);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task Partial_arrangement_is_reversible_after_a_deadline_but_not_after_invalidation(
+        bool invalidate, bool appliedBeforeReply)
+    {
+        var manager = new Positioner();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        using var view = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        view.WorkArea = () => new(10, 35, 1200, 800);
+        view.Layouts.BatchLimit = TimeSpan.FromMilliseconds(500);
+        var origin = new PalRect(40, 80, 460, 340);
+        var first = new TaskItemViewModel(Item("first", origin), manager);
+        var slow = new TaskItemViewModel(Item("slow", origin), manager);
+        foreach (var item in new[] { first, slow })
+        {
+            model.Windows.Add(item);
+            manager.Live[item.Id] = item;
+        }
+        manager.Hang = slow.Id;
+        manager.RepositionBeforeHang = appliedBeforeReply;
+        var arrange = view.Layouts.ApplyAsync([first, slow], WindowArranger.Grid);
+        Assert.NotEqual(origin, first.Bounds);
+        if (invalidate) view.Layouts.Invalidate();
+        await arrange;
+
+        Assert.Equal(!invalidate, view.Layouts.CanReverse);
+        Assert.Equal(invalidate ? "" : appliedBeforeReply ? "2 moved, 0 skipped" : "1 moved, 1 skipped",
+            view.Layouts.Status);
+        if (!invalidate)
+        {
+            manager.Hang = null;
+            await view.Layouts.ReverseAsync();
+            Assert.Equal(origin, first.Bounds);
+            Assert.Equal("Redo arrangement", view.Layouts.ReverseLabel);
+        }
+        Assert.Equal(origin, slow.Bounds);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Partial_undo_finishes_other_windows_when_a_target_times_out(bool stallsAgain)
+    {
+        var manager = new Positioner();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        using var view = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        view.WorkArea = () => new(10, 35, 1200, 800);
+        view.Layouts.BatchLimit = TimeSpan.FromMilliseconds(500);
+        var origin = new PalRect(40, 80, 460, 340);
+        var items = new[] { "first", "slow", "last" }
+            .Select(id => new TaskItemViewModel(Item(id, origin), manager)).ToArray();
+        foreach (var item in items)
+        {
+            model.Windows.Add(item);
+            manager.Live[item.Id] = item;
+        }
+        await view.Layouts.ApplyAsync(items, WindowArranger.Grid);
+        var arranged = items.Select(item => item.Bounds).ToArray();
+        manager.Hang = items[1].Id;
+        await view.Layouts.ReverseAsync();
+
+        Assert.Equal(origin, items[0].Bounds);
+        Assert.Equal(arranged[1], items[1].Bounds);
+        Assert.Equal(arranged[2], items[2].Bounds);
+        Assert.True(view.Layouts.CanReverse);
+        Assert.Equal("Undo arrangement", view.Layouts.ReverseLabel);
+
+        if (!stallsAgain) manager.Hang = null;
+        manager.Repositions.Clear();
+        await view.Layouts.ReverseAsync();
+
+        Assert.Equal(origin, items[0].Bounds);
+        Assert.Equal(stallsAgain ? arranged[1] : origin, items[1].Bounds);
+        Assert.Equal(origin, items[2].Bounds);
+        var retried = stallsAgain ? new[] { items[2].Id } : new[] { items[2].Id, items[1].Id };
+        Assert.Equal(retried, manager.Repositions.Select(move => move.Id));
+        Assert.Equal("Redo arrangement", view.Layouts.ReverseLabel);
+
+        manager.Repositions.Clear();
+        await view.Layouts.ReverseAsync();
+        Assert.Equal(arranged, items.Select(item => item.Bounds));
+        Assert.Equal(stallsAgain ? 2 : 3, manager.Repositions.Count);
     }
 
     [AvaloniaFact]

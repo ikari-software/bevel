@@ -302,6 +302,16 @@ public sealed class SettingsService : ISettingsService, IDisposable
                 !JsonElement.DeepEquals(expectedLayout, JsonSerializer.SerializeToElement(
                     _settings.TaskbarComponents, SettingsJsonContext.Default.ComponentInstanceArray)))
                 throw new InvalidOperationException("Taskbar layout changed. Reopen Properties and try again.");
+            // The stored schema may already be current when an older peer sends an hours edit.
+            // Normalize the patch itself so this edit can replace or reset the stored minutes.
+            if (changes.Remove("updateCheckIntervalHours", out var legacyInterval) &&
+                !changes.ContainsKey("updateCheckIntervalMinutes"))
+            {
+                if (legacyInterval.ValueKind == JsonValueKind.Null)
+                    changes["updateCheckIntervalMinutes"] = NullJson;
+                else if (TryReadLegacyUpdateHours(legacyInterval, out var hours))
+                    changes["updateCheckIntervalMinutes"] = hours == 8 ? NullJson : UpdateHoursAsMinutes(hours);
+            }
             foreach (var (key, value) in changes)
             {
                 if (value.ValueKind == JsonValueKind.Null) _raw.Remove(key);
@@ -706,14 +716,21 @@ public sealed class SettingsService : ISettingsService, IDisposable
         {
             if (raw.Remove("updateCheckIntervalHours", out var value)
                 && !raw.ContainsKey("updateCheckIntervalMinutes")
-                && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var hours)
-                && hours is > 0 and not 8)
+                && TryReadLegacyUpdateHours(value, out var hours) && hours != 8)
             {
-                raw["updateCheckIntervalMinutes"] = JsonSerializer.SerializeToElement(
-                    Math.Min(hours, 7 * 24) * 60, SettingsJsonContext.Default.Int32);
+                raw["updateCheckIntervalMinutes"] = UpdateHoursAsMinutes(hours);
             }
         },
     };
+
+    private static bool TryReadLegacyUpdateHours(JsonElement value, out int hours)
+    {
+        hours = 0;
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out hours) && hours > 0;
+    }
+
+    private static JsonElement UpdateHoursAsMinutes(int hours) =>
+        JsonSerializer.SerializeToElement(Math.Min(hours, 7 * 24) * 60, SettingsJsonContext.Default.Int32);
 
     /// <summary>Upgrades <c>_raw</c> in place from its stored schema version to
     /// <see cref="CurrentSchemaVersion"/>. A blob from a NEWER app (version &gt; current) is left untouched —

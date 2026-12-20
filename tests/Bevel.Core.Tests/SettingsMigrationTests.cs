@@ -88,6 +88,30 @@ public sealed class SettingsMigrationTests : IDisposable
         Assert.Equal(expected, SettingsService.ProjectBlob(ExportedBlob()).Settings.UpdateCheckIntervalMinutes);
     }
 
+    [Theory]
+    [InlineData("""{"updateCheckIntervalHours":2}""", 120)]
+    [InlineData("""{"updateCheckIntervalHours":null}""", 30)]
+    [InlineData("""{"updateCheckIntervalHours":8}""", 30)]
+    [InlineData("""{"updateCheckIntervalHours":2147483647}""", 10080)]
+    [InlineData("""{"updateCheckIntervalHours":"2"}""", 45)]
+    [InlineData("""{"updateCheckIntervalHours":2,"updateCheckIntervalMinutes":60}""", 60)]
+    [InlineData("""{"updateCheckIntervalHours":2,"updateCheckIntervalMinutes":null}""", 30)]
+    public async Task Older_peer_interval_patches_apply_after_the_store_has_migrated(string patch, int expected)
+    {
+        SeedLegacyJson("""{"schemaVersion":2,"updateCheckIntervalHours":1,"updateFeedUrl":""}""");
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.UpdateAsync(s => s.UpdateCheckIntervalMinutes = 45);
+
+        await service.ApplyPatchJsonAsync(patch);
+
+        Assert.Equal(expected, service.Current.UpdateCheckIntervalMinutes);
+        Assert.Empty(service.Current.UpdateFeedUrl);
+        using var doc = JsonDocument.Parse(ExportedBlob());
+        Assert.False(doc.RootElement.TryGetProperty("updateCheckIntervalHours", out _));
+        Assert.Equal(expected, SettingsService.ProjectBlob(ExportedBlob()).Settings.UpdateCheckIntervalMinutes);
+    }
+
     [Fact]
     public async Task Filer_folders_open_true_migrates_to_the_folders_bar()
     {
