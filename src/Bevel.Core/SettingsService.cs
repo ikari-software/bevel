@@ -807,7 +807,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     private int? GetInt(string key)
         => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.Number
-            ? el.GetInt32() : null;
+            && el.TryGetInt32(out var value) ? value : null;
 
     private string[]? GetStringArray(string key)
     {

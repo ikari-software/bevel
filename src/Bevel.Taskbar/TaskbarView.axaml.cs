@@ -259,6 +259,7 @@ public partial class TaskbarView : UserControl
         _showDesktop = settings.TaskbarShowDesktopButton;
         Clock.Configure(settings.TaskbarShowClock, settings.TaskbarClock24Hour, settings.TaskbarClockShowSeconds, settings.TaskbarClockShowDate);
         ApplyStart(settings.TaskbarShowStart, settings.TaskbarStartLabel);
+        ApplyPreviewSize(settings);
         _startBadgeFullDetail = settings.StartBadgeFullDetail;   // the OnLoaded size observable does the first build
         _fontSize = settings.TaskbarFontSize;
         _bgColor = settings.TaskbarBackgroundColor;
@@ -368,6 +369,18 @@ public partial class TaskbarView : UserControl
     /// handful of vector paths), so theme switches and the Appearance checkbox just call it.</summary>
     private void RebuildStartBadge()
         => StartLogoHost.Content = StartLogo.For(_startBadgeSize, _startBadgeFullDetail);
+
+    // Both first paint and live changes must size the capture, image and tooltip together.
+    private void ApplyPreviewSize(BevelSettings settings)
+    {
+        if (settings.TaskbarPreviewWidth > 0)
+            _previewWidth = Math.Clamp(settings.TaskbarPreviewWidth, MinPreviewPx, MaxPreviewPx);
+        if (settings.TaskbarPreviewHeight > 0)
+            _previewHeight = Math.Clamp(settings.TaskbarPreviewHeight, MinPreviewPx, MaxPreviewPx);
+        PreviewImage.MaxWidth = _previewWidth;
+        PreviewImage.MaxHeight = _previewHeight;
+        TooltipCard.MaxWidth = Math.Max(280, _previewWidth + 32);
+    }
 
     /// <summary>Sets the Start button's visibility and caption (empty caption = logo only).</summary>
     private void ApplyStart(bool show, string label)
@@ -503,19 +516,10 @@ public partial class TaskbarView : UserControl
             TaskButtonClickPolicy.Shared.Mode = s.TaskbarReclickMinimize;   // bevel-au94: live, no restart
         }
 
-        // bevel-14yw: hover-preview size is a taskbar setting, live-applied.
-        var previewSizeChanged = applied is null ||
+        if (applied is null ||
             s.TaskbarPreviewWidth != applied.TaskbarPreviewWidth ||
-            s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight;
-        if (previewSizeChanged)
-        {
-            _previewWidth = s.TaskbarPreviewWidth > 0 ? Math.Clamp(s.TaskbarPreviewWidth, MinPreviewPx, MaxPreviewPx) : _previewWidth;
-            _previewHeight = s.TaskbarPreviewHeight > 0 ? Math.Clamp(s.TaskbarPreviewHeight, MinPreviewPx, MaxPreviewPx) : _previewHeight;
-            PreviewImage.MaxWidth = _previewWidth;
-            PreviewImage.MaxHeight = _previewHeight;
-            // tooltip card width must fit the (possibly larger) preview
-            TooltipCard.MaxWidth = Math.Max(280, _previewWidth + 32);
-        }
+            s.TaskbarPreviewHeight != applied.TaskbarPreviewHeight)
+            ApplyPreviewSize(s);
 
         // Attention display (bevel-qb19): animation + duration from settings. Live — re-resolve
         // every existing button's overlay visual when they change.

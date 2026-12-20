@@ -15,6 +15,27 @@ namespace Bevel.Taskbar.Tests;
 public sealed class TaskbarPreviewTests
 {
     [AvaloniaFact]
+    public void Preview_size_is_applied_on_first_load_without_a_settings_change()
+    {
+        // A warm peer cache matching the core snapshot never raises Changed.
+        var settings = SettingsService.ProjectBlob(
+            """{"taskbarPreviewWidth":320,"taskbarPreviewHeight":200,"taskbarStacks":[]}""").Settings;
+        var view = new TaskbarView();
+        view.Initialize(TestSettings.NoStacks(settings));
+        var window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            var image = view.FindControl<Image>("PreviewImage")!;
+            Assert.Equal(320, image.MaxWidth);
+            Assert.Equal(200, image.MaxHeight);
+            Assert.True(view.FindControl<Border>("TooltipCard")!.MaxWidth >= 320);
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaFact]
     public void Preview_size_is_live_applied_from_settings()
     {
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());

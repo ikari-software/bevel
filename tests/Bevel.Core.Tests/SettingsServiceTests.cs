@@ -302,15 +302,25 @@ public sealed class SettingsServiceTests : IDisposable
     [Fact]
     public async Task Taskbar_preview_size_survives_a_save_load_cycle()
     {
-        var service = new SettingsService(_dir);
+        using var service = new SettingsService(_dir);
         await service.LoadAsync();
         await service.UpdateAsync(s => { s.TaskbarPreviewWidth = 320; s.TaskbarPreviewHeight = 200; });
 
-        var reloaded = new SettingsService(_dir);
+        using var reloaded = new SettingsService(_dir);
         await reloaded.LoadAsync();
 
         Assert.Equal(320, reloaded.Current.TaskbarPreviewWidth);
         Assert.Equal(200, reloaded.Current.TaskbarPreviewHeight);
+    }
+
+    [Theory]
+    [InlineData("""{"taskbarPreviewWidth":320.5,"taskbarPreviewHeight":200}""", 248, 200)]
+    [InlineData("""{"taskbarPreviewWidth":320,"taskbarPreviewHeight":2147483648}""", 320, 168)]
+    public void Invalid_preview_number_defaults_only_that_dimension(string blob, int width, int height)
+    {
+        Assert.True(SettingsService.TryProjectBlob(blob, out var settings, out _));
+        Assert.Equal(width, settings.TaskbarPreviewWidth);
+        Assert.Equal(height, settings.TaskbarPreviewHeight);
     }
 
     [Fact]
