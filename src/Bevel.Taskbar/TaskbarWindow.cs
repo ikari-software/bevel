@@ -14,8 +14,7 @@ using Classic.Avalonia.Theme;
 namespace Bevel.Taskbar;
 
 /// <summary>
-/// The taskbar window: a borderless, auto-hiding panel at the bottom of the primary
-/// display. Per 02-macos-platform.md §3.1/3.2: macOS window level
+/// A borderless taskbar on one screen. Only the primary owns host integration. Per 02-macos-platform.md §3.1/3.2: macOS window level
 /// kCGMainMenuWindowLevel-1 with canJoinAllSpaces | stationary | ignoresCycle |
 /// fullScreenAuxiliary collection behavior.
 /// </summary>
@@ -33,18 +32,8 @@ public sealed class TaskbarWindow : BevelWindow
     internal Bevel.Taskbar.Components.BarGeometry Geometry => _geometry;
 
     /// <summary>
-    /// Records one component instance's height contribution, keyed by instance so a tier change
-    /// can later SHRINK the bar (a monotonic max could not — the stale-value failure bevel-kclq
-    /// records), and re-derives <see cref="Geometry"/> accordingly.
-    ///
-    /// This does NOT yet change the rendered bar: <see cref="ReapplyMetrics"/> still sizes
-    /// <c>MinHeight</c>/<c>MaxHeight</c> from the <c>TaskbarTheme</c> facade, not from
-    /// <see cref="Geometry"/>.<c>Height</c>, so today this call updates internal state with no
-    /// observable effect on window size. That is intentional for this task — migrating
-    /// <c>ReapplyMetrics</c> (and <c>SetRows</c>, <c>OnScreensChanged</c>,
-    /// <c>PositionAtPrimaryDisplayBottom</c>) off the facade is follow-on work, deliberately
-    /// deferred because the facade has ~98 call sites across 11 files, including five test files
-    /// that drive size tiers through it — see <c>TaskbarTheme</c>'s own doc comment.
+    /// Store the latest height per component. Reapplying the resolved geometry lets the
+    /// bar shrink when its tallest contributor switches to a smaller tier.
     /// </summary>
     internal void ContributeHeight(string instanceId, int heightDip)
     {
@@ -55,6 +44,14 @@ public sealed class TaskbarWindow : BevelWindow
     /// <summary>Raised after the row count changes (drag-resize) so the view can re-flow
     /// buttons and the composition root can persist the new count.</summary>
     public event Action<int>? RowsChanged;
+    public event Action<int>? UserResized;
+    internal void ResizeFromGrip(PixelPoint pointer)
+    {
+        if (Display is not { } target) return;
+        int initial = Rows;
+        SetRows(Placement(target).RowsAt(pointer, Edge, target.Scale, FirstRowDip, RowStepDip));
+        if (Rows != initial) UserResized?.Invoke(Rows);
+    }
 
     /// <summary>Raised after a display reconfiguration (resolution/arrangement change) has
     /// re-anchored the bar and refreshed the work-area band, so the host can kick an immediate
@@ -63,11 +60,14 @@ public sealed class TaskbarWindow : BevelWindow
     public event Action? WorkAreaChanged;
 
     public TaskbarWindow(IDockController? dockController = null, int rows = 1,
-        IDesktopEnvironment? desktop = null)
+        IDesktopEnvironment? desktop = null, TaskbarDisplay? secondary = null)
     {
-        _dockController = dockController;
+        _secondary = secondary;
+        _dockController = secondary == null ? dockController : null;
         _desktop = desktop;
         _rows = Math.Max(1, rows);
+        _geometry = new Components.BarGeometry(_rows);
+        _geometry.SetContribution("tasks", TaskbarTheme.ButtonHeight);
         Title = "Bevel Taskbar";
         WindowState = WindowState.Normal;
         SystemDecorations = SystemDecorations.None;
@@ -115,29 +115,37 @@ public sealed class TaskbarWindow : BevelWindow
         // The ClassicWindow theme sets MinHeight=50; without overriding it the taskbar
         // window is clamped to 50px (leaving a gray gap above the content). Lock the window
         // to exactly the taskbar height for the current row count.
-        LockHeightToRows();
 
-        // Position at the bottom of the primary display.
-        PositionAtPrimaryDisplayBottom();
+        // Apply the initial frame before the native window opens.
+        PositionOnDisplay();
     }
 
-    /// <summary>Largest row count that keeps the bar within ~40% of the display height.</summary>
+    internal void ConfigureButtons(TaskbarButtonSize size)
+    {
+        int height = Components.BarGeometry.ButtonHeightFor(size);
+        if (_geometry.Contributions.GetValueOrDefault("tasks") == height) return;
+        ContributeHeight("tasks", height);
+    }
+
+    private int FirstRowDip => IsVertical ? Math.Max(88, _geometry.ButtonHeight + 58) : _geometry.TaskbarHeight;
+    private int RowStepDip => IsVertical ? 40 : _geometry.RowHeight;
+
+    /// <summary>Keep the bar within 40% of the usable extent perpendicular to its edge.</summary>
     public int MaxRows
     {
         get
         {
-            var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
-            if (primary is null) return 4;
-            var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-            var heightPts = primary.Bounds.Height / scale;
-            var cap = (int)((heightPts * 0.4 - TaskbarTheme.TaskbarHeight) / TaskbarTheme.RowHeight) + 1;
-            return Math.Clamp(cap, 1, 8);
+            if (Display is not { } target) return 4;
+            var area = Placement(target).Zoom;
+            double extent = IsVertical ? area.Width : area.Height;
+            if (OperatingSystem.IsWindows()) extent /= Math.Max(1, target.Scale);
+            return Math.Clamp(1 + (int)Math.Floor((extent * 0.4 - FirstRowDip) / RowStepDip), 1, 8);
         }
     }
 
     /// <summary>
     /// Sets the taskbar to <paramref name="rows"/> button rows (clamped to [1, <see cref="MaxRows"/>]),
-    /// growing the bottom-anchored window upward, refreshing the work-area band, and raising
+    /// growing inwards from the selected edge, refreshing the work-area band, and raising
     /// <see cref="RowsChanged"/>. No-op if the count is unchanged.
     /// </summary>
     public void SetRows(int rows)
@@ -155,23 +163,52 @@ public sealed class TaskbarWindow : BevelWindow
 
     /// <summary>Re-applies the window height/anchor + work-area band — after a row-count change (the tail
     /// of <see cref="SetRows"/>) or a per-button METRIC change, i.e. the button-size tier changed live
-    /// (bevel-cust; height derives from the new <see cref="TaskbarTheme.ButtonHeight"/>) — and re-raises
+    /// (bevel-cust; height derives from this window’s geometry) — and re-raises
     /// <see cref="RowsChanged"/> so the view re-runs its row layout at the new height.</summary>
     public void ReapplyMetrics()
     {
-        LockHeightToRows();
-        PositionAtPrimaryDisplayBottom();
+        PositionOnDisplay();
         RecomputeWorkAreaBand();
         RowsChanged?.Invoke(_rows);
+        WorkAreaChanged?.Invoke();
     }
 
-    /// <summary>Locks the window to exactly the taskbar height for the current row count.</summary>
-    private void LockHeightToRows()
+    private readonly TaskbarDisplay? _secondary;
+    private bool _replaceExplorer, _opened;
+    private bool KeepNativeTray => OperatingSystem.IsWindows() && !_replaceExplorer;
+    public bool IsSecondary => _secondary != null;
+    internal TaskbarDisplay? Display => _secondary ??
+        ((Screens?.Primary ?? Screens?.All.FirstOrDefault()) is { } primary ? TaskbarDisplay.FromScreen(primary) : null);
+    internal TaskbarEdge Edge { get; private set; }
+    internal bool IsVertical => TaskbarPlacement.Vertical(Edge);
+    internal bool AutoHide { get; private set; }
+    private bool _hidden;
+    internal bool IsConcealed => _hidden;
+    internal int ThicknessDip => FirstRowDip + (_rows - 1) * RowStepDip;
+
+    public void SetPlacement(TaskbarEdge edge, bool autoHide, bool replaceExplorer = false)
     {
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
+        bool changeClaim = OperatingSystem.IsWindows() && _replaceExplorer != replaceExplorer;
+        if (Edge == edge && AutoHide == autoHide && !changeClaim) return;
+        _replaceExplorer = replaceExplorer;
+        if (_opened && changeClaim) ClaimDockAndReanchor();
+        Edge = edge;
+        AutoHide = autoHide;
+        SetConcealed(false);
+        if (_rows > MaxRows) SetRows(_rows);
+        else ReapplyMetrics();
     }
+
+    internal void SetConcealed(bool hide)
+    {
+        if (_hidden == hide || (hide && !AutoHide)) return;
+        _hidden = hide;
+        if (Content is TaskbarView view) view.ShowRevealStrip(hide);
+        PositionOnDisplay();
+    }
+
+    private TaskbarPlacement Placement(TaskbarDisplay target) =>
+        TaskbarPlacement.Compute(target, Edge, ThicknessDip, AutoHide, OperatingSystem.IsWindows(), KeepNativeTray);
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
@@ -182,21 +219,15 @@ public sealed class TaskbarWindow : BevelWindow
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        _opened = true;
         StripWindowChrome();
         ApplyTaskbarBehaviors();
         // Screens are valid now (the ctor may have run with an empty list). Park on the
         // true bottom BEFORE claiming the native bar so we have a first-paint position.
-        PositionAtPrimaryDisplayBottom();
+        PositionOnDisplay();
 
-        // Claim the bottom edge: auto-hide the Dock / hide Shell_TrayWnd. Re-anchor AFTER
-        // that returns — hiding the native bar expands rcWork, and Windows will have
-        // clamped us into the old inset if we don't move again (bevel-h0sr).
-        //
-        // Install the work-area → screen-refresh hook FIRST: the claim broadcasts
-        // SPI_SETWORKAREA, and Avalonia only re-reads rcWork on WM_DISPLAYCHANGE, so without
-        // this every popup keeps clamping to the pre-claim working area (bevel-897a).
-        _screenRefreshHook?.Dispose();
-        _screenRefreshHook = WindowsScreenRefresh.Install(this);
+        // A primary bar alone claims the Dock. Explorer keeps its own notification area and
+        // working-area inset unless the user explicitly opts into replacement.
         ClaimDockAndReanchor();
 
         // Publish the taskbar band for WorkAreaMitigator (bevel-m2.13). Screen geometry is
@@ -220,7 +251,12 @@ public sealed class TaskbarWindow : BevelWindow
         // auto-hide or a Dock appearing without any of the events above. A cheap UI-thread re-check
         // keeps it honest and re-nudges only when something really changed (bevel-u6ue).
         _workAreaTimer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        _workAreaTimer.Tick += (_, _) => { if (RefreshWorkArea()) WorkAreaChanged?.Invoke(); };
+        _workAreaTimer.Tick += (_, _) =>
+        {
+            if (!RefreshWorkArea()) return;
+            PositionOnDisplay();
+            WorkAreaChanged?.Invoke();
+        };
         _workAreaTimer.Start();
     }
 
@@ -230,6 +266,7 @@ public sealed class TaskbarWindow : BevelWindow
     protected override void OnClosed(EventArgs e)
     {
         _screenRefreshHook?.Dispose();
+        _opened = false;
         _screenRefreshHook = null;
         _workAreaTimer?.Stop();
         if (Screens is not null)
@@ -239,7 +276,7 @@ public sealed class TaskbarWindow : BevelWindow
         // Restore the native Dock / Shell_TrayWnd. Must run here, not only on host Dispose:
         // a graceful shutdown closes the window first (bevel-injy). Fire-and-forget — the
         // macOS path already hops off the UI thread internally.
-        _ = _dockController?.SetAutoHideAsync(false);
+        if (!KeepNativeTray) _ = _dockController?.SetAutoHideAsync(false);
         base.OnClosed(e);
     }
 
@@ -250,13 +287,14 @@ public sealed class TaskbarWindow : BevelWindow
         try
         {
             if (_dockController is not null)
-                await _dockController.SetAutoHideAsync(true);
+                await _dockController.SetAutoHideAsync(!KeepNativeTray);
         }
         catch { /* claim is best-effort; still re-anchor */ }
 
         void Reanchor()
         {
-            PositionAtPrimaryDisplayBottom();
+            if (!_opened) return;
+            PositionOnDisplay();
             ApplyTaskbarBehaviors();
             RecomputeWorkAreaBand();
             WorkAreaChanged?.Invoke();
@@ -276,16 +314,13 @@ public sealed class TaskbarWindow : BevelWindow
         TaskbarLog.Debug($"OnScreensChanged bounds={primary?.Bounds} workArea={primary?.WorkingArea} rows={_rows}");
 
         // A shorter display may no longer fit the current row count; keep the bar within bounds.
-        var previousRows = _rows;
-        _rows = Math.Clamp(_rows, 1, MaxRows);
-        LockHeightToRows();
+        SetRows(_rows);
 
-        PositionAtPrimaryDisplayBottom(); // re-anchor bottom edge + span the new full width
+        PositionOnDisplay(); // re-anchor after a change in resolution or usable extent
         RecomputeWorkAreaBand();          // refresh the band the mitigator reads
         // If the display forced fewer rows, the view's content height (RootGrid.Height, set only via
         // ApplyRowLayout on RowsChanged) and the persisted count would otherwise stay stale.
-        if (_rows != previousRows)
-            RowsChanged?.Invoke(_rows);
+
         WorkAreaChanged?.Invoke();         // kick an immediate re-nudge (no window moved on its own)
     }
 
@@ -294,17 +329,22 @@ public sealed class TaskbarWindow : BevelWindow
 
     private readonly object _bandLock = new();
     private PalRect? _workAreaBand;
-    private PalRect? _zoomArea;
+    private PalRect? _zoomArea, _available;
+    public PalRect? AvailableArea()
+    {
+        lock (_bandLock) return _available;
+    }
+
+    public TaskbarReservation? Reservation()
+    {
+        lock (_bandLock)
+            return _workAreaBand is { } band && _zoomArea is { } zoom
+                ? new TaskbarReservation(band, zoom, Edge) : null;
+    }
 
     /// <summary>
-    /// The taskbar's occupied band in the window manager's coordinate space — top-left-origin
-    /// global POINTS, matching the CGWindowList/AX bounds that <see cref="IWindowManager"/>
-    /// reports. It is the bottom <see cref="TaskbarTheme.TaskbarHeight"/> strip of the primary
-    /// display. Null until the window has opened and screen geometry is known.
-    ///
-    /// Thread-safe: the value is computed on the UI thread (screen access is UI-thread-only)
-    /// and cached, so the WorkAreaMitigator's background loop can read it without touching
-    /// Avalonia off-thread. Passed to the mitigator as a delegate (<c>GetWorkAreaBand</c>).
+    /// The band in the host window manager’s coordinate system. Auto-hidden bars reserve no band.
+    /// The UI thread caches this value for the background work-area mitigator.
     /// </summary>
     public PalRect? GetWorkAreaBand()
     {
@@ -338,26 +378,15 @@ public sealed class TaskbarWindow : BevelWindow
 
     private void RecomputeWorkAreaBand()
     {
-        PalRect? band = null, zoomArea = null;
-        // bevel-n41t: re-read live geometry — a Dock shown/hidden changes WorkingArea with no
-        // Screens.Changed on macOS, and bar-anchored popups anchored off a stale WorkingArea float
-        // above the bar with a gap. No-op when nothing changed; never throws.
         ScreenRefresh.Invalidate(Screens);
-        var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
-        if (primary is not null)
+        if (Display is not { } target) return;
+        var layout = Placement(target);
+        lock (_bandLock)
         {
-            // Screen.Bounds is device pixels. IWindowManager bounds are physical pixels on Windows
-            // and points on macOS — TaskbarGeometry.WorkAreaBand converts so Overlaps() compares
-            // like with like (PR #1 #2: a DIP band vs GetWindowRect at 200% scaling nudged windows
-            // to a mid-screen boundary).
-            var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-            var barH = TaskbarTheme.HeightForRows(_rows);
-            band = TaskbarGeometry.WorkAreaBand(
-                primary.Bounds, scale, barH, windowManagerUsesPhysicalPixels: OperatingSystem.IsWindows());
-            zoomArea = TaskbarGeometry.ZoomArea(
-                primary.Bounds, primary.WorkingArea, scale, windowManagerUsesPhysicalPixels: OperatingSystem.IsWindows());
+            _workAreaBand = AutoHide ? null : layout.Band;
+            _zoomArea = layout.Zoom;
+            _available = layout.Available;
         }
-        lock (_bandLock) { _workAreaBand = band; _zoomArea = zoomArea; }
     }
 
     /// <summary>
@@ -454,6 +483,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// only while a menu/popover it owns is open. Drives the native <c>canBecomeKeyWindow</c> flip. Exposed
     /// (managed state, independent of the native NSWindow) so headless tests can assert the scope without a
     /// real window.</summary>
+    private IntPtr _priorHwnd;
     public bool IsKeyFocusAllowed { get; private set; }
 
     /// <summary>True when a real native NSWindow backs this toplevel (i.e. not the headless test surface),
@@ -471,6 +501,11 @@ public sealed class TaskbarWindow : BevelWindow
     {
         if (IsKeyFocusAllowed == allowed) return;
         IsKeyFocusAllowed = allowed;
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsTaskbarNative.SetKeyFocus(this, allowed, ref _priorHwnd);
+            return;
+        }
 
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
@@ -503,7 +538,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// action was to activate a foreign window/app, re-raising the prior app would stomp that
     /// just-activated window below it (the regression this fixes). Callers invoke this the moment they
     /// drive a foreign activation/quit from an open taskbar menu. No-op when nothing was captured.</summary>
-    public void CancelKeyFocusHandback() => _priorAppPid = 0;
+    public void CancelKeyFocusHandback() { _priorAppPid = 0; _priorHwnd = IntPtr.Zero; }
 
     /// <summary>Decides whether the pending key-focus handback should actually run (bevel-hx63).
     ///
@@ -532,30 +567,38 @@ public sealed class TaskbarWindow : BevelWindow
     }
 
     /// <summary>
-    /// Positions the window at the bottom of the primary display, full-width,
-    /// with the themed taskbar height for the current row count.
+    /// Apply the edge, display scale and current thickness together, including the reveal strip.
     /// </summary>
-    private void PositionAtPrimaryDisplayBottom()
+    private void PositionOnDisplay()
     {
-        // Use the primary screen from the platform abstraction.
-        // On first open, the screen list is available via Screens.
-        var screens = Screens;
-        var primary = screens?.Primary ?? screens?.All?.FirstOrDefault();
-        if (primary is null) return;
-
-        var bounds = primary.Bounds;
-        var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-        var taskbarHeight = TaskbarTheme.HeightForRows(_rows);
-
-        // Bounds/Position are device pixels; Width/Height are DIP. Mixing them parks the bar
-        // at the wrong Y on any scale ≠ 1 (bevel-h0sr).
-        Position = TaskbarGeometry.BottomLeft(bounds, scale, taskbarHeight);
-        Width = TaskbarGeometry.WidthDip(bounds, scale);
-        Height = taskbarHeight;
-
-        var heightPx = (int)Math.Round(taskbarHeight * scale);
-        var widthPx = bounds.Width;
-        WindowsTaskbarNative.PlaceAt(this, Position, widthPx, heightPx);
+        if (Display is not { } target) return;
+        var placement = Placement(target);
+        var frame = placement.Frame;
+        if (_hidden)
+        {
+            // Shrink in place, keeping a 3-DIP strip inside the owning screen. Sliding a full
+            // window off-screen would cover an adjacent display or trigger OS clamping.
+            int peek = Math.Max(1, (int)Math.Ceiling(3 * target.Scale));
+            frame = Edge switch
+            {
+                TaskbarEdge.Top => new(frame.X, frame.Y, frame.Width, peek),
+                TaskbarEdge.Bottom => new(frame.X, frame.Bottom - peek, frame.Width, peek),
+                TaskbarEdge.Left => new(frame.X, frame.Y, peek, frame.Height),
+                _ => new(frame.Right - peek, frame.Y, peek, frame.Height)
+            };
+        }
+        var scale = target.Scale > 0 ? target.Scale : 1;
+        double width = frame.Width / scale, height = frame.Height / scale;
+        if (!IsVertical) height = _hidden ? 3 : ThicknessDip;
+        else width = _hidden ? 3 : ThicknessDip;
+        MinHeight = MinWidth = 0;
+        MaxHeight = MaxWidth = double.PositiveInfinity;
+        Width = width;
+        Height = height;
+        if (!IsVertical) MinHeight = MaxHeight = height;
+        else MinWidth = MaxWidth = width;
+        Position = frame.Position;
+        WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height);
     }
 
     private IntPtr TryGetNativeHandle()

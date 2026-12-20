@@ -19,7 +19,7 @@
                            Margin="8,6,4,2" />
             </DataTemplate>
             <DataTemplate DataType="search:SearchHit">
-                <Button Click="OnHitClick"
+                <Button Click="OnHitClick" ToolTip.Tip="{Binding Subtitle}"
                         HorizontalContentAlignment="Stretch"
                         Padding="6,3">
                     <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">

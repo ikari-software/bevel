@@ -1,3 +1,4 @@
+using Avalonia.Input;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
@@ -16,6 +17,52 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public class OverflowChevronTests
 {
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Bottom)]
+    [InlineData(TaskbarEdge.Right)]
+    public void Navigation_is_focusable_without_covering_the_last_task_and_leaves_when_items_fit(TaskbarEdge edge)
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var wm = new StubWm();
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
+        {
+            TaskbarButtonWidth = 140, TaskbarButtonWidthMode = TaskbarButtonWidthMode.Fixed,
+            TaskbarEdge = edge, TaskbarAlignment = TaskbarAlignment.Center, TaskbarShowOverview = true
+        }));
+        var display = new TaskbarDisplay(new(0, 0, 792, 500), new(0, 0, 792, 500), 1);
+        var host = new TaskbarWindow(secondary: display) { Content = view };
+        for (int i = 0; i < 32; i++)
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("w" + i), "Window " + i,
+                "App", false, false, default), wm) { Width = 140, Opacity = 1 });
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var scroller = view.FindControl<ScrollViewer>("WindowButtonScroller")!;
+            var list = view.FindControl<Button>("OverflowList")!;
+            Assert.True(list.IsVisible);
+            if (edge == TaskbarEdge.Bottom)
+                Assert.True(scroller.Bounds.Right <= list.Bounds.X);
+            else Assert.True(scroller.Bounds.Bottom <= list.Bounds.Y);
+            view.BeginKeyboard();
+            view.RaiseEvent(new KeyEventArgs { Key = Key.Tab, RoutedEvent = InputElement.KeyDownEvent });
+            Assert.True(list.IsFocused);
+            list.RaiseEvent(new KeyEventArgs { Key = Key.Tab, RoutedEvent = InputElement.KeyDownEvent });
+            Assert.True(view.FindControl<Button>("WindowOverviewButton")!.IsFocused);
+            view.EndKeyboard();
+            view.BeginKeyboard(true);
+            Assert.True(view.FindControl<StackPanel>("TrayContents")!.IsKeyboardFocusWithin);
+            view.EndKeyboard();
+            while (model.Windows.Count > 1) model.Windows.RemoveAt(model.Windows.Count - 1);
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(list.IsVisible);
+            Assert.Equal(default, scroller.Margin);
+        }
+        finally { host.Close(); view.Release(); }
+    }
+
     [AvaloniaFact]
     public void Chevrons_appear_on_overflow_and_scroll_the_rows()
     {

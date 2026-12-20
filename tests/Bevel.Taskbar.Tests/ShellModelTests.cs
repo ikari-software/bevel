@@ -380,6 +380,54 @@ public sealed class ShellModelTests
             $"capture should be bounded by the caller deadline, took {sw.ElapsedMilliseconds}ms");
     }
 
+    [AvaloniaFact]
+    public async Task Desktop_restores_only_acknowledged_observed_minimizations_in_the_same_lifetime()
+    {
+        var manager = new StubWindowManager { ThrowOnMinimizeId = "refused" };
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        model.Desktop.ObservationLimit = TimeSpan.Zero;
+        ForeignWindow Live(string id) => Window(id, id) with { Pid = 84 };
+        foreach (var w in new[] { Live("keep"), Live("refused"), Live("ignored"), Live("manual"), Live("reused"),
+                 Live("min") with { IsMinimized = true }, Live("full") with { IsFullscreen = true },
+                 Live("elsewhere") with { IsOnOtherSpace = true }, Live("app") with { IsAppPresence = true } })
+            model.Windows.Add(new TaskItemViewModel(w, manager));
+        TaskItemViewModel Item(string id) => model.Windows.Single(x => x.Id.Value == id);
+        manager.Minimized = id =>
+        {
+            if (id != "ignored") Item(id).Update(Live(id) with { IsMinimized = true });
+        };
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["minimize:keep", "minimize:ignored", "minimize:manual", "minimize:reused"], manager.Actions);
+        Assert.Equal("Restore windows", model.Desktop.Label);
+        Item("manual").Update(Live("manual"));
+        Item("manual").Update(Live("manual") with { IsMinimized = true });
+        Item("reused").Update(Live("reused") with { IsMinimized = true, Pid = 85 });
+        model.Windows.Add(new TaskItemViewModel(Live("new"), manager));
+        manager.Actions.Clear();
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["restore:keep"], manager.Actions);
+        Assert.Equal("Show desktop", model.Desktop.Label);
+    }
+
+    [AvaloniaFact]
+    public async Task Desktop_coalesces_reentry_and_forgets_the_batch_when_the_connection_is_lost()
+    {
+        var manager = new StubWindowManager();
+        using var model = new ShellModel(manager, null, null, usage: TestUsage.Scratch());
+        var w = Window("a", "A") with { Pid = 12 };
+        var item = new TaskItemViewModel(w, manager);
+        model.Windows.Add(item);
+        var first = model.Desktop.ToggleAsync();
+        await model.Desktop.ToggleAsync();
+        Assert.Single(manager.Actions);
+        model.Desktop.Invalidate();
+        item.Update(w with { IsMinimized = true });
+        await first;
+        Assert.Equal("Show desktop", model.Desktop.Label);
+        await model.Desktop.ToggleAsync();
+        Assert.Equal(["minimize:a"], manager.Actions);
+    }
+
     private sealed class StubWindowManager : IWindowManager
     {
         public IReadOnlyList<ForeignWindow> Live { get; set; } = [];
@@ -398,12 +446,14 @@ public sealed class ShellModelTests
         }
 
         public string? ThrowOnMinimizeId { get; set; }
+        public Action<string>? Minimized { get; set; }
 
         public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default)
         {
             if (id.Value == ThrowOnMinimizeId)
                 throw new InvalidOperationException("stub minimize failure");
             Actions.Add($"minimize:{id.Value}");
+            Minimized?.Invoke(id.Value);
             return Task.CompletedTask;
         }
 

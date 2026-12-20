@@ -18,10 +18,7 @@ public class RenderOnboardingTest
     [AvaloniaFact]
     public void Render_start_tab_to_png()
     {
-        // Root settings at a TEMP dir: loading the window fires its control handlers, which PERSIST —
-        // pointing that at the real ~/.config/bevel/settings.db would clobber the user's live settings
-        // (themeId, taskbar layout, …) on every test run. Renders under the default theme (no global
-        // ThemeService toggle — that races with the parallel Luna tests).
+        // A render must never touch a real settings store, even if a future handler writes on load.
         var dir = Path.Combine(Path.GetTempPath(), "bevel-onb-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -121,6 +118,7 @@ public class RenderOnboardingTest
             Assert.NotNull(win.GetVisualDescendants().OfType<CheckBox>()
                 .FirstOrDefault(c => c.Name == "CrispBevelsCheck"));   // we are really on Appearance
 
+            Assert.True(string.IsNullOrEmpty(win.SaveStatus.Text), win.SaveStatus.Text);
             var frame = win.CaptureRenderedFrame();
             Assert.NotNull(frame);
 

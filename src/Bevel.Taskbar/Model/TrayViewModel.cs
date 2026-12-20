@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using Avalonia.Media;
+using Bevel.Core;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
@@ -18,7 +19,13 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
     private readonly ISystemTrayHost? _tray;
     private bool _started;
 
-    public TrayViewModel(ISystemTrayHost? tray) => _tray = tray;
+    private readonly TrayFeed? _feed;
+    public TrayViewModel(ISystemTrayHost? tray) : this(tray, null) { }
+    internal TrayViewModel(ISystemTrayHost? tray, TrayFeed? feed)
+    {
+        _tray = tray;
+        _feed = feed ?? (tray == null ? null : new TrayFeed(tray));
+    }
 
     /// <summary>Strategy C (bevel-7hf4): consolidate the real macOS menu bar into this tray (hide the
     /// real items) or reveal it. In split mode the NATIVE hide applies IN this taskbar process (the
@@ -33,7 +40,7 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         // maintainability; the two-path pattern this taskbar has a history of).
         if (_consolidated == consolidated) return;
         _consolidated = consolidated;
-        _ = _tray?.SetNativeTrayHiddenAsync(consolidated);
+        _feed?.Consolidate(consolidated);
     }
 
     private bool _consolidated;
@@ -70,6 +77,16 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         var content = TaskbarTheme.HeightForRows(rows) - TrayWellInset;
         return Math.Max(8, content / rows);
     }
+
+    private Components.BarGeometry? _metrics;
+    internal void SetGeometry(Components.BarGeometry metrics)
+    {
+        _metrics = metrics;
+        ApplyIconHeightCap();
+    }
+
+    private double CurrentIconHeight() => _metrics == null ? MaxIconHeight(_rows) :
+        Math.Max(8, (_metrics.HeightForRows(_rows) - TrayWellInset) / _rows);
 
     private int _iconSize = 16;
     private Color _ink = Colors.White;
@@ -111,7 +128,7 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
     /// the user's size slider changes, and on every newly mirrored item.</summary>
     private void ApplyIconHeightCap()
     {
-        var max = MaxIconHeight(_rows);
+        var max = CurrentIconHeight();
         foreach (var it in Items) it.SetMaxHeight(max);
     }
 
@@ -120,7 +137,7 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
     {
         _iconSize = Math.Clamp(iconSize, MinIconSize, MaxIconSize);
         var scale = _iconSize / 16.0;   // 16 == Native (1.0×); the slider scales native size uniformly
-        var max = MaxIconHeight(_rows);
+        var max = CurrentIconHeight();
         foreach (var it in Items) { it.SetMaxHeight(max); it.SetScale(scale); }
         VisibleCap = Math.Clamp(overflowCap, MinOverflowCap, MaxOverflowCap);
         Reslice();
@@ -160,17 +177,16 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         }
         // Single-item reveal is a slow async round-trip (self-addressed move + reflow + press), so ignore
         // rapid clicks while one is in flight — a second click must not race the first.
-        if (_revealBusy) return false;
-        _revealBusy = true;
+        if (_feed!.RevealBusy) return false;
+        _feed.RevealBusy = true;
         try
         {
             // (No PromoteToVisible here: reordering the strip mid-reveal would shuffle it under the cursor.)
             return await _tray.ForwardClickAsync(id, button, modifiers, park: true);
         }
-        finally { _revealBusy = false; }
+        finally { _feed.RevealBusy = false; }
     }
 
-    private bool _revealBusy;
 
     /// <summary>Moves an item into the last inline slot if it's currently overflowed — a used item
     /// earns its place in the visible strip without reshuffling the others.</summary>
@@ -188,90 +204,40 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         }
     }
 
-    /// <summary>Subscribes to the host and pulls the initial snapshot. Idempotent. While the pull is in
-    /// flight (bevel-ujx8), stream events queue instead of posting: the snapshot may be stale by then,
-    /// so the queue is replayed in order AFTER the snapshot is applied — otherwise an item removed in
-    /// between would be resurrected by the upsert.</summary>
-    public async void Start()
+    public void Start()
     {
-        if (_started || _tray is null) return;
+        if (_started || _feed == null) return;
         _started = true;
-
-        _seeding = true;
-        _tray.ItemAdded += OnItemAdded;
-        _tray.ItemUpdated += OnItemUpdated;
-        _tray.ItemRemoved += OnItemRemoved;
-
-        try
-        {
-            var items = await _tray.GetItemsAsync();
-            Dispatcher.UIThread.Post(() =>
-            {
-                foreach (var i in items) Upsert(i);
-                ReplaySeedQueue();
-            });
-        }
-        catch
-        {
-            // Best-effort initial pull; the Changes stream still delivers items as events.
-            Dispatcher.UIThread.Post(ReplaySeedQueue);
-        }
+        _feed.Attach(this);
     }
 
-    private bool _seeding;
-    private readonly object _seedGate = new();
-    private List<Action>? _seedReplay;
-
-    /// <summary>Ends the seeding phase and runs the queued stream events in arrival order (UI thread).</summary>
-    private void ReplaySeedQueue()
-    {
-        List<Action> replay;
-        lock (_seedGate)
-        {
-            _seeding = false;
-            replay = _seedReplay ?? new List<Action>();
-            _seedReplay = null;
-        }
-        foreach (var a in replay) a();
-    }
-
-    private void SeedOrPost(Action a)
-    {
-        lock (_seedGate)
-        {
-            if (_seeding) { (_seedReplay ??= new List<Action>()).Add(a); return; }
-        }
-        Post(a);
-    }
-
-    private void OnItemAdded(object? sender, TrayItem item) => SeedOrPost(() => Upsert(item));
-    private void OnItemUpdated(object? sender, TrayItem item) => SeedOrPost(() => Upsert(item));
-    private void OnItemRemoved(object? sender, TrayItem item) => SeedOrPost(() => Remove(item.Id));
-
-    private static void Post(Action a) => Dispatcher.UIThread.Post(a);
-
-    private void Upsert(TrayItem item)
+    internal void Upsert(TrayItem item)
     {
         var existing = Items.FirstOrDefault(i => i.Id.Equals(item.Id));
-        if (existing is not null) { existing.Update(item); return; } // in-place update — no reslice needed
+        if (existing is not null)
+        {
+            var owner = existing.Owner;
+            var span = existing.BoxSpan;
+            existing.Update(item);
+            if (owner != existing.Owner || span != existing.BoxSpan) Reslice();
+            return;
+        } // in-place update — no reslice needed
         var vm = new TrayItemViewModel(item) { Ink = _ink };
-        vm.SetMaxHeight(MaxIconHeight(_rows));
+        vm.SetMaxHeight(CurrentIconHeight());
         vm.SetScale(_iconSize / 16.0);
         vm.PropertyChanged += OnItemIconStateChanged;
         Items.Add(vm);
         Reslice();
-        RepokeConsolidation();
         QueueIconStateSummary();
     }
 
-    private void Remove(TrayItemId id)
+    internal void Remove(TrayItemId id)
     {
         var existing = Items.FirstOrDefault(i => i.Id.Equals(id));
         if (existing is null) return;
         existing.PropertyChanged -= OnItemIconStateChanged;
         Items.Remove(existing);
         Reslice();
-        RepokeConsolidation();
         QueueIconStateSummary();
     }
 
@@ -325,18 +291,22 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         return line;
     }
 
-    /// <summary>Menu-bar reflow (bevel-7hf4, overlay-hide risk 5): adding/removing a real status item
-    /// shifts its neighbours by its full width, moving the covered span. Re-apply the hide so the host
-    /// recomputes the cover frame from its fresh bounds cache. Cheap: the overlay no-ops unless the frame
-    /// actually changed, so the frame-diff is its own debounce. Runs on the UI thread (callers already Post).</summary>
-    private void RepokeConsolidation()
-    {
-        if (_consolidated) _ = _tray?.SetNativeTrayHiddenAsync(true);
-    }
-
     /// <summary>Reconciles <see cref="VisibleItems"/> / <see cref="OverflowItems"/> to the first-N /
     /// rest of <see cref="Items"/> in place (shared VM instances, so bindings/icons survive).</summary>
-    private void Reslice()
+    internal Dictionary<string, TrayVisibility> Rules { get; private set; } = new();
+    internal TrayVisibility Mode(TrayItemViewModel it) => it.Owner is { } owner
+        ? Rules.GetValueOrDefault(owner)
+        : _feed?.Temporary(it.Id) ?? TrayVisibility.Automatic;
+
+    internal void ApplyPolicies(string[]? rules)
+    {
+        Rules = TrayPolicy.Read(rules);
+        Reslice();
+    }
+
+    internal void SetTemporary(TrayItemId id, TrayVisibility mode) => _feed?.SetTemporary(id, mode);
+
+    internal void Reslice()
     {
         // Fill the inline strip GREEDILY by BOX-WIDTH budget: add each item whose box-span fits the
         // REMAINING budget, and skip (overflow) any too wide to fit — so one very wide item (e.g. a 269pt
@@ -345,8 +315,11 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         var vis = new List<TrayItemViewModel>();
         var over = new List<TrayItemViewModel>();
         var used = 0;
-        foreach (var it in Items)
+        foreach (var it in Items.OrderByDescending(i => Mode(i) == TrayVisibility.Priority))
         {
+            var mode = Mode(it);
+            if (mode == TrayVisibility.Hidden) continue;
+            if (mode == TrayVisibility.Overflow) { over.Add(it); continue; }
             var span = it.BoxSpan;
             if (used + span <= budget) { vis.Add(it); used += span; }
             else over.Add(it);
@@ -354,7 +327,7 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
         SyncTo(VisibleItems, vis);
         SyncTo(OverflowItems, over);
         HasOverflow = over.Count > 0;
-        HasAnyItems = Items.Count > 0;
+        HasAnyItems = vis.Count + over.Count > 0;
     }
 
     private static void SyncTo(ObservableCollection<TrayItemViewModel> target, IEnumerable<TrayItemViewModel> desired)
@@ -373,10 +346,9 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
-        if (_tray is null) return;
-        _tray.ItemAdded -= OnItemAdded;
-        _tray.ItemUpdated -= OnItemUpdated;
-        _tray.ItemRemoved -= OnItemRemoved;
+        if (!_started) return;
+        _started = false;
+        _feed?.Detach(this);
     }
 }
 
@@ -394,6 +366,8 @@ public sealed class TrayItemViewModel : ObservableObject
     }
 
     public TrayItemId Id { get; }
+    internal string? Owner { get; private set; }
+    internal string? OwnerName { get; private set; }
 
     public string Tooltip { get => _tooltip; private set => SetProperty(ref _tooltip, value); }
     public Bitmap? IconSource { get => _iconSource; private set => SetProperty(ref _iconSource, value); }
@@ -468,6 +442,8 @@ public sealed class TrayItemViewModel : ObservableObject
 
     public void Update(TrayItem item)
     {
+        Owner = TrayPolicy.Owner(item.OwnerBundleId);
+        OwnerName = item.OwnerName;
         Tooltip = string.IsNullOrEmpty(item.Tooltip) ? (item.OwnerName ?? "") : item.Tooltip;
         // Native size: the item's true on-screen size (bounds are integer points).
         if (item.Bounds is { } b && b.Width >= 1 && b.Height >= 1)

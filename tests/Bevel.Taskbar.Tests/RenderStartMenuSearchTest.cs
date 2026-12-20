@@ -1,6 +1,8 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
+using Avalonia.Media;
+using Bevel.TestSupport;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Xunit;
@@ -35,6 +37,8 @@ public class RenderStartMenuSearchTest
             model.StartProgramsAsync();
             Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("31"), "Team calendar",
+                "Notes", false, false, default, Pid: 42, BundleId: "test.notes"), new TestWindowManager()));
             var menu = new StartMenu(programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
             var placement = new Window { SystemDecorations = SystemDecorations.None, Content = button };
@@ -60,13 +64,20 @@ public class RenderStartMenuSearchTest
             {
                 SystemDecorations = SystemDecorations.None,
                 SizeToContent = SizeToContent.WidthAndHeight,
-                Content = content,
+                // Keep the ListBox composition layer on screen. RenderTargetBitmap at
+                // twice the DPI clips the rows inside its intermediate layer.
+                Content = new LayoutTransformControl
+                {
+                    LayoutTransform = new ScaleTransform(SiteShot.Scale, SiteShot.Scale), Child = content
+                },
             };
             window.Show();
             Dispatcher.UIThread.RunJobs();
 
             var strip = menu.FindControl<Control>(theme == ThemeIds.Blue2001 ? "Blue2001SearchStrip" : "ClassicSearchStrip")!;
             Assert.True(strip.IsVisible);
+            string count = theme == ThemeIds.Blue2001 ? "Blue2001SearchCount" : "ClassicSearchCount";
+            Assert.Equal("4 matches", strip.FindControl<TextBlock>(count)!.Text);
             Assert.True(strip.Bounds.Height > 0, $"search strip has no height: {strip.Bounds}");
 
             // Settle before capturing. A single capture returns null under a full-solution run (test
@@ -75,7 +86,11 @@ public class RenderStartMenuSearchTest
             // same way: poll the FRAME itself on a time-based deadline, not the window's bounds.
             var outPath = Environment.GetEnvironmentVariable("BEVEL_RENDER_OUT")
                           ?? Path.Combine(Path.GetTempPath(), $"bevel-startmenu-search-{theme}.png");
-            Bevel.TestSupport.SiteShot.Save(window, outPath);
+            using var frame = SiteShot.CaptureSettled(window, what: "Start search results");
+            frame.Save(outPath);
+            window.Close();
+            menu.Close();
+            placement.Close();
         }
         finally { Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999); }
     }

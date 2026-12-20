@@ -1,4 +1,5 @@
 using Avalonia.Headless.XUnit;
+using Bevel.Core;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
 using Xunit;
@@ -346,6 +347,75 @@ public class TrayViewModelTests
         Assert.Equal(3, host.HiddenCalls.Count);
     }
 
+    [AvaloniaFact]
+    public void Mirrored_bars_share_one_feed_but_have_independent_overflow_and_lifetime()
+    {
+        var host = new StubTray(Item("1:10", "A"), Item("2:20", "B"));
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var a = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        using var b = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(1, host.Seeds);
+        a.Tray.Configure(1, 16);
+        b.Tray.Configure(3, 24);
+        Assert.Single(a.Tray.OverflowItems);
+        Assert.Empty(b.Tray.OverflowItems);
+        a.Tray.SetConsolidated(true);
+        b.Tray.SetConsolidated(true);
+        Assert.Single(host.HiddenCalls);
+        a.Dispose();
+        host.RaiseAdded(Item("3:30", "C"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, a.Tray.Items.Count);
+        Assert.Equal(3, b.Tray.Items.Count);
+        Assert.Equal(2, host.HiddenCalls.Count);
+        b.Dispose();
+        Assert.Equal(0, host.Subscribers);
+    }
+
+    [AvaloniaFact]
+    public async Task Stable_policies_survive_new_window_numbers_and_temporary_hiding_expires_across_bars()
+    {
+        var one = Item("10:7", "Auto");
+        var two = Item("11:1", "Priority") with { OwnerBundleId = "org.Example.Status" };
+        var three = Item("11:2", "Overflow") with { OwnerBundleId = "org.example.extra" };
+        var host = new StubTray(one, two, three);
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var bar = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        using var second = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        Dispatcher.UIThread.RunJobs();
+        var tray = bar.Tray;
+        tray.Configure(1, 16);
+        Assert.Equal(one.Id, Assert.Single(tray.VisibleItems).Id);
+        Assert.True(await bar.SetTrayModeAsync(null, "org.example.status", TrayVisibility.Priority));
+        Assert.Equal(two.Id, Assert.Single(tray.VisibleItems).Id);
+        Assert.True(await bar.SetTrayModeAsync(null, "org.example.extra", TrayVisibility.Overflow));
+        tray.Configure(8, 16);
+        Assert.Equal(three.Id, Assert.Single(tray.OverflowItems).Id);
+        var transient = tray.Items.Single(i => i.Id == one.Id);
+        Assert.True(await bar.SetTrayModeAsync(transient, null, TrayVisibility.Hidden));
+        Assert.DoesNotContain(second.Tray.VisibleItems, i => i.Id == one.Id);
+        host.RaiseRemoved(one);
+        host.RaiseAdded(one);
+        host.RaiseRemoved(two);
+        host.RaiseAdded(two with { Id = new("89:6"), Tooltip = "New" });
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(await bar.SetTrayModeAsync(transient, null, TrayVisibility.Hidden));
+        Assert.Equal(["New", "Auto"], tray.VisibleItems.Select(i => i.Tooltip));
+        Assert.Contains(second.Tray.VisibleItems, i => i.Id == one.Id);
+        Assert.Equal(["org.example.extra=Overflow", "org.example.status=Priority"],
+            TrayPolicy.Sanitize(["11:1=Hidden", "org.example.status=2", "org.example.extra=Overflow",
+                "com.invalid=automatic", "org.Example.Status=Priority"]));
+    }
+
+    [Fact]
+    public void Exclusions_support_partial_names_bundle_ids_and_a_bounded_helper_environment()
+    {
+        Assert.Equal(["Text Editor", "org.example.App", "Graph"],
+            TrayPolicy.Exclusions([" Text Editor ", "org.example.App,Graph", "text editor", "", "Nul\0"]));
+        Assert.Equal(64, TrayPolicy.Exclusions(Enumerable.Range(0, 100).Select(i => "app" + i).ToArray()).Length);
+    }
+
     private sealed class StubTray : ISystemTrayHost
     {
         private readonly List<TrayItem> _items;
@@ -365,6 +435,7 @@ public class TrayViewModelTests
 
         public async ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
         {
+            Seeds++;
             if (PullGate is { } gate) return await gate.Task;
             return _items.ToArray();
         }
@@ -385,6 +456,8 @@ public class TrayViewModelTests
             return true;
         }
 
+        public int Seeds { get; private set; }
+        public int Subscribers => ItemAdded?.GetInvocationList().Length ?? 0;
         public event EventHandler<TrayItem>? ItemAdded;
         public event EventHandler<TrayItem>? ItemRemoved;
         public event EventHandler<TrayItem>? ItemUpdated;

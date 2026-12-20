@@ -52,7 +52,8 @@ public sealed class BarGeometry
     public int TaskbarHeight => RowHeight + 2;
 
     /// <summary>Total bar height for this bar's row count.</summary>
-    public int Height => TaskbarHeight + (_rows - 1) * RowHeight;
+    public int Height => HeightForRows(_rows);
+    public int HeightForRows(int rows) => TaskbarHeight + (Math.Max(1, rows) - 1) * RowHeight;
 
     /// <summary>
     /// Records an anonymous contribution under the reserved <see cref="AnonymousKey"/>, in the same

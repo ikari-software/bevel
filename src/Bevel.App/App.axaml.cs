@@ -285,7 +285,7 @@ public partial class App : Application
         try
         {
             await settings.UpdateAsync(s => s.TaskbarLocked = !s.TaskbarLocked);
-            taskbarView.ApplyLiveSettings(settings.Current);
+            taskbarView.ApplyLocalSettings(settings.Current);
         }
         catch (Exception ex)
         {
@@ -326,9 +326,10 @@ public partial class App : Application
         // the dialog's live-apply through here too, otherwise a local frequent-count change wouldn't
         // re-cap the Start menu until a restart.
         var shellModel = services.GetRequiredService<Taskbar.ShellModel>();
+        win.SetToolbarPrograms(shellModel, services.GetRequiredService<Taskbar.TaskbarViewModel>());
         win.ApplyLive = s =>
         {
-            taskbarView.ApplyLiveSettings(s);
+            taskbarView.ApplyLocalSettings(s);
             shellModel.FrequentCap = s.TaskbarStartMenuFrequentCount;
             shellModel.FrequentExcludeOpen = s.TaskbarStartMenuFrequentExcludeOpen;   // bevel-xrx6
         };
@@ -357,62 +358,59 @@ public partial class App : Application
     private static void CreateTaskbarSurfaceCore(
         IServiceProvider services, ISettingsService settings, IClassicDesktopStyleApplicationLifetime desktop)
     {
-        // Apply the button-height tier before any TaskbarWindow/HeightForRows geometry is computed
-        // (bevel-m2.10.1) — it's a startup-wide metric read by the window and the work-area band.
-        Taskbar.TaskbarTheme.Configure(settings.Current.TaskbarButtonSize);
-
-        // The view can't resolve PAL services itself (ARCH-03), so hand them over here; the window
-        // manager's reconciliation poll is what feeds the window-button list. The window-button strip
-        // binds to the background ShellModel via TaskbarViewModel (bevel-d2z) — set as DataContext
-        // before Show() so the view picks it up on load; the window list no longer flows through
-        // Initialize, which hands over the settings and the shell-command callbacks.
-        var taskbarView = new Taskbar.TaskbarView
+        Taskbar.TaskbarView CreateView(Taskbar.TaskbarViewModel presentation)
         {
-            DataContext = services.GetRequiredService<Taskbar.TaskbarViewModel>(),
-        };
-        taskbarView.Initialize(
-            settings.Current,
-            quit: RequestExit,
-            restart: RequestRestart,
-            // Only offered when a launcher is actually there to respawn the core; otherwise the repair
-            // menu falls back to the whole-shell restart above.
-            restartCore: Supervision.LauncherControl.IsSupervised ? () => RequestRestartCore() : null,
-            openSettings: () => OpenTaskbarSettings(services, taskbarView),
-            toggleLock: () => ToggleTaskbarLock(settings, taskbarView),
-            // Start-menu "places" (My Documents/Pictures/Music/Computer) open a Bevel Filer window
-            // at that folder — in-process in the single-process shell, or as its own --role=filer
-            // process in a split launch (the taskbar process has no filer surface).
-            openFolder: path => OpenFilerAt(services, path),
-            // Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
-            // Filer window — parent folder open, the bundle selected.
-            revealInFiler: path => RevealInFiler(services, path),
-            // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
-            openSearch: () => OpenFilerSearch(services),
-            // Start ▸ Show/Hide Desktop (bevel-gdie): spawn/kill the --role=desktop child via the launcher,
-            // and a state probe so the item labels itself "Show" (hidden) vs "Hide" (shown) on each open.
-            toggleDesktop: ToggleDesktop,
-            desktopRunning: Supervision.LauncherControl.QueryDesktopRunning,
-            // Tab enumeration for the task-button menu's Tabs section (bevel-a40b).
-            tabProvider: services.GetService<Bevel.Pal.Abstractions.ITabProvider>(),
-            // Start-menu Log Off / Shut Down dialog OS entries (bevel-4vce).
-            session: services.GetService<Bevel.Pal.Abstractions.IShellSession>() is { } shellSession
-                ? (Func<Bevel.Pal.Abstractions.LogoutKind, Task>)(kind => shellSession.LogOutAsync(kind))
-                : null,
-            // A peer's settings.Current can be stale at this exact moment (a cold/stale on-disk cache,
-            // or the core connect still in flight) — handing the service itself lets TaskbarView catch
-            // up on its OWN ISettingsService.Changed the moment the real snapshot lands, instead of
-            // staying frozen at whatever TaskbarRows/etc. Initialize saw here (bevel-kclq regression).
-            settingsService: settings,
-            // bevel-ij3n: Start-menu update badge — query the core's UpdateCheckService.Latest.
-            queryUpdate: services.GetService<ShellCore.ShellCoreClient>() is { } core
-                ? async () =>
-                {
-                    var resp = await core.SendAsync(new ShellCore.CoreCommand(ShellCore.CoreCommandKind.GetUpdateAvailability)).ConfigureAwait(false);
-                    return (resp.UpdateAvailable ?? false, resp.UpdateVersion, resp.UpdateReady ?? false);
-                }
-                : null,
-            // bevel-ym0: Start ▸ "Restart to update" applies the downloaded package via the launcher.
-            applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl));
+            var taskbarView = new Taskbar.TaskbarView
+            {
+                DataContext = presentation,
+            };
+            taskbarView.Initialize(
+                settings.Current,
+                quit: RequestExit,
+                restart: RequestRestart,
+                // Only offered when a launcher is actually there to respawn the core; otherwise the repair
+                // menu falls back to the whole-shell restart above.
+                restartCore: Supervision.LauncherControl.IsSupervised ? () => RequestRestartCore() : null,
+                openSettings: () => OpenTaskbarSettings(services, taskbarView),
+                toggleLock: () => ToggleTaskbarLock(settings, taskbarView),
+                // Start-menu "places" (My Documents/Pictures/Music/Computer) open a Bevel Filer window
+                // at that folder — in-process in the single-process shell, or as its own --role=filer
+                // process in a split launch (the taskbar process has no filer surface).
+                openFolder: path => OpenFilerAt(services, path),
+                // Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
+                // Filer window — parent folder open, the bundle selected.
+                revealInFiler: path => RevealInFiler(services, path),
+                // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
+                openSearch: () => OpenFilerSearch(services),
+                // Start ▸ Show/Hide Desktop (bevel-gdie): spawn/kill the --role=desktop child via the launcher,
+                // and a state probe so the item labels itself "Show" (hidden) vs "Hide" (shown) on each open.
+                toggleDesktop: ToggleDesktop,
+                desktopRunning: Supervision.LauncherControl.QueryDesktopRunning,
+                // Tab enumeration for the task-button menu's Tabs section (bevel-a40b).
+                tabProvider: services.GetService<Bevel.Pal.Abstractions.ITabProvider>(),
+                // Start-menu Log Off / Shut Down dialog OS entries (bevel-4vce).
+                session: services.GetService<Bevel.Pal.Abstractions.IShellSession>() is { } shellSession
+                    ? (Func<Bevel.Pal.Abstractions.LogoutKind, Task>)(kind => shellSession.LogOutAsync(kind))
+                    : null,
+                // A peer's settings.Current can be stale at this exact moment (a cold/stale on-disk cache,
+                // or the core connect still in flight) — handing the service itself lets TaskbarView catch
+                // up on its OWN ISettingsService.Changed the moment the real snapshot lands, instead of
+                // staying frozen at whatever TaskbarRows/etc. Initialize saw here (bevel-kclq regression).
+                settingsService: settings,
+                // bevel-ij3n: Start-menu update badge — query the core's UpdateCheckService.Latest.
+                queryUpdate: services.GetService<ShellCore.ShellCoreClient>() is { } core
+                    ? async () =>
+                    {
+                        var resp = await core.SendAsync(new ShellCore.CoreCommand(ShellCore.CoreCommandKind.GetUpdateAvailability)).ConfigureAwait(false);
+                        return (resp.UpdateAvailable ?? false, resp.UpdateVersion, resp.UpdateReady ?? false);
+                    }
+                    : null,
+                // bevel-ym0: Start ▸ "Restart to update" applies the downloaded package via the launcher.
+                applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl));
+            return taskbarView;
+        }
+
+        var taskbarView = CreateView(services.GetRequiredService<Taskbar.TaskbarViewModel>());
         // Start the background shell model's window side (subscribes to window events + starts the
         // reconcile loop) BEFORE the window manager's stream/poll, so its initial snapshot is
         // captured; then start the poll so events flow into the model. The installed-apps side
@@ -448,13 +446,18 @@ public partial class App : Application
         if (Supervision.LauncherControl.IsSupervised && connection is not null)
         {
             var autoRepair = new Supervision.LostCoreAutoRepair(
-                connection, RequestRestartCore, log: RestartDiag.Log);
+                connection, () =>
+                {
+                    bool accepted = RequestRestartCore();
+                    Dispatcher.UIThread.Post(() => shellModel.Activity.RepairRequested(accepted));
+                    return accepted;
+                }, log: RestartDiag.Log);
             desktop.Exit += (_, _) => autoRepair.Dispose();
         }
         // Persist the row count when the user drags the bar taller/shorter (bevel-0ml). Guarded like
         // ToggleTaskbarLock — a bare `_ = UpdateAsync(...)` swallowed a SaveAsync fault into an
         // unobserved task exception (ce-review: reliability).
-        taskbarWin.RowsChanged += rows => PersistRows(settings, rows);
+        taskbarWin.UserResized += rows => PersistRows(settings, rows);
         // Session protocol (bevel-4zfs): the core pushes NOTHING on connect. Every adapter (windows /
         // apps / tray / settings) is now constructed and subscribed, so START THE SESSION — the Hello
         // snapshot burst lands on a fully-wired client and can never be eaten by a too-early connect.
@@ -462,13 +465,35 @@ public partial class App : Application
         // connected stub and this is a no-op.) Fire-and-forget: the burst arrives on the transport
         // thread and the adapters marshal onto their own dispatchers.
         if (connection is ShellCore.ShellCoreClient coreSession)
+        {
+            void OnActivity(ShellCore.CoreEvent evt)
+            {
+                if (evt.Kind == ShellCore.CoreEventKind.ActivitySnapshot && evt.Operations is { } items)
+                    Dispatcher.UIThread.Post(() => shellModel.Activity.Apply(items));
+            }
+            void OnLink(object? sender, bool connected)
+            {
+                if (!connected) Dispatcher.UIThread.Post(shellModel.Activity.Disconnected);
+            }
+            coreSession.EventReceived += OnActivity;
+            coreSession.ConnectionChanged += OnLink;
+            shellModel.Activity.ShowOperation = async id => coreSession.IsConnected &&
+                (await coreSession.SendLiveAsync(new(ShellCore.CoreCommandKind.ShowOperation, ShowOperation: id))).Ok;
+            desktop.Exit += (_, _) =>
+            {
+                coreSession.EventReceived -= OnActivity;
+                coreSession.ConnectionChanged -= OnLink;
+            };
             _ = StartCoreSessionAsync(coreSession);
+        }
         // bevel-qf95: stagger the post-paint work. The installed-app enumeration + icon rendering
         // (StartProgramsAsync) runs only once the window has opened — posted at Background priority
         // so it never competes with first paint/layout. No timers or sleeps: the Opened event is the
         // signal that the first frame is on its way.
         taskbarWin.Opened += (_, _) =>
             Dispatcher.UIThread.Post(shellModel.StartProgramsAsync, DispatcherPriority.Background);
+        taskbarWin.SetPlacement(settings.Current.TaskbarEdge, settings.Current.TaskbarAutoHide,
+            settings.Current.TaskbarReplaceExplorer);
         taskbarWin.Show();
         desktop.MainWindow = taskbarWin;
         Supervision.RoleHeartbeatStore.ReportReady(ShellRole.Taskbar, connection?.IsConnected ?? true);
@@ -479,20 +504,25 @@ public partial class App : Application
         if (connection is not null)
             connection.ConnectionChanged += (_, c) => Supervision.RoleHeartbeatStore.ReportCore(c);
 
-        // Work-area overlap mitigation (bevel-m2.13): in the default Nudge strategy,
-        // shrink windows whose bottom edge crosses the taskbar band so they sit above it.
-        // The band comes from the taskbar window in the window manager's coordinate space
-        // (top-left global points). Feature-detection, per-window rate-limiting, and
-        // drag-suspension all live inside the engine; the poll is dormant on PALs that
-        // can't reposition. Disposed on app exit so the loop stops cleanly.
+        var displays = new Taskbar.TaskbarDisplays(taskbarWin, settings, display =>
+        {
+            var vm = ActivatorUtilities.CreateInstance<Taskbar.TaskbarViewModel>(services,
+                new Taskbar.StartMenuViewModel(shellModel));
+            try
+            {
+                var extra = new Taskbar.TaskbarWindow(rows: settings.Current.TaskbarRows, secondary: display)
+                    { Content = CreateView(vm) };
+                extra.UserResized += rows => PersistRows(settings, rows);
+                return extra;
+            }
+            catch { vm.Dispose(); throw; }
+        });
+        desktop.Exit += (_, _) => displays.Dispose();
         if (services.GetService<Bevel.Pal.Abstractions.IWindowManager>() is { } mitigationWm)
         {
-            var mitigator = new Taskbar.WorkAreaMitigator(
-                mitigationWm, settings, taskbarWin.GetWorkAreaBand, taskbarWin.GetZoomArea);
+            var mitigator = new Taskbar.WorkAreaMitigator(mitigationWm, settings, displays.Reservations);
             mitigator.Start();
-            // A resolution/arrangement change re-anchors the bar and refreshes the band but
-            // moves no window, so kick an immediate re-nudge instead of waiting on the poll.
-            taskbarWin.WorkAreaChanged += mitigator.RequestMitigation;
+            displays.Changed += mitigator.RequestMitigation;
             desktop.Exit += (_, _) => mitigator.Dispose();
         }
     }

@@ -161,6 +161,7 @@ public partial class StartMenu : UserControl
         _searchInput.WarmTabs();      // bevel-vtc6: hot tab cache before the first keystroke
         RefreshDesktopLabel();
         MenuPopup.PlacementTarget = placementTarget;
+        MenuPopup.Placement = placementTarget.FindAncestorOfType<TaskbarView>()?.PopupDirection ?? PlacementMode.Top;
         _ = RefreshUpdateBadgeAsync();
         MenuPopup.IsOpen = true;
         // Move keyboard focus INTO the menu so arrow keys work immediately (bevel-vk4n). The popup is a
@@ -224,7 +225,7 @@ public partial class StartMenu : UserControl
                 // always visible, so load eagerly (EnsureIcon is async/non-blocking) rather than relying on
                 // container realization, and re-load whenever the curated list is recomputed.
                 EnsureFrequentIcons();
-                _programsVm.FrequentPrograms.CollectionChanged += (_, _) => EnsureFrequentIcons();
+                _programsVm.FrequentPrograms.CollectionChanged += OnFrequentChanged;
                 WireAllProgramsFlyout();                                 // full list lives in the flyout
             }
             _lunaWired = true;
@@ -269,7 +270,7 @@ public partial class StartMenu : UserControl
         Blue2001AllProgramsButton.Flyout = _allProgramsFlyout;
 
         RebuildAllProgramsList();
-        _programsVm.Programs.CollectionChanged += (_, _) => RebuildAllProgramsList();
+        _programsVm.Programs.CollectionChanged += OnAllProgramsChanged;
     }
 
     // bevel-ujx8(3): rows cached by AppId so a Programs change diffs in place — surviving rows keep
@@ -337,8 +338,11 @@ public partial class StartMenu : UserControl
         // the XAML Button.lunarow hover. Re-apply the themed foreground binding on exit.
         row.PointerEntered += (_, _) => { row.Background = ThemedBrush(Bevel.UI.ThemeTokens.BrushHighlight, Brushes.RoyalBlue); label.Foreground = Brushes.White; };
         row.PointerExited += (_, _) => { row.Background = Brushes.Transparent; label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceText"); };
-        row.PointerPressed += (_, _) =>
+        row.DataContext = p;
+        row.ContextRequested += OnProgramPinMenu;
+        row.PointerPressed += (_, e) =>
         {
+            if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
             if (p.LaunchCommand?.CanExecute(null) == true) p.LaunchCommand.Execute(null);
             Close();
         };
@@ -375,7 +379,7 @@ public partial class StartMenu : UserControl
     /// <summary>The query typed so far (empty when no search is running) — surfaced for tests/automation.</summary>
     public string SearchQuery => _searchInput.SearchQuery;
 
-    /// <summary>The ranked matches currently shown, best first.</summary>
+    /// <summary>The program results, best first. The visible count also includes windows and tabs.</summary>
     public IReadOnlyList<ProgramItemViewModel> SearchResults => _searchInput.SearchResults;
 
     /// <summary>
@@ -484,18 +488,33 @@ public partial class StartMenu : UserControl
     /// <c>Items</c>, never in the reconciled collection, so the diff stays pure; it's swapped for
     /// the bound <c>ItemsSource</c> the instant the first app arrives.
     /// </summary>
+    private void OnFrequentChanged(object? sender, EventArgs e) => EnsureFrequentIcons();
+    private void OnAllProgramsChanged(object? sender, EventArgs e) => RebuildAllProgramsList();
+    private void OnProgramsChanged(object? sender, EventArgs e) => UpdateProgramsPlaceholder();
+    private void OnProgramsStateChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(StartMenuViewModel.ProgramsLoaded)) UpdateProgramsPlaceholder();
+    }
+
+    internal void Release()
+    {
+        Close();
+        if (_programsVm == null) return;
+        _programsVm.FrequentPrograms.CollectionChanged -= OnFrequentChanged;
+        _programsVm.Programs.CollectionChanged -= OnAllProgramsChanged;
+        _programsVm.Programs.CollectionChanged -= OnProgramsChanged;
+        _programsVm.PropertyChanged -= OnProgramsStateChanged;
+        foreach (var app in _programsVm.Programs) app.Launched -= Close;
+    }
+
     private void WireBoundPrograms()
     {
         // A menu cascade realizes its children only when the submenu opens, so shaping + lazy icon
         // kick happen exactly when Programs is hovered — opening the Start menu itself stays free.
         ProgramsItem.ContainerPrepared += OnProgramContainerPrepared;
 
-        _programsVm!.Programs.CollectionChanged += (_, _) => UpdateProgramsPlaceholder();
-        _programsVm.PropertyChanged += (_, e) =>
-        {
-            if (e.PropertyName == nameof(StartMenuViewModel.ProgramsLoaded))
-                UpdateProgramsPlaceholder();
-        };
+        _programsVm!.Programs.CollectionChanged += OnProgramsChanged;
+        _programsVm.PropertyChanged += OnProgramsStateChanged;
         UpdateProgramsPlaceholder();
     }
 
@@ -528,6 +547,22 @@ public partial class StartMenu : UserControl
         }
     }
 
+    private void OnProgramPinMenu(object? sender, ContextRequestedEventArgs e)
+    {
+        if (sender is not Control { DataContext: ProgramItemViewModel program } target ||
+            _programsVm?.Taskbar is not { } vm) return;
+        e.Handled = true;
+        var key = vm.KeyForProgram(program);
+        bool pinned = vm.IsAppPinned(key);
+        var pin = new MenuItem { Header = pinned ? "Un_pin from taskbar" : "_Pin to taskbar",
+            Command = new AsyncRelayCommand(async () =>
+            {
+                if (vm.Model.Programs.Contains(program) && vm.IsAppPinned(key) == pinned)
+                    await vm.TogglePinAsync(key);
+            }) };
+        new MenuFlyout { ItemsSource = new[] { pin } }.ShowAt(target);
+    }
+
     private void OnProgramContainerPrepared(object? sender, ContainerPreparedEventArgs e)
     {
         if (e.Container is not MenuItem item || item.DataContext is not ProgramItemViewModel vm)
@@ -535,6 +570,8 @@ public partial class StartMenu : UserControl
 
         item.Header = vm.DisplayName;
         item.Command = vm.LaunchCommand;
+        item.ContextRequested -= OnProgramPinMenu;
+        item.ContextRequested += OnProgramPinMenu;
 
         var icon = new Image { Width = 16, Height = 16 };
         RenderOptions.SetBitmapInterpolationMode(icon, BitmapInterpolationMode.HighQuality);

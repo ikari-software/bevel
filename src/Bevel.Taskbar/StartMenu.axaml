@@ -347,7 +347,7 @@
                                 <ItemsControl x:Name="Blue2001Pinned">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate x:DataType="tb:ProgramItemViewModel">
-                                            <Button Classes="lunarow" Command="{Binding LaunchCommand}"
+                                            <Button Classes="lunarow" Command="{Binding LaunchCommand}" ContextRequested="OnProgramPinMenu"
                                                     Click="OnBlue2001ProgramClick">
                                                 <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                                                     <!-- Icon slot: a neutral rounded tile shows while the real

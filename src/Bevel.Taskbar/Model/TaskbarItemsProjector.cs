@@ -20,12 +20,34 @@ namespace Bevel.Taskbar;
 /// </summary>
 public sealed class TaskbarItemsProjector : IDisposable
 {
-    /// <summary>WhenFull groups only once the strip carries more than this many windows. Keyed off the
-    /// RAW window count (not the projected item count), so grouping — which shrinks the item count —
-    /// can't feed back and flip the decision (the same class of feedback loop as bevel-m2.10.2).</summary>
-    private const int WhenFullThreshold = 8;
+    // A view supplies the ungrouped capacity of its own strip. Before first measure keep all rows.
+    private int _capacity = int.MaxValue;
+    public void SetCapacity(int capacity)
+    {
+        capacity = Math.Max(0, capacity);
+        if (_capacity == capacity) return;
+        _capacity = capacity;
+        if (_mode == TaskbarGroupingMode.WhenFull) RePlan();
+    }
 
     private readonly ObservableCollection<TaskItemViewModel> _source;
+    internal Func<TaskItemViewModel, string?>? ResolvePin { get; set; }
+    internal void RefreshPins() => RePlan();
+    private Func<TaskItemViewModel, bool>? _displayFilter;
+    internal void OnDisplay(Func<TaskItemViewModel, bool>? include)
+    {
+        if (_displayFilter == null && include == null) return;
+        _displayFilter = include;
+        RePlan();
+    }
+
+    private bool _anchorPins;
+    public void SetAnchorPins(bool enabled)
+    {
+        if (_anchorPins == enabled) return;
+        _anchorPins = enabled;
+        RePlan();
+    }
     private TaskbarGroupingMode _mode;
     private TaskbarWindowSort _sort = TaskbarWindowSort.OpenOrder;
     private bool _windowlessLast;
@@ -94,14 +116,6 @@ public sealed class TaskbarItemsProjector : IDisposable
         RePlan();
     }
 
-    /// <summary>Resolves the mode to a concrete group/don't-group decision for the current window set.</summary>
-    private bool ShouldGroup() => _mode switch
-    {
-        TaskbarGroupingMode.Always => true,
-        TaskbarGroupingMode.WhenFull => _source.Count > WhenFullThreshold,
-        _ => false,
-    };
-
     private void OnSourceChanged(object? sender, NotifyCollectionChangedEventArgs e) => RePlan();
 
     private void RePlan()
@@ -109,13 +123,26 @@ public sealed class TaskbarItemsProjector : IDisposable
         UpdateHueSubscriptions();   // keep colour-sort re-ordering fresh as icons load
         // bevel-jt30: filter in the PROJECTION (the helper keeps sending everything — activation and
         // WorkAreaMitigator still need other-Space windows). App-presence entries are never filtered.
-        IReadOnlyList<TaskItemViewModel> visible = _showOtherSpaces
+        IReadOnlyList<TaskItemViewModel> visible = _showOtherSpaces && _displayFilter == null
             ? _source
-            : _source.Where(w => w.IsAppPresence || !w.IsOnOtherSpace).ToArray();
-        var plan = TaskbarGrouping.Plan(visible, ShouldGroup());
+            : _source.Where(w => w.IsAppPresence || ((_showOtherSpaces || !w.IsOnOtherSpace)
+                && (_displayFilter == null || _displayFilter(w)))).ToArray();
+        string[] uncovered = [];
+        if (_pinnedApps.Count > 0 && _createPinned != null)
+        {
+            var covered = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var w in visible)
+            {
+                var pin = ResolvePin == null ? w.BundleId ?? w.AppId : ResolvePin(w);
+                if (pin != null) covered.Add(pin);
+            }
+            uncovered = _pinnedApps.Where(p => !covered.Contains(p)).ToArray();
+        }
+        var plan = TaskbarGrouping.Plan(visible, _mode != TaskbarGroupingMode.Never,
+            _mode == TaskbarGroupingMode.WhenFull ? Math.Max(0, _capacity - uncovered.Length) : 0);
 
         // Reuse existing group view-models by key so width/animation + child subscriptions survive.
-        var existingGroups = Items.OfType<TaskGroupViewModel>().ToDictionary(g => "g:" + g.AppId);
+        var existingGroups = Items.OfType<TaskGroupViewModel>().ToDictionary(g => g.GroupKey);
 
         var desired = new List<ITaskbarItem>(plan.Count);
         foreach (var entry in plan)
@@ -123,7 +150,7 @@ public sealed class TaskbarItemsProjector : IDisposable
             if (entry.IsGroup)
             {
                 if (!existingGroups.TryGetValue(entry.Key, out var group))
-                    group = new TaskGroupViewModel(entry.AppId!);
+                    group = new TaskGroupViewModel(entry.AppId!, entry.Key);
                 group.SyncChildren(entry.Windows);
                 desired.Add(group);
             }
@@ -141,21 +168,11 @@ public sealed class TaskbarItemsProjector : IDisposable
         // showOtherSpaces), not the unfiltered source — a window hidden by the other-Spaces filter must
         // not cover its pin (bevel-be86 review). A CLOSING window still covers its pin until the removal
         // commits, so its exit animation never flashes a duplicate synthetic button.
-        if (_pinnedApps.Count > 0 && _createPinned is not null)
+        foreach (var pin in uncovered)
         {
-            var covered = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var w in visible)
-            {
-                if (w.BundleId is { Length: > 0 } b) covered.Add(b);
-                if (w.AppId is { Length: > 0 } a) covered.Add(a);
-            }
-            foreach (var pin in _pinnedApps)
-            {
-                if (covered.Contains(pin)) continue;
-                if (!_pinnedItems.TryGetValue(pin, out var pinned))
-                    _pinnedItems[pin] = pinned = _createPinned(pin);
-                desired.Add(pinned);
-            }
+            if (!_pinnedItems.TryGetValue(pin, out var pinned))
+                _pinnedItems[pin] = pinned = _createPinned!(pin);
+            desired.Add(pinned);
         }
 
         // Order the strip per the user's sort + windowless-last preference (bevel-ww71 follow-up). Stable:
@@ -163,6 +180,23 @@ public sealed class TaskbarItemsProjector : IDisposable
         // sort is OpenOrder, and Name/windowless-last only reorder what they must.
         if (_windowlessLast || _sort != TaskbarWindowSort.OpenOrder)
             desired = SortItems(desired);
+
+        if (_anchorPins && _pinnedApps.Count > 0)
+        {
+            // Reserve exactly one representative for each pin. Extra windows keep their normal order.
+            var slots = new Dictionary<string, ITaskbarItem>(StringComparer.Ordinal);
+            foreach (var item in desired)
+            {
+                var member = item is TaskGroupViewModel g ? g.Windows.FirstOrDefault() : item as TaskItemViewModel;
+                if (member == null) continue;
+                var key = ResolvePin != null ? ResolvePin(member) : member.BundleId ?? member.AppId;
+                if (key != null && _pinnedApps.Contains(key)) slots.TryAdd(key, item);
+            }
+            var ordered = _pinnedApps.Where(slots.ContainsKey).Select(k => slots[k]).ToList();
+            var claimed = ordered.ToHashSet();
+            ordered.AddRange(desired.Where(i => !claimed.Contains(i)));
+            desired = ordered;
+        }
 
         // Apply in place: remove vanished items (detaching group child subscriptions), then move/insert
         // to match desired order. A full clear would drop bindings and restart the width animations.
@@ -295,6 +329,8 @@ public sealed class TaskbarItemsProjector : IDisposable
         if (_sort == TaskbarWindowSort.Colour && e.PropertyName == nameof(TaskItemViewModel.IconSource))
             RePlan();
         // bevel-jt30: a window that moved spaces appears/vanishes from the strip (when filtering).
+        if (_displayFilter != null && e.PropertyName == nameof(TaskItemViewModel.Bounds))
+            RePlan();
         if (!_showOtherSpaces && e.PropertyName == nameof(TaskItemViewModel.IsOnOtherSpace))
             RePlan();
         // bevel-be86 review: a window's bundle id can be LEARNED after its VM was built (the platform
