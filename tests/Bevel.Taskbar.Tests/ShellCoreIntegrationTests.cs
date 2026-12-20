@@ -17,7 +17,7 @@ namespace Bevel.Taskbar.Tests;
 /// connect, PAL deltas fan out to the client as ordinary <see cref="IWindowManager"/> events, and a
 /// client command round-trips to the real PAL. PAL-agnostic — no helper, no GUI, no dispatcher.
 /// </summary>
-public sealed class ShellCoreIntegrationTests
+public sealed partial class ShellCoreIntegrationTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static CancellationToken Ct => new CancellationTokenSource(Timeout).Token;
@@ -52,7 +52,7 @@ public sealed class ShellCoreIntegrationTests
         var pal = new ControllablePal
         {
             Capabilities = new Capabilities(Available: true, TrayMode: coreTrayMode,
-                Notes: new[] { "test-pal" }, SupportsReposition: false),
+                Notes: new[] { "test-pal" }, SupportsReposition: false, SupportsWorkspaceFilter: !OperatingSystem.IsMacOS()),
         };
         pal.SeedWindows(Win("a", "Alpha"));
         pal.SeedTray(Tray("1:10", "Clock"));
@@ -79,6 +79,7 @@ public sealed class ShellCoreIntegrationTests
             Assert.Equal(pal.Capabilities.Available, proxy.Available);
             Assert.Equal(pal.Capabilities.TrayMode, proxy.TrayMode);
             Assert.Equal(pal.Capabilities.SupportsReposition, proxy.SupportsReposition);
+            Assert.Equal(pal.Capabilities.SupportsWorkspaceFilter, proxy.SupportsWorkspaceFilter);
             Assert.Equal(pal.Capabilities.Notes, proxy.Notes);
         }
     }
@@ -216,6 +217,35 @@ public sealed class ShellCoreIntegrationTests
         // The reconnect supervisor re-dials with backoff; on reconnect the queued action replays.
         await WaitFor(() => pal.Activated.Contains("win-42"),
             "the command queued while disconnected should replay against the PAL after reconnect");
+    }
+
+    [Fact]
+    public async Task Live_requests_reject_recycled_owners_and_do_not_replay_after_reconnect()
+    {
+        var pal = new ControllablePal();
+        var window = Win("w", "Work") with { Pid = 34 };
+        pal.SeedWindows(window);
+        var path = NewSocketPath();
+        var nonce = NewNonce();
+        var server = new ShellCoreServer(pal, pal, pal, new StubSettings(), path, nonce);
+        await server.StartAsync(Ct);
+        await using var core = new ShellCoreClient(path, nonce);
+        var wm = new ShellCoreWindowManager(core);
+        await core.EnsureConnectedAsync(Ct);
+        await core.StartSessionAsync(Ct);
+        var gesture = new LiveWindowRequest(window.Id, window.Pid, window.BundleId, false, LiveWindowAction.Activate);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => wm.ApplyLiveAsync(gesture with { Pid = 35 }, Ct));
+        Assert.Empty(pal.Activated);
+        await wm.ApplyLiveAsync(gesture, Ct);
+        Assert.Equal("w", Assert.Single(pal.Activated));
+        await server.DisposeAsync();
+        await WaitFor(() => !core.IsConnected, "disconnect");
+        await Assert.ThrowsAsync<IOException>(() => wm.ApplyLiveAsync(gesture, Ct));
+        await wm.ActivateAsync(new ForeignWindowId("ordinary"), Ct);
+        await using var next = new ShellCoreServer(pal, pal, pal, new StubSettings(), path, nonce);
+        await next.StartAsync(Ct);
+        await WaitFor(() => pal.Activated.Contains("ordinary"), "ordinary activation replays");
+        Assert.Equal(1, pal.Activated.Count(x => x == "w"));
     }
 
     // 4d. bevel-44vg review: the OPPOSITE for MoveWindowToSpace — a move is NOT replayable. A replayed

@@ -46,6 +46,9 @@ public sealed class UdsMessageServer : IAsyncDisposable
     /// </summary>
     public event Action<Func<ReadOnlyMemory<byte>, ValueTask>>? ClientConnected;
 
+    /// <summary>Raised once when an authenticated transport is removed from the live set.</summary>
+    public event Action<Guid>? ClientDisconnected;
+
     /// <param name="socketPath">Filesystem path to bind the listening UDS to.</param>
     /// <param name="nonce">Per-session shared secret; the HMAC key both sides must agree on.</param>
     /// <param name="onRequest">
@@ -248,8 +251,10 @@ public sealed class UdsMessageServer : IAsyncDisposable
 
     private void RemoveClient(ClientConnection conn)
     {
-        _clients.TryRemove(conn.Id, out _);
+        if (!_clients.TryRemove(conn.Id, out _)) return;
         conn.Dispose();
+        try { ClientDisconnected?.Invoke(conn.Id); }
+        catch (Exception) { /* observers must not interfere with transport shutdown */ }
     }
 
     /// <summary>

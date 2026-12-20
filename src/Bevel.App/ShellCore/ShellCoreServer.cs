@@ -84,6 +84,17 @@ public sealed class ShellCoreServer : IAsyncDisposable
     }
 
     // Session accounting for diagnostics/tests: how many clients have started a session (Hello'd).
+    private readonly ActivityLedger _activity = new();
+
+    private void OnClientDisconnected(Guid clientId)
+    {
+        lock (_gate)
+        {
+            _seqByClient.Remove(clientId);
+            if (_activity.Remove(clientId)) BroadcastStamped(_activity.Snapshot());
+        }
+    }
+
     private int _sessionsStarted;
 
     public ShellCoreServer(IWindowManager windows, IAppEnvironment apps, ISystemTrayHost tray,
@@ -96,6 +107,7 @@ public sealed class ShellCoreServer : IAsyncDisposable
         _settings = settings;
         _updateLatest = updateLatest;
         _server = new UdsMessageServer(socketPath, nonce, HandleRequestAsync);
+        _server.ClientDisconnected += OnClientDisconnected;
     }
 
     /// <summary>Clients that have started a session (sent Hello) — diagnostics/tests. A connected-but-not-
@@ -301,6 +313,7 @@ public sealed class ShellCoreServer : IAsyncDisposable
         if (_windowsSeeded) events.Add(windowSnapshot);
         events.Add(appSnapshot);
         if (_traySeeded) events.Add(traySnapshot);
+        events.Add(_activity.Snapshot());
         events.Add(settingsSnapshot);
         return events.ToArray();
     }
@@ -516,6 +529,22 @@ public sealed class ShellCoreServer : IAsyncDisposable
                 return CoreResponse.Success();
             // The tray's pull backstop (bevel-4zfs): every other projection had a pull; the tray was the
             // only stream-only one, which is exactly why its races were unhealable before.
+            case CoreCommandKind.ReportOperations:
+                lock (_gate)
+                {
+                    if (!_server.ClientIds.Contains(clientId) || !_activity.Apply(clientId, cmd.Activity))
+                        return CoreResponse.Fail("Stale or invalid operation report");
+                    BroadcastStamped(_activity.Snapshot());
+                    return CoreResponse.Success();
+                }
+            case CoreCommandKind.ShowOperation:
+                lock (_gate)
+                {
+                    if (cmd.ShowOperation is not { } key || _activity.Owner(key) is not { } owner ||
+                        !_server.ClientIds.Contains(owner)) return CoreResponse.Fail("Operation ended");
+                    SendStampedLocked(owner, new CoreEvent(CoreEventKind.ShowOperation, ShowOperation: key));
+                    return CoreResponse.Success();
+                }
             case CoreCommandKind.GetTrayItems:
                 lock (_gate)
                     return new CoreResponse(Ok: true, TrayItems: _trayById.Values.ToArray());
@@ -547,6 +576,16 @@ public sealed class ShellCoreServer : IAsyncDisposable
                 return CoreResponse.Success();
             case CoreCommandKind.Activate:
                 await _windows.ActivateAsync(Id(cmd), ct).ConfigureAwait(false); return CoreResponse.Success();
+            case CoreCommandKind.ApplyLiveWindow:
+                if (cmd.LiveWindow is not { } target || string.IsNullOrEmpty(target.Id.Value))
+                    return CoreResponse.Fail("No live target");
+                lock (_gate)
+                {
+                    if (!_windowById.TryGetValue(target.Id.Value, out var current) || !target.Matches(current))
+                        return CoreResponse.Fail("The target has changed");
+                }
+                await _windows.ApplyLiveAsync(target, ct).ConfigureAwait(false);
+                return CoreResponse.Success();
             case CoreCommandKind.Minimize:
                 await _windows.MinimizeAsync(Id(cmd), ct).ConfigureAwait(false); return CoreResponse.Success();
             case CoreCommandKind.Restore:
@@ -635,6 +674,7 @@ public sealed class ShellCoreServer : IAsyncDisposable
         _tray.ItemAdded -= OnTrayItemAdded;
         _tray.ItemRemoved -= OnTrayItemRemoved;
         _tray.ItemUpdated -= OnTrayItemUpdated;
+        _server.ClientDisconnected -= OnClientDisconnected;
         await _server.DisposeAsync().ConfigureAwait(false);
     }
 }

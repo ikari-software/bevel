@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Bevel.Pal.Abstractions;
+using Bevel.Core;
 
 namespace Bevel.App.ShellCore;
 
@@ -73,6 +74,8 @@ public enum CoreEventKind
     /// <summary>Settings changed in the core (its own write, or an applied UI update); pushed to every UI
     /// process so peers re-project without opening the DB. Same payload slots as the snapshot.</summary>
     SettingsChanged,
+    ActivitySnapshot,
+    ShowOperation,
 }
 
 // ── Session protocol (bevel-4zfs) ─────────────────────────────────────────
@@ -113,7 +116,9 @@ public sealed record CoreEvent(
     /// Null keeps an older core wire-compatible (WhenWritingNull omits it).</summary>
     Capabilities? TrayCapabilities = null,
     /// <summary>WindowSnapshot: the core window manager's capabilities, forwarded verbatim (bevel-mhvu).</summary>
-    Capabilities? WindowCapabilities = null);
+    Capabilities? WindowCapabilities = null,
+    FileActivity[]? Operations = null,
+    FileActivityId? ShowOperation = null);
 
 /// <summary>Which <c>IWindowManager</c>/<c>IAppEnvironment</c> action a <see cref="CoreCommand"/> requests.</summary>
 public enum CoreCommandKind
@@ -178,6 +183,9 @@ public enum CoreCommandKind
     /// owner pid the caller saw at enumeration time <see cref="CoreCommand.OwnerPid"/> (recycled-id
     /// guard). NOT replayable — a replayed move could hit a recycled window id.</summary>
     MoveWindowToSpace,
+    ApplyLiveWindow,
+    ReportOperations,
+    ShowOperation,
 }
 
 /// <summary>A UI-&gt;core request. The core executes it against the real PAL and replies with a
@@ -209,7 +217,13 @@ public sealed record CoreCommand(
     /// <summary>MoveWindowToSpace: the owner pid the caller saw when it enumerated the window
     /// (bevel-44vg review) — the helper verifies it against the resolved window before moving,
     /// so a recycled window id is never moved. 0/null = unknown, check skipped.</summary>
-    int? OwnerPid = null);
+    int? OwnerPid = null,
+    LiveWindowRequest? LiveWindow = null,
+    ActivityReport? Activity = null,
+    FileActivityId? ShowOperation = null);
+
+/// <summary>One peer's current operations plus outcomes since its last acknowledged report.</summary>
+public sealed record ActivityReport(Guid Session, long Sequence, FileActivity[] Items);
 
 /// <summary>The core's reply to a <see cref="CoreCommand"/>. <see cref="Ok"/>=false carries <see cref="Error"/>;
 /// the query commands fill the matching list.</summary>

@@ -614,7 +614,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         controller.CurrentDirectoryChanged += OnCurrentDirectoryChanged;
         controller.NavigationStateChanged += OnNavigationStateChanged;
-        controller.OperationRunner = RunWithProgressAsync;
+        controller.OperationRunner = (request, op) => RunWithProgressAsync(controller, request, op);
         _controller = controller;
     }
 
@@ -858,8 +858,12 @@ public partial class FileManagerWindow : BevelWindow
         if (_settings is null) return;
         try
         {
+            if (!_settings.Current.FilerRememberHistory) return;
             await _settings.UpdateAsync(s =>
-                s.FilerHistory = Core.FilerHistory.Add(s.FilerHistory, path, DateTimeOffset.Now));
+            {
+                if (s.FilerRememberHistory)
+                    s.FilerHistory = Core.FilerHistory.Add(s.FilerHistory, path, DateTimeOffset.Now);
+            });
             _historyBar.Refresh();
         }
         catch (Exception ex)
@@ -1466,9 +1470,21 @@ public partial class FileManagerWindow : BevelWindow
     /// (bevel-70g).
     /// </summary>
     async System.Threading.Tasks.Task<FileOpResult> RunWithProgressAsync(
-        FileOpRequest request, IFileOpHandle op)
+        FileManagerController controller, FileOpRequest request, IFileOpHandle op)
     {
-        if (_controller is null || request is not (CopyRequest or MoveRequest or DeleteRequest))
+        ProgressDialog? dialog = null;
+        // Hold the originating tab's controller even if focus moves during the delay.
+        try
+        {
+            OperationStarted?.Invoke(request, op, controller.Progress, () =>
+            {
+                if (dialog is { IsVisible: true }) dialog.Activate();
+                else if (IsVisible) Activate();
+            });
+        }
+        catch (Exception) { /* publishing an indicator cannot interrupt a file operation */ }
+
+        if (request is not (CopyRequest or MoveRequest or DeleteRequest))
             return await op.Completion;
 
         if (await System.Threading.Tasks.Task.WhenAny(
@@ -1476,9 +1492,12 @@ public partial class FileManagerWindow : BevelWindow
             return await op.Completion; // finished fast — no dialog
 
         var (from, to) = DescribeOp(request);
-        var dlg = new ProgressDialog(request, from, to);
-        return await dlg.AdoptAsync(_controller.Progress, op, this);
+        if (!IsVisible) return await op.Completion;
+        dialog = new ProgressDialog(request, from, to);
+        return await dialog.AdoptAsync(controller.Progress, op, this);
     }
+
+    public event Action<FileOpRequest, IFileOpHandle, IObservable<FileOpProgress>, Action>? OperationStarted;
 
     static (string From, string To) DescribeOp(FileOpRequest request) => request switch
     {

@@ -264,6 +264,15 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
     public async Task<CoreResponse> SendAsync(CoreCommand cmd, CancellationToken ct = default)
     {
         await EnsureConnectedAsync(ct).ConfigureAwait(false);
+        return await SendLiveAsync(cmd, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>Never reconnect to satisfy this gesture. RequestAsync captures the current stream
+    /// before its first await, including when several senders contend for the write lock.</summary>
+    internal async Task<CoreResponse> SendLiveAsync(CoreCommand cmd, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!_connected) throw new IOException("Shell core disconnected");
         // Bound the command on a live-but-stuck core (bevel-dem): the correlated response TCS would
         // otherwise never complete and hang the awaiting UI action forever (a disconnect faults it,
         // but a core that's up-but-wedged never sends the frame). On the 5s deadline the linked token
