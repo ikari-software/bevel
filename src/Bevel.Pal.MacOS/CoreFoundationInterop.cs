@@ -104,4 +104,27 @@ internal static class CoreFoundationInterop
     /// </summary>
     [DllImport(Frameworks.CoreFoundation)]
     public static extern IntPtr CFNumberCreate(IntPtr allocator, nint type, ref int value);
+
+    internal static string? CFStringToManaged(IntPtr cfString)
+    {
+        const uint kCFStringEncodingUTF8 = 0x08000100;
+        if (cfString == IntPtr.Zero)
+            return null;
+
+        // Fast path: the internal buffer is already UTF-8/ASCII and needs no copy.
+        var direct = CFStringGetCStringPtr(cfString, kCFStringEncodingUTF8);
+        if (direct != IntPtr.Zero)
+            return Marshal.PtrToStringUTF8(direct);
+
+        var length = CFStringGetLength(cfString);
+        var capacity = checked((length * 4) + 1);
+        var buffer = Marshal.AllocHGlobal((int)capacity);
+        try
+        {
+            return CFStringGetCString(cfString, buffer, capacity, kCFStringEncodingUTF8)
+                ? Marshal.PtrToStringUTF8(buffer)
+                : null;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
 }

@@ -16,6 +16,8 @@ internal static class Frameworks
 
     public const string AppKit = Sys + "AppKit.framework/AppKit";
     public const string ApplicationServices = Sys + "ApplicationServices.framework/ApplicationServices";
+    public const string AudioToolbox = Sys + "AudioToolbox.framework/AudioToolbox";
+    public const string CoreAudio = Sys + "CoreAudio.framework/CoreAudio";
     public const string CoreFoundation = Sys + "CoreFoundation.framework/CoreFoundation";
     public const string CoreGraphics = Sys + "CoreGraphics.framework/CoreGraphics";
     public const string CoreServices = Sys + "CoreServices.framework/CoreServices";

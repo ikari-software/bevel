@@ -86,6 +86,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     /// Hard feature flag: BEVEL_TRAY_DISABLE=1 turns the systray subsystem off entirely (empty tray),
     /// leaving the rest of the shell untouched (Req 10.1). The escape hatch when a build breaks it.
+    static func allowsCapture(_ environment: [String: String]) -> Bool {
+        environment["BEVEL_TRAY_CAPTURE"] != "0"
+    }
+    private let allowCapture = TrayServiceImpl.allowsCapture(ProcessInfo.processInfo.environment)
     private let subsystemDisabled = ProcessInfo.processInfo.environment["BEVEL_TRAY_DISABLE"] == "1"
 
     // Self-test gate (§5.10): live pixel capture is enabled only once a launch-time self-test proves
@@ -635,6 +639,9 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 nameCacheLock.withLock { nameCache[itemID] = displayName }
             }
 
+            // Match the resolved identity as well. On newer systems the raw owner may be
+            // Control Center for every item and its window name a generic placeholder.
+            if isDenied(windowName: displayName, ownerName: identity.bundleID) { continue }
             var item = Bevel_Helper_V1_TrayItem()
             item.itemID = itemID
             item.ownerPid = pid
@@ -742,6 +749,8 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// enumerations, so a ticking clock or a live graph keeps up without re-walking Accessibility.
     /// `axOnly` (the fast tick) skips window-backed items: they refresh with the full enumeration.
     func captureGlyphs(into items: inout [Bevel_Helper_V1_TrayItem], axOnly: Bool = false) async {
+        // A disabled capture policy skips the self-test too. It takes real screenshots.
+        guard allowCapture else { return }
         // bevel-yg7h: NEVER block an enumeration on the self-test. Kick it off once, detached at
         // utility priority; the first poll returns limited-mode (app icon) items immediately and
         // the next tick upgrades them to live capture through the existing Updated path.

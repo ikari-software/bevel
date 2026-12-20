@@ -9,6 +9,12 @@ import GRPCCore
 /// exact set is machine-dependent; these tests assert invariants of the shape, not specific items.
 final class TrayServiceTests: XCTestCase {
 
+    func testLiveCapturePolicyCanDisableTheSelfTest() {
+        XCTAssertTrue(TrayServiceImpl.allowsCapture([:]))
+        XCTAssertFalse(TrayServiceImpl.allowsCapture(["BEVEL_TRAY_CAPTURE": "0"]))
+        XCTAssertTrue(TrayServiceImpl.allowsCapture(["BEVEL_TRAY_CAPTURE": "1"]))
+    }
+
     func testEnumerateReturnsWellFormedItems() {
         let svc = TrayServiceImpl(expectedKey: "test-key")
         let items = svc.enumerateTrayItems()

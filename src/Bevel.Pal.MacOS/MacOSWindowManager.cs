@@ -28,7 +28,8 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
         Available: true,
         TrayMode: TrayCapability.Mirrored,
         Notes: new[] { "macos-window-manager" },
-        SupportsReposition: true);
+        SupportsReposition: true,
+        SupportsWorkspaceFilter: true);
 
     public Capabilities Capabilities => MacOSCapabilities;
 

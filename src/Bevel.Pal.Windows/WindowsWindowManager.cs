@@ -101,6 +101,53 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         return Task.Run(() => ActivateCore(hwnd), ct);
     }
 
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-showwindow
+    // SW_RESTORE activates. Use SW_SHOWNOACTIVATE for the rest of a desktop batch, and for
+    // every member when the user has since selected a different application.
+    internal static int DesktopShowCommand(LiveWindowRequest target) =>
+        target.Action == LiveWindowAction.RestoreAndActivate && !target.PreserveFocus
+            ? SW_RESTORE : SW_SHOWNOACTIVATE;
+
+    public Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default)
+    {
+        if (_disposed || !TryParseHwnd(request.Id, out var hwnd))
+            return Task.FromException(new InvalidOperationException("Window not available"));
+        return Task.Run(() =>
+        {
+            if (!OperatingSystem.IsWindows() || _disposed)
+                throw new InvalidOperationException("Window not available");
+            // The core validated the projection. Cross-check the HWND again on the worker
+            // immediately before dispatch, including on the direct PAL path.
+            if (!IsWindow(hwnd) || request.Pid <= 0 || TerminationPid(hwnd) != request.Pid ||
+                IsIconic(hwnd) != request.WasMinimized)
+                throw new InvalidOperationException("Window changed before dispatch");
+            ct.ThrowIfCancellationRequested();
+            switch (request.Action)
+            {
+                case LiveWindowAction.Minimize:
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    break;
+                case LiveWindowAction.Restore:
+                case LiveWindowAction.RestoreAndActivate:
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, DesktopShowCommand(request));
+                    if (DesktopShowCommand(request) == SW_RESTORE) ForegroundCore(hwnd);
+                    break;
+                case LiveWindowAction.Activate:
+                    ActivateCore(hwnd);
+                    break;
+                case LiveWindowAction.Close:
+                    PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    break;
+                case LiveWindowAction.Reposition when request.Bounds is { Width: > 0, Height: > 0 } bounds &&
+                        request.ExpectedBounds is { } source && FrameGuard.Matches(GetPhysicalBounds(hwnd), source):
+                    SetWindowPos(hwnd, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                    break;
+                default: throw new InvalidOperationException("Stale window action");
+            }
+        }, ct);
+    }
+
     public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || _disposed || !TryParseHwnd(id, out var hwnd))
@@ -250,7 +297,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             BundleId: bundleId,
             // The exe path is the Windows analogue of the bundle path — "Show in Finder" reveals it
             // (bevel-4nct). Null when identity resolution found no exe; whitespace is as dead as empty.
-            BundlePath: string.IsNullOrWhiteSpace(exePath) ? null : exePath);
+            BundlePath: string.IsNullOrWhiteSpace(exePath) ? null : exePath,
+            Pid: (int)TerminationPid(hwnd));
     }
 
     [SupportedOSPlatform("windows")]
@@ -975,6 +1023,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     private const int SW_MINIMIZE = 6;
     private const int SW_MAXIMIZE = 3;
+    private const int SW_SHOWNOACTIVATE = 4;
     private const int SW_RESTORE = 9;
 
     private const uint WM_CLOSE = 0x0010;

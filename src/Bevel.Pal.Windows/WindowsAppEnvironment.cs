@@ -358,6 +358,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             var displayName = Path.GetFileNameWithoutExtension(lnk);
             string appId = lnk;      // fallback: the .lnk itself is launchable via ShellExecute
             string? iconPath = null;
+            string? windowAppId = null;
 
             object? shellLink = null;
             try
@@ -375,9 +376,10 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 // .lnk-path fallback so the entry is still launchable.
                 link.GetPath(sb, sb.Capacity, ref find, 2);
                 var target = sb.ToString();
+                if (Path.IsPathFullyQualified(target)) windowAppId = target;
                 // Keep AppId as the .lnk itself (PR #1 #11): resolving to the .exe discards the
                 // shortcut's arguments, working directory, and distinct Start-menu identity.
-                // Launch goes through ShellExecute, which honors those. The target is icon-only.
+                // Launch preserves the shortcut. Its resolved path is used only to match live windows.
 
                 var iconSb = new StringBuilder(260);
                 link.GetIconLocation(iconSb, iconSb.Capacity, out _);
@@ -401,7 +403,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             result.Add(new InstalledApp(
                 AppId: appId,
                 DisplayName: displayName,
-                IconPath: iconPath));
+                IconPath: iconPath, WindowAppId: windowAppId));
         }
         return result;
     }

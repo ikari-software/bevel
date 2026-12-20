@@ -74,7 +74,9 @@ public sealed record Capabilities(
     bool Available,
     TrayCapability TrayMode,
     IReadOnlyList<string> Notes,
-    bool SupportsReposition = false)
+    bool SupportsReposition = false,
+    // True when the feed can distinguish windows on another workspace from the current one.
+    bool SupportsWorkspaceFilter = false)
 {
     public static Capabilities None { get; } =
         new(Available: false, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>());
@@ -179,7 +181,8 @@ public sealed record InstalledApp(
     string AppId,
     string DisplayName,
     string? IconPath,
-    string? Subtitle = null);
+    string? Subtitle = null,
+    string? WindowAppId = null);
 
 /// <summary>An application that can open a given file — one entry per row of the "Open With" submenu
 /// (bevel-wxt). Deliberately icon-free: the icon comes from <c>IIconProvider</c> keyed on

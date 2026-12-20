@@ -225,20 +225,25 @@ internal static class Program
         // BEVEL_DEBUG_WINDOWS=1 mirror (Kiro/Nessie focus hunt): persist the helper's window
         // diagnostics in the diag log — its stderr is the only AX-level witness we have.
         Bevel.Pal.MacOS.HelperDiagnostics.DebugLine += line => RestartDiag.Log($"helper: {line}");
-        // Start hosted services — for Core that's HelperLifecycle, which brings up the Swift helper the
-        // window manager talks to. Non-blocking; the helper degrades gracefully if it can't start.
+        var services = host.Services;
+        // The helper inherits the core process environment. Install privacy preferences before
+        // its first launch, including a replacement helper started by the crash supervisor.
+        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
+        settings.LoadAsync().GetAwaiter().GetResult();
+        if (OperatingSystem.IsMacOS())
+        {
+            var exclusions = Bevel.Core.TrayPolicy.Exclusions(settings.Current.TaskbarTrayExclusions);
+            if (exclusions.Length > 0)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_DENY", string.Join(",",
+                    new[] { Environment.GetEnvironmentVariable("BEVEL_TRAY_DENY") }.Concat(exclusions)));
+            if (!settings.Current.TaskbarTrayLiveCapture)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_CAPTURE", "0");
+        }
         host.Start();
 
-        var services = host.Services;
         var windows = services.GetRequiredService<Bevel.Pal.Abstractions.IWindowManager>();
         var apps = services.GetRequiredService<Bevel.Pal.Abstractions.IAppEnvironment>();
         var tray = services.GetRequiredService<Bevel.Pal.Abstractions.ISystemTrayHost>();
-
-        // The core is the sole opener of settings.db (core-owns-settings, bevel-6nve): load it here so the
-        // server can hand every UI process a settings snapshot on connect and apply their write patches as
-        // the single writer. Blocking is safe — this is the headless core's main thread, no dispatcher.
-        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
-        settings.LoadAsync().GetAwaiter().GetResult();
 
         // Warm the window + tray streams BEFORE the server enumerates (same ordering as all-in-one):
         // the polls subscribe to the helper and prime the first enumerate.
