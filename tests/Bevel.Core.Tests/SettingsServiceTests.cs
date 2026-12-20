@@ -297,6 +297,83 @@ public sealed class SettingsServiceTests : IDisposable
     }
 
 
+    // ── Taskbar preview size (bevel-mzcg) ───────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Taskbar_preview_size_survives_a_save_load_cycle()
+    {
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.UpdateAsync(s => { s.TaskbarPreviewWidth = 320; s.TaskbarPreviewHeight = 200; });
+
+        var reloaded = new SettingsService(_dir);
+        await reloaded.LoadAsync();
+
+        Assert.Equal(320, reloaded.Current.TaskbarPreviewWidth);
+        Assert.Equal(200, reloaded.Current.TaskbarPreviewHeight);
+    }
+
+    [Fact]
+    public void Default_taskbar_preview_size_stays_out_of_the_blob()
+        => Assert.DoesNotContain("taskbarPreview",
+            SettingsService.SerializeBlob(new BevelSettings(), new Dictionary<string, ThemeOverrides>()));
+
+    /// <summary>The class of bug behind bevel-mzcg: a <see cref="BevelSettings"/> property that SerializeRaw /
+    /// ApplyRaw never learned about still live-applies, so it looks fine, and silently resets on the next load.
+    /// Every settable property must survive the blob round trip (the path both a reload and a peer's
+    /// snapshot take) with a non-default value. A new setting that needs a validated value gets an entry in
+    /// <see cref="ValidNonDefaults"/>; one that is not persisted at all fails here by name.</summary>
+    [Fact]
+    public void Every_setting_survives_the_blob_round_trip()
+    {
+        var changed = new BevelSettings();
+        foreach (var p in RoundTripProperties())
+            p.SetValue(changed, NonDefault(p, p.GetValue(changed)));
+
+        var back = SettingsService.ProjectBlob(
+            SettingsService.SerializeBlob(changed, new Dictionary<string, ThemeOverrides>())).Settings;
+
+        var lost = RoundTripProperties()
+            .Where(p => !SameValue(p.GetValue(changed), p.GetValue(back)))
+            .Select(p => p.Name)
+            .ToList();
+        Assert.True(lost.Count == 0, "not persisted: " + string.Join(", ", lost));
+    }
+
+    /// <summary>Values the load path validates, so an arbitrary string would be dropped on purpose.</summary>
+    private static readonly Dictionary<string, object> ValidNonDefaults = new()
+    {
+        [nameof(BevelSettings.ThemeId)] = ThemeIds.Pastel,
+        [nameof(BevelSettings.FilerBar)] = "Folders",
+        [nameof(BevelSettings.TaskbarPinnedApps)] = new[] { "com.apple.Safari" },   // a bundle id, never a path
+    };
+
+    // TaskbarComponents / TaskbarComponentsVersion are a migration-gated pair with their own suite
+    // (TaskbarComponentsMigrationTests): the version marker decides whether the list is read at all.
+    private static IEnumerable<System.Reflection.PropertyInfo> RoundTripProperties()
+        => typeof(BevelSettings)
+            .GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+            .Where(p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0)
+            .Where(p => p.Name is not (nameof(BevelSettings.TaskbarComponents) or nameof(BevelSettings.TaskbarComponentsVersion)));
+
+    private static object NonDefault(System.Reflection.PropertyInfo p, object? current)
+    {
+        if (ValidNonDefaults.TryGetValue(p.Name, out var valid)) return valid;
+        return current switch
+        {
+            bool b => !b,
+            int i => i + 1,
+            Enum e => Enum.GetValues(e.GetType()).Cast<object>().First(v => !v.Equals(e)),
+            string[] => new[] { "/tmp/bevel-" + p.Name },
+            string => "x-" + p.Name,
+            _ => throw new InvalidOperationException(
+                $"{p.Name}: no non-default value for {p.PropertyType.Name}; add one to ValidNonDefaults"),
+        };
+    }
+
+    private static bool SameValue(object? a, object? b)
+        => a is string[] x && b is string[] y ? x.SequenceEqual(y) : Equals(a, b);
+
     // ── Pinned taskbar apps (bevel-be86) ────────────────────────────────────────────────────────
 
     [Fact]

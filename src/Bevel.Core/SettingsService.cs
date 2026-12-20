@@ -506,6 +506,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("workAreaStrategy", _settings.WorkAreaStrategy.ToString(), d.WorkAreaStrategy.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("runAtLogin", _settings.RunAtLogin, d.RunAtLogin, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidth", _settings.TaskbarButtonWidth, d.TaskbarButtonWidth, SettingsJsonContext.Default.Int32);
+        SetOrPrune("taskbarPreviewWidth", _settings.TaskbarPreviewWidth, d.TaskbarPreviewWidth, SettingsJsonContext.Default.Int32);   // bevel-mzcg
+        SetOrPrune("taskbarPreviewHeight", _settings.TaskbarPreviewHeight, d.TaskbarPreviewHeight, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarStartMenuFrequentCount", _settings.TaskbarStartMenuFrequentCount, d.TaskbarStartMenuFrequentCount, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarStartMenuFrequentExcludeOpen", _settings.TaskbarStartMenuFrequentExcludeOpen, d.TaskbarStartMenuFrequentExcludeOpen, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidthMode", _settings.TaskbarButtonWidthMode.ToString(), d.TaskbarButtonWidthMode.ToString(), SettingsJsonContext.Default.String);
@@ -716,6 +718,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
             WorkAreaStrategy = GetEnum<WorkAreaStrategy>("workAreaStrategy") ?? WorkAreaStrategy.Nudge,
             RunAtLogin = GetBool("runAtLogin") ?? false,
             TaskbarButtonWidth = GetInt("taskbarButtonWidth") ?? 160,
+            TaskbarPreviewWidth = GetInt("taskbarPreviewWidth") ?? 248,   // bevel-mzcg: was never read back
+            TaskbarPreviewHeight = GetInt("taskbarPreviewHeight") ?? 168,
             TaskbarStartMenuFrequentCount = GetInt("taskbarStartMenuFrequentCount") ?? 6,
             TaskbarStartMenuFrequentExcludeOpen = GetBool("taskbarStartMenuFrequentExcludeOpen") ?? true,
             TaskbarButtonWidthMode = GetEnum<TaskbarButtonWidthMode>("taskbarButtonWidthMode") ?? TaskbarButtonWidthMode.ShrinkToFit,
