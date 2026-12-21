@@ -4,7 +4,9 @@ using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
 
-public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge);
+/// <param name="Display">The bar's whole display. A window that covers it is treated as fullscreen
+/// when the fullscreen option is on. An empty rect matches no window.</param>
+public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge, PalRect Display);
 
 
 /// <summary>
@@ -106,7 +108,7 @@ public sealed class WorkAreaMitigator : IDisposable
         Func<PalRect?> taskbarBand, Func<PalRect?> zoomArea, TimeProvider? timeProvider = null)
         : this(windowManager, settings, () =>
             taskbarBand() is { } band && zoomArea() is { } area
-                ? [new TaskbarReservation(band, area, TaskbarEdge.Bottom)] : [], timeProvider) { }
+                ? [new TaskbarReservation(band, area, TaskbarEdge.Bottom, Display: default)] : [], timeProvider) { }
 
     public WorkAreaMitigator(IWindowManager windowManager, ISettingsService settings,
         Func<IReadOnlyList<TaskbarReservation>> reservations, TimeProvider? timeProvider = null)
@@ -237,6 +239,7 @@ public sealed class WorkAreaMitigator : IDisposable
         if (bars.Count == 0) return 0;
         var areas = bars.Select(r => r.Zoom).ToArray();
 
+        bool hideForFullscreen = _settings.Current.TaskbarHideForFullscreen;
         var windows = await ReadWindowsAsync(ct);
         var live = new HashSet<string>(windows.Count);
         var repositioned = 0;
@@ -246,8 +249,12 @@ public sealed class WorkAreaMitigator : IDisposable
             var id = w.Id.Value;
             live.Add(id);
 
-            var (band, zoomArea, edge) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
-            if (!IsCandidate(w) || !IsZoomShaped(w.Bounds, zoomArea) || !Overlaps(w.Bounds, band))
+            var (band, zoomArea, edge, display) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
+            // A borderless game can enter fullscreen before the bar has released its reservation, and
+            // keeps its frame when another window on the display takes focus and the bar returns.
+            bool borderlessFullscreen = hideForFullscreen &&
+                TaskbarPlacement.CoversDisplay(w.Bounds, display);
+            if (!IsCandidate(w) || borderlessFullscreen || !IsZoomShaped(w.Bounds, zoomArea) || !Overlaps(w.Bounds, band))
             {
                 // Clear of the band (or gone from view): whatever we last attempted for this window
                 // took, so it can be corrected again immediately next time it crosses in — a

@@ -917,12 +917,18 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         Hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);                          // 0x8001–0x8003 (DESTROY/SHOW/HIDE)
         Hook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);                 // 0x800C
         Hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);                     // 0x8017–0x8018
+        FollowMoves(GetForegroundWindow());
 
         try
         {
             // Standard message loop drives out-of-context WinEvent delivery on this thread.
             while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
             {
+                if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero && _moveTimer != 0 && msg.wParam == (nint)_moveTimer)
+                {
+                    ReportSettledMove();
+                    continue;
+                }
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
             }
@@ -931,7 +937,46 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         {
             foreach (var hook in hooks)
                 if (hook != IntPtr.Zero) UnhookWinEvent(hook);
+            FollowMoves(IntPtr.Zero);
+            StopMoveTimer();
         }
+    }
+
+    // ── Foreground moves (pump thread only) ─────────────────────────────
+    // F11 and Alt+Enter resize a window that already has focus, which none of the hooks above report.
+    // EVENT_OBJECT_LOCATIONCHANGE does, but it also fires for every caret and cursor move, so the
+    // hook follows the foreground window's thread instead of listening to the whole desktop.
+    private const uint MoveSettleMs = 150;
+    private IntPtr _moveHook, _movedHwnd;
+    private nuint _moveTimer;
+
+    [SupportedOSPlatform("windows")]
+    private void FollowMoves(IntPtr foreground)
+    {
+        if (_moveHook != IntPtr.Zero) UnhookWinEvent(_moveHook);
+        _moveHook = IntPtr.Zero;
+        if (foreground == IntPtr.Zero) return;
+        uint thread = GetWindowThreadProcessId(foreground, out uint pid);
+        if (thread != 0)
+            _moveHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                IntPtr.Zero, _winEventProc!, pid, thread, WINEVENT_OUTOFCONTEXT);
+    }
+
+    /// <summary>One report after the frame stops changing, so a drag is not a stream of updates.</summary>
+    [SupportedOSPlatform("windows")]
+    private void ReportSettledMove()
+    {
+        StopMoveTimer();
+        var hwnd = _movedHwnd;
+        if (IsWindow(hwnd) && IsRealAppWindow(hwnd))
+            _windowChanged?.Invoke(this, BuildForeignWindow(hwnd));
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void StopMoveTimer()
+    {
+        if (_moveTimer != 0) KillTimer(IntPtr.Zero, _moveTimer);
+        _moveTimer = 0;
     }
 
     [SupportedOSPlatform("windows")]
@@ -961,7 +1006,15 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
                     _windowClosed?.Invoke(this, ClosedShell(hwnd));
                 break;
 
+            case EVENT_OBJECT_LOCATIONCHANGE:
+                if (hwnd != GetForegroundWindow()) break;
+                _movedHwnd = hwnd;
+                // Passing the live id restarts that timer. Zero creates one.
+                _moveTimer = SetTimer(IntPtr.Zero, _moveTimer, MoveSettleMs, IntPtr.Zero);
+                break;
+
             case EVENT_SYSTEM_FOREGROUND:
+                FollowMoves(hwnd);
                 if (IsRealAppWindow(hwnd))
                 {
                     var w = BuildForeignWindow(hwnd);
@@ -1029,6 +1082,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const uint WM_CLOSE = 0x0010;
     private const uint WM_QUIT = 0x0012;
     private const uint WM_GETICON = 0x007F;
+    private const uint WM_TIMER = 0x0113;
 
     private const int ICON_SMALL = 0;
     private const int ICON_BIG = 1;
@@ -1053,6 +1107,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const uint EVENT_OBJECT_DESTROY = 0x8001;
     private const uint EVENT_OBJECT_SHOW = 0x8002;
     private const uint EVENT_OBJECT_HIDE = 0x8003;
+    private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
     private const uint EVENT_OBJECT_CLOAKED = 0x8017;
     private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
@@ -1076,6 +1131,11 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
+
+    [DllImport("user32.dll")]
+    private static extern nuint SetTimer(IntPtr hWnd, nuint nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hWnd, nuint uIDEvent);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSG

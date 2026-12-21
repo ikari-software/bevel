@@ -767,6 +767,11 @@ public partial class TaskbarView : UserControl
 
         StartUpdatePoll();
 
+        // A fullscreen hide can detach and reattach this view. The native monitor follows
+        // attachment, while event handlers below are wired once for the view's lifetime.
+        if (_startHotkeyMonitor == IntPtr.Zero && _window is { HasNativeWindow: true, IsSecondary: false })
+            _startHotkeyMonitor = TaskbarNative.AddGlobalKeyDownMonitor(OnGlobalStartHotkey);
+
         // Subscribe exactly once. OnLoaded runs again on every re-attach to the visual tree; without
         // this guard a reparent would double-wire every handler (double tooltips, double reflows).
         // DataContext is assigned at construction (App.axaml.cs) so _vm is already live here.
@@ -819,11 +824,6 @@ public partial class TaskbarView : UserControl
 
             WireFlyoutScope(TrayOverflowButton.Flyout);   // the "show hidden icons" tray overflow popover
 
-            // Native global Ctrl+Esc / Option+Esc summon (bevel-vk4n). Installed only when a REAL native
-            // window backs the taskbar — never in headless tests (where every TaskbarView would otherwise
-            // register a process-global AppKit monitor). Gated to macOS via HasNativeWindow.
-            if (_window is { HasNativeWindow: true, IsSecondary: false })
-                _startHotkeyMonitor = TaskbarNative.AddGlobalKeyDownMonitor(OnGlobalStartHotkey);
             AddHandler(PointerPressedEvent, OnWindowButtonMiddleClick, RoutingStrategies.Tunnel);
 
             // Re-flow button widths when the strip resizes, the row count changes, or the window
@@ -909,6 +909,19 @@ public partial class TaskbarView : UserControl
         _vm?.Model.Activity.UpdateReady(version);
         StartUpdateBadge.IsVisible = version is not null;
         UpdateTip.Set(StartButton, version, PopupDirection);
+    }
+
+    internal void DismissForFullscreen()
+    {
+        _startMenu?.Close();
+        RootGrid.ContextFlyout?.Hide();
+        StartButton.ContextFlyout?.Hide();
+        _openTaskMenu?.Hide();
+        _overview?.Hide();
+        _quickSettings?.Hide();
+        _activities?.Hide();
+        HideTaskbarTooltip();
+        EndKeyboard();
     }
 
     protected override void OnUnloaded(RoutedEventArgs e)
@@ -1346,7 +1359,8 @@ public partial class TaskbarView : UserControl
             // have rebound or detached the button inside it. Re-run the DataContext/visual-root guard
             // NOW, immediately before TryShow (bevel-44vg review): a menu built from a stale dc would
             // show one app's rows on another app's button.
-            if (!ReferenceEquals(c.DataContext, dc) || c.GetVisualRoot() is null)
+            if (_window is { IsFullscreenSuppressed: true } or { IsVisible: false } ||
+                !ReferenceEquals(c.DataContext, dc) || c.GetVisualRoot() is null)
                 return;
 
             // Dismiss any still-open prior menu BEFORE opening the new one, so its Closed handler
@@ -1874,6 +1888,22 @@ public partial class TaskbarView : UserControl
         if (_menuScopeDepth > 0 && --_menuScopeDepth == 0)
             _window?.SetKeyFocusAllowed(false);
         ArmConceal();
+    }
+
+    // Closing a context menu normally hands focus back to the prior app. Borrow its focus
+    // through the next dispatcher turn so that opening the selected panel does not compete
+    // with an in-flight native reactivation of that app.
+    private void ShowAfterTaskbarMenu(Action show)
+    {
+        EnterMenuScope();
+        Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                if (!_released && _window is { IsVisible: true, IsFullscreenSuppressed: false } && this.IsAttachedToVisualTree()) show();
+            }
+            finally { ExitMenuScope(); }
+        }, DispatcherPriority.Input);
     }
 
     /// <summary>Idempotently binds a flyout's open/close to the key-focus scope, so a task/tray/stack/group

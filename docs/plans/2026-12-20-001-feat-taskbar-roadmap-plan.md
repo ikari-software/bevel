@@ -15,7 +15,7 @@ Open the [interactive feature map](2026-12-20-001-taskbar-feature-map.html) from
 
 ## Recommendation
 
-**Keep the compact, window-first bar and let people choose how it adapts.** Stages 1–4 are implemented on `feat/taskbar-roadmap`. This document records the integration order, the boundaries between features and the remaining release checks. For instructions see [the guide][guide]. For ownership and entry points see [the taskbar code map][tbmap].
+**Keep the compact, window-first bar and let people choose how it adapts.** Stages 1–4 merged into `main` in [PR #146](https://github.com/ikari-software/bevel/commit/6ffe75bfdf295eea0caed2105e04775f15068113). This document records the integration order, the boundaries between features and the remaining release checks. For instructions see [the guide][guide]. For ownership and entry points see [the taskbar code map][tbmap].
 
 The [updated audit](2026-12-20-001-taskbar-capability-audit.md) follows the same 74 questions as the earlier comparison. **31 behaviors are present, 26 partial and four missing.** Six depend on host capabilities and seven are optional. A stage can deliver a useful feature without copying every behavior of another shell. The group chooser supports previews, search and closing a window. Hovering to isolate that window on the desktop remains an experiment.
 
@@ -72,7 +72,7 @@ Numbers with a dot are children of the local Beads epic `bevel-599h`. The table 
 
 1. Snapshot live, eligible windows with original focus and observed revision. Skip previously minimized, full-screen, closing, windowless and other-workspace items.
 2. Submit [live requests][request] for that set. A successful call can still be a no-op, so only a matching observed transition earns a place in the restore set. The observation wait is bounded once for the batch.
-3. On the next invocation consume that set once. Check identity and observed state again. Restore the former foreground window last where safe. Windows can use [nonactivating restore][wshowwindow] for background windows.
+3. Restore the matching windows and check identity and state again. Keep confirmed minimizations after a timeout. Try untouched targets first and retry a timed-out restore once. Restore the former foreground window last where safe. Windows can use [nonactivating restore][wshowwindow] for background windows.
 4. Discard the operation on link loss. [Core requests][transport] for these actions bypass the reconnect queue. Menu labels follow the surviving set, including when a window disappears before the second invocation.
 
 [Regression cases][toggletest] cover changed, missing and already minimized windows. [Core tests][bridgecases] exercise the connection boundary. Device checks still need real windows that reject focus or minimization.
@@ -152,7 +152,7 @@ The picker gives visible rows up to two concurrent captures. Leaving the viewpor
 
 ### 8 · Selected layouts, then optional experiments
 
-[Selected arrangements][windowlayouts] use live windows checked in the overview. Supported layouts include side by side, stacked, grid, cascade and either half. Undo and redo compare observed positions before moving survivors. Moved, closed and reused windows are skipped. Display topology and connection changes invalidate the arrangement. Raising the surviving set is an explicit action.
+[Selected arrangements][windowlayouts] use live windows checked in the overview. Supported layouts include side by side, stacked, grid, cascade and either half. Undo and Redo compare observed positions before moving survivors. Partial reversals keep untouched windows in the same direction. Confirmed reversals become available in the opposite direction when the remaining attempts finish. Moved, closed and reused windows are skipped. Display topology and connection changes invalidate the arrangement. Raising the surviving set is an explicit action.
 
 Momentary Peek, a named workspace pager, saved sessions that launch new applications, intelligent hiding, third-party providers and a widget board remain outside the four stages. Each needs its own host and recovery evidence before integration.
 

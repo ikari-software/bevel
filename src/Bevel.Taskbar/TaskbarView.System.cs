@@ -1,6 +1,5 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Threading;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
 
@@ -23,7 +22,7 @@ public partial class TaskbarView
 
     private void OnQuickSettings(object? sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem) Dispatcher.UIThread.Post(() => ShowQuickSettings(TrayArea));
+        if (sender is MenuItem) ShowAfterTaskbarMenu(() => ShowQuickSettings(TrayArea));
         else ShowQuickSettings(sender as Control ?? TrayArea);
     }
 

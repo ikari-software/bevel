@@ -36,14 +36,22 @@ internal static class WindowsTaskbarNative
     }
 
     /// <summary>Forces the HWND to a physical-pixel rect, bypassing work-area clamping.</summary>
-    public static void PlaceAt(Window window, PixelPoint topLeft, int widthPx, int heightPx)
+    public static void PlaceAt(Window window, PixelPoint topLeft, int widthPx, int heightPx, bool preserveZOrder = false)
     {
         if (!OperatingSystem.IsWindows()) return;
         var hwnd = HwndOf(window);
         if (hwnd == IntPtr.Zero) return;
         SetWindowPos(hwnd, HWND_TOPMOST, topLeft.X, topLeft.Y, widthPx, heightPx,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | (preserveZOrder ? SWP_NOZORDER : 0));
     }
+
+    internal static bool ClientAnimationsEnabled() =>
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, out int enabled, 0) && enabled != 0;
+
+    private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern bool SystemParametersInfoW(uint action, uint parameter, out int value, uint flags);
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -81,6 +89,7 @@ internal static class WindowsTaskbarNative
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_SHOWWINDOW = 0x0040;

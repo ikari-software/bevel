@@ -120,6 +120,77 @@ public class TaskbarAccessibilityTests
         finally { window.Close(); }
     }
 
+    [AvaloniaTheory]
+    [InlineData("MenuOverview")]
+    [InlineData("MenuQuick")]
+    [InlineData("MenuActivities")]
+    public void A_panel_chosen_just_before_fullscreen_stays_closed_and_releases_focus(string menuItemName)
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(TestSettings.NoStacks(new BevelSettings()));
+        var host = new TaskbarWindow { Content = view };
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var root = view.FindControl<Grid>("RootGrid")!;
+            var menu = Assert.IsType<MenuFlyout>(root.ContextFlyout);
+            menu.ShowAt(root);
+            Assert.Single(menu.Items.OfType<MenuItem>(), i => i.Name == menuItemName)
+                .RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            menu.Hide();
+
+            host.SetFullscreenSuppressed(true, animate: false);
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(host.IsVisible);
+            Assert.False(host.IsKeyFocusAllowed);
+        }
+        finally
+        {
+            host.Close();
+            view.Release();
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("MenuOverview")]
+    [InlineData("MenuQuick")]
+    [InlineData("MenuActivities")]
+    public void Taskbar_context_menu_keeps_key_focus_until_the_selected_panel_closes(string menuItemName)
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(TestSettings.NoStacks(new BevelSettings()));
+        var host = new TaskbarWindow { Content = view };
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var root = view.FindControl<Grid>("RootGrid")!;
+            var menu = Assert.IsType<MenuFlyout>(root.ContextFlyout);
+            menu.ShowAt(root);
+            Assert.True(host.IsKeyFocusAllowed);
+
+            var item = Assert.Single(menu.Items.OfType<MenuItem>(), i => i.Name == menuItemName);
+            item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            menu.Hide();
+            Assert.True(host.IsKeyFocusAllowed);
+
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(host.IsKeyFocusAllowed);
+            view.DismissForFullscreen();
+            Assert.False(host.IsKeyFocusAllowed);
+        }
+        finally
+        {
+            host.Close();
+            view.Release();
+        }
+    }
+
     // ── (a) Key controls are focusable and named ─────────────────────────
 
     [AvaloniaFact]

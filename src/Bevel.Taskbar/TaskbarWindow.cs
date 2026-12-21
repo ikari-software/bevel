@@ -1,9 +1,13 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia;
+using Avalonia.Animation.Easings;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
+using Avalonia.Media;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
@@ -23,6 +27,13 @@ public sealed class TaskbarWindow : BevelWindow
     private readonly IDockController? _dockController;
     private readonly IDesktopEnvironment? _desktop;
     private int _rows;
+    private static readonly TimeSpan FullscreenSlideDuration = TimeSpan.FromMilliseconds(150);
+    private static readonly CubicEaseOut FullscreenSlideEasing = new();
+    private readonly TranslateTransform _fullscreenSlide = new();
+    private readonly DispatcherTimer _fullscreenSlideTimer = new(DispatcherPriority.Render)
+        { Interval = TimeSpan.FromMilliseconds(16) };
+    private Vector _fullscreenSlideOrigin;
+    private long _fullscreenSlideStarted;
     private Bevel.Taskbar.Components.BarGeometry _geometry = new(1);
 
     /// <summary>Current number of button rows (Win2000 drag-to-resize, bevel-0ml).</summary>
@@ -62,6 +73,7 @@ public sealed class TaskbarWindow : BevelWindow
     public TaskbarWindow(IDockController? dockController = null, int rows = 1,
         IDesktopEnvironment? desktop = null, TaskbarDisplay? secondary = null)
     {
+        _fullscreenSlideTimer.Tick += AdvanceFullscreenSlide;
         _secondary = secondary;
         _dockController = secondary == null ? dockController : null;
         _desktop = desktop;
@@ -102,6 +114,7 @@ public sealed class TaskbarWindow : BevelWindow
             var presenter = new ContentPresenter
             {
                 Name = "PART_ContentPresenter",
+                RenderTransform = _fullscreenSlide,
                 [!ContentPresenter.ContentProperty] = parent[!ContentControl.ContentProperty],
                 [!ContentPresenter.ContentTemplateProperty] = parent[!ContentControl.ContentTemplateProperty],
             };
@@ -109,7 +122,7 @@ public sealed class TaskbarWindow : BevelWindow
             // Wrap in a VisualLayerManager so the window still provides the overlay/adorner layers that
             // popups, tooltips and the window-preview flyout need (the stock ClassicWindow template had
             // one; a bare ContentPresenter does not → "no overlay layer" and dead tooltips).
-            return new VisualLayerManager { Child = presenter };
+            return new VisualLayerManager { Child = new Border { ClipToBounds = true, Child = presenter } };
         });
 
         // The ClassicWindow theme sets MinHeight=50; without overriding it the taskbar
@@ -183,6 +196,7 @@ public sealed class TaskbarWindow : BevelWindow
     internal bool IsVertical => TaskbarPlacement.Vertical(Edge);
     internal bool AutoHide { get; private set; }
     private bool _hidden;
+    internal bool IsFullscreenSuppressed { get; private set; }
     internal bool IsConcealed => _hidden;
     internal int ThicknessDip => FirstRowDip + (_rows - 1) * RowStepDip;
 
@@ -207,8 +221,86 @@ public sealed class TaskbarWindow : BevelWindow
         PositionOnDisplay();
     }
 
+    internal void SetFullscreenSuppressed(bool suppressed, bool? animate = null)
+    {
+        if (!_opened || IsFullscreenSuppressed == suppressed) return;
+        IsFullscreenSuppressed = suppressed;
+        RecomputeWorkAreaBand();
+        IsHitTestVisible = !suppressed;
+        _fullscreenSlideTimer.Stop();
+        bool native = HasNativeWindow || TryGetPlatformHandle()?.HandleDescriptor == "HWND";
+        bool slide = animate ?? (native && !TaskbarNative.ReduceMotionOn());
+
+        if (suppressed)
+        {
+            if (Content is TaskbarView view) view.DismissForFullscreen();
+        }
+        else if (!IsVisible)
+        {
+            SetFullscreenSlideOffset(slide ? FullscreenSlideExtent() : default);
+            bool activate = ShowActivated;
+            ShowActivated = false;
+            try { Show(); }
+            finally { ShowActivated = activate; }
+            PositionOnDisplay(preserveZOrder: true);
+        }
+
+        if (slide)
+        {
+            // Keep the native frame on this display. Slide its clipped contents from their
+            // current offset so a quick fullscreen toggle can reverse the transition smoothly.
+            _fullscreenSlideOrigin = new(_fullscreenSlide.X, _fullscreenSlide.Y);
+            _fullscreenSlideStarted = Stopwatch.GetTimestamp();
+            _fullscreenSlideTimer.Start();
+        }
+        else FinishFullscreenSlide();
+        WorkAreaChanged?.Invoke();
+    }
+
+    private Vector FullscreenSlideExtent()
+    {
+        double thickness = IsConcealed ? 3 : ThicknessDip;
+        return Edge switch
+        {
+            TaskbarEdge.Top => new(0, -thickness),
+            TaskbarEdge.Left => new(-thickness, 0),
+            TaskbarEdge.Right => new(thickness, 0),
+            _ => new(0, thickness)
+        };
+    }
+
+    private void AdvanceFullscreenSlide(object? sender, EventArgs e)
+    {
+        StepFullscreenSlide(Stopwatch.GetElapsedTime(_fullscreenSlideStarted) / FullscreenSlideDuration);
+    }
+
+    internal void StepFullscreenSlide(double progress)
+    {
+        if (progress >= 1)
+        {
+            FinishFullscreenSlide();
+            return;
+        }
+        var target = IsFullscreenSuppressed ? FullscreenSlideExtent() : default;
+        SetFullscreenSlideOffset(_fullscreenSlideOrigin +
+            (target - _fullscreenSlideOrigin) * FullscreenSlideEasing.Ease(progress));
+    }
+
+    private void FinishFullscreenSlide()
+    {
+        _fullscreenSlideTimer.Stop();
+        if (IsFullscreenSuppressed) Hide();
+        SetFullscreenSlideOffset(default);
+    }
+
+    private void SetFullscreenSlideOffset(Vector offset)
+    {
+        _fullscreenSlide.X = offset.X;
+        _fullscreenSlide.Y = offset.Y;
+    }
+
     private TaskbarPlacement Placement(TaskbarDisplay target) =>
-        TaskbarPlacement.Compute(target, Edge, ThicknessDip, AutoHide, OperatingSystem.IsWindows(), KeepNativeTray);
+        TaskbarPlacement.Compute(target, Edge, ThicknessDip, AutoHide || IsFullscreenSuppressed, OperatingSystem.IsWindows(), KeepNativeTray);
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
@@ -219,6 +311,7 @@ public sealed class TaskbarWindow : BevelWindow
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        if (_opened) return; // Hide/Show for fullscreen leaves host claims and subscriptions intact.
         _opened = true;
         StripWindowChrome();
         ApplyTaskbarBehaviors();
@@ -267,6 +360,7 @@ public sealed class TaskbarWindow : BevelWindow
     {
         _screenRefreshHook?.Dispose();
         _opened = false;
+        _fullscreenSlideTimer.Stop();
         _screenRefreshHook = null;
         _workAreaTimer?.Stop();
         if (Screens is not null)
@@ -328,6 +422,7 @@ public sealed class TaskbarWindow : BevelWindow
         => Avalonia.Threading.Dispatcher.UIThread.Post(() => OnScreensChanged(sender, e));
 
     private readonly object _bandLock = new();
+    private PalRect _displayBounds;
     private PalRect? _workAreaBand;
     private PalRect? _zoomArea, _available;
     public PalRect? AvailableArea()
@@ -339,7 +434,7 @@ public sealed class TaskbarWindow : BevelWindow
     {
         lock (_bandLock)
             return _workAreaBand is { } band && _zoomArea is { } zoom
-                ? new TaskbarReservation(band, zoom, Edge) : null;
+                ? new TaskbarReservation(band, zoom, Edge, _displayBounds) : null;
     }
 
     /// <summary>
@@ -383,7 +478,8 @@ public sealed class TaskbarWindow : BevelWindow
         var layout = Placement(target);
         lock (_bandLock)
         {
-            _workAreaBand = AutoHide ? null : layout.Band;
+            _displayBounds = target.ToWindowSpace(target.Bounds, OperatingSystem.IsWindows());
+            _workAreaBand = AutoHide || IsFullscreenSuppressed ? null : layout.Band;
             _zoomArea = layout.Zoom;
             _available = layout.Available;
         }
@@ -569,7 +665,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// <summary>
     /// Apply the edge, display scale and current thickness together, including the reveal strip.
     /// </summary>
-    private void PositionOnDisplay()
+    private void PositionOnDisplay(bool preserveZOrder = false)
     {
         if (Display is not { } target) return;
         var placement = Placement(target);
@@ -598,7 +694,8 @@ public sealed class TaskbarWindow : BevelWindow
         if (!IsVertical) MinHeight = MaxHeight = height;
         else MinWidth = MaxWidth = width;
         Position = frame.Position;
-        WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height);
+        if (!IsFullscreenSuppressed)
+            WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height, preserveZOrder);
     }
 
     private IntPtr TryGetNativeHandle()
@@ -739,6 +836,17 @@ internal static class TaskbarNative
             objc_msgSend_void_nuint(app, sel_activateWithOptions, NSApplicationActivateIgnoringOtherApps);
     }
 
+    private static readonly IntPtr sel_isHidden = OperatingSystem.IsMacOS() ? MacObjC.Sel("isHidden") : IntPtr.Zero;
+
+    /// <summary>True when macOS reports the app as hidden (Cmd-H). False when unknown, and on
+    /// platforms that stop listing a hidden app's windows.</summary>
+    public static bool IsAppHidden(int pid)
+    {
+        if (cls_NSRunningApplication == IntPtr.Zero || pid <= 0) return false;
+        var app = objc_msgSend_ret_int(cls_NSRunningApplication, sel_runningAppWithPid, pid);
+        return app != IntPtr.Zero && MacObjC.SendByte(app, sel_isHidden) != 0;
+    }
+
     /// <summary>Makes the window key + front, so its open popups receive keystrokes (only called after
     /// <see cref="SetCanBecomeKeyWindow"/> has been flipped true for the menu's lifetime).</summary>
     public static void MakeKey(IntPtr nsWindow)
@@ -778,10 +886,12 @@ internal static class TaskbarNative
     /// <c>[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion</c> (bevel-qb19: forces
     /// the taskbar attention animation to tint-only). Fails CLOSED (bevel-qb19 review): any failed
     /// lookup on macOS reports reduce-motion ON — animating when the flag is unknown is the
-    /// accessibility harm, a spurious tint-only is only cosmetic. Non-macOS has no such OS setting
-    /// and reports false (no lookup was attempted — that is not a failure).</summary>
+    /// accessibility harm, a spurious tint-only is only cosmetic. Windows reports its "Animation
+    /// effects" setting. Other platforms have no such setting and report false (no lookup was
+    /// attempted — that is not a failure).</summary>
     public static bool ReduceMotionOn()
     {
+        if (OperatingSystem.IsWindows()) return !WindowsTaskbarNative.ClientAnimationsEnabled();
         if (!OperatingSystem.IsMacOS()) return false;
         var classFound = cls_NSWorkspace != IntPtr.Zero;
         var ws = classFound ? MacObjC.SendIntPtr(cls_NSWorkspace, sel_sharedWorkspace) : IntPtr.Zero;

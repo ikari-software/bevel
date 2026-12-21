@@ -1,7 +1,9 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -384,6 +386,329 @@ public sealed class TaskbarDisplayTests
         }
         finally { picker.Stop(); window.Close(); }
     }
+
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Top, 0, -1)]
+    [InlineData(TaskbarEdge.Bottom, 0, 1)]
+    [InlineData(TaskbarEdge.Left, -1, 0)]
+    [InlineData(TaskbarEdge.Right, 1, 0)]
+    public async Task Fullscreen_slide_reveals_from_its_own_edge_and_can_reverse(
+        TaskbarEdge edge, int x, int y)
+    {
+        var bar = new TaskbarWindow(secondary: Primary) { Content = new Border() };
+        bar.SetPlacement(edge, autoHide: false);
+        bar.Show();
+        try
+        {
+            var presenter = Assert.Single(bar.GetVisualDescendants().OfType<ContentPresenter>(),
+                p => p.Name == "PART_ContentPresenter");
+            var slide = Assert.IsType<TranslateTransform>(presenter.RenderTransform);
+            var hidden = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            bar.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == Visual.IsVisibleProperty && !bar.IsVisible) hidden.TrySetResult();
+            };
+
+            bar.SetFullscreenSuppressed(true, animate: true);
+            Assert.True(bar.IsVisible);
+            Assert.False(bar.IsHitTestVisible);
+            Assert.Null(bar.Reservation());
+            await hidden.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            bar.SetFullscreenSuppressed(false, animate: true);
+            Assert.True(bar.IsVisible);
+            Assert.Equal(x * bar.ThicknessDip, slide.X);
+            Assert.Equal(y * bar.ThicknessDip, slide.Y);
+            Assert.NotNull(bar.Reservation());
+
+            bar.SetFullscreenSuppressed(true, animate: true);
+            Assert.Equal(x * bar.ThicknessDip, slide.X);
+            Assert.Equal(y * bar.ThicknessDip, slide.Y);
+            bar.SetFullscreenSuppressed(false, animate: false);
+            Assert.True(bar.IsVisible);
+            Assert.True(bar.IsHitTestVisible);
+            Assert.Equal(0, slide.X);
+            Assert.Equal(0, slide.Y);
+        }
+        finally { bar.Close(); }
+    }
+
+    [AvaloniaFact]
+    public void Fullscreen_hides_only_its_display_and_releases_the_reservation_until_exit()
+    {
+        var directory = Directory.CreateTempSubdirectory("bevel-fullscreen");
+        using var settings = new SettingsService(directory.FullName);
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var primary = new TaskbarWindow { Content = new TaskbarView { DataContext = vm } };
+        TaskbarWindow? secondary = null;
+        primary.Show();
+        try
+        {
+            using var displays = new TaskbarDisplays(primary, settings, d =>
+            {
+                var other = new TaskbarViewModel(model, new StartMenuViewModel(model));
+                secondary = new TaskbarWindow(secondary: d) { Content = new TaskbarView { DataContext = other } };
+                return secondary;
+            });
+            displays.Reconcile([Primary, Left], TaskbarDisplayMode.All);
+            var peer = Assert.IsType<TaskbarWindow>(secondary);
+            var full = Left.ToWindowSpace(Left.Bounds, OperatingSystem.IsWindows());
+            var usable = Left.ToWindowSpace(Left.Work, OperatingSystem.IsWindows());
+            var state = Item("game", full) with { IsFocused = true };
+            var game = new TaskItemViewModel(state, new StubWindowManager());
+            model.Windows.Add(game);
+
+            displays.UpdateFullscreenVisibility();
+            Assert.True(peer.IsVisible);
+
+            settings.Current.TaskbarHideForFullscreen = true;
+            displays.UpdateFullscreenVisibility();
+            Assert.True(primary.IsVisible);
+            Assert.False(peer.IsVisible);
+            Assert.Null(peer.Reservation());
+
+            game.Update(state with { Bounds = usable });
+            displays.UpdateFullscreenVisibility();
+            Assert.True(peer.IsVisible);
+            Assert.NotNull(peer.Reservation());
+
+            game.Update(state with { IsFullscreen = true, IsOnOtherSpace = true });
+            displays.UpdateFullscreenVisibility();
+            Assert.True(peer.IsVisible);
+
+            game.Update(state with { IsFullscreen = true });
+            game.SetFocused(false);
+            displays.UpdateFullscreenVisibility();
+            Assert.False(peer.IsVisible);
+
+            settings.Current.TaskbarHideForFullscreen = false;
+            displays.UpdateFullscreenVisibility();
+            Assert.True(peer.IsVisible);
+        }
+        finally
+        {
+            primary.Close();
+            directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>Two bars, Primary and Left, with the fullscreen option on.</summary>
+    private sealed class FullscreenRig : IDisposable
+    {
+        private readonly string _directory = Directory.CreateTempSubdirectory("bevel-fullscreen").FullName;
+        private readonly SettingsService _settings;
+        private readonly TaskbarViewModel _vm;
+        private readonly TaskbarDisplays _displays;
+        public readonly ShellModel Model = new(null, null, null, usage: TestUsage.Scratch());
+        public readonly HashSet<int> HiddenApps = [];
+        public readonly TaskbarWindow PrimaryBar;
+        public TaskbarWindow LeftBar { get; private set; } = null!;
+        public static PalRect LeftScreen => Left.ToWindowSpace(Left.Bounds, OperatingSystem.IsWindows());
+        public static PalRect PrimaryScreen => Primary.ToWindowSpace(Primary.Bounds, OperatingSystem.IsWindows());
+
+        public FullscreenRig()
+        {
+            _settings = new SettingsService(_directory);
+            _settings.Current.TaskbarHideForFullscreen = true;
+            _vm = new TaskbarViewModel(Model, new StartMenuViewModel(Model));
+            PrimaryBar = new TaskbarWindow { Content = new TaskbarView { DataContext = _vm } };
+            PrimaryBar.Show();
+            _displays = new TaskbarDisplays(PrimaryBar, _settings, d => LeftBar = new TaskbarWindow(secondary: d)
+            {
+                Content = new TaskbarView { DataContext = new TaskbarViewModel(Model, new StartMenuViewModel(Model)) }
+            }) { IsAppHidden = HiddenApps.Contains };
+            _displays.Reconcile([Primary, Left], TaskbarDisplayMode.All);
+        }
+
+        public TaskItemViewModel Add(string id, PalRect bounds, bool focused = false, bool fullscreen = false,
+            bool minimized = false, bool presence = false, int pid = 1)
+        {
+            var item = new TaskItemViewModel(Item(id, bounds) with
+            {
+                IsFocused = focused, IsFullscreen = fullscreen, IsMinimized = minimized,
+                IsAppPresence = presence, Pid = pid
+            }, new StubWindowManager());
+            Model.Windows.Add(item);
+            return item;
+        }
+
+        public void Focus(TaskItemViewModel? item)
+        {
+            foreach (var window in Model.Windows) window.SetFocused(window == item);
+            Update();
+        }
+
+        public void Update() => _displays.UpdateFullscreenVisibility();
+
+        public void Dispose()
+        {
+            _displays.Dispose();
+            PrimaryBar.Close();
+            _vm.Dispose();
+            Model.Dispose();
+            _settings.Dispose();
+            Directory.Delete(_directory, recursive: true);
+        }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(0, 1, 0, true)]        // the whole display
+    [InlineData(0, 1, 38, true)]       // below a notch or a pinned menu bar
+    [InlineData(0, 0.5, 0, true)]      // Split View, left tile
+    [InlineData(0.5, 0.5, 38, true)]   // Split View, right tile below a notch
+    [InlineData(0.2, 0.3, 500, false)] // a small window that belongs to every Space
+    public void Native_fullscreen_hides_the_bar_without_covering_the_whole_display(
+        double left, double width, int top, bool hides)
+    {
+        using var rig = new FullscreenRig();
+        var screen = FullscreenRig.LeftScreen;
+        rig.Add("app", new PalRect(screen.X + (int)(screen.Width * left), screen.Y + top,
+            (int)(screen.Width * width), screen.Height - top), fullscreen: true);
+        rig.Update();
+        Assert.Equal(!hides, rig.LeftBar.IsVisible);
+        Assert.True(rig.PrimaryBar.IsVisible);
+        Assert.NotNull(rig.PrimaryBar.Reservation());
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    public void A_display_sized_window_needs_focus_and_a_visible_frame_to_hide_the_bar(
+        bool focused, bool minimized, bool presence)
+    {
+        using var rig = new FullscreenRig();
+        rig.Add("app", FullscreenRig.LeftScreen, focused: focused, minimized: minimized, presence: presence);
+        rig.Update();
+        Assert.True(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void Borderless_game_keeps_its_bar_hidden_while_another_display_has_focus()
+    {
+        using var rig = new FullscreenRig();
+        var game = rig.Add("game", FullscreenRig.LeftScreen);
+        var chat = rig.Add("chat", new PalRect(100, 100, 400, 300), pid: 2);
+        var screen = FullscreenRig.LeftScreen;
+        var beside = rig.Add("beside", new PalRect(screen.X + 50, screen.Y + 50, 200, 200), pid: 3);
+
+        rig.Focus(chat);
+        Assert.True(rig.LeftBar.IsVisible);   // never focused, so it has not claimed the display
+        rig.Focus(game);
+        Assert.False(rig.LeftBar.IsVisible);
+        rig.Focus(chat);
+        Assert.False(rig.LeftBar.IsVisible);
+        rig.Focus(null);
+        Assert.False(rig.LeftBar.IsVisible);
+        Assert.True(rig.PrimaryBar.IsVisible);
+
+        rig.Focus(beside);                    // Alt+Tab on the game's own display
+        Assert.True(rig.LeftBar.IsVisible);
+        rig.Focus(chat);
+        Assert.True(rig.LeftBar.IsVisible);   // the claim ended
+
+        rig.Focus(game);
+        rig.Focus(chat);
+        rig.Model.Windows.Remove(game);
+        rig.Update();
+        Assert.True(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void Hiding_the_game_app_brings_the_bar_back_even_while_it_is_still_marked_focused()
+    {
+        using var rig = new FullscreenRig();
+        rig.Focus(rig.Add("game", FullscreenRig.LeftScreen, pid: 7));
+        Assert.False(rig.LeftBar.IsVisible);
+        rig.HiddenApps.Add(7);
+        rig.Update();
+        Assert.True(rig.LeftBar.IsVisible);
+        rig.HiddenApps.Clear();
+        rig.Update();
+        Assert.False(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task Changing_the_setting_starts_and_stops_the_fullscreen_watch()
+    {
+        var directory = Directory.CreateTempSubdirectory("bevel-fullscreen");
+        using var settings = new SettingsService(directory.FullName);
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var bar = new TaskbarWindow { Content = new TaskbarView { DataContext = vm } };
+        bar.Show();
+        try
+        {
+            var displays = new TaskbarDisplays(bar, settings, _ => throw new InvalidOperationException());
+            var screen = TaskbarDisplay.FromScreen(bar.Screens.Primary ?? bar.Screens.All[0]);
+            model.Windows.Add(new TaskItemViewModel(Item("game",
+                screen.ToWindowSpace(screen.Bounds, OperatingSystem.IsWindows())) with { IsFocused = true },
+                new StubWindowManager()));
+            Assert.False(displays.WatchesFullscreen);
+
+            // A snapshot from the settings owner.
+            using var owner = new SettingsService(directory.FullName);
+            await owner.UpdateAsync(s => s.TaskbarHideForFullscreen = true);
+            Assert.True(await settings.ReloadIfChangedAsync());
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(displays.WatchesFullscreen);
+            Assert.False(bar.IsVisible);
+
+            // A live change from Taskbar Properties.
+            var view = Assert.IsType<TaskbarView>(bar.Content);
+            settings.Current.TaskbarHideForFullscreen = false;
+            view.BroadcastSettings!(settings.Current);
+            Assert.False(displays.WatchesFullscreen);
+            Assert.True(bar.IsVisible);
+
+            settings.Current.TaskbarHideForFullscreen = true;
+            view.BroadcastSettings!(settings.Current);
+            Assert.True(displays.WatchesFullscreen);
+            displays.Dispose();
+            Assert.False(displays.WatchesFullscreen);
+        }
+        finally
+        {
+            bar.Close();
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [AvaloniaFact]
+    public void Reversing_a_slide_part_way_continues_from_the_current_offset()
+    {
+        var bar = new TaskbarWindow(secondary: Primary) { Content = new Border() };
+        bar.SetPlacement(TaskbarEdge.Bottom, autoHide: false);
+        bar.Show();
+        try
+        {
+            var slide = Assert.IsType<TranslateTransform>(Assert.Single(
+                bar.GetVisualDescendants().OfType<ContentPresenter>(), p => p.Name == "PART_ContentPresenter").RenderTransform);
+            bar.SetFullscreenSuppressed(true, animate: true);
+            bar.StepFullscreenSlide(0.3);
+            var partial = slide.Y;
+            Assert.InRange(partial, 1, bar.ThicknessDip - 1);
+
+            bar.SetFullscreenSuppressed(false, animate: true);
+            Assert.Equal(partial, slide.Y);
+            bar.StepFullscreenSlide(0.3);
+            Assert.InRange(slide.Y, 0.01, partial - 0.01);
+            bar.StepFullscreenSlide(1);
+            Assert.Equal(0, slide.Y);
+            Assert.True(bar.IsVisible);
+        }
+        finally { bar.Close(); }
+    }
+
+    [Theory]
+    [InlineData(0, 0, 1600, 1000, true)]
+    [InlineData(-2, 2, 1602, 998, true)]
+    [InlineData(-3, 0, 1603, 1000, false)]
+    [InlineData(0, 30, 1600, 970, false)]
+    [InlineData(0, 0, 0, 0, false)]
+    public void Covering_a_display_allows_two_units_of_rounding(int x, int y, int w, int h, bool covers) =>
+        Assert.Equal(covers, TaskbarPlacement.CoversDisplay(new PalRect(x, y, w, h), new PalRect(0, 0, 1600, 1000)));
 
     [AvaloniaFact]
     public void Removing_a_display_releases_only_that_projection_and_reconnecting_reuses_the_model()
