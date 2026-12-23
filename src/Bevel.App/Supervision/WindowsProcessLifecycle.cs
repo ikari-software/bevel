@@ -63,11 +63,9 @@ internal static class WindowsJobObject
     /// <summary>Assign a freshly-started child to the launcher job (best-effort; a child already in a
     /// non-nestable job — some CI hosts — just isn't assigned, and the graceful path still tears it down).
     ///
-    /// <para>PR #1 #5 is a verification gate, not a confirmed defect: <c>ShellExecute</c> of an editor
-    /// from a child MAY broker a process that is not in this job (CREATE_BREAKAWAY_FROM_JOB). Do not
-    /// add <c>JOB_OBJECT_LIMIT_BREAKAWAY_OK</c> (or silently swallow breakaway) until a Windows-box
-    /// test has shown whether launched editors survive Bevel quit. KILL_ON_JOB_CLOSE stays the
-    /// orphan backstop for processes we actually assign.</para></summary>
+    /// <para>Only what we assign belongs to the job. Without
+    /// <c>JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK</c> membership is inherited, so every app the user started
+    /// from the taskbar or Start menu was closed when Bevel quit (seen on Windows 11, 2026-12-23).</para></summary>
     public static void TryAssign(Process process)
     {
         if (Handle == IntPtr.Zero) return;
@@ -96,7 +94,7 @@ internal static class WindowsJobObject
         {
             BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
             {
-                LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
             },
         };
         var size = Marshal.SizeOf(info);
@@ -118,6 +116,7 @@ internal static class WindowsJobObject
     // ── kernel32 interop ─────────────────────────────────────────────────────
     private const int JobObjectExtendedLimitInformation = 9;
     private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    private const uint JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x00001000;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_BASIC_LIMIT_INFORMATION

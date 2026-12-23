@@ -78,7 +78,8 @@ internal sealed class FilerProcess : IFilerProcess
             if (!p.HasExited)
             {
                 if (!TryRequestGracefulStop(p) || !p.WaitForExit(GraceMs))
-                    p.Kill(entireProcessTree: true);
+                    // Not the tree on Windows: it holds the apps the user opened files with.
+                    p.Kill(entireProcessTree: !OperatingSystem.IsWindows());
             }
         }
         catch (InvalidOperationException) { /* already exited / never started */ }
