@@ -182,9 +182,9 @@ public partial class PropertiesDialog : BevelWindow
             SizeOnDiskText.Text = FormatSizeWithBytes(RoundUpToCluster(size));
         }
 
-        CreatedText.Text = node.Created?.ToString("g") ?? "-";
-        ModifiedText.Text = node.Modified?.ToString("g") ?? "-";
-        AccessedText.Text = node.Accessed?.ToString("g") ?? "-";
+        CreatedText.Text = node.Created?.ToLocalTime().ToString("g") ?? "-";
+        ModifiedText.Text = node.Modified?.ToLocalTime().ToString("g") ?? "-";
+        AccessedText.Text = node.Accessed?.ToLocalTime().ToString("g") ?? "-";
 
         // A single-node selection is editable: name + Read-only/Hidden commit via OK/Apply
         // (see class remarks / bevel-iuh). Track the "as loaded" state for dirty comparison.

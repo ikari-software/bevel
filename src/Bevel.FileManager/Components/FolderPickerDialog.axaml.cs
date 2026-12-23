@@ -170,11 +170,7 @@ public partial class FolderPickerDialog : BevelWindow
     /// </summary>
     internal Task ExpandTreeNodeAsync(TreeViewItem node)
         => FolderTreeLoader.PopulateAsync(node, _vfsRoot, new EnumerateOptions(),
-            child => CreateTreeNode(child.DisplayName, Target(child.Path), child.MightHaveChildren), _cts.Token);
-
-    /// <summary>Drives and network places stand for a real folder. That is what gets listed and chosen.</summary>
-    private VfsPath Target(VfsPath path) =>
-        path.Scheme is "computer" or "net" ? _vfsRoot.GetProvider(path).ResolveNavigationTarget(path) ?? path : path;
+            child => CreateTreeNode(child.DisplayName, FolderTreeLoader.TargetOf(_vfsRoot, child.Path), child.MightHaveChildren), _cts.Token);
 
     /// <summary>
     /// The selection logic behind TreeView.SelectionChanged — internal so tests can drive it

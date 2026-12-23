@@ -33,7 +33,7 @@ public partial class FileManagerWindow : BevelWindow
 
     /// <summary>
     /// One open browsing session (bevel-6j9): its own <see cref="FileManagerController"/> (hence
-    /// its own navigation history, selection, clipboard, and undo stack — mirroring how
+    /// its own navigation history, selection, and undo stack — mirroring how
     /// FileManagerWindowFactory gives each New Window its own controller) plus the id of its
     /// button in <see cref="TabStrip"/>. Exactly one tab's controller is "attached" (wired to
     /// this window's event handlers) at a time — the active one; the shared ItemView/StatusBar/
@@ -515,7 +515,7 @@ public partial class FileManagerWindow : BevelWindow
     /// <summary>
     /// Opens a new tab (Ctrl+T / the tab strip's "+" button) at the active tab's current
     /// directory, with its OWN <see cref="FileManagerController"/> — independent navigation
-    /// history, selection, clipboard, and undo stack — mirroring FileManagerWindowFactory's
+    /// history, selection, and undo stack — mirroring FileManagerWindowFactory's
     /// per-window construction, including the "Confirm File Replace" prompt over this window.
     /// </summary>
     public void NewTab()
@@ -618,6 +618,7 @@ public partial class FileManagerWindow : BevelWindow
 
     private void AttachController(FileManagerController controller)
     {
+        if (FileClipboard is { } files) controller.Clipboard = files;
         controller.CurrentDirectoryChanged += OnCurrentDirectoryChanged;
         controller.NavigationStateChanged += OnNavigationStateChanged;
         controller.OperationRunner = (request, op) => RunWithProgressAsync(controller, request, op);
@@ -1258,8 +1259,29 @@ public partial class FileManagerWindow : BevelWindow
 
     void SyncSelection() => _controller?.SetSelection(ItemView.SelectedItems.Select(i => i.Path).ToArray());
 
-    void CopySelection() { SyncSelection(); _controller?.CopySelectionToClipboard(); }
-    void CutSelection() { SyncSelection(); _controller?.CutSelectionToClipboard(); }
+    void CopySelection() => _ = ToClipboardAsync(c => c.CopySelectionToClipboard());
+    void CutSelection() => _ = ToClipboardAsync(c => c.CutSelectionToClipboard());
+
+    async System.Threading.Tasks.Task ToClipboardAsync(Func<FileManagerController, System.Threading.Tasks.Task> put)
+    {
+        if (_controller is null) return;
+        SyncSelection();
+        try { await put(_controller); }
+        catch (Exception) { StatusBar.ShowMessage("The clipboard is in use by another program. Try again."); }
+    }
+
+    private SystemFileClipboard? _fileClipboard;
+
+    /// <summary>One view of the system clipboard for all tabs. Null on a platform without a clipboard.</summary>
+    private SystemFileClipboard? FileClipboard =>
+        _fileClipboard ??= Clipboard is { } clipboard ? new SystemFileClipboard(clipboard, StorageProvider) : null;
+
+    protected override void OnOpened(EventArgs e)
+    {
+        base.OnOpened(e);
+        Activated += (_, _) => _ = FileClipboard?.RefreshAsync();
+        _ = FileClipboard?.RefreshAsync();
+    }
 
     async System.Threading.Tasks.Task DeleteSelectionAsync(bool toTrash)
     {

@@ -59,13 +59,13 @@ public partial class FolderTreeView : UserControl
 
         var computerPath = VfsPath.Root("computer");
         var computer = MakeNode("My Computer", computerPath);
-        computer.Items.Add(FolderTreeLoader.Placeholder());
+
         _nodes[computerPath] = computer;
         desktop.Items.Add(computer);
 
         var networkPath = VfsPath.Root("net");
         var network = MakeNode("Network", networkPath);
-        network.Items.Add(FolderTreeLoader.Placeholder());
+
         _nodes[networkPath] = network;
         desktop.Items.Add(network);
 
@@ -79,7 +79,7 @@ public partial class FolderTreeView : UserControl
         {
             var desktopFsPath = new VfsPath("file", desktopDir);
             var desktopFs = MakeNode("Desktop Files", desktopFsPath);
-            desktopFs.Items.Add(FolderTreeLoader.Placeholder());
+
             _nodes[desktopFsPath] = desktopFs;
             desktop.Items.Add(desktopFs);
         }
@@ -123,8 +123,9 @@ public partial class FolderTreeView : UserControl
         Action<TreeViewItem, VfsPath>? onCreate, CancellationToken ct)
         => FolderTreeLoader.PopulateAsync(node, root, options, child =>
         {
-            var item = NewNode(child.DisplayName, child.Path);
-            onCreate?.Invoke(item, child.Path);
+            var path = FolderTreeLoader.TargetOf(root, child.Path);
+            var item = NewNode(child.DisplayName, path);
+            onCreate?.Invoke(item, path);
             return item;
         }, ct);
 
@@ -142,7 +143,12 @@ public partial class FolderTreeView : UserControl
         return item;
     }
 
-    private void Register(TreeViewItem item, VfsPath path) => _nodes[path] = item;
+    private void Register(TreeViewItem item, VfsPath path)
+    {
+        // Home is listed under its parent too; the node at the top stays the one that navigation selects.
+        _nodes.TryAdd(path, item);
+        item.Expanded += OnNodeExpanded;
+    }
 
     private void OnNodeExpanded(object? sender, RoutedEventArgs e)
     {

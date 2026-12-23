@@ -90,6 +90,43 @@ public sealed class FolderTreeViewTests : IDisposable
         Assert.Equal(new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)), requested);
     }
 
+    [AvaloniaFact]
+    public void Every_level_opens_when_the_user_expands_it()
+    {
+        Directory.CreateDirectory(Path.Combine(_dir, "alpha", "deep"));
+        var root = Root();
+        root.Register(new ComputerProvider());
+        var view = new FolderTreeView();
+        new Window { Content = view, Width = 300, Height = 400 }.Show();
+        view.SetRoot(root);
+        Dispatcher.UIThread.RunJobs();
+
+        TreeViewItem Open(TreeViewItem node, string child)
+        {
+            node.IsExpanded = true;   // what a click on the arrow does; nothing is loaded by hand
+            for (var i = 0; i < 200 && Child(node, child) is null; i++) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); }
+            return Child(node, child) ?? throw new Xunit.Sdk.XunitException($"'{child}' never appeared under '{node.Header}'");
+        }
+
+        var alpha = Open(TempNodeUnderHome(view, view.ExpandNodeAsync), "alpha");
+        Open(alpha, "deep");
+
+        var computer = Child(RootDesktop(view), "My Computer")!;
+        computer.IsExpanded = true;
+        for (var i = 0; i < 200 && (computer.Items.Count == 0 || Child(computer, FolderTreeLoader.PlaceholderHeader) is not null); i++)
+        { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); }
+        Assert.NotEmpty(computer.Items);
+        Assert.All(computer.Items.OfType<TreeViewItem>(), drive => Assert.Equal("file", ((VfsPath)drive.Tag!).Scheme));
+    }
+
+    /// <summary>The temporary folder, loaded, since its own node is made by the test.</summary>
+    private TreeViewItem TempNodeUnderHome(FolderTreeView view, Func<TreeViewItem, Task> load)
+    {
+        var node = TempNodeUnderHome(view);
+        DispatcherPump.PumpUntil(load(node));
+        return node;
+    }
+
     private static TreeViewItem RootDesktop(FolderTreeView view)
         => view.TreeView.Items.OfType<TreeViewItem>().Single();
 

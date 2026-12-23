@@ -119,7 +119,7 @@ public sealed class FileManagerControllerTests : IDisposable
     {
         Directory.CreateDirectory(Abs("dst"));
         await File.WriteAllTextAsync(Abs("a.txt"), "payload");
-        _controller.CopyToClipboard(new[] { P("a.txt") });
+        await _controller.CopyToClipboard(new[] { P("a.txt") });
         _controller.NavigateTo(P("dst"));
 
         var result = await _controller.PasteAsync();
@@ -135,7 +135,7 @@ public sealed class FileManagerControllerTests : IDisposable
     {
         Directory.CreateDirectory(Abs("dst"));
         await File.WriteAllTextAsync(Abs("a.txt"), "payload");
-        _controller.CutToClipboard(new[] { P("a.txt") });
+        await _controller.CutToClipboard(new[] { P("a.txt") });
         Assert.True(_controller.HasClipboard);
         _controller.NavigateTo(P("dst"));
 

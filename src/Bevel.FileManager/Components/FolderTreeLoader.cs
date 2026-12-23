@@ -23,6 +23,11 @@ internal static class FolderTreeLoader
     /// <summary>The load currently populating each node, so a repeated expand joins it.</summary>
     private static readonly ConditionalWeakTable<TreeViewItem, Task> InFlight = new();
 
+    /// <summary>The folder a listed node stands for. Drives and network places are only names; what gets
+    /// listed and opened is the real folder behind them.</summary>
+    public static VfsPath TargetOf(VfsRoot root, VfsPath path) =>
+        path.Scheme is "computer" or "net" ? root.GetProvider(path).ResolveNavigationTarget(path) ?? path : path;
+
     public static TreeViewItem Placeholder() => new() { Header = PlaceholderHeader };
 
     /// <summary>Populates <paramref name="node"/> (tagged with its <see cref="VfsPath"/>) on first

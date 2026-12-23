@@ -141,6 +141,7 @@ public partial class ItemView : UserControl
 
     private Point _dragStart;
     private bool _dragArmed;
+    private ItemViewModel? _narrowTo;   // the item a click on a multi-selection ends up selecting
     /// <summary>The selection's IStorageItems, resolved from the PRESS so the OS file list is ready
     /// before the drag threshold is crossed (bevel-u2x6).</summary>
     private System.Threading.Tasks.Task<IStorageItem[]>? _dragStorageTask;
@@ -149,6 +150,8 @@ public partial class ItemView : UserControl
     private List<VfsPath>? _ownDragPaths;
 
     private TextBox? _renameBox;
+    private ItemViewModel? _renaming;
+    private ScrollViewer? _renameScroller;
     private readonly FuncDataTemplate<ItemViewModel> _detailsTpl;
 
     private SortColumn _sortCol = SortColumn.Name;
@@ -881,7 +884,7 @@ public partial class ItemView : UserControl
     }
 
     void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
-    void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
+    void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = _selectedOrder.Count > 0 ? _selectedOrder[^1] : null; _anchor = vm; RaiseSelection(); }
     int Idx(ItemViewModel? vm) => vm is null ? -1 : _viewModels.IndexOf(vm);
     int CursorIdx() => Idx(_cursor) is { } i && i >= 0 ? i : 0;
 
@@ -993,7 +996,7 @@ public partial class ItemView : UserControl
         var pt = e.GetPosition(ItemsPresenter);
         var vm = Hit(pt);
         bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control), shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
-        if (e.ClickCount == 2 && vm is not null) { ItemActivated?.Invoke(this, new(vm)); e.Handled = true; return; }
+        if (e.ClickCount == 2 && !ctrl && vm is not null) { ItemActivated?.Invoke(this, new(vm)); e.Handled = true; return; }
 
         // A non-left press (right-click for the context menu) must NEVER arm a drag or start a marquee —
         // it only moves the selection onto the item under the pointer (Filer selects what you
@@ -1015,6 +1018,9 @@ public partial class ItemView : UserControl
         if (shift) RangeTo(vm);
         else if (ctrl) Toggle(vm);
         else if (!vm.IsSelected) SelectOne(vm);
+        // A plain press on one of several selected items may begin a drag of them all, so the selection
+        // narrows to it only on release.
+        _narrowTo = !shift && !ctrl && _selected.Count > 1 ? vm : null;
         _cursor = vm;
         _dragArmed = !ctrl;                 // a plain/shift press on an item can begin a drag
         _dragStart = e.GetPosition(this);
@@ -1059,6 +1065,8 @@ public partial class ItemView : UserControl
 
     void OnBgPointerReleased(object? _, PointerReleasedEventArgs e)
     {
+        if (_dragArmed && _narrowTo is { IsSelected: true } vm) SelectOne(vm);
+        _narrowTo = null;
         _dragArmed = false;
         if (!_marqueeDragging) return;
         _marqueeDragging = false;
@@ -1236,6 +1244,8 @@ public partial class ItemView : UserControl
 
         // Right-clicking an unselected item selects it first (Filer behaviour).
         if (vm is not null && !vm.IsSelected) SelectOne(vm);
+        // Open, Open With and Reveal act on SelectedItem: the one clicked, not the last one selected.
+        else if (vm is not null) SelectedItem = vm;
 
         ItemContextRequested?.Invoke(this, new FileContextRequestedEventArgs(vm, pos));
         e.Handled = true;
@@ -1415,8 +1425,9 @@ public partial class ItemView : UserControl
 
     void BeginRename()
     {
-        if (SelectedItem is null || _selected.Count != 1) return;
-        var vm = SelectedItem;
+        if (_selectedOrder.Count != 1) return;
+        var vm = _selectedOrder[0];
+        if (_renameBox is not null) FinishRename(true);
         var host = RealizedContainerOf(vm);
         if (host is null)
         {
@@ -1429,29 +1440,47 @@ public partial class ItemView : UserControl
             host = RealizedContainerOf(vm);
             if (host is null) return;
         }
-        var tb = host.FindDescendantOfType<TextBlock>();
-        if (tb is null) return;
+        var tb = host.FindDescendantOfType<NameLabel>();
+        if (tb is null || AdornerLayer.GetAdornerLayer(host) is not { } layer) return;
         // Rename edits the REAL on-disk name, not the possibly extension-hidden DisplayName, so hiding
         // extensions never truncates a file on rename.
         vm.IsEditing = true; vm.EditName = vm.RealName;
-        _renameBox = new TextBox { Text = vm.RealName, MinWidth = Math.Max(tb.Bounds.Width, 60), FontSize = tb.FontSize };
-        var layer = AdornerLayer.GetAdornerLayer(host);
-        if (layer is null) return;
-        layer.Children.Add(_renameBox);
+        _renaming = vm;
+        // Placed by hand rather than as the name's adorner: that would clip the box to the old name's size.
+        const double Edge = 4;   // the box reaches past the name by this much, so the text stays put
+        var at = tb.TranslatePoint(new Point(-Edge, -Edge), layer) ?? default;
+        // The room up to the view's right edge. The layer has no size of its own until it holds something.
+        var room = Math.Max(40, (this.TranslatePoint(new Point(Bounds.Width, 0), layer)?.X ?? Bounds.Width) - at.X);
+        var width = Math.Min(Math.Max(tb.Bounds.Width + 6 * Edge, 100), room);
+        _renameBox = new TextBox
+        {
+            Text = vm.RealName, FontSize = tb.FontSize,
+            MinHeight = 0, Padding = new(Edge - 2, 1),
+        };
+        _renameBox[!TextBox.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+        _renameScroller = tb.FindAncestorOfType<ScrollViewer>();
+        if (_renameScroller is not null) _renameScroller.ScrollChanged += OnRenameScrolled;
+        // The host holds the place and size: a text box that isn't stretched draws its frame round the text only.
+        layer.Children.Add(new Border
+        {
+            Child = _renameBox, MinWidth = width, MaxWidth = room, Margin = new(at.X, at.Y, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+        });
         _renameBox.Focus(); _renameBox.SelectAll();
         _renameBox.KeyDown += OnRenameKey; _renameBox.LostFocus += OnRenameLost;
     }
 
     void FinishRename(bool commit)
     {
-        if (_renameBox is null || SelectedItem is null) return;
-        var vm = SelectedItem;
-        var box = _renameBox; _renameBox = null;
+        if (_renameBox is null || _renaming is not { } vm) return;
+        var box = _renameBox; _renameBox = null; _renaming = null;
+        if (_renameScroller is not null) _renameScroller.ScrollChanged -= OnRenameScrolled;
+        _renameScroller = null;
         box.KeyDown -= OnRenameKey; box.LostFocus -= OnRenameLost;
 
         var newName = box.Text?.Trim();
         vm.IsEditing = false;
-        AdornerLayer.GetAdornerLayer(this)?.Children.Remove(box);
+        if (box.Parent is Border { Parent: AdornerLayer layer } host) layer.Children.Remove(host);
 
         // Commit through the controller (which drives FileOperationService); the optimistic
         // EditName is only a visual echo until the directory reloads with the real name.
@@ -1468,9 +1497,14 @@ public partial class ItemView : UserControl
 
     void OnRenameKey(object? s, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) FinishRename(true);
-        else if (e.Key == Key.Escape) FinishRename(false);
+        if (e.Key is not (Key.Enter or Key.Escape)) return;
+        FinishRename(e.Key == Key.Enter);
+        e.Handled = true;
+        Focus();   // the arrow keys go on working from the renamed item
     }
+
+    // The name has moved from under the box, so the edit ends as if the user had clicked elsewhere.
+    void OnRenameScrolled(object? s, ScrollChangedEventArgs e) { if (e.OffsetDelta != default) FinishRename(true); }
 
     void OnRenameLost(object? s, RoutedEventArgs e) => FinishRename(true);
 }

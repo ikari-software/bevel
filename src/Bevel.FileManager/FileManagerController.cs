@@ -22,7 +22,7 @@ public sealed class FileManagerController : IDisposable
     private readonly NavigationStack _nav = new();
 
     private IReadOnlyList<VfsPath> _selection = Array.Empty<VfsPath>();
-    private (IReadOnlyList<VfsPath> Paths, bool IsCut)? _clipboard;
+
 
     public FileManagerController(VfsRoot vfs, FileOperationService fileOps)
     {
@@ -53,7 +53,9 @@ public sealed class FileManagerController : IDisposable
     public int HistoryPosition => _nav.Position;
 
     public IReadOnlyList<VfsPath> Selection => _selection;
-    public bool HasClipboard => _clipboard is { Paths.Count: > 0 };
+    /// <summary>Where cut and copied files go. The view replaces it with the system clipboard.</summary>
+    public IFileClipboard Clipboard { get; set; } = new MemoryFileClipboard();
+    public bool HasClipboard => Clipboard.HasFiles;
     public bool CanUndo => _fileOps.Undo.CanUndo;
 
     /// <summary>What the next undo reverses, for its menu label; null when there is nothing to undo.</summary>
@@ -121,10 +123,13 @@ public sealed class FileManagerController : IDisposable
     }
 
     // ── Clipboard ──────────────────────────────────────────────────────
-    public void CopyToClipboard(IReadOnlyList<VfsPath> paths) => _clipboard = (paths.ToArray(), false);
-    public void CutToClipboard(IReadOnlyList<VfsPath> paths) => _clipboard = (paths.ToArray(), true);
-    public void CopySelectionToClipboard() => CopyToClipboard(_selection);
-    public void CutSelectionToClipboard() => CutToClipboard(_selection);
+    // With nothing selected, whatever is on the clipboard stays there.
+    public Task CopyToClipboard(IReadOnlyList<VfsPath> paths) =>
+        paths.Count == 0 ? Task.CompletedTask : Clipboard.SetAsync(new(paths.ToArray(), IsCut: false));
+    public Task CutToClipboard(IReadOnlyList<VfsPath> paths) =>
+        paths.Count == 0 ? Task.CompletedTask : Clipboard.SetAsync(new(paths.ToArray(), IsCut: true));
+    public Task CopySelectionToClipboard() => CopyToClipboard(_selection);
+    public Task CutSelectionToClipboard() => CutToClipboard(_selection);
 
     // ── Mutations (delegate to FileOperationService) ───────────────────
     public Task<FileOpResult> CopyAsync(IReadOnlyList<VfsPath> sources, VfsPath destination, CancellationToken ct = default)
@@ -214,11 +219,12 @@ public sealed class FileManagerController : IDisposable
     /// </summary>
     public async Task<FileOpResult?> PasteAsync(CancellationToken ct = default)
     {
-        if (_clipboard is not { Paths.Count: > 0 } clip) return null;
+        var destination = CurrentDirectory;   // reading the clipboard takes a moment; the user may move on
+        if (await Clipboard.GetAsync() is not { } clip) return null;
         var result = clip.IsCut
-            ? await MoveAsync(clip.Paths, CurrentDirectory, ct)
-            : await CopyAsync(clip.Paths, CurrentDirectory, ct);
-        if (clip.IsCut) _clipboard = null;
+            ? await MoveAsync(clip.Paths, destination, ct)
+            : await CopyAsync(clip.Paths, destination, ct);
+        if (clip.IsCut) await Clipboard.ClearAsync();
         return result;
     }
 

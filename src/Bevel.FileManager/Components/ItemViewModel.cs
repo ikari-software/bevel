@@ -105,7 +105,7 @@ public sealed class ItemViewModel : INotifyPropertyChanged
         _ => $"{Size / (1024.0 * 1024 * 1024):0} GB",
     };
 
-    public string ModifiedDisplay => Modified?.ToString("g") ?? "";
+    public string ModifiedDisplay => Modified?.ToLocalTime().ToString("g") ?? "";
 
     // ── Mutable presentation state ────────────────────────────────────
 
