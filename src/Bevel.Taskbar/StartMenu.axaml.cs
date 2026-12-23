@@ -122,6 +122,7 @@ public partial class StartMenu : UserControl
         // dialog — its Bevel entries work without a session and its OS entries disable inside.
         LogOffItem.IsEnabled = session is not null;
         Blue2001LogOffButton.IsEnabled = session is not null;
+        Blue2001SettingsButton.IsEnabled = SystemOpen.For(SystemOpen.Place.Settings) is not null;
         // No host wiring for the desktop toggle (parameterless test construction / all-in-one) → disable
         // the item so it never looks live-but-dead: it degrades to a visibly-disabled entry, not a no-op.
         if (toggleDesktop is null)
@@ -462,17 +463,17 @@ public partial class StartMenu : UserControl
         DocumentsItem.Items.Add(Disabled("(No recent documents)"));
 
         // Every leaf routes to a REAL action (bevel-x6pv) — nothing here is a dead no-op or hidden:
-        // Control Panel + Taskbar open Bevel Settings; Network/Printers launch the matching macOS
-        // settings pane; Search opens Filer's Find or the browser. (Log Off / Shut Down are owned by
-        // bevel-4vce — the shell-action semantics decision.)
-        AddLeaf(SettingsItem, "Control Panel", () => { Close(); OpenSystemSettings(); });   // the OS's own settings
+        // Control Panel, Network and Printers open the host's own settings, and are greyed out where it
+        // has no single place for them; Search opens Filer's Find or the browser. (Log Off / Shut Down
+        // are owned by bevel-4vce — the shell-action semantics decision.)
+        AddPlace(SettingsItem, "Control Panel", SystemOpen.Place.Settings);                  // the OS's own settings
         AddLeaf(SettingsItem, "Bevel Settings", () => { Close(); _openSettings(); });        // Bevel's own settings
-        AddLeaf(SettingsItem, "Network and Dial-up Connections", () => { Close(); LaunchUrl("x-apple.systempreferences:com.apple.Network-Settings.extension"); });
-        AddLeaf(SettingsItem, "Printers", () => { Close(); LaunchUrl("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension"); });
+        AddPlace(SettingsItem, "Network and Dial-up Connections", SystemOpen.Place.Network);
+        AddPlace(SettingsItem, "Printers", SystemOpen.Place.Printers);
         AddLeaf(SettingsItem, "Taskbar and Start Menu…", () => { Close(); _openSettings(); });
 
         AddLeaf(SearchItem, "For Files or Folders…", () => { Close(); _openSearch(); });
-        AddLeaf(SearchItem, "On the Internet…", () => { Close(); LaunchUrl("https://duckduckgo.com"); });
+        AddLeaf(SearchItem, "On the Internet…", () => { Close(); Open(SystemOpen.Url("https://duckduckgo.com"), "duckduckgo.com"); });
     }
 
     // ── Bound Programs ─────────────────────────────────────────────────
@@ -588,10 +589,22 @@ public partial class StartMenu : UserControl
     private void OnHelpClick(object? sender, RoutedEventArgs e) { Close(); ShowHelp(); }
     private void OnRunClick(object? sender, RoutedEventArgs e) { Close(); ShowRun(); }
     // bevel-4vce: every shell-management item now does what its label says. "Log Off" is the OS
-    // logout (the OS shows its own confirmation); "Shut Down…"/"Turn Off" open the ShutDownDialog.
+    // logout; "Shut Down…"/"Turn Off" open the ShutDownDialog.
     private void OnLogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
+        _ = LogOffAsync();
+    }
+
+    /// <summary>Asks before logging off. Null where the OS asks by itself (macOS). Tests replace it.</summary>
+    internal Func<Task<bool>>? ConfirmLogOff { get; set; } = OperatingSystem.IsMacOS() ? null : () =>
+        new ConfirmDialog("Log Off", "Are you sure you want to log off? Programs that are still open will close.",
+            "Log Off").ConfirmAsync(null);
+
+    private async Task LogOffAsync()
+    {
+        if (_session is null) return;
+        if (ConfirmLogOff is { } confirm && !await confirm()) return;
         RunSession(LogoutKind.LogOut);
     }
 
@@ -605,36 +618,24 @@ public partial class StartMenu : UserControl
 
     // ── Real actions for the former dead items (bevel-x6pv) ────────────
 
-    /// <summary>Opens a URL / macOS settings-pane / resource via the OS handler — same mechanism the
-    /// clock and onboarding use. Backs the Network / Printers / "Search on the Internet" leaves.</summary>
-    private static void LaunchUrl(string url)
+    /// <summary>Opens something through the host. A failure goes to the taskbar log.</summary>
+    private static async void Open(System.Diagnostics.ProcessStartInfo what, string name)
     {
-        if (!OperatingSystem.IsMacOS()) return;
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "open",
-                Arguments = url,
-                UseShellExecute = true,
-            });
-        }
-        catch { /* nothing to open */ }
+        if (await SystemOpen.StartAsync(what, name) is { } problem) TaskbarLog.Debug($"OPEN {name}: {problem}");
     }
 
-    /// <summary>Opens the OS's own settings — macOS System Settings — for the "Control Panel" entry.
-    /// (Bevel's own settings are a separate "Bevel Settings" entry via <see cref="_openSettings"/>.)</summary>
+    /// <summary>A leaf for one of the OS's own settings pages. (Bevel's own settings are a separate
+    /// "Bevel Settings" entry via <see cref="_openSettings"/>.)</summary>
+    private void AddPlace(MenuItem parent, string header, SystemOpen.Place place)
+    {
+        if (SystemOpen.For(place) is { } what) AddLeaf(parent, header, () => { Close(); Open(what, header); });
+        else parent.Items.Add(Disabled(header));
+    }
+
+    /// <summary>The two-column layout's "Control Panel" row.</summary>
     private static void OpenSystemSettings()
     {
-        if (!OperatingSystem.IsMacOS()) return;
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open") { UseShellExecute = false };
-            psi.ArgumentList.Add("-b");
-            psi.ArgumentList.Add("com.apple.systempreferences");
-            System.Diagnostics.Process.Start(psi);
-        }
-        catch { /* System Settings unavailable */ }
+        if (SystemOpen.For(SystemOpen.Place.Settings) is { } what) Open(what, "Control Panel");
     }
 
     private void ShowHelp() => new AboutDialog().Show();
@@ -681,7 +682,7 @@ public partial class StartMenu : UserControl
     private void OnBlue2001LogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
-        RunSession(LogoutKind.LogOut);   // bevel-4vce: was _restart() — a lie
+        _ = LogOffAsync();   // bevel-4vce: was _restart() — a lie
     }
 
     private void OnBlue2001TurnOffClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }

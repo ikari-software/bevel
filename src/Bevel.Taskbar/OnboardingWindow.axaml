@@ -574,7 +574,7 @@
                     </HeaderedContentControl>
                     <HeaderedContentControl Header="Taskbar shortcuts" HorizontalContentAlignment="Stretch">
                         <StackPanel Margin="10,6,6,6" Spacing="6">
-                            <TextBlock Text="Right-click the taskbar to focus windows or the notification area. The two focus shortcuts also work from Start. Other shortcuts apply while navigating the bar."
+                            <TextBlock x:Name="ShortcutHint" Text="Right-click the taskbar to focus windows or the notification area. The two focus shortcuts also work from Start. Other shortcuts apply while navigating the bar."
                                        TextWrapping="Wrap" FontSize="11" />
                             <Grid ColumnDefinitions="*,132" ColumnSpacing="8">
                                 <ComboBox x:Name="ShortcutAction" HorizontalAlignment="Stretch"

@@ -298,7 +298,30 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             // The exe path is the Windows analogue of the bundle path — "Show in Finder" reveals it
             // (bevel-4nct). Null when identity resolution found no exe; whitespace is as dead as empty.
             BundlePath: string.IsNullOrWhiteSpace(exePath) ? null : exePath,
+            IsFullscreen: !minimized && IsFullscreen(hwnd),
             Pid: (int)TerminationPid(hwnd));
+    }
+
+    /// <summary>
+    /// A window that covers its whole monitor and has dropped its title bar: F11 in a browser,
+    /// full-screen video, a borderless game. A MAXIMIZED window can also cover the monitor (its frame
+    /// overhangs the edges, and with the native taskbar gone the work area is the monitor), so the
+    /// caption is what tells the two apart. The desktop itself also fits the description and is not
+    /// an app.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static bool IsFullscreen(IntPtr hwnd)
+    {
+        if ((GetWindowLongPtrSafe(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+        if (!GetWindowRect(hwnd, out RECT r)) return false;
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref info)) return false;
+        var m = info.rcMonitor;
+        if (r.Left > m.Left || r.Top > m.Top || r.Right < m.Right || r.Bottom < m.Bottom) return false;
+        if (hwnd == GetShellWindow()) return false;
+        var name = new StringBuilder(16);
+        GetClassName(hwnd, name, name.Capacity);
+        return name.ToString() is not ("WorkerW" or "Progman");
     }
 
     [SupportedOSPlatform("windows")]
@@ -913,9 +936,10 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             hooks.Add(SetWinEventHook(min, max, IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT));
 
         Hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);                 // 0x0003
+        Hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);               // 0x000B
         Hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);             // 0x0016–0x0017
         Hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);                          // 0x8001–0x8003 (DESTROY/SHOW/HIDE)
-        Hook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);                 // 0x800C
+        Hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE);             // 0x800B–0x800C
         Hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);                     // 0x8017–0x8018
 
         try
@@ -923,6 +947,11 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             // Standard message loop drives out-of-context WinEvent delivery on this thread.
             while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
             {
+                if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero)
+                {
+                    ReportMoved();
+                    continue;
+                }
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
             }
@@ -932,6 +961,33 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             foreach (var hook in hooks)
                 if (hook != IntPtr.Zero) UnhookWinEvent(hook);
         }
+    }
+
+    // Windows that moved or resized since the last report. Pump thread only. A drag raises one event
+    // per frame, so they are collected and each window is reported once per interval.
+    private readonly HashSet<IntPtr> _moved = new();
+    private UIntPtr _movedTimer;
+    private const uint MovedIntervalMs = 150;
+
+    [SupportedOSPlatform("windows")]
+    private void QueueMoved(IntPtr hwnd)
+    {
+        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;   // child windows move all the time
+        _moved.Add(hwnd);
+        if (_movedTimer == UIntPtr.Zero)
+            _movedTimer = SetTimer(IntPtr.Zero, UIntPtr.Zero, MovedIntervalMs, IntPtr.Zero);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void ReportMoved()
+    {
+        if (_movedTimer != UIntPtr.Zero) KillTimer(IntPtr.Zero, _movedTimer);
+        _movedTimer = UIntPtr.Zero;
+        var moved = _moved.ToArray();
+        _moved.Clear();
+        foreach (var hwnd in moved)
+            if (IsWindow(hwnd) && IsRealAppWindow(hwnd))
+                _windowChanged?.Invoke(this, BuildForeignWindow(hwnd));
     }
 
     [SupportedOSPlatform("windows")]
@@ -968,6 +1024,11 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
                     _windowChanged?.Invoke(this, w);
                     _foregroundChanged?.Invoke(this, w);
                 }
+                break;
+
+            case EVENT_OBJECT_LOCATIONCHANGE:
+            case EVENT_SYSTEM_MOVESIZEEND:
+                QueueMoved(hwnd);
                 break;
 
             case EVENT_SYSTEM_MINIMIZESTART:
@@ -1014,6 +1075,10 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     // ── Win32 constants ─────────────────────────────────────────────────
 
+    private const int GWL_STYLE = -16;
+    private const long WS_CAPTION = 0x00C00000;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const uint WM_TIMER = 0x0113;
     private const int GWL_EXSTYLE = -20;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
     private const long WS_EX_APPWINDOW = 0x00040000;
@@ -1048,11 +1113,13 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const int CHILDID_SELF = 0;
 
     private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     private const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     private const uint EVENT_OBJECT_DESTROY = 0x8001;
     private const uint EVENT_OBJECT_SHOW = 0x8002;
     private const uint EVENT_OBJECT_HIDE = 0x8003;
+    private const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
     private const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
     private const uint EVENT_OBJECT_CLOAKED = 0x8017;
     private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
@@ -1073,6 +1140,28 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint elapse, IntPtr proc);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }

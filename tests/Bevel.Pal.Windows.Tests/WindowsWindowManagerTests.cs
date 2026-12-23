@@ -416,6 +416,69 @@ public class WindowsWindowManagerTests
         return (width, height);
     }
 
+    /// <summary>A move, resize or maximize must reach the core, or a maximized window stays under the bar.</summary>
+    [Fact]
+    public async Task Windows_reports_a_window_that_moved()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var wm = new WindowsWindowManager();
+        // Far outside every monitor, so nobody sees it.
+        // It needs a thread that answers messages: asking a window for its title sends it one.
+        var created = new TaskCompletionSource<(IntPtr Hwnd, uint Thread)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        new Thread(() =>
+        {
+            var own = CreateWindowEx(0, "STATIC", "Bevel test", WS_POPUP | WS_VISIBLE, -20000, -20000, 60, 40, 0, 0, 0, 0);
+            created.SetResult((own, GetCurrentThreadId()));
+            var msg = new byte[64];
+            while (GetMessage(msg, 0, 0, 0) > 0) DispatchMessage(msg);
+            DestroyWindow(own);
+        }) { IsBackground = true }.Start();
+        var (hwnd, thread) = await created.Task;
+        try
+        {
+            var moved = new TaskCompletionSource<PalRect>(TaskCreationOptions.RunContinuationsAsynchronously);
+            wm.WindowChanged += (_, w) =>
+            {
+                if (w.Id.Value == hwnd.ToInt64().ToString() && w.Bounds.X == -20100) moved.TrySetResult(w.Bounds);
+            };
+            await Task.Delay(300);   // the hooks install on their own thread
+            SetWindowPos(hwnd, 0, -20100, -20000, 80, 50, 0x14);
+            Assert.Equal(new PalRect(-20100, -20000, 80, 50), await moved.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally { PostThreadMessage(thread, 0x0012, 0, 0); }
+    }
+
+    [Theory]
+    [InlineData(WS_POPUP, 0, true)]
+    [InlineData(WS_POPUP, 1, false)]        // one pixel short
+    [InlineData(WS_CAPTION, 0, false)]      // maximized, with its title bar
+    public void Windows_full_screen_means_the_whole_monitor_and_no_title_bar(uint style, int gap, bool expected)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var hwnd = CreateWindowEx(0, "STATIC", "Bevel test", style, 0, 0,
+            GetSystemMetrics(0), GetSystemMetrics(1) - gap, 0, 0, 0, 0);   // never shown
+        try
+        {
+            // CreateWindow may clamp a captioned window to the work area; place it where the test wants it.
+            SetWindowPos(hwnd, 0, 0, 0, GetSystemMetrics(0), GetSystemMetrics(1) - gap, 0x414);
+            Assert.Equal(expected, WindowsWindowManager.IsFullscreen(hwnd));
+        }
+        finally { DestroyWindow(hwnd); }
+    }
+
+    private const uint WS_POPUP = 0x80000000, WS_VISIBLE = 0x10000000, WS_CAPTION = 0x00C00000;
+
+    [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateWindowEx(uint ex, string cls, string title, uint style, int x, int y, int w, int h,
+        IntPtr parent, IntPtr menu, IntPtr module, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", EntryPoint = "GetMessageW")] private static extern int GetMessage(byte[] msg, IntPtr hwnd, uint min, uint max);
+    [DllImport("user32.dll", EntryPoint = "DispatchMessageW")] private static extern IntPtr DispatchMessage(byte[] msg);
+    [DllImport("user32.dll", EntryPoint = "PostThreadMessageW")] private static extern bool PostThreadMessage(uint thread, uint msg, IntPtr w, IntPtr l);
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+
     private const uint GW_CHILD = 5;
 
     [DllImport("user32.dll")]

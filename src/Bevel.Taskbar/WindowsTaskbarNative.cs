@@ -13,6 +13,8 @@ namespace Bevel.Taskbar;
 /// </summary>
 internal static class WindowsTaskbarNative
 {
+    /// <summary>Turns the bar into a tool window that never takes focus on a click. The caller puts it in
+    /// its place in the window order (<see cref="SetOrder"/>).</summary>
     public static void ApplyToolWindowStyles(Window window)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -20,29 +22,41 @@ internal static class WindowsTaskbarNative
         if (hwnd == IntPtr.Zero) return;
 
         var ex = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
-        ex = new IntPtr(ex.ToInt64() | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST);
+        ex = new IntPtr(ex.ToInt64() | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, ex);
-        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
     }
 
-    public static void SetAlwaysOnTop(Window window, bool onTop)
+    /// <summary>Places the bar in the window order: directly behind <paramref name="cover"/> when a
+    /// full-screen app has the monitor, otherwise above every window or level with them.</summary>
+    public static void SetOrder(Window window, bool onTop, IntPtr cover)
     {
         if (!OperatingSystem.IsWindows()) return;
-        var hwnd = HwndOf(window);
-        if (hwnd == IntPtr.Zero) return;
-        SetWindowPos(hwnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetOrder(HwndOf(window), onTop, cover);
     }
 
-    /// <summary>Forces the HWND to a physical-pixel rect, bypassing work-area clamping.</summary>
+    internal static void SetOrder(IntPtr hwnd, bool onTop, IntPtr cover)
+    {
+        if (hwnd == IntPtr.Zero) return;
+        const uint keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        // Leaving the always-on-top band puts a window above all ordinary ones, the full-screen app
+        // included, so it has to go behind the app by name.
+        if (cover != IntPtr.Zero && IsWindow(cover)) SetWindowPos(hwnd, cover, 0, 0, 0, 0, keep);
+        else SetWindowPos(hwnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, keep);
+    }
+
+    public static IntPtr HandleOf(Window window) => OperatingSystem.IsWindows() ? HwndOf(window) : IntPtr.Zero;
+
+    /// <summary>Forces the HWND to a physical-pixel rect, bypassing work-area clamping. Its place in the
+    /// window order stays as it is.</summary>
     public static void PlaceAt(Window window, PixelPoint topLeft, int widthPx, int heightPx)
     {
         if (!OperatingSystem.IsWindows()) return;
         var hwnd = HwndOf(window);
         if (hwnd == IntPtr.Zero) return;
-        SetWindowPos(hwnd, HWND_TOPMOST, topLeft.X, topLeft.Y, widthPx, heightPx,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, IntPtr.Zero, topLeft.X, topLeft.Y, widthPx, heightPx,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
     }
 
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
@@ -76,11 +90,12 @@ internal static class WindowsTaskbarNative
     }
 
     private const int GWL_EXSTYLE = -20;
-    private const int WS_EX_TOPMOST = 0x00000008;
+
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int WS_EX_NOACTIVATE = 0x08000000;
     private const uint SWP_NOSIZE = 0x0001;
     private const uint SWP_NOMOVE = 0x0002;
+    private const uint SWP_NOZORDER = 0x0004;
     private const uint SWP_NOACTIVATE = 0x0010;
     private const uint SWP_FRAMECHANGED = 0x0020;
     private const uint SWP_SHOWWINDOW = 0x0040;

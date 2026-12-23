@@ -265,6 +265,8 @@ public sealed class TaskbarWindow : BevelWindow
 
     protected override void OnClosed(EventArgs e)
     {
+        _fullscreen?.Dispose();
+        _fullscreen = null;
         _screenRefreshHook?.Dispose();
         _opened = false;
         _screenRefreshHook = null;
@@ -431,6 +433,14 @@ public sealed class TaskbarWindow : BevelWindow
         if (OperatingSystem.IsWindows())
         {
             WindowsTaskbarNative.ApplyToolWindowStyles(this);
+            ApplyWindowsOrder();
+            if (_fullscreen is null && WindowsTaskbarNative.HandleOf(this) is var hwnd && hwnd != IntPtr.Zero)
+                _fullscreen = new WindowsFullscreenWatcher(hwnd, cover => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_opened) return;
+                    _fullscreenApp = cover;
+                    ApplyWindowsOrder();
+                }));
             return;
         }
 
@@ -452,6 +462,16 @@ public sealed class TaskbarWindow : BevelWindow
             MacObjC.NSWindowCollectionBehaviorFullScreenAuxiliary);
     }
 
+    private WindowsFullscreenWatcher? _fullscreen;
+    private IntPtr _fullscreenApp;
+    private bool _onTop = true;
+
+    /// <summary>The one place that decides where the bar sits among other windows on Windows. It steps
+    /// behind a full-screen app, but not while the user is in one of its menus.</summary>
+    private void ApplyWindowsOrder() =>
+        WindowsTaskbarNative.SetOrder(this, _onTop || IsKeyFocusAllowed,
+            IsKeyFocusAllowed ? IntPtr.Zero : _fullscreenApp);
+
     /// <summary>Toggles the taskbar's always-on-top level live (bevel-cust.behavior). On → just below
     /// the menu bar (the default set in <see cref="ApplyTaskbarBehaviors"/>); off → the normal window
     /// level, so ordinary windows can cover it.</summary>
@@ -459,7 +479,8 @@ public sealed class TaskbarWindow : BevelWindow
     {
         if (OperatingSystem.IsWindows())
         {
-            WindowsTaskbarNative.SetAlwaysOnTop(this, onTop);
+            _onTop = onTop;
+            ApplyWindowsOrder();
             return;
         }
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
@@ -492,6 +513,12 @@ public sealed class TaskbarWindow : BevelWindow
     public bool HasNativeWindow =>
         RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && TryGetNativeHandle() != IntPtr.Zero;
 
+    /// <summary>The Windows twin of <see cref="HasNativeWindow"/>.</summary>
+    internal bool HasWindowsHandle => WindowsTaskbarNative.HandleOf(this) != IntPtr.Zero;
+
+    /// <summary>The user chose to have this bar instead of Explorer's, so Explorer's is hidden.</summary>
+    internal bool ReplacesExplorer => _replaceExplorer;
+
     /// <summary>Allows or forbids the taskbar becoming the key window, for the lifetime of an open menu.
     /// On allow: capture the frontmost app (to restore later), set <c>canBecomeKeyWindow</c> true, and make
     /// the bar key so its popups get keystrokes. On forbid: set it false again and re-activate the captured
@@ -503,6 +530,7 @@ public sealed class TaskbarWindow : BevelWindow
         IsKeyFocusAllowed = allowed;
         if (OperatingSystem.IsWindows())
         {
+            if (_fullscreenApp != IntPtr.Zero || !_onTop) ApplyWindowsOrder();
             WindowsTaskbarNative.SetKeyFocus(this, allowed, ref _priorHwnd);
             return;
         }

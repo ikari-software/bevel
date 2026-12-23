@@ -101,7 +101,10 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
             SetProperty(ref _bounds, value);
         }
     }
-    internal bool IsLocalWindow => !IsAppPresence && !IsClosing && !IsFullscreen && !IsOnOtherSpace;
+    /// <summary>On the desktop the user is looking at. A full-screen window has left it on macOS, where it
+    /// gets a Space of its own; on Windows it is still there, so Show Desktop must minimize it.</summary>
+    internal bool IsLocalWindow => !IsAppPresence && !IsClosing && !IsOnOtherSpace &&
+        (!IsFullscreen || OperatingSystem.IsWindows());
     internal LiveWindowRequest LiveRequest(LiveWindowAction action, PalRect? bounds = null,
         PalRect? expected = null, bool preserveFocus = false) =>
         new(Id, Pid, BundleId, ObservedMinimized, action, bounds, expected, preserveFocus, IsOnOtherSpace, IsFullscreen);

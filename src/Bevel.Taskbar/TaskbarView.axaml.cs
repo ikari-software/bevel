@@ -169,6 +169,7 @@ public partial class TaskbarView : UserControl
     // bevel-psro: type-ahead on the task-button strip (menu-scoped key focus only).
     private readonly Stopwatch _stripTypeClock = Stopwatch.StartNew();
     private Bevel.Core.Input.TypeToFind _stripTypeToFind = null!;
+    private WindowsStartKeys? _startKeys;
     private IntPtr _startHotkeyMonitor;   // native global Ctrl+Esc / Option+Esc monitor token (macOS)
 
     public TaskbarView()
@@ -839,6 +840,8 @@ public partial class TaskbarView : UserControl
             // register a process-global AppKit monitor). Gated to macOS via HasNativeWindow.
             if (_window is { HasNativeWindow: true, IsSecondary: false })
                 _startHotkeyMonitor = TaskbarNative.AddGlobalKeyDownMonitor(OnGlobalStartHotkey);
+            else if (_window is { HasWindowsHandle: true, IsSecondary: false } bar)
+                _startKeys = new WindowsStartKeys(() => bar.ReplacesExplorer, OnStartKey);
             AddHandler(PointerPressedEvent, OnWindowButtonMiddleClick, RoutingStrategies.Tunnel);
 
             // Re-flow button widths when the strip resizes, the row count changes, or the window
@@ -964,6 +967,8 @@ public partial class TaskbarView : UserControl
             TaskbarNative.RemoveMonitor(_startHotkeyMonitor);
             _startHotkeyMonitor = IntPtr.Zero;
         }
+        _startKeys?.Dispose();
+        _startKeys = null;
         _reduceMotionTimer?.Stop();   // bevel-qb19: no reduce-motion re-probe timer on a dead view
         _reduceMotionTimer = null;
         if (_updateBadgeTimer is not null)
@@ -1968,11 +1973,15 @@ public partial class TaskbarView : UserControl
         const ulong optionFlag = 1UL << 19;
         if (keyCode != escKeyCode) return;
         if ((modifierFlags & (controlFlag | optionFlag)) == 0) return;
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (_released) return;
-            if (RouteStart != null) RouteStart();
-            else ToggleStartMenu(fromKeyboard: true);
-        });
+        OnStartKey(StartKey.Start);
     }
+
+    /// <summary>A system-wide key asked for the shell. Called on a native hook's thread.</summary>
+    private void OnStartKey(StartKey key) => Dispatcher.UIThread.Post(() =>
+    {
+        if (_released) return;
+        if (key == StartKey.Taskbar) { Reveal(); BeginKeyboard(); }
+        else if (RouteStart != null) RouteStart();
+        else ToggleStartMenu(fromKeyboard: true);
+    }, DispatcherPriority.Input);
 }

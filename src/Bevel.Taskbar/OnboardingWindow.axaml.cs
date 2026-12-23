@@ -216,6 +216,9 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AlignmentCombo.SelectionChanged += OnPlacementChanged;
         DisplayCombo.SelectionChanged += OnPlacementChanged;
         ReplaceExplorerCheck.IsVisible = OperatingSystem.IsWindows();
+        if (OperatingSystem.IsWindows())
+            ShortcutHint.Text = "Ctrl+Esc opens Start from any app. When Bevel replaces the Windows taskbar, " +
+                "the Windows key opens Start too, and Windows+T focuses the taskbar. " + ShortcutHint.Text;
         ReplaceExplorerCheck.IsCheckedChanged += OnNavigationChanged;
         AutoHideCheck.IsCheckedChanged += OnNavigationChanged;
         AnchorPinsCheck.IsCheckedChanged += OnNavigationChanged;
