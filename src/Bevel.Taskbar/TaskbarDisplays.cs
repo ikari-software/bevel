@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
@@ -20,7 +21,8 @@ public sealed class TaskbarDisplays : IDisposable
     private TaskbarDisplay[] _displays = [];
     private int[] _barDisplays = [];   // for each bar, the index of its display in _displays
     // The window that claimed each display. Keeps a borderless game's bar hidden after it loses focus.
-    private Dictionary<TaskbarDisplay, string> _fullscreenOwners = new();
+    // Keyed by bounds: a Dock or menu bar change moves the work area, not the display.
+    private Dictionary<PixelRect, string> _fullscreenOwners = new();
     /// <summary>Whether the process hid the app (Cmd-H). Its windows stay listed with their old frame.</summary>
     internal Func<int, bool> IsAppHidden { get; init; } = TaskbarNative.IsAppHidden;
     internal bool WatchesFullscreen => _fullscreenTimer.IsEnabled;
@@ -134,17 +136,18 @@ public sealed class TaskbarDisplays : IDisposable
             : [];
         var focused = visible.FirstOrDefault(w => w.IsFocused);
         var screens = _displays.Select(d => d.ToWindowSpace(d.Bounds, OperatingSystem.IsWindows())).ToArray();
-        var owners = new Dictionary<TaskbarDisplay, string>();
+        var owners = new Dictionary<PixelRect, string>();
         for (int i = 0; i < _bars.Length && i < _barDisplays.Length; i++)
         {
             int screen = _barDisplays[i];
-            _fullscreenOwners.TryGetValue(_displays[screen], out var previous);
+            _fullscreenOwners.TryGetValue(_displays[screen].Bounds, out var previous);
             var owner = visible.FirstOrDefault(w =>
                 OwnsDisplay(w, screen, screens, focused, previous) && !IsAppHidden(w.Pid));
-            if (owner != null) owners[_displays[screen]] = owner.Id.Value;
+            if (owner != null) owners[_displays[screen].Bounds] = owner.Id.Value;
             _bars[i].SetFullscreenSuppressed(owner != null);
         }
-        _fullscreenOwners = owners;
+        // A lost core shows every bar, but the claims must survive until the link is back.
+        if (!vm.IsDisconnected) _fullscreenOwners = owners;
     }
 
     private static bool OwnsDisplay(TaskItemViewModel window, int screen, PalRect[] screens,

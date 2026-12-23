@@ -471,7 +471,7 @@ public sealed class TaskbarDisplayTests
             game.Update(state with { Bounds = usable });
             displays.UpdateFullscreenVisibility();
             Assert.True(peer.IsVisible);
-            Assert.NotNull(peer.Reservation());
+            Assert.Equal(full, Assert.NotNull(peer.Reservation()).Display);
 
             game.Update(state with { IsFullscreen = true, IsOnOtherSpace = true });
             displays.UpdateFullscreenVisibility();
@@ -493,6 +493,17 @@ public sealed class TaskbarDisplayTests
         }
     }
 
+    private sealed class StubConnection : IShellConnectionStatus
+    {
+        public bool IsConnected { get; private set; } = true;
+        public event EventHandler<bool>? ConnectionChanged;
+        public void Set(bool connected)
+        {
+            IsConnected = connected;
+            ConnectionChanged?.Invoke(this, connected);
+        }
+    }
+
     /// <summary>Two bars, Primary and Left, with the fullscreen option on.</summary>
     private sealed class FullscreenRig : IDisposable
     {
@@ -502,6 +513,7 @@ public sealed class TaskbarDisplayTests
         private readonly TaskbarDisplays _displays;
         public readonly ShellModel Model = new(null, null, null, usage: TestUsage.Scratch());
         public readonly HashSet<int> HiddenApps = [];
+        public readonly StubConnection Connection = new();
         public readonly TaskbarWindow PrimaryBar;
         public TaskbarWindow LeftBar { get; private set; } = null!;
         public static PalRect LeftScreen => Left.ToWindowSpace(Left.Bounds, OperatingSystem.IsWindows());
@@ -511,7 +523,7 @@ public sealed class TaskbarDisplayTests
         {
             _settings = new SettingsService(_directory);
             _settings.Current.TaskbarHideForFullscreen = true;
-            _vm = new TaskbarViewModel(Model, new StartMenuViewModel(Model));
+            _vm = new TaskbarViewModel(Model, new StartMenuViewModel(Model), Connection);
             PrimaryBar = new TaskbarWindow { Content = new TaskbarView { DataContext = _vm } };
             PrimaryBar.Show();
             _displays = new TaskbarDisplays(PrimaryBar, _settings, d => LeftBar = new TaskbarWindow(secondary: d)
@@ -540,6 +552,21 @@ public sealed class TaskbarDisplayTests
         }
 
         public void Update() => _displays.UpdateFullscreenVisibility();
+
+        public void Connect(bool connected)
+        {
+            Connection.Set(connected);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(!connected, _vm.IsDisconnected);
+            Update();
+        }
+
+        public void MoveWorkArea()
+        {
+            var left = Left with { Work = Left.Bounds };
+            _displays.Reconcile([Primary, left], TaskbarDisplayMode.All);
+            Update();
+        }
 
         public void Dispose()
         {
@@ -627,6 +654,69 @@ public sealed class TaskbarDisplayTests
         rig.HiddenApps.Clear();
         rig.Update();
         Assert.False(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void Losing_the_core_shows_the_bar_and_reconnecting_hides_it_again()
+    {
+        using var rig = new FullscreenRig();
+        var game = rig.Add("game", FullscreenRig.LeftScreen);
+        var chat = rig.Add("chat", new PalRect(100, 100, 400, 300), pid: 2);
+        rig.Focus(game);
+        rig.Focus(chat);
+        Assert.False(rig.LeftBar.IsVisible);
+
+        rig.Connect(false);
+        Assert.True(rig.LeftBar.IsVisible);
+        rig.Connect(true);                    // focus is still on the other display
+        Assert.False(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void A_changed_work_area_keeps_the_claim_of_an_unfocused_game()
+    {
+        using var rig = new FullscreenRig();
+        var game = rig.Add("game", FullscreenRig.LeftScreen);
+        rig.Focus(game);
+        rig.Focus(null);
+        Assert.False(rig.LeftBar.IsVisible);
+        rig.MoveWorkArea();
+        Assert.False(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void A_closing_game_brings_the_bar_back()
+    {
+        using var rig = new FullscreenRig();
+        var game = rig.Add("game", FullscreenRig.LeftScreen);
+        rig.Focus(game);
+        Assert.False(rig.LeftBar.IsVisible);
+        game.IsClosing = true;
+        rig.Update();
+        Assert.True(rig.LeftBar.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task The_watch_hides_and_shows_the_bar_without_being_asked()
+    {
+        using var rig = new FullscreenRig();
+        var game = rig.Add("game", FullscreenRig.LeftScreen, focused: true);
+        await WaitForVisibility(rig.LeftBar, false);
+        rig.Model.Windows.Remove(game);
+        await WaitForVisibility(rig.LeftBar, true);
+    }
+
+    private static async Task WaitForVisibility(TaskbarWindow bar, bool visible)
+    {
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == Visual.IsVisibleProperty && bar.IsVisible == visible) changed.TrySetResult();
+        }
+        Assert.NotEqual(visible, bar.IsVisible);
+        bar.PropertyChanged += OnChanged;
+        try { await changed.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { bar.PropertyChanged -= OnChanged; }
     }
 
     [AvaloniaFact]

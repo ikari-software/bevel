@@ -99,8 +99,8 @@ when you leave fullscreen. The bar slides toward its screen edge and back.
 With reduced motion enabled, it switches instantly. Other displays keep their
 taskbars, and working on one of them leaves the fullscreen display alone.
 Switching to another window on the game's own display brings the bar back.
-If your Mac's menu bar hides automatically, a zoomed window fills the whole
-display, so it hides the bar too.
+If a display has no menu bar, or your Mac's menu bar hides automatically, a
+zoomed window fills the whole display, so it hides the bar too.
 
 Choose **Primary display only**, all windows on every display, local windows
 on each display, or all windows on the primary and local windows elsewhere.
