@@ -76,6 +76,10 @@
             <Thickness x:Key="Bevel.Metric.TrayWellBorder">0</Thickness>
             <!-- Clock/tray text sits on the dark-blue Luna well, so it must be light, not black. -->
             <SolidColorBrush x:Key="Bevel.Brush.TrayText" Color="#EAF2FF" />
+            <!-- Symbols on the caption and drop-down buttons. Light colourways replace them with dark ink
+                 (Blue2001VariantService). -->
+            <SolidColorBrush x:Key="Blue2001.Brush.CaptionGlyph" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="Blue2001.Brush.ComboGlyph" Color="#FFFFFF" />
 
             <!-- Tooltip surface (bevel-tooltip). Luna has no Info* tokens of its own, so without these it
                  fell through to the vendored Win2000 mapping. XP keeps the classic pale-yellow info
@@ -219,15 +223,15 @@
                                     Theme="{StaticResource Blue2001.Theme.CaptionButton}" Background="{DynamicResource Bevel.Brush.CaptionButton}">
                                 <Viewbox Width="10"><Path Name="FullScreenButtonPath"
                                     Data="M2048 2048v-819h-205v469l-1493 -1493h469v-205h-819v819h205v-469l1493 1493h-469v205h819z"
-                                    Fill="White" Stretch="UniformToFill" /></Viewbox>
+                                    Fill="{DynamicResource Blue2001.Brush.CaptionGlyph}" Stretch="UniformToFill" /></Viewbox>
                             </Button>
                             <Button x:Name="PART_MinimizeButton" Focusable="False" AutomationProperties.Name="Minimize"
                                     Theme="{StaticResource Blue2001.Theme.CaptionButton}" Background="{DynamicResource Bevel.Brush.CaptionButton}">
-                                <Path Name="MinimizeButtonPath" Data="M 0 8 L 8 8 L 8 10 L 0 10 z" Fill="White" />
+                                <Path Name="MinimizeButtonPath" Data="M 0 8 L 8 8 L 8 10 L 0 10 z" Fill="{DynamicResource Blue2001.Brush.CaptionGlyph}" />
                             </Button>
                             <Button x:Name="PART_RestoreButton" Focusable="False" AutomationProperties.Name="Maximize"
                                     Theme="{StaticResource Blue2001.Theme.CaptionButton}" Background="{DynamicResource Bevel.Brush.CaptionButton}">
-                                <Path Name="RestoreButtonPath" Data="M 0 0 L 9 0 L 9 2 L 1 2 L 1 8 L 8 8 L 8 2 L 9 2 L 9 9 L 0 9 L 0 0 z" Fill="White" />
+                                <Path Name="RestoreButtonPath" Data="M 0 0 L 9 0 L 9 2 L 1 2 L 1 8 L 8 8 L 8 2 L 9 2 L 9 9 L 0 9 L 0 0 z" Fill="{DynamicResource Blue2001.Brush.CaptionGlyph}" />
                             </Button>
                             <Button x:Name="PART_CloseButton" Focusable="False" AutomationProperties.Name="Close"
                                     Theme="{StaticResource Blue2001.Theme.CaptionButton}" Background="{DynamicResource Blue2001.Brush.CaptionClose}">
@@ -787,7 +791,7 @@
                                 BorderBrush="{DynamicResource Bevel.Brush.TaskButtonBorder}"
                                 BorderThickness="1" CornerRadius="0,1,1,0">
                             <Path HorizontalAlignment="Center" VerticalAlignment="Center"
-                                  Fill="White" Data="M 0 0 L 3.5 4 L 7 0 Z" />
+                                  Fill="{DynamicResource Blue2001.Brush.ComboGlyph}" Data="M 0 0 L 3.5 4 L 7 0 Z" />
                         </Border>
                     </ControlTemplate>
                 </Setter>

@@ -3,7 +3,7 @@ using Avalonia.Data.Converters;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 
-namespace Bevel.Taskbar;
+namespace Bevel.UI;
 
 /// <summary>
 /// Picks a text brush that reads on a given background brush: whichever of near-black or white has the
@@ -75,7 +75,7 @@ public sealed class ReadableOnBrush : IValueConverter
     /// <summary>The gradient's colour at <paramref name="t"/>, interpolated in sRGB between the stops that
     /// bracket it the way the renderer does. A hard edge (two stops at one offset) resolves to the later
     /// stop at that exact offset; t outside the stops clamps to the end stop.</summary>
-    internal static Color ColorAt(IReadOnlyList<IGradientStop> stops, double t)
+    public static Color ColorAt(IReadOnlyList<IGradientStop> stops, double t)
     {
         if (t <= stops[0].Offset) return stops[0].Color;
         for (var i = 0; i < stops.Count - 1; i++)
@@ -92,7 +92,15 @@ public sealed class ReadableOnBrush : IValueConverter
 
     private static byte Lerp(byte a, byte b, double f) => (byte)Math.Round(a + (b - a) * f);
 
-    internal static double RelativeLuminance(Color c) =>
+    /// <summary>The brush <see cref="Convert"/> picks, for code that writes theme resources.</summary>
+    public static IBrush For(IBrush background) => (IBrush)Instance.Convert(background, typeof(IBrush), null, CultureInfo.InvariantCulture);
+
+    /// <summary>The dark shadow behind white text on a surface; none behind dark text, which it would smudge.</summary>
+    public static IValueConverter Shadow { get; } = new FuncValueConverter<IBrush?, IEffect?>(bg =>
+        BandLuminance(bg) is { } l && PrefersDark(l) ? null
+            : new ImmutableDropShadowEffect(0, 1, 3, Color.Parse("#123A8F"), 0.55));
+
+    public static double RelativeLuminance(Color c) =>
         0.2126 * Channel(c.R) + 0.7152 * Channel(c.G) + 0.0722 * Channel(c.B);
 
     private static double Channel(byte v)

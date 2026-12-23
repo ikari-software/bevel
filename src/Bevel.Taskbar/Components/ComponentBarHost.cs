@@ -1348,22 +1348,24 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// </summary>
     private static IReadOnlyDictionary<string, string> CurrentTokens()
     {
-        string[] keys =
-        {
-            "Bevel.Brush.ButtonFace",
-            "Bevel.Brush.TrayText",
-            "Bevel.Brush.ButtonHighlight",
-            "Bevel.Brush.ButtonShadow",
-            Bevel.UI.ThemeTokens.BrushHighlight,
-            Bevel.UI.ThemeTokens.BrushHighlightText,
-        };
+        (string Token, object Resource)[] keys =
+        [
+            ("Bevel.Brush.ButtonFace", "Bevel.Brush.ButtonFace"),
+            // Two inks: TrayText is for the bar itself, ButtonText for anything inside a flyout.
+            ("Bevel.Brush.TrayText", "Bevel.Brush.TrayText"),
+            (StackGridPainter.FlyoutTextToken, Classic.CommonControls.SystemColors.ControlTextBrushKey),
+            ("Bevel.Brush.ButtonHighlight", "Bevel.Brush.ButtonHighlight"),
+            ("Bevel.Brush.ButtonShadow", "Bevel.Brush.ButtonShadow"),
+            (Bevel.UI.ThemeTokens.BrushHighlight, Bevel.UI.ThemeTokens.BrushHighlight),
+            (Bevel.UI.ThemeTokens.BrushHighlightText, Bevel.UI.ThemeTokens.BrushHighlightText),
+        ];
 
         var tokens = new Dictionary<string, string>(keys.Length, StringComparer.Ordinal);
         if (Application.Current is not { } app) return tokens;
 
-        foreach (var key in keys)
+        foreach (var (key, resource) in keys)
         {
-            if (!app.TryFindResource(key, null, out var val)) continue;
+            if (!app.TryFindResource(resource, null, out var val)) continue;
             var color = val switch
             {
                 ISolidColorBrush b => b.Color,

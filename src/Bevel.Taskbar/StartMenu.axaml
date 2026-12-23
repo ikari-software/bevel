@@ -1,7 +1,7 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:classic="clr-namespace:Classic.Avalonia.Theme;assembly=Classic.Avalonia.Theme"
-             xmlns:tb="clr-namespace:Bevel.Taskbar"
+             xmlns:ui="using:Bevel.UI" xmlns:tb="clr-namespace:Bevel.Taskbar"
              xmlns:conv="using:Avalonia.Data.Converters"
              x:Class="Bevel.Taskbar.StartMenu">
     <!-- UserControl requires a single child; the Popup carries the menu. -->
@@ -184,12 +184,12 @@
                          background targets /template/ Border#row and is unaffected by order, the
                          foreground must come after every per-class Foreground. -->
                     <Style Selector="Button.lunarow:pointerover TextBlock">
-                        <Setter Property="Foreground" Value="White" />
+                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
                     </Style>
                     <Style Selector="Button.lunarow:focus-visible TextBlock">
-                        <Setter Property="Foreground" Value="White" />
+                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
                     </Style>
-                    <!-- A hovered row's white text must not bleed onto its tooltip. -->
+                    <!-- A hovered row's selection text must not bleed onto its tooltip. -->
                     <Style Selector="ToolTip TextBlock">
                         <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.InfoText}" />
                     </Style>
@@ -250,14 +250,12 @@
                                 </Canvas>
                             </Border>
                             <TextBlock x:Name="Blue2001UserName" Text="User"
-                                       Foreground="White" FontWeight="Bold" FontSize="17"
-                                       VerticalAlignment="Center">
-                                <!-- Subtle dark shadow so white name stays legible over the light top of
-                                     the header gradient (the plate uses a dark text stroke). AA stays on. -->
-                                <TextBlock.Effect>
-                                    <DropShadowEffect Color="#123A8F" BlurRadius="3" OffsetX="0" OffsetY="1" Opacity="0.55" />
-                                </TextBlock.Effect>
-                            </TextBlock>
+                                       Foreground="{Binding #Blue2001Header.Background, Converter={x:Static ui:ReadableOnBrush.Instance}}"
+                                       Effect="{Binding #Blue2001Header.Background, Converter={x:Static ui:ReadableOnBrush.Shadow}}"
+                                       FontWeight="Bold" FontSize="17"
+                                       VerticalAlignment="Center" />
+                            <!-- The header's colour depends on the colourway, so the name picks dark or white to
+                                 suit it. White also gets a subtle dark shadow, for the light top of the gradient. -->
                         </StackPanel>
                     </Border>
                     <!-- Orange banded separator under the header -->
@@ -289,7 +287,7 @@
                                        VerticalAlignment="Center"
                                        Margin="12,0,0,0"
                                        FontSize="11"
-                                       Foreground="{Binding #Blue2001Footer.Background, Converter={x:Static tb:ReadableOnBrush.Instance}}"
+                                       Foreground="{Binding #Blue2001Footer.Background, Converter={x:Static ui:ReadableOnBrush.Instance}}"
                                        Opacity="0.8" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8"
                                         VerticalAlignment="Center" Margin="0,0,10,0">

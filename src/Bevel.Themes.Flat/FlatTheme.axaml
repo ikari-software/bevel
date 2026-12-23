@@ -26,7 +26,7 @@
       <Color x:Key="Bevel.Color.Highlight">#316AC5</Color>
       <Color x:Key="Bevel.Color.HighlightText">#FFFFFF</Color>
       <Color x:Key="Bevel.Color.ActiveTitleText">#FFFFFF</Color>
-      <Color x:Key="Bevel.Color.InactiveTitleText">#D8E2F0</Color>
+      <Color x:Key="Bevel.Color.InactiveTitleText">#2C3A52</Color>
       <Color x:Key="Bevel.Color.HotTracking">#3272D3</Color>
       <Color x:Key="Bevel.Color.Desktop">#C2C5BC</Color>
       <Color x:Key="{x:Static common:SystemColors.ActiveCaptionColorKey}">#3570D6</Color>
@@ -34,7 +34,7 @@
       <Color x:Key="{x:Static common:SystemColors.ActiveCaptionTextColorKey}">#FFFFFF</Color>
       <Color x:Key="{x:Static common:SystemColors.InactiveCaptionColorKey}">#B0C0D8</Color>
       <Color x:Key="{x:Static common:SystemColors.GradientInactiveCaptionColorKey}">#95A8C5</Color>
-      <Color x:Key="{x:Static common:SystemColors.InactiveCaptionTextColorKey}">#FFFFFF</Color>
+      <Color x:Key="{x:Static common:SystemColors.InactiveCaptionTextColorKey}">#2C3A52</Color>
 
       <SolidColorBrush x:Key="Bevel.Brush.Window" Color="#FFFFFF" />
       <SolidColorBrush x:Key="Bevel.Brush.WindowText" Color="#1A202C" />
@@ -59,7 +59,7 @@
       <SolidColorBrush x:Key="Bevel.Brush.Desktop" Color="#C2C5BC" />
       <SolidColorBrush x:Key="Bevel.Brush.TrayText" Color="#1A202C" />
       <SolidColorBrush x:Key="Bevel.Brush.ActiveTitleText" Color="#FFFFFF" />
-      <SolidColorBrush x:Key="Bevel.Brush.InactiveTitleText" Color="#D8E2F0" />
+      <SolidColorBrush x:Key="Bevel.Brush.InactiveTitleText" Color="#2C3A52" />
       <SolidColorBrush x:Key="{x:Static common:SystemColors.ControlBrushKey}" Color="#ECE9D8" />
       <SolidColorBrush x:Key="Flat.Brush.TitleToneDark" Color="#1E4EAA" />
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuFooterButtonBorder" Color="#8CB8FF" />
@@ -606,7 +606,7 @@
                   SourceOverride="{Binding (classic:ClassicWindow.SmallIcon), RelativeSource={RelativeSource Mode=FindAncestor, AncestorType=Window}, FallbackValue={x:Null}}"
                   Width="16" Height="16" />
 
-                <TextBlock Text="{Binding $parent[Window].Title}"
+                <TextBlock Name="PART_Title" Text="{Binding $parent[Window].Title}"
                            VerticalAlignment="Center"
                            HorizontalAlignment="Left"
                            TextTrimming="CharacterEllipsis"
@@ -614,7 +614,7 @@
                            FontFamily="{DynamicResource {x:Static common:NonClientMetrics.CaptionFontKey}}"
                            FontSize="{DynamicResource {x:Static common:NonClientMetrics.CaptionFontSizeKey}}"
                            IsHitTestVisible="False"
-                           Foreground="{DynamicResource {x:Static common:SystemColors.ActiveCaptionTextBrushKey}}" FontWeight="Bold" />
+                           FontWeight="Bold" />
               </DockPanel>
             </Panel>
           </ControlTemplate>
@@ -622,6 +622,15 @@
 
         <Style Selector="^ /template/ Border#PART_GradientBar">
           <Setter Property="Background" Value="{DynamicResource Bevel.Brush.CaptionInactive}" />
+        </Style>
+
+        <!-- Dark on the pale background caption: white would be unreadable there. -->
+        <Style Selector="^ /template/ TextBlock#PART_Title">
+          <Setter Property="Foreground" Value="{DynamicResource {x:Static common:SystemColors.InactiveCaptionTextBrushKey}}" />
+        </Style>
+
+        <Style Selector="^:active /template/ TextBlock#PART_Title">
+          <Setter Property="Foreground" Value="{DynamicResource {x:Static common:SystemColors.ActiveCaptionTextBrushKey}}" />
         </Style>
 
         <Style Selector="^ /template/ Canvas#PART_DualTone">

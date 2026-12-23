@@ -121,6 +121,9 @@ internal static class StackGridPainter
 
     // Last-resort colours for a component the bar has pushed NO tokens to (see the class doc). The
     // Win2000 defaults, so the grid is legible rather than invisible in that window.
+    /// <summary>The pushed token for text inside a flyout; see <c>ComponentBarHost.CurrentTokens</c>.</summary>
+    internal const string FlyoutTextToken = "Bevel.Brush.ButtonText";
+
     private static readonly Color FallbackText = Color.FromRgb(0x00, 0x00, 0x00);
     private static readonly Color FallbackShadow = Color.FromRgb(0x80, 0x80, 0x80);
     private static readonly Color FallbackHighlight = Color.FromRgb(0xFF, 0xFF, 0xFF);
@@ -295,7 +298,8 @@ internal static class StackGridPainter
         IReadOnlyList<StackCell> cells, int focusedIndex, int hoveredIndex,
         IReadOnlyDictionary<string, string>? argb)
     {
-        var text = Brush(argb, "Bevel.Brush.TrayText", FallbackText);
+        // The grid lives in a flyout, so it takes the popup's ink, not the bar's (white on some themes).
+        var text = Brush(argb, FlyoutTextToken, FallbackText);
         var shadow = Brush(argb, "Bevel.Brush.ButtonShadow", FallbackShadow);
         var highlight = Brush(argb, "Bevel.Brush.ButtonHighlight", FallbackHighlight);
         var selection = Brush(argb, Bevel.UI.ThemeTokens.BrushHighlight, FallbackSelection);

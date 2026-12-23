@@ -310,7 +310,7 @@ public class StackComponentTests : IDisposable
     public async Task A_theme_push_changes_the_painted_pixels()
     {
         // An EMPTY folder on purpose: the painted pixels are then exactly the empty-state text, whose
-        // colour comes straight from the pushed Bevel.Brush.TrayText — no thumbnails landing
+        // colour comes straight from the pushed Bevel.Brush.ButtonText — no thumbnails landing
         // mid-capture, and no other reason for any pixel to move.
         await using var rig = new Rig(_folder, _regions);
         await rig.ApplyAsync();
@@ -1481,7 +1481,7 @@ public class StackComponentTests : IDisposable
     /// with — enough for the two properties that turn on "the pushed palette reaches the pixels".</summary>
     private static Dictionary<string, string> Tokens(string trayText) => new(StringComparer.Ordinal)
     {
-        ["Bevel.Brush.TrayText"] = trayText,
+        ["Bevel.Brush.ButtonText"] = trayText,
         ["Bevel.Brush.ButtonShadow"] = "#FF808080",
         ["Bevel.Brush.ButtonHighlight"] = "#FFFFFFFF",
     };

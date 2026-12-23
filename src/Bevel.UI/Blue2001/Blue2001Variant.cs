@@ -301,6 +301,10 @@ public static class Blue2001VariantService
         Put("Bevel.Brush.TrayText", onChromeBrush);           // tray arrows, clock, task-button + chevron text
         Put(Classic.CommonControls.SystemColors.ActiveCaptionTextBrushKey, onChromeBrush);   // caption title
 
+        // The symbols sit on buttons whose own lightness varies, so each takes the ink its button needs.
+        Put("Blue2001.Brush.CaptionGlyph", ReadableOnBrush.For((IBrush)res["Bevel.Brush.CaptionButton"]!));
+        Put("Blue2001.Brush.ComboGlyph", ReadableOnBrush.For((IBrush)res["Bevel.Brush.TaskButton"]!));
+
         // White specular sheen overlays for the glossy controls, scaled by the gloss axis: Gloss brings
         // back the strong wet "Royale" sheen the matte design dropped; Hybrid keeps the restrained sheen;
         // Matte nearly none.

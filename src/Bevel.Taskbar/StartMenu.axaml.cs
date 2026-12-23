@@ -337,7 +337,7 @@ public partial class StartMenu : UserControl
         };
         // Full-row Luna selection on hover; colours come from the theme tokens (resolved live), matching
         // the XAML Button.lunarow hover. Re-apply the themed foreground binding on exit.
-        row.PointerEntered += (_, _) => { row.Background = ThemedBrush(Bevel.UI.ThemeTokens.BrushHighlight, Brushes.RoyalBlue); label.Foreground = Brushes.White; };
+        row.PointerEntered += (_, _) => { row.Background = ThemedBrush(Bevel.UI.ThemeTokens.BrushHighlight, Brushes.RoyalBlue); label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushHighlightText); };
         row.PointerExited += (_, _) => { row.Background = Brushes.Transparent; label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceText"); };
         row.DataContext = p;
         row.ContextRequested += OnProgramPinMenu;

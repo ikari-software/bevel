@@ -135,6 +135,13 @@ public static class PrimitiveRenderer
         return panel;
     }
 
+    /// <summary>The text colour for where a primitive stands. The bar's own ink is chosen for the bar, and a
+    /// theme with a dark bar and pale popups (Bevel 2001) would make it vanish in a flyout, which is painted
+    /// in the control colour. A vertical strip is always a flyout's.</summary>
+    private static DynamicResourceExtension Ink(Orientation orientation) => orientation == Orientation.Vertical
+        ? new(Classic.CommonControls.SystemColors.ControlTextBrushKey)
+        : new("Bevel.Brush.TrayText");
+
     private static Control Build(
         ComponentPrimitive primitive, ComponentState state, int glyphSize,
         Action<string, string, SurfacePoint?> onInput, SurfaceHost? surfaces, SlotRenderTargets? targets,
@@ -146,7 +153,7 @@ public static class PrimitiveRenderer
             {
                 var text = Value(state, label.Key) ?? label.Text ?? "";
                 var t = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center };
-                t[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.TrayText");
+                t[!TextBlock.ForegroundProperty] = Ink(orientation);
                 // Task 1 (bevel-4jmz): the live-update half of "state updates replace it" (see
                 // LabelPrimitive's own doc). The sink lives on the control, same mechanism as
                 // InputSinkProperty below, so ComponentBarHost never has to know this is a
@@ -293,7 +300,7 @@ public static class PrimitiveRenderer
                 // null) has no bitmap to map a click into, so it stays exactly as non-interactive as
                 // it was before this task — a region that looks clickable but reports an
                 // uninterpretable gesture is worse than one that plainly is not.
-                if (surfaces is not null) AttachSurfaceInput(view, surface, state.InstanceId, surfaces, onInput);
+                if (surfaces is not null) AttachSurfaceInput(view, surface, state.InstanceId, surfaces, onInput, orientation);
 
                 // The surface's accessible name is LIVE (bevel-km83, Task 7 fix round 1). Everything
                 // inside a surface is painted pixels, so the cells a keyboard user arrows between
@@ -548,17 +555,17 @@ public static class PrimitiveRenderer
     /// </summary>
     private static void AttachSurfaceInput(
         Control view, SurfacePrimitive surface, string instanceId, SurfaceHost surfaces,
-        Action<string, string, SurfacePoint?> onInput)
+        Action<string, string, SurfacePoint?> onInput, Orientation orientation)
     {
         view.Focusable = true;
         // Fix round 1 (BLOCKING): Focusable alone gives a keyboard user no way to perceive that Tab
         // landed here at all -- the reviewer measured zero AdornerLayer children after focus without
         // this. BuildSurfaceFocusAdorner is the period-correct answer AND the accessible one: a
         // dotted focus rectangle is exactly what a Windows 2000 control shows, bound to the SAME
-        // Bevel.Brush.TrayText token every sibling primitive's text already uses, so it recolours
+        // ink (see Ink) every sibling primitive's text already uses, so it recolours
         // with the rest of the bar on a theme switch instead of freezing on whatever colour it was
         // built with.
-        view.FocusAdorner = new FuncTemplate<Control?>(BuildSurfaceFocusAdorner);
+        view.FocusAdorner = new FuncTemplate<Control?>(() => BuildSurfaceFocusAdorner(orientation));
 
         Action<SurfacePoint?, string> sink = (position, kind) => onInput(surface.Key, kind, position);
         view.SetValue(SurfaceInputSinkProperty, sink);
@@ -604,7 +611,7 @@ public static class PrimitiveRenderer
     /// CLAUDE.md's "never disable antialiasing, even for authenticity" applies to code Bevel itself
     /// authors, and a crisp dashed line reads identically at any zoom without it.
     /// </summary>
-    private static Control BuildSurfaceFocusAdorner()
+    private static Control BuildSurfaceFocusAdorner(Orientation orientation)
     {
         var rect = new Rectangle
         {
@@ -613,7 +620,7 @@ public static class PrimitiveRenderer
             StrokeThickness = 1,
             StrokeDashArray = new AvaloniaList<double> { 1, 2 },
         };
-        rect[!Shape.StrokeProperty] = new DynamicResourceExtension("Bevel.Brush.TrayText");
+        rect[!Shape.StrokeProperty] = Ink(orientation);
         return rect;
     }
 
