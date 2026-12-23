@@ -170,6 +170,19 @@ public sealed record IntrinsicSizeRequest(string InstanceId, string PrimitiveKey
     : ComponentRequest(InstanceId, PrimitiveKey);
 
 /// <summary>
+/// "If the press at <paramref name="Position"/> turns into a drag, drag these files" (bevel-aop4). The
+/// answer to a surface's positioned <c>pressed</c> input. Send it at once: the bar needs the files in
+/// hand before the pointer moves (see <see cref="SurfaceGesture"/>).
+///
+/// <para><paramref name="Position"/> repeats the press's own position, which is how the bar tells this
+/// answer from a late one to an earlier press. <paramref name="Paths"/> are absolute local paths.
+/// Files and folders only: any other format in the payload hangs the native drag on macOS.</para>
+/// </summary>
+public sealed record DragPayloadRequest(
+    string InstanceId, string PrimitiveKey, SurfacePoint Position, IReadOnlyList<string> Paths)
+    : ComponentRequest(InstanceId, PrimitiveKey);
+
+/// <summary>
 /// The ONE seam both hosts implement: built-ins bind locally, third-party components speak over the
 /// component bus. Because the interface is identical, the conformance suite runs the same assertions
 /// against both paths — which is what keeps the public contract honest.

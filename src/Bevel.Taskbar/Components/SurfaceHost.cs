@@ -83,6 +83,11 @@ public sealed class SurfaceHost
     /// be guaranteed to observe it rather than a cached value.</remarks>
     public int Revision => Volatile.Read(ref _revision);
 
+    /// <summary>Starts the OS file drag for a surface gesture. Replaceable so a test can see what would
+    /// be dragged; headless Avalonia has no real drag session.</summary>
+    internal Func<Avalonia.Input.PointerEventArgs, IReadOnlyList<Avalonia.Platform.Storage.IStorageItem>, Task>
+        StartFileDrag { get; set; } = SurfaceGesture.StartOsDragAsync;
+
     /// <summary>
     /// The bar's current composite scale (Avalonia's RenderScaling convention: 1.0 == 96 dpi, 1.5 ==
     /// 144 dpi, 2.0 == 192 dpi…). <see cref="CreateView"/> builds a surface's <see

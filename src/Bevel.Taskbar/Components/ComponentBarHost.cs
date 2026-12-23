@@ -1244,6 +1244,11 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     PrimitiveRenderer.TryDismissFlyout(anchor);
                 break;
 
+            case DragPayloadRequest drag:
+                if (_renderTargets.TryGet(drag.InstanceId, drag.PrimitiveKey, out var surface))
+                    PrimitiveRenderer.GestureOf(surface)?.Arm(drag.Position, drag.Paths);
+                break;
+
             case IntrinsicSizeRequest resize:
             {
                 // Rebuilds the bitmap AND the Image's logical footprint (SurfaceHost.TryResize), then

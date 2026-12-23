@@ -50,7 +50,10 @@ public class PrimitiveRendererTests
         var host = new SurfaceHost(new SurfaceOwnership()) { Scale = scale };
         var primitive = new SurfacePrimitive("previews", intrinsicWidth, intrinsicHeight, "Recent items", "List");
         SurfacePoint? reported = null;
-        var c = PrimitiveRenderer.Render(primitive, State(), 16, (_, _, position) => reported = position, host);
+        var c = PrimitiveRenderer.Render(primitive, State(), 16, (_, kind, position) =>
+        {
+            if (kind == "tapped") reported = position;
+        }, host);
         var image = Assert.IsType<Image>(c);
 
         var window = new Window { SystemDecorations = SystemDecorations.None, Content = image };
@@ -58,11 +61,16 @@ public class PrimitiveRendererTests
         Dispatcher.UIThread.RunJobs();
         try
         {
+            var pointer = new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true);
             image.RaiseEvent(new PointerPressedEventArgs(
-                image, new Pointer(Pointer.GetNextFreeId(), PointerType.Mouse, true),
-                image, logical, 0,
+                image, pointer, image, logical, 0,
                 new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonPressed),
                 KeyModifiers.None));
+            Assert.Null(reported);   // a press alone may still become a drag
+            image.RaiseEvent(new PointerReleasedEventArgs(
+                image, pointer, image, logical, 0,
+                new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased),
+                KeyModifiers.None, MouseButton.Left));
             return reported;
         }
         finally { window.Close(); }

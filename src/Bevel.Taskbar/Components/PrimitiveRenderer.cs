@@ -568,12 +568,10 @@ public static class PrimitiveRenderer
         // TryInvokeSurfaceInput's position parameter at all.
         view.SetValue(InputSinkProperty, kind => sink(null, kind));
 
-        view.AddHandler(InputElement.PointerPressedEvent, (_, e) =>
-        {
-            if (!e.GetCurrentPoint(view).Properties.IsLeftButtonPressed) return;
-            sink(MapToPaintedSpace(view, surface, instanceId, surfaces, e.GetPosition(view)), "tapped");
-            e.Handled = true;
-        });
+        // "pressed" on the way down, then "tapped" on release or an OS file drag (bevel-aop4).
+        view.SetValue(SurfaceGestureProperty, new SurfaceGesture(
+            view, p => MapToPaintedSpace(view, surface, instanceId, surfaces, p), sink,
+            (e, items) => surfaces.StartFileDrag(e, items)));
 
         view.AddHandler(InputElement.KeyDownEvent, (_, e) =>
         {
@@ -707,6 +705,12 @@ public static class PrimitiveRenderer
         sink(position, kind);
         return true;
     }
+
+    /// <summary>The pointer gesture of a real surface, so a component's drag payload can reach it.</summary>
+    private static readonly AttachedProperty<SurfaceGesture?> SurfaceGestureProperty =
+        AvaloniaProperty.RegisterAttached<Control, SurfaceGesture?>("SurfaceGesture", typeof(PrimitiveRenderer));
+
+    internal static SurfaceGesture? GestureOf(Control control) => control.GetValue(SurfaceGestureProperty);
 
     /// <summary>
     /// Stacks-switchover Task 6b (bevel-pka3): how to dismiss the flyout a

@@ -542,14 +542,20 @@ public sealed class StackComponent : IComponentChannel
 
         switch (input.Kind)
         {
+            case "pressed" when input.Position is { } position:
+            {
+                // This press may become a drag: name the file now, before the pointer moves.
+                var index = CellAt(position, count);
+                if (index < 0) return;
+                _local.Request(new DragPayloadRequest(
+                    _instanceId, StackComponentManifest.PreviewsKey, position,
+                    [_viewModel.Items[index].FullPath]));
+                break;
+            }
+
             case "tapped" when input.Position is { } position:
             {
-                // The bar handed us a point in OUR painted space and knows nothing else about the
-                // grid; resolving it to a cell is the component's job and the geometry lives in one
-                // place (StackGridPainter.CellIndexAt) with the painter that produced it.
-                var (deviceWidth, deviceHeight) =
-                    StackGridPainter.DeviceSizeFor(count, Volatile.Read(ref _scale));
-                var index = StackGridPainter.CellIndexAt(position, deviceWidth, deviceHeight, count);
+                var index = CellAt(position, count);
                 if (index < 0) return;
                 SetFocus(index);
                 OpenCell(index);
@@ -569,6 +575,15 @@ public sealed class StackComponent : IComponentChannel
             case "focus-up": MoveFocus(-StackGridPainter.Columns, count); break;
             case "focus-down": MoveFocus(+StackGridPainter.Columns, count); break;
         }
+    }
+
+    /// <summary>The cell at a point in OUR painted space, or -1. The bar knows nothing else about the
+    /// grid; the geometry lives in one place (<see cref="StackGridPainter.CellIndexAt"/>) with the
+    /// painter that produced it.</summary>
+    private int CellAt(SurfacePoint position, int count)
+    {
+        var (width, height) = StackGridPainter.DeviceSizeFor(count, Volatile.Read(ref _scale));
+        return StackGridPainter.CellIndexAt(position, width, height, count);
     }
 
     /// <summary>

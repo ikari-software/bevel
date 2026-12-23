@@ -196,6 +196,19 @@ public class ComponentConformanceTests
             _peer.SendFrame(new ComponentEnvelope { Request = request }.ToByteArray());
         }
 
+        public void PublishDragPayload(string instanceId, string primitiveKey, SurfacePosition? position, params string[] paths)
+        {
+            var payload = new DragPayload { Position = position };
+            payload.Paths.AddRange(paths);
+            _peer.SendFrame(new ComponentEnvelope
+            {
+                Request = new Bevel.Components.V1.ComponentRequest
+                {
+                    InstanceId = instanceId, PrimitiveKey = primitiveKey, DragPayload = payload,
+                },
+            }.ToByteArray());
+        }
+
         /// <summary>Reads one envelope the BAR sent DOWN to this peer (a ThemePush), or null if none
         /// arrives in time — the downstream counterpart of <see cref="TryReceiveInput"/>.</summary>
         public ComponentEnvelope? TryReceiveDownstream(TimeSpan timeout)
@@ -737,6 +750,48 @@ public class ComponentConformanceTests
             {
                 Assert.Single(seen);
                 Assert.Equal(inst.InstanceId, seen[0].InstanceId);
+            }
+        }
+    }
+
+    /// <summary>bevel-aop4: naming the files a press would drag works the same from either leg, and only
+    /// for the component's own instance.</summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task A_drag_payload_arrives_whole_and_only_for_its_own_instance(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+            var seen = new List<Bevel.Taskbar.Components.ComponentRequest>();
+            var arrived = new SemaphoreSlim(0);
+            ch.RequestReceived += r => { lock (seen) seen.Add(r); arrived.Release(); };
+
+            if (scope is RemoteScope remote)
+            {
+                var at = new SurfacePosition { X = 12, Y = 34 };
+                remote.PublishDragPayload("somebody-elses-instance", "previews", at, "/a");
+                remote.PublishDragPayload(inst.InstanceId, "previews", null, "/a");   // answers no press
+                remote.PublishDragPayload(inst.InstanceId, "previews", at, "/a", "/b");
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                var at = new SurfacePoint(12, 34);
+                Assert.False(local.Request(new DragPayloadRequest("somebody-elses-instance", "previews", at, ["/a"])));
+                Assert.True(local.Request(new DragPayloadRequest(inst.InstanceId, "previews", at, ["/a", "/b"])));
+            }
+
+            Assert.True(await arrived.WaitAsync(TimeSpan.FromSeconds(5)));
+            lock (seen)
+            {
+                var drag = Assert.IsType<DragPayloadRequest>(Assert.Single(seen));
+                Assert.Equal((inst.InstanceId, "previews"), (drag.InstanceId, drag.PrimitiveKey));
+                Assert.Equal(new SurfacePoint(12, 34), drag.Position);
+                Assert.Equal(["/a", "/b"], drag.Paths);
             }
         }
     }

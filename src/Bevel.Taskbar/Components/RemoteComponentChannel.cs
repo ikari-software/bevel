@@ -306,6 +306,11 @@ public sealed class RemoteComponentChannel : IComponentChannel
                 new IntrinsicSizeRequest(
                     request.InstanceId, request.PrimitiveKey,
                     request.IntrinsicSize.Width, request.IntrinsicSize.Height),
+            Bevel.Components.V1.ComponentRequest.RequestOneofCase.DragPayload
+                when request.DragPayload.Position is { } at =>
+                new DragPayloadRequest(
+                    request.InstanceId, request.PrimitiveKey,
+                    new SurfacePoint(at.X, at.Y), request.DragPayload.Paths.ToArray()),
             _ => null,
         };
         if (mapped is null) return;

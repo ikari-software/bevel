@@ -146,6 +146,7 @@ message ComponentRequest {
   oneof request {
     DismissFlyout dismiss_flyout = 3;
     IntrinsicSize intrinsic_size = 4;
+    DragPayload drag_payload = 5;
   }
 }
 
@@ -167,6 +168,17 @@ message DismissFlyout {}
 message IntrinsicSize {
   int32 width = 1;
   int32 height = 2;
+}
+
+// "If the press at `position` turns into a drag, drag these files." Answers a surface's positioned
+// "pressed" input. Send it at once: the OS drag must start synchronously when the pointer moves, so
+// the bar cannot ask at that point. `position` repeats the press's own position; the bar drops an
+// answer that does not match the press in progress, so a late one cannot drag the wrong file.
+message DragPayload {
+  SurfacePosition position = 1;
+  // Absolute local paths of files or folders, at most 64. No other kind of payload: any extra format
+  // hangs the native drag on macOS.
+  repeated string paths = 2;
 }
 
 // First frame on every connection. `handshake` is the EXACT payload produced by
@@ -194,6 +206,8 @@ message StatePublish {
 message InputEvent {
   string instance_id = 1;
   string primitive_key = 2;
+  // A surface's pointer gesture is "pressed" on button down, then "tapped" on release. "tapped" is
+  // absent when the pointer moved away or a file drag started (see DragPayload). Ignore unknown kinds.
   string kind = 3;
   // The gesture's position in the surface's own PAINTED pixel space — device pixels, the same space
   // the component rendered into via its SurfaceFrameBuffer (stacks-switchover contract decision 3).

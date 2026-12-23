@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Controls;
+using Avalonia;
+using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
@@ -512,6 +514,63 @@ public class StackComponentTests : IDisposable
             Assert.Equal(StackComponentManifest.FlyoutKey, dismiss.PrimitiveKey);
             Assert.Equal(rig.Instance.InstanceId, dismiss.InstanceId);
         }
+    }
+
+    /// <summary>bevel-aop4, end to end with real mouse input in the open flyout: dragging a cell hands
+    /// the OS that cell's file and does not open it; a plain click on the same cell still opens it.</summary>
+    [AvaloniaFact]
+    public async Task Dragging_a_cell_out_drags_its_file_and_a_click_still_opens_it()
+    {
+        var seeded = SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var dragged = new List<string>();
+        rig.Host.Surfaces.StartFileDrag = (_, items) =>
+        {
+            dragged.AddRange(items.Select(i => i.Path.LocalPath));
+            return Task.CompletedTask;
+        };
+
+        var window = new Window { Width = 600, Height = 700, Content = rig.Host.View };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var anchor = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window)
+            .OfType<Button>().Single(b => b.Flyout is not null);
+        var flyout = Assert.IsType<Avalonia.Controls.Flyout>(anchor.Flyout);
+        flyout.ShowAt(anchor);
+        Dispatcher.UIThread.RunJobs();
+
+        var image = Avalonia.LogicalTree.LogicalExtensions.GetLogicalDescendants((Control)flyout.Content!)
+            .Prepend((Control)flyout.Content!).OfType<Image>().Single(i => PrimitiveRenderer.GestureOf(i) is not null);
+        var gesture = PrimitiveRenderer.GestureOf(image)!;
+        var top = TopLevel.GetTopLevel(image)!;
+        var bitmap = rig.Host.Surfaces.BitmapFor(rig.Instance.InstanceId, StackComponentManifest.PreviewsKey)!;
+        var cell = CellCentre(2)!.Value;
+        var at = image.TranslatePoint(new Avalonia.Point(
+            cell.X * image.Bounds.Width / bitmap.PixelSize.Width,
+            cell.Y * image.Bounds.Height / bitmap.PixelSize.Height), top)!.Value;
+        var left = Avalonia.Input.RawInputModifiers.LeftMouseButton;
+
+        top.MouseDown(at, Avalonia.Input.MouseButton.Left);
+        Pump(() => gesture.IsArmed);
+        Assert.True(gesture.IsArmed, "the component never named the pressed cell's file");
+        top.MouseMove(at + new Avalonia.Point(2, 0), left);
+        Assert.Empty(dragged);   // jitter is not a drag
+        top.MouseMove(at + new Avalonia.Point(9, 0), left);
+        top.MouseUp(at + new Avalonia.Point(9, 0), Avalonia.Input.MouseButton.Left);
+        Pump(() => false, iterations: 20);
+        Assert.Equal([seeded[2]], dragged);
+        Assert.Empty(rig.AppEnv.Launched);
+        Assert.True(flyout.IsOpen);
+
+        top.MouseDown(at, Avalonia.Input.MouseButton.Left);
+        top.MouseUp(at, Avalonia.Input.MouseButton.Left);
+        Pump(() => rig.AppEnv.Launched.Count > 0 && !flyout.IsOpen);
+        Assert.Equal(seeded[2], Assert.Single(rig.AppEnv.Launched));
+        Assert.False(flyout.IsOpen);
+        Assert.Single(dragged);
+        window.Close();
     }
 
     [AvaloniaFact]
