@@ -11,7 +11,8 @@ if (error is not null)
 
 try
 {
-    var result = await AutomationSocketClient.SendAsync(AutomationSocket.DefaultPath, args);
+    var result = await AutomationSocketClient.SendAsync(AutomationSocket.DefaultPath,
+        BevelCtlParser.WithAbsolutePaths(args, Environment.CurrentDirectory));
     if (result.Output.Length > 0)
     {
         if (result.ExitCode == ExitCodes.Ok) Console.WriteLine(result.Output);

@@ -76,6 +76,7 @@ public sealed class ShellAutomation : IShellAutomation
     {
         foreach (var item in items)
         {
+            await _vfs.ResolveAsync(item, ct);   // deleting what isn't there must not report success
             var mutator = await MutatorForAsync(item.Parent, ct);
             await mutator.DeleteAsync(item, toTrash: mode == DeleteMode.Trash, ct);
         }

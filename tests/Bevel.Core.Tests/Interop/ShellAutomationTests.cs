@@ -66,6 +66,10 @@ public sealed class ShellAutomationTests : IDisposable
         Assert.Single(Directory.GetFileSystemEntries(_trash));   // landed in the trash dir
     }
 
+    [Theory, InlineData(DeleteMode.Permanent), InlineData(DeleteMode.Trash)]
+    public Task Deleting_what_is_not_there_fails(DeleteMode mode) =>
+        Assert.ThrowsAsync<FileNotFoundException>(() => _auto.DeleteAsync(new[] { Path_("never.txt") }, mode, Ct));
+
     [Fact]
     public async Task Delete_permanent_removes_the_file()
     {

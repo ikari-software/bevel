@@ -213,6 +213,20 @@ public partial class TaskbarView : UserControl
 
     /// <summary>Respawn just the shell core — the targeted fix, and the one that repairs an unlinked
     /// core socket without disturbing open Filer windows.</summary>
+    /// <summary>Asks before an action that stops file operations which are still running. Tests replace it.</summary>
+    internal Func<string, string, Task<bool>> ConfirmStopping { get; set; } = (action, message) =>
+        new Bevel.UI.ConfirmDialog(action, message, action, destructive: true).ConfirmAsync(null);
+
+    /// <summary>Quitting, restarting and updating all close Filer, and with it any copy in progress.</summary>
+    internal Action? AfterCopying(string action, Action? run) => run is null ? null : async () =>
+    {
+        var running = _vm?.Model.Activity.Running.Length ?? 0;
+        if (running > 0 && !await ConfirmStopping(action,
+            (running == 1 ? "A file operation is still running." : $"{running} file operations are still running.") +
+            " If you go on now, some files may not be copied, moved or deleted.")) return;
+        run();
+    };
+
     private void OnRepairRestartCore(object? sender, RoutedEventArgs e) => _restartCore?.Invoke();
 
     /// <summary>Restart every shell process — the heavier fallback when a core respawn doesn't take.</summary>
@@ -252,11 +266,11 @@ public partial class TaskbarView : UserControl
         _iconProvider = iconProvider;
         _thumbnailProvider = thumbnailProvider;
         _tabProvider = tabProvider;
-        _quit = quit;
-        _restart = restart;
+        _quit = AfterCopying("Quit Bevel", quit);
+        _restart = AfterCopying("Restart Bevel", restart);
         _session = session;
         _queryUpdate = queryUpdate;   // bevel-ij3n
-        _applyUpdate = applyUpdate;   // bevel-ym0
+        _applyUpdate = AfterCopying("Update Bevel", applyUpdate);   // bevel-ym0
         _restartCore = restartCore;
         // Only offer a repair that can actually run: an unsupervised taskbar has no launcher to ask.
         if (RepairRestartCoreItem is not null) RepairRestartCoreItem.IsEnabled = restartCore is not null;
