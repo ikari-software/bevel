@@ -152,7 +152,8 @@ public sealed class StackComponent : IComponentChannel
         ComponentInstance instance,
         IAppEnvironment? appEnv,
         IIconProvider? icons,
-        IThumbnailProvider? thumbnails)
+        IThumbnailProvider? thumbnails,
+        Action<string>? openFolder = null)
     {
         ArgumentNullException.ThrowIfNull(instance);
         var folder = instance.Settings.GetValueOrDefault(StackComponentManifest.FolderSetting, "");
@@ -171,7 +172,7 @@ public sealed class StackComponent : IComponentChannel
         // other's cell images.
         var iconLoader = new IconLoader(icons);
         _viewModel = new StackViewModel(
-            folder, appEnv, iconLoader, new PreviewLoader(iconLoader, thumbnails));
+            folder, appEnv, iconLoader, new PreviewLoader(iconLoader, thumbnails), openFolder);
 
         _local = new LocalComponentChannel(_ => Project(), OnInput);
 

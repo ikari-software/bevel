@@ -40,6 +40,9 @@ public sealed class ComponentSlot
     /// component to content sizing (spec §4.2's one-greedy rule); reading <c>type.Sizing</c> here
     /// instead silently discarded that demotion and let two greedy components both lay out greedy.
     /// </param>
+    internal static ComponentSlot Local(ComponentInstance instance, Control control) =>
+        new(instance.InstanceId, instance.TypeId, inert: false, control);
+
     /// <param name="glyphSize">The bar's current task-icon size, from <c>BarGeometry.TaskIconSize</c>,
     /// so a glyph tracks the configured button size instead of a hardcoded 16.</param>
     /// <param name="surfaces">Where a declared <c>SurfacePrimitive</c> gets its real pixel region
@@ -175,7 +178,7 @@ public sealed class ComponentSlot
             // Visible, and themed — never a hardcoded colour. Bevel.Brush.ButtonShadow is the
             // existing sunken-edge token, so the placeholder reads as a recess in the bar.
             BorderThickness = new Avalonia.Thickness(1),
-            [!Border.BorderBrushProperty] = new DynamicResourceExtension("Bevel.Brush.ButtonShadow"),
+            [!Border.BorderBrushProperty] = new DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonShadow),
             [!Border.BackgroundProperty] = new DynamicResourceExtension("Bevel.Brush.TrayWell"),
             // Tab-reachable, so a keyboard user can discover the failure and read its tooltip.
             Focusable = true,

@@ -3,7 +3,6 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
 using Bevel.Pal.Abstractions;
-using Bevel.Pal.Windows;
 using Xunit;
 
 namespace Bevel.Pal.Windows.Tests;
@@ -28,6 +27,19 @@ public class WindowsWindowManagerTests
         Assert.Empty(await wm.EnumerateAsync());
     }
 
+    // bevel-wheq: the empty list above is "nothing to ask", not "no windows are open" — the seed-grade
+    // variant must say so (null), or the core would publish it as an authoritative empty WindowSnapshot.
+    // A disposed manager is the same on every platform.
+    [Fact]
+    public async Task Seed_reports_no_answer_when_there_is_no_window_source()
+    {
+        var wm = new WindowsWindowManager();
+        if (!OperatingSystem.IsWindows())
+            Assert.Null(await ((IWindowManager)wm).TrySeedWindowsAsync());
+        wm.Dispose();
+        Assert.Null(await ((IWindowManager)wm).TrySeedWindowsAsync());
+    }
+
     [Fact]
     public async Task Off_windows_every_action_is_an_inert_no_op()
     {
@@ -42,8 +54,10 @@ public class WindowsWindowManagerTests
         await wm.RestoreAsync(id);
         await wm.RestoreAndActivateAsync(id);
         await wm.CloseAsync(id);
+        await wm.ZoomAsync(id);
         await wm.RepositionAsync(id, new PalRect(0, 0, 100, 100));
         await wm.TerminateAppAsync("C:\\Windows\\notepad.exe", force: false);
+        await wm.HideAppAsync("C:\\Windows\\notepad.exe");
         Assert.Null(await wm.CaptureWindowAsync(id, 320, 240));
     }
 
@@ -104,8 +118,64 @@ public class WindowsWindowManagerTests
         await wm.MinimizeAsync(id);
         await wm.CloseAsync(id);
         await wm.RestoreAndActivateAsync(id);
+        await wm.ZoomAsync(id);
         Assert.Null(await wm.CaptureWindowAsync(id, 200, 200));
     }
+
+    // ── bevel-d2j9 review: the HideApp window-selection predicate ──────────
+
+    [Fact]
+    public void IsHideTarget_empty_bundle_id_matches_nothing_on_any_os()
+    {
+        // Portable fact: the empty check runs before any Win32 call, so this never touches user32 —
+        // a stray empty bundle id must never select every window on the desktop for minimize.
+        Assert.False(WindowsWindowManager.IsHideTarget(IntPtr.Zero, ""));
+        Assert.False(WindowsWindowManager.IsHideTarget(IntPtr.Zero, null));
+        Assert.False(WindowsWindowManager.IsHideTarget(new IntPtr(12345), ""));
+    }
+
+    [Fact]
+    public async Task HideAppAsync_empty_bundle_id_is_an_inert_no_op()
+    {
+        // Runs on every OS: the public guard no-ops on empty, exactly like off-Windows.
+        using var wm = new WindowsWindowManager();
+        await wm.HideAppAsync("");
+        await wm.HideAppAsync(null!);
+    }
+
+    [Fact]
+    public async Task Windows_hide_app_minimizes_the_apps_windows_via_the_predicate()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        if (!TryLaunchNotepad(out var proc, out var hwnd)) return;
+
+        using var wm = new WindowsWindowManager();
+        try
+        {
+            // Classic Win32 identity: the "bundle id" is the exe path, matched case-insensitively.
+            string? exePath = null;
+            try { exePath = proc.MainModule?.FileName; } catch { /* process already gone */ }
+            if (exePath is null) return;
+
+            Assert.True(WindowsWindowManager.IsHideTarget(hwnd, exePath));
+            Assert.True(WindowsWindowManager.IsHideTarget(hwnd, exePath.ToUpperInvariant()));
+            Assert.False(WindowsWindowManager.IsHideTarget(hwnd, @"C:\Windows\explorer.exe"));
+            Assert.False(WindowsWindowManager.IsHideTarget(hwnd, ""));
+
+            Assert.False(IsIconic(hwnd));
+            await wm.HideAppAsync(exePath);
+            await Task.Delay(300);
+            Assert.True(IsIconic(hwnd), "HideApp should have minimized every top-level window of the app");
+        }
+        finally
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
+            proc.Dispose();
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
 
     [Fact]
     public void NormalizeCaptureMax_treats_zero_as_the_240x160_hover_default()
@@ -161,6 +231,12 @@ public class WindowsWindowManagerTests
                 Assert.True(minimized.IsMinimized);
 
             await wm.RestoreAsync(id);
+
+            // Zoom (bevel-kpkx): restore-first, then SW_MAXIMIZE — a live window reports IsZoomed.
+            await wm.ZoomAsync(id);
+            await Task.Delay(200);
+            Assert.True(IsZoomed(hwnd), "ZoomAsync (SW_MAXIMIZE) should leave the window zoomed");
+
             await wm.CloseAsync(id);
         }
         finally
@@ -294,6 +370,9 @@ public class WindowsWindowManagerTests
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     private static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);

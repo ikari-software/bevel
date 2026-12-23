@@ -10,11 +10,28 @@ set -euo pipefail
 
 RID="${RID:-osx-arm64}"
 CONFIG="${CONFIG:-Release}"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-}"
 BUILD="${BUILD:-1}"
 CLEAN="${CLEAN:-1}"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+. "$ROOT/tools/sh/pinned-dotnet.sh"  # use the SDK global.json pins, not whatever dotnet is first on PATH
+[ -n "$VERSION" ] || VERSION="$("$ROOT/packaging/version.sh")"
+
+# Portability gate, up front (bevel-ka6c): the single-file apphost is stamped from the SDK's host pack,
+# and a Homebrew SDK's singlefilehost links /opt/homebrew/opt/brotli — the shipped binary would then
+# refuse to load on any Mac without Homebrew at that exact path (and hardened-runtime library validation
+# rejects the brew lib). pinned-dotnet.sh prefers a non-Homebrew SDK; if it had to fall back to one,
+# fail NOW, before minutes of publish, instead of at the otool gate after "Validating bundle".
+# NOTE: this env-flag gate is ADVISORY / best-effort — it trusts pinned-dotnet.sh's classification. The
+# AUTHORITATIVE portability gate is the otool link check after "Validating bundle" below, which inspects
+# the actual Mach-O files in the assembled bundle.
+if [ "${BEVEL_DOTNET_FROM_HOMEBREW:-0}" = "1" ]; then
+	echo "dotnet resolves to a Homebrew install ($(command -v dotnet)) — its apphost links /opt/homebrew brotli" >&2
+	echo "Install the official SDK from https://dotnet.microsoft.com/download (/usr/local/share/dotnet) and rebuild" >&2
+	exit 1
+fi
+
 OUT="${OUT:-$ROOT/dist}"
 APP="$OUT/Bevel.app"
 PKG="$ROOT/packaging/macos"
@@ -33,7 +50,8 @@ PKG="$ROOT/packaging/macos"
 PUBLISH_ARGS=(-c "$CONFIG" -r "$RID" --self-contained true -p:BevelPackaging=true
 	-p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
 	-p:PublishReadyToRun=true
-	-p:DebugType=none -p:DebugSymbols=false -v quiet)
+	-p:DebugType=none -p:DebugSymbols=false
+	-p:Version="$VERSION" -v quiet)
 
 # Clean-by-default (bevel-9pgv). A dist build once crash-looped the taskbar on
 # `XamlLoadException: No precompiled XAML found for Bevel.Taskbar.TaskbarView` and shipped a 0-byte
@@ -63,7 +81,7 @@ dotnet publish "$ROOT/src/Bevel.App/Bevel.App.csproj" "${PUBLISH_ARGS[@]}" -o "$
 # throws XamlLoadException at first paint. python3 comes with the Xcode CLT that `swift build` below
 # already requires.
 echo "==> Verifying Avalonia payloads in the single-file bundle"
-python3 "$PKG/verify-bundle.py" "$OUT/publish-app/Bevel.App"
+python3 "$ROOT/packaging/verify-bundle.py" "$OUT/publish-app/Bevel.App"
 
 echo "==> Publishing bevelctl"
 dotnet publish "$ROOT/src/bevelctl/bevelctl.csproj" "${PUBLISH_ARGS[@]}" -o "$OUT/publish-cli"
@@ -87,13 +105,19 @@ APP="$STAGE"
 # App payload → Contents/MacOS; the apphost is renamed to CFBundleExecutable (Bevel).
 cp -R "$OUT/publish-app/." "$APP/Contents/MacOS/"
 mv "$APP/Contents/MacOS/Bevel.App" "$APP/Contents/MacOS/Bevel"
+# PublishSingleFile still drops dependency .pdb next to the apphost when a referenced project
+# built with symbols (DebugType defaults); codesign then refuses the bundle ("code object is
+# not signed"). Strip them — they are not loadable and must never ship.
+find "$APP/Contents/MacOS" -type f \( -name '*.pdb' -o -name '*.xml' -o -name '*.deps.json' \) -delete
 # bevelctl ships alongside, on-PATH once the user symlinks it (see the cask/postinstall).
 cp "$OUT/publish-cli/bevelctl" "$APP/Contents/MacOS/bevelctl"
 
 # The Swift helper (window + tray enumeration via AX / CGWindowList / ScreenCaptureKit) → Contents/MacOS.
 # WITHOUT this the shipped app can't enumerate windows or the tray at all — ResolveHelperBinary finds no
-# BevelHelper, the helper never launches, and the taskbar stays empty regardless of TCC grants. It's a
-# distinct binary that needs its OWN Accessibility + Screen Recording grants, keyed to its signature.
+# BevelHelper, the helper never launches, and the taskbar stays empty regardless of TCC grants. It's
+# a distinct signed binary. Accessibility trust follows the Bevel app that launches it (grant Bevel,
+# or on macOS 27.3+ grant Bevel in System & App Protection Override); Screen Recording is checked
+# separately by the helper's non-prompting preflight.
 echo "==> Building + bundling BevelHelper ($CONFIG)"
 swift build --package-path "$ROOT/native/helper-macos" --configuration release
 cp "$ROOT/native/helper-macos/.build/release/BevelHelper" "$APP/Contents/MacOS/BevelHelper"
@@ -102,13 +126,34 @@ cp "$ROOT/native/helper-macos/.build/release/BevelHelper" "$APP/Contents/MacOS/B
 sed -e "s/__VERSION__/$VERSION/g" -e "s/__BUILD__/$BUILD/g" \
 	"$PKG/Info.plist" > "$APP/Contents/Info.plist"
 cp "$ROOT/src/Bevel.App/Bevel.sdef" "$APP/Contents/Resources/Bevel.sdef"
-[ -f "$PKG/Bevel.icns" ] && cp "$PKG/Bevel.icns" "$APP/Contents/Resources/Bevel.icns" || true
+# The half-dead-shell recovery script ships IN the bundle so the launcher's stand-down dialog can name a
+# real path for installed users (bevel-9790). Resources are sealed by the bundle signature; keep it +x.
+cp "$PKG/bevel-recover.sh" "$APP/Contents/Resources/bevel-recover.sh"
+chmod +x "$APP/Contents/Resources/bevel-recover.sh"
+[ -f "$ROOT/branding/bevel.icns" ] && cp "$ROOT/branding/bevel.icns" "$APP/Contents/Resources/Bevel.icns" || true
 
 echo "==> Validating bundle"
 plutil -lint "$APP/Contents/Info.plist"
 test -x "$APP/Contents/MacOS/Bevel"
 test -x "$APP/Contents/MacOS/BevelHelper"
 test -f "$APP/Contents/Resources/Bevel.sdef"
+test -x "$APP/Contents/Resources/bevel-recover.sh"
+
+# Portability gate (bevel-ka6c, AUTHORITATIVE): every Mach-O in the bundle must link only system
+# dylibs (/usr/lib, /System) or bundle-relative install names. A link into /opt/homebrew (e.g. the
+# Homebrew-SDK apphost pulling in brotli) makes the signed build refuse to run on a Mac without
+# Homebrew. Gate, do not bundle: building with the official SDK (/usr/local/share/dotnet) is the fix,
+# and this stops a regression from shipping. RECURSIVE over the whole Contents tree (not just MacOS/):
+# nested binaries must pass too. Bundle-relative install names are allowlisted — @rpath,
+# @executable_path, and @loader_path (dylibs shipped inside Contents reference each other via
+# @loader_path, so it belongs alongside @rpath/@executable_path).
+while IFS= read -r -d '' f; do
+	file -b "$f" | grep -q "Mach-O" || continue
+	if otool -L "$f" | tail -n +2 | awk '{print $1}' | grep '^/' | grep -Ev '^(/usr/lib/|/System/)'; then
+		echo "non-system dylib linked by $f — build with the official SDK (/usr/local/share/dotnet), not Homebrew" >&2
+		exit 1
+	fi
+done < <(find "$APP/Contents" -type f -print0)
 
 # Keep the repo's build output OUT of Spotlight/Launchpad so it doesn't shadow the canonical
 # /Applications/Bevel.app in the "Bevel" app list (bevel-5yx5). A .metadata_never_index marker in

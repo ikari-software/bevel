@@ -29,7 +29,6 @@ public sealed class UdsMessageClient : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<byte[]>> _pending = new();
 
-    private Socket? _socket;
     private NetworkStream? _stream;
     private CancellationTokenSource? _receiveCts;
     private Task? _receiveLoop;
@@ -103,8 +102,7 @@ public sealed class UdsMessageClient : IAsyncDisposable
             throw;
         }
 
-        _socket = socket;
-        _stream = stream;
+        _stream = stream;   // owns the socket (ownsSocket: true)
         _receiveCts = new CancellationTokenSource();
         _receiveLoop = ReceiveLoopAsync(_stream, _receiveCts.Token);
     }
@@ -239,13 +237,11 @@ public sealed class UdsMessageClient : IAsyncDisposable
         }
 
         _stream?.Dispose();
-        _socket?.Dispose();
         FailAllPending(new IOException("Client reset."));
 
         _receiveCts = null;
         _receiveLoop = null;
         _stream = null;
-        _socket = null;
     }
 
     public async ValueTask DisposeAsync()

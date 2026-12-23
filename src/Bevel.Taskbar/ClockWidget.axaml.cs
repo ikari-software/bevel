@@ -1,16 +1,17 @@
-using System;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Input;
 using Avalonia.Threading;
+using Avalonia.Input;
+using Avalonia.Automation;
+using Avalonia.VisualTree;
 
 namespace Bevel.Taskbar;
 
 /// <summary>
 /// Taskbar clock widget. Displays current time in HH:mm format (12/24h per OS locale),
 /// with a long-date tooltip on hover. Updates on minute boundaries per R-CL-1's
-/// ≤1 wake/min budget. Double-click deep-links to system date/time settings.
+/// ≤1 wake/min budget. Click opens the calendar. The context menu opens date/time settings.
 /// </summary>
 public partial class ClockWidget : UserControl
 {
@@ -18,10 +19,12 @@ public partial class ClockWidget : UserControl
 
     // Display settings (bevel-cust.clock). Defaults mirror the original hardcoded "HH:mm" behaviour,
     // so an un-Configure'd widget (XAML previewer, tests) renders exactly as before.
-    private bool _show = true;
     private bool _h24 = true;
     private bool _seconds;
     private bool _showDate;
+
+    /// <summary>Test-only seam: counts Configure calls for LiveApplyDiffTests (bevel-5dn).</summary>
+    public int ConfigureCount { get; private set; }
 
     public ClockWidget()
     {
@@ -37,21 +40,72 @@ public partial class ClockWidget : UserControl
 
         UpdateTime();
 
-        // Double-click (or right-click → Adjust Date & Time) deep-links to System Settings.
-        Tapped += (_, _) => OpenDateTimeSettings();
+        Focusable = true;
+        AutomationProperties.SetName(this, "Clock and calendar");
+        Tapped += (_, e) => { ToggleCalendar(); e.Handled = true; };
+        KeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Enter or Key.Space)) return;
+            ToggleCalendar(true);
+            e.Handled = true;
+        };
+    }
+
+    private TaskbarFlyout? _calendar;
+    private ClockCalendar? _grid;
+    private TimeZoneInfo[] _zones = [];
+    private int _zoneVersion;
+    internal async void ConfigureZones(string[] ids)
+    {
+        int generation = ++_zoneVersion;
+        var resolved = ids.Length == 0 ? [] : await Task.Run(() =>
+        {
+            var zones = new List<TimeZoneInfo>();
+            foreach (var id in ids.Distinct().Take(2))
+            {
+                try { zones.Add(TimeZoneInfo.FindSystemTimeZoneById(id)); }
+                catch (Exception ex) when (ex is TimeZoneNotFoundException or InvalidTimeZoneException
+                    or ArgumentException or System.Security.SecurityException) { }
+            }
+            return zones.ToArray();
+        });
+        if (_zoneVersion != generation) return;
+        _zones = resolved;
+        UpdateTime();
+    }
+    internal bool CalendarOpen => _calendar?.IsOpen == true;
+
+    internal void ToggleCalendar(bool keyboard = false)
+    {
+        if (_calendar != null) { _calendar.Hide(); return; }
+        if (TopLevel.GetTopLevel(this) == null) return;
+        var calendar = new ClockCalendar(() => Time.GetLocalNow().DateTime, () =>
+        {
+            _calendar?.Hide();
+            OpenDateTimeSettings();
+        });
+        _grid = calendar;
+        UpdateTime();
+        _calendar = new TaskbarFlyout(calendar, calendar.FocusDay);
+        _calendar.Closed += () => { _calendar = null; _grid = null; };
+        _calendar.Show(this, keyboard);
     }
 
     private void OnAdjustDateTime(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => OpenDateTimeSettings();
 
     private static void OpenDateTimeSettings()
     {
-        if (OperatingSystem.IsMacOS())
-            Process.Start(new ProcessStartInfo
+        _ = Task.Run(() =>
+        {
+            try
             {
-                FileName = "open",
-                Arguments = "x-apple.systempreferences:com.apple.preference.datetime",
-                UseShellExecute = true,
-            });
+                if (OperatingSystem.IsMacOS())
+                    Process.Start("open", "x-apple.systempreferences:com.apple.preference.datetime")?.Dispose();
+                else if (OperatingSystem.IsWindows())
+                    Process.Start(new ProcessStartInfo("ms-settings:dateandtime") { UseShellExecute = true })?.Dispose();
+            }
+            catch (Exception ex) { TaskbarLog.Swallowed("Open date and time", ex); }
+        });
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -71,29 +125,49 @@ public partial class ClockWidget : UserControl
     /// running taskbar's clock reformats immediately.</summary>
     public void Configure(bool show, bool h24, bool seconds, bool showDate)
     {
-        _show = show;
         _h24 = h24;
         _seconds = seconds;
         _showDate = showDate;
+        if (!show) _calendar?.Hide();
         IsVisible = show;
         UpdateTime();
         if (_timer is not null) StartTimer();   // re-arm at the new cadence if already running
+        ConfigureCount++;   // bevel-5dn: test-only counter
     }
 
     private void StartTimer()
     {
         StopTimer();
+        UpdateTime();   // catch the initial render
+        _timer = new DispatcherTimer(DispatcherPriority.Background);
+        _timer.Tick += OnTimerTick;
+        ArmToNextBoundary();
+    }
 
-        // Tick every second only when seconds are displayed; otherwise the classic ≤1 wake/min budget
-        // (R-CL-1) holds. DispatcherTimer already fires on wall-clock intervals — good enough here; we
-        // don't chase sub-second boundary alignment.
-        var interval = _seconds ? TimeSpan.FromSeconds(1) : TimeSpan.FromMinutes(1);
-        _timer = new DispatcherTimer(interval, DispatcherPriority.Background, OnTimerTick);
-
-        // First tick: update now to catch the initial render.
-        UpdateTime();
+    /// <summary>bevel-dfv7: a fixed 1-minute interval ticks at whatever second the timer happened to
+    /// start, so the clock showed the previous minute for up to ~59s. Instead re-arm a one-shot to the
+    /// next whole minute (or second, when seconds are shown) EVERY tick. Re-deriving from the clock each
+    /// time also self-heals drift and a sleep/wake or clock change — the next tick lands on the next
+    /// real boundary, never on a stale cadence. Still one wake per minute (R-CL-1).</summary>
+    private void ArmToNextBoundary()
+    {
+        if (_timer is null) return;
+        _timer.Stop();
+        _timer.Interval = DelayToNextBoundary(Time.GetLocalNow(), _seconds);
         _timer.Start();
     }
+
+    /// <summary>Time from <paramref name="now"/> to the next whole minute (or second), plus a small
+    /// margin so the tick lands just AFTER the boundary — a timer firing a hair early would otherwise
+    /// render the old minute and wait a full period again. Pure — unit-tested.</summary>
+    internal static TimeSpan DelayToNextBoundary(DateTimeOffset now, bool seconds)
+    {
+        var period = seconds ? TimeSpan.TicksPerSecond : TimeSpan.TicksPerMinute;
+        var intoPeriod = now.Ticks % period;
+        return TimeSpan.FromTicks(period - intoPeriod) + BoundaryMargin;
+    }
+
+    internal static readonly TimeSpan BoundaryMargin = TimeSpan.FromMilliseconds(20);
 
     /// <summary>The .NET format string for the given 12/24h + seconds settings (pure — unit-tested).</summary>
     internal static string TimeFormat(bool h24, bool seconds)
@@ -113,6 +187,7 @@ public partial class ClockWidget : UserControl
     private void OnTimerTick(object? sender, EventArgs e)
     {
         UpdateTime();
+        ArmToNextBoundary();
     }
 
     /// <summary>
@@ -142,13 +217,17 @@ public partial class ClockWidget : UserControl
 
     private void UpdateTime()
     {
-        var now = Time.GetLocalNow().DateTime;
+        var instant = Time.GetLocalNow();
+        var now = instant.DateTime;
         var time = now.ToString(TimeFormat(_h24, _seconds));
         var date = now.ToString("ddd d MMM");
         var stacked = _showDate && _rows > 1;                 // second line only when there's vertical room
         TimeDisplay.Text = _showDate && !stacked ? $"{time}   {date}" : time;
         DateDisplay.Text = date;
         DateDisplay.IsVisible = stacked;
-        ToolTip.SetTip(TimeDisplay, now.ToLongDateString());
+        var extra = _zones.Length == 0 ? "" : ClockCalendar.ZoneText(instant, _zones, _h24,
+            System.Globalization.CultureInfo.CurrentCulture);
+        _grid?.Refresh(extra);
+        ToolTip.SetTip(TimeDisplay, now.ToLongDateString() + (extra.Length == 0 ? "" : Environment.NewLine + extra));
     }
 }

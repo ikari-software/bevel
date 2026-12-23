@@ -12,12 +12,122 @@ import Darwin
 ///
 /// Everything here is best-effort and side-effect free unless named `focusWindow` / `switchToSpace`.
 enum SkyLight {
+    /// `CGSSpaceType` for a Space created by native fullscreen (0 = user, 2 = system/dashboard).
+    /// Undocumented like the rest of SkyLight; a wrong value here only ever costs the fullscreen
+    /// distinction, which fails closed.
+    private static let kCGSSpaceFullScreen = 4
+    private static let kCGSSpaceUser = 0
+    private static let kCGSSpaceSystem = 2
+
+    /// One Mission Control Space, as the task-button "Move to Space" menu needs it (bevel-44vg).
+    struct ManagedSpace: Equatable {
+        let id: Int
+        /// `CGSSpaceType`: 0 = user ("Desktop"), 2 = system/dashboard, 4 = native fullscreen.
+        let type: Int
+        /// Best-effort label — WindowServer's own name when present, else a synthesized one.
+        let name: String
+        /// CGDisplay UUID of the display this Space lives on ("" when unknown).
+        let displayUUID: String
+        /// True when that display is currently showing this Space.
+        let isCurrent: Bool
+    }
+
+    /// Pure parse of a `CGSCopyManagedDisplaySpaces` answer into menu-ready Spaces. Split from the
+    /// dlsym call so the labeling rules are unit-testable without a WindowServer (bevel-44vg).
+    ///
+    /// User Spaces carry no name in the CGS answer, so they are labeled "Desktop N" by their
+    /// id64 rank within the display (Mission Control numbers Desktops by creation order, which
+    /// id64 order approximates); fullscreen/system Spaces get a kind label. A display's
+    /// "Current Space" marks `isCurrent`.
+    ///
+    /// bevel-44vg review: mirrored displays list the SAME Space id once per display, so parsed
+    /// Spaces are deduped by id; a synthesized rank never collides with a real id rank (fallback
+    /// ranks start past the user-id list); "Current Space" also honors the ManagedSpaceID
+    /// fallback; and duplicate labels are disambiguated with the display UUID.
+    static func parseManagedSpaces(_ displays: [[String: Any]]) -> [ManagedSpace] {
+        var out: [ManagedSpace] = []
+        var seenIDs: Set<Int> = []
+        for display in displays {
+            let uuid = display["Display Identifier"] as? String ?? ""
+            let currentDict = display["Current Space"] as? [String: Any]
+            let currentID = (currentDict?["id64"] as? Int) ?? (currentDict?["ManagedSpaceID"] as? Int)
+            let spaces = display["Spaces"] as? [[String: Any]] ?? []
+            let userIDs = spaces
+                .filter { ($0["type"] as? Int) == kCGSSpaceUser }
+                .compactMap { $0["id64"] as? Int }
+                .sorted()
+            var desktopRank = 0
+            for space in spaces {
+                guard let id = (space["id64"] as? Int) ?? (space["ManagedSpaceID"] as? Int) else { continue }
+                if !seenIDs.insert(id).inserted { continue }   // mirrored display: same Space id again
+                let type = space["type"] as? Int ?? -1
+                let name: String
+                if let own = (space["name"] as? String) ?? (space["Name"] as? String), !own.isEmpty {
+                    name = own
+                } else if type == kCGSSpaceUser {
+                    if let idx = userIDs.firstIndex(of: id) {
+                        name = "Desktop \(idx + 1)"
+                    } else {
+                        // Fallback rank starts PAST the real id ranks so it can never collide
+                        // with another Desktop's number.
+                        name = "Desktop \(userIDs.count + desktopRank + 1)"
+                        desktopRank += 1
+                    }
+                } else if type == kCGSSpaceFullScreen {
+                    name = "Fullscreen"
+                } else if type == kCGSSpaceSystem {
+                    name = "System"
+                } else {
+                    name = "Space \(id)"
+                }
+                out.append(ManagedSpace(
+                    id: id, type: type, name: name,
+                    displayUUID: uuid, isCurrent: currentID == id))
+            }
+        }
+        // Two displays can both carry a "Desktop 1" — disambiguate duplicate labels with the
+        // display UUID so the menu rows stay distinguishable.
+        var labelCounts: [String: Int] = [:]
+        for space in out { labelCounts[space.name, default: 0] += 1 }
+        return out.map { space in
+            guard (labelCounts[space.name] ?? 0) > 1, !space.displayUUID.isEmpty else { return space }
+            return ManagedSpace(
+                id: space.id, type: space.type,
+                name: "\(space.name) (\(space.displayUUID))",
+                displayUUID: space.displayUUID, isCurrent: space.isCurrent)
+        }
+    }
+
+    /// Every Space on every display (empty when the symbols are unavailable).
+    static func managedSpaces() -> [ManagedSpace] {
+        guard let copy = symbols.copyManagedDisplaySpaces,
+              let displays = copy(symbols.connection)?.takeRetainedValue() as? [[String: Any]]
+        else { return [] }
+        return parseManagedSpaces(displays)
+    }
+
+    /// Move `window` onto the Space `spaceID` (bevel-44vg SPIKE): `CGSMoveWindowsToManagedSpace` —
+    /// the same private verb yabai-class tools use. Unlike `switchToSpace` (which only changes what
+    /// a display SHOWS), this re-parents the window itself: it leaves its current Space and appears
+    /// on the target one, on every display that shows it. No entitlement is involved — SkyLight is
+    /// a private framework reached by dlsym, so a symbol rename in an OS update degrades this to
+    /// `false` (window untouched) instead of crashing the helper.
+    ///
+    /// Returns false when the symbol is missing or the call fails; never throws.
+    @discardableResult
+    static func moveWindowToSpace(cgID: CGWindowID, spaceID: Int) -> Bool {
+        guard let move = symbols.moveWindowsToManagedSpace else { return false }
+        var window = cgID
+        return move(symbols.connection, &window, 1, UInt64(spaceID)) == .success
+    }
+
     private typealias MainConnection = @convention(c) () -> Int32
     private typealias CopySpacesForWindows = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
     private typealias CopyManagedDisplaySpaces = @convention(c) (Int32) -> Unmanaged<CFArray>?
     private typealias ShowSpaces = @convention(c) (Int32, CFArray) -> Void
     private typealias HideSpaces = @convention(c) (Int32, CFArray) -> Void
     private typealias SetCurrentSpace = @convention(c) (Int32, CFString, UInt64) -> Void
+    private typealias MoveWindowsToManagedSpace = @convention(c) (Int32, UnsafePointer<CGWindowID>?, Int32, UInt64) -> CGError
     private typealias SpaceSetFrontPSN = @convention(c) (Int32, UInt64, ProcessSerialNumber) -> CGError
     private typealias SetFrontProcess = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, CGWindowID, UInt32) -> CGError
     private typealias PostEventRecord = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<UInt8>) -> CGError
@@ -30,6 +140,7 @@ enum SkyLight {
         let showSpaces: ShowSpaces?
         let hideSpaces: HideSpaces?
         let setCurrentSpace: SetCurrentSpace?
+        let moveWindowsToManagedSpace: MoveWindowsToManagedSpace?
         let spaceSetFrontPSN: SpaceSetFrontPSN?
         let setFrontProcess: SetFrontProcess?
         let postEventRecord: PostEventRecord?
@@ -49,6 +160,7 @@ enum SkyLight {
                 showSpaces: sym(sky, "CGSShowSpaces", as: ShowSpaces.self),
                 hideSpaces: sym(sky, "CGSHideSpaces", as: HideSpaces.self),
                 setCurrentSpace: sym(sky, "CGSManagedDisplaySetCurrentSpace", as: SetCurrentSpace.self),
+                moveWindowsToManagedSpace: sym(sky, "CGSMoveWindowsToManagedSpace", as: MoveWindowsToManagedSpace.self),
                 spaceSetFrontPSN: sym(sky, "SLSSpaceSetFrontPSN", as: SpaceSetFrontPSN.self),
                 setFrontProcess: sym(sky, "_SLPSSetFrontProcessWithOptions", as: SetFrontProcess.self),
                 postEventRecord: sym(sky, "SLPSPostEventRecordTo", as: PostEventRecord.self),
@@ -71,10 +183,39 @@ enum SkyLight {
         return Set(displays.compactMap { ($0["Current Space"] as? [String: Any])?["id64"] as? Int })
     }
 
+    /// Every Space of kind FULLSCREEN, across all displays (empty when unavailable).
+    ///
+    /// A native-fullscreen window does not merely fill the screen — macOS gives it a dedicated Space
+    /// whose `type` is `kCGSSpaceFullScreen`. That is the only reliable way to tell it apart from a
+    /// zoomed/maximized window, which stays on the user's Space, and it needs no AX at all, so it
+    /// works for apps that expose no AX tree. Empty on a dlsym miss, which makes "is this fullscreen?"
+    /// answer false everywhere — the conservative direction.
+    static func fullscreenSpaceIDs() -> Set<Int> {
+        guard let copy = symbols.copyManagedDisplaySpaces,
+              let displays = copy(symbols.connection)?.takeRetainedValue() as? [[String: Any]]
+        else { return [] }
+        var out: Set<Int> = []
+        for display in displays {
+            guard let spaces = display["Spaces"] as? [[String: Any]] else { continue }
+            for space in spaces where (space["type"] as? Int) == kCGSSpaceFullScreen {
+                if let id = space["id64"] as? Int { out.insert(id) }
+            }
+        }
+        return out
+    }
+
     /// Every Space `window` belongs to (`[]` = unknown). 0x7 = all space kinds (user, fullscreen, system).
     static func spaceIDs(ofWindow window: CGWindowID) -> [Int] {
-        guard let copy = symbols.copySpacesForWindows else { return [] }
-        return (copy(symbols.connection, 0x7, [window] as CFArray)?.takeRetainedValue() as? [Int]) ?? []
+        knownSpaceIDs(ofWindow: window) ?? []
+    }
+
+    /// Like `spaceIDs(ofWindow:)`, but keeps "unknown" (missing symbol, failed call → nil) apart from
+    /// "known to be on no Space" (→ []). Only the latter identifies an ordered-out window.
+    static func knownSpaceIDs(ofWindow window: CGWindowID) -> [Int]? {
+        guard let copy = symbols.copySpacesForWindows,
+              let spaces = copy(symbols.connection, 0x7, [window] as CFArray)?.takeRetainedValue()
+        else { return nil }
+        return spaces as? [Int]
     }
 
     /// Make `cgID` THE key window of `pid`.
@@ -257,20 +398,6 @@ enum SkyLight {
         }
     }
 
-    @discardableResult
-    private static func postClick(atCocoa cocoa: CGPoint) -> Bool {
-        let quartz = quartzPoint(fromCocoa: cocoa)
-        let src = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown,
-                                 mouseCursorPosition: quartz, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp,
-                               mouseCursorPosition: quartz, mouseButton: .left)
-        else { return false }
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        return true
-    }
-
     /// Pin `pid` as the front process on a single Space without clobbering other Spaces' front
     /// memory (alt-tab / yabai `SLSSpaceSetFrontPSN` — needed when an app owns several fullscreen
     /// Spaces on one display so a sibling session does not steal focus after the switch).
@@ -298,22 +425,74 @@ enum SkyLight {
 /// tombstone stays on the Space it died on, which is on screen or was just left).
 struct SpaceContext {
     let current: Set<Int>
-    private let spacesOf: (CGWindowID) -> [Int]
+    /// Spaces of kind fullscreen. Empty when unavailable, which makes every
+    /// `isOnFullscreenSpace` answer false.
+    let fullscreen: Set<Int>
+    /// nil = unknown (SkyLight unavailable or the call failed); [] = known to be on no Space.
+    private let spacesOf: (CGWindowID) -> [Int]?
 
-    init(current: Set<Int>, spacesOf: @escaping (CGWindowID) -> [Int]) {
+    init(current: Set<Int>, fullscreen: Set<Int> = [], spacesOf: @escaping (CGWindowID) -> [Int]?) {
         self.current = current
+        self.fullscreen = fullscreen
         self.spacesOf = spacesOf
     }
 
     static func capture() -> SpaceContext {
-        SpaceContext(current: SkyLight.currentSpaceIDs(), spacesOf: SkyLight.spaceIDs(ofWindow:))
+        SpaceContext(
+            current: SkyLight.currentSpaceIDs(),
+            fullscreen: SkyLight.fullscreenSpaceIDs(),
+            spacesOf: SkyLight.knownSpaceIDs(ofWindow:)
+        )
+    }
+
+    /// True only when the window is known to sit on a fullscreen Space. Unknown never claims
+    /// fullscreen: a false positive here would make the shell ignore an ordinary window that really
+    /// is covering its chrome, which is the bug this flag exists to prevent, inverted.
+    func isOnFullscreenSpace(_ window: CGWindowID) -> Bool {
+        isOnFullscreenSpace(spaces: spaceIDs(of: window))
     }
 
     /// True only when the window's Spaces are KNOWN and none of them is showing. Unknown (missing
     /// SkyLight symbols, empty answer) never claims "other Space": that would keep every ghost.
     func isOnOtherSpace(_ window: CGWindowID) -> Bool {
+        isOnOtherSpace(spaces: spaceIDs(of: window))
+    }
+
+    /// The Spaces a window belongs to. Exposed so a caller needing BOTH predicates pays for one
+    /// WindowServer round trip instead of two — `CGSCopySpacesForWindows` is per-window, and the
+    /// snapshot pass evaluates this for every admitted window.
+    func spaceIDs(of window: CGWindowID) -> [Int] { spacesOf(window) ?? [] }
+
+    /// True only when the window is KNOWN to be on no Space at all — WindowServer has it but it was
+    /// never placed (an Electron `BrowserWindow` created `show: false`, any ordered-out window).
+    /// That is not a hidden app's window: Cmd-H and minimize both keep the window's Space (measured
+    /// 2026-11-18, Calculator: visible/hidden/minimized all report [1]; Beeper's hidden 400x300
+    /// window reports []). Unknown never claims it — otherwise a SkyLight miss would drop every
+    /// hidden app's buttons (bevel-0mur).
+    func isOnNoSpace(_ window: CGWindowID) -> Bool {
+        isOnNoSpace(spaces: spacesOf(window))
+    }
+
+    /// The window's Spaces, or nil when UNKNOWN (SkyLight miss) — the nil/[] distinction is what
+    /// keeps `isOnNoSpace` from claiming "no Space" on a lookup failure.
+    func knownSpaceIDs(of window: CGWindowID) -> [Int]? { spacesOf(window) }
+
+    /// `isOnNoSpace` against an already-fetched Space list, so a caller needing both Space
+    /// predicates pays one WindowServer round trip instead of two.
+    func isOnNoSpace(spaces: [Int]?) -> Bool {
+        guard !current.isEmpty, let spaces = spaces else { return false }
+        return spaces.isEmpty
+    }
+
+    /// `isOnOtherSpace` against an already-fetched Space list.
+    func isOnOtherSpace(spaces: [Int]) -> Bool {
         guard !current.isEmpty else { return false }
-        let spaces = spacesOf(window)
         return !spaces.isEmpty && current.isDisjoint(with: spaces)
+    }
+
+    /// `isOnFullscreenSpace` against an already-fetched Space list.
+    func isOnFullscreenSpace(spaces: [Int]) -> Bool {
+        guard !fullscreen.isEmpty else { return false }
+        return !fullscreen.isDisjoint(with: spaces)
     }
 }

@@ -180,8 +180,13 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
     {
         // SPI_SETWORKAREA takes a RECT* in pvParam; the OS applies it to the monitor containing the rect.
         // SPIF_SENDCHANGE is required when we have just hidden Filer's bar (bevel-h0sr): without the
-        // broadcast, windows (and Avalonia's Screen list) keep the old rcWork inset and Bevel stays
-        // parked above an empty native-taskbar-sized strip.
+        // broadcast, windows keep the old rcWork inset and Bevel stays parked above an empty
+        // native-taskbar-sized strip.
+        //
+        // The broadcast is WM_SETTINGCHANGE and Avalonia does NOT re-read screens for it (its Win32
+        // backend only does that on WM_DISPLAYCHANGE) — a taskbar window converts the one into the
+        // other for its own process (WindowsScreenRefresh, bevel-897a). Do not describe the broadcast
+        // alone as refreshing Avalonia: it does not.
         var handle = GCHandle.Alloc(rect, GCHandleType.Pinned);
         try
         {
@@ -549,6 +554,14 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 if (trays.Count == 0) return;
 
                 _priorVisible ??= trays.Exists(IsWindowVisible);
+                _priorAppBarState ??= GetAppBarState();
+                if (!_claimed && !WriteMarker(_priorVisible.Value, _priorAppBarState ?? 0))
+                {
+                    _priorVisible = null;
+                    _priorAppBarState = null;
+                    return;
+                }
+                _claimed = true;
                 foreach (var hwnd in trays)
                     ShowWindow(hwnd, SW_HIDE);
 
@@ -566,11 +579,8 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 // global, user-visible setting, so the PRIOR state is captured and restored on release
                 // and on crash-heal, exactly like the bar's visibility. It is also invisible to the user
                 // while we hold the claim, since Shell_TrayWnd is hidden anyway.
-                _priorAppBarState ??= GetAppBarState();
                 SetAppBarState(ABS_AUTOHIDE);
 
-                _claimed = true;
-                WriteMarker(_priorVisible ?? true, _priorAppBarState ?? 0);
                 // Now that nothing is re-asserting it, drop any leftover AppBar inset so our bar can sit
                 // on the physical bottom.
                 _desktop?.ResetWorkAreasToFull();
@@ -579,7 +589,9 @@ public sealed class WindowsDockController : IDockController, IDisposable
                 // carries the OLD inset — and whoever cached that (Avalonia caches the work area and
                 // clamps every popup to it) keeps clamping to a rect that no longer exists. Measured:
                 // the Start menu's bottom stuck on the stale 1392 while the bar sat at 1410, an 18px
-                // gap that persisted even though the live work area had become the full 1440.
+                // gap. The taskbar's WndProc hook (WindowsScreenRefresh, bevel-897a) is what turns
+                // the later, truthful broadcast into a screen refresh; without it this second
+                // reassertion is invisible to Avalonia as well.
                 ReassertWorkAreaWhenExplorerReleases();
             }
             else
@@ -658,15 +670,18 @@ public sealed class WindowsDockController : IDockController, IDisposable
         return null;
     }
 
-    private static void WriteMarker(bool priorVisible, int priorAppBarState)
+    private static bool WriteMarker(bool priorVisible, int priorAppBarState)
     {
         try
         {
             Directory.CreateDirectory(MarkerDir);
-            File.WriteAllText(MarkerFile,
+            string temporary = MarkerFile + ".tmp";
+            File.WriteAllText(temporary,
                 $"{{\"priorVisible\":{(priorVisible ? "true" : "false")},\"priorAppBarState\":{priorAppBarState}}}");
+            File.Move(temporary, MarkerFile, overwrite: true);
+            return true;
         }
-        catch { /* best-effort */ }
+        catch { return false; }
     }
 
     /// <summary>The native taskbar's ABM_GETSTATE flags as they were before we claimed the edge, from
@@ -700,7 +715,9 @@ public sealed class WindowsDockController : IDockController, IDisposable
     /// schedule. Anything we broadcast before it complies republishes the stale inset, so this polls
     /// the live <c>rcWork</c> against <c>rcMonitor</c> and only then calls
     /// <see cref="WindowsDesktopEnvironment.ResetWorkAreasToFull"/> again — same value, but this time
-    /// the SPIF_SENDCHANGE carries the TRUTH, which is what makes cached-work-area consumers refresh.
+    /// the SPIF_SENDCHANGE carries the TRUTH. That last broadcast is what the taskbar's WndProc hook
+    /// turns into the WM_DISPLAYCHANGE Avalonia re-reads screens for (<c>WindowsScreenRefresh</c>,
+    /// bevel-897a); the broadcast on its own changes nothing for cached-work-area consumers.
     ///
     /// Bounded and fire-and-forget: a shell must not block startup on Explorer, and if Explorer never
     /// releases, the worst case is the pre-existing gap rather than a hang.

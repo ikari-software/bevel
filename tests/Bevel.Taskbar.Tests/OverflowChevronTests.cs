@@ -1,11 +1,11 @@
-using Avalonia;
+using Avalonia.Input;
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -17,6 +17,52 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public class OverflowChevronTests
 {
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Bottom)]
+    [InlineData(TaskbarEdge.Right)]
+    public void Navigation_is_focusable_without_covering_the_last_task_and_leaves_when_items_fit(TaskbarEdge edge)
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var wm = new StubWm();
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
+        {
+            TaskbarButtonWidth = 140, TaskbarButtonWidthMode = TaskbarButtonWidthMode.Fixed,
+            TaskbarEdge = edge, TaskbarAlignment = TaskbarAlignment.Center, TaskbarShowOverview = true
+        }));
+        var display = new TaskbarDisplay(new(0, 0, 792, 500), new(0, 0, 792, 500), 1);
+        var host = new TaskbarWindow(secondary: display) { Content = view };
+        for (int i = 0; i < 32; i++)
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("w" + i), "Window " + i,
+                "App", false, false, default), wm) { Width = 140, Opacity = 1 });
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var scroller = view.FindControl<ScrollViewer>("WindowButtonScroller")!;
+            var list = view.FindControl<Button>("OverflowList")!;
+            Assert.True(list.IsVisible);
+            if (edge == TaskbarEdge.Bottom)
+                Assert.True(scroller.Bounds.Right <= list.Bounds.X);
+            else Assert.True(scroller.Bounds.Bottom <= list.Bounds.Y);
+            view.BeginKeyboard();
+            view.RaiseEvent(new KeyEventArgs { Key = Key.Tab, RoutedEvent = InputElement.KeyDownEvent });
+            Assert.True(list.IsFocused);
+            list.RaiseEvent(new KeyEventArgs { Key = Key.Tab, RoutedEvent = InputElement.KeyDownEvent });
+            Assert.True(view.FindControl<Button>("WindowOverviewButton")!.IsFocused);
+            view.EndKeyboard();
+            view.BeginKeyboard(true);
+            Assert.True(view.FindControl<StackPanel>("TrayContents")!.IsKeyboardFocusWithin);
+            view.EndKeyboard();
+            while (model.Windows.Count > 1) model.Windows.RemoveAt(model.Windows.Count - 1);
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(list.IsVisible);
+            Assert.Equal(default, scroller.Margin);
+        }
+        finally { host.Close(); view.Release(); }
+    }
+
     [AvaloniaFact]
     public void Chevrons_appear_on_overflow_and_scroll_the_rows()
     {
@@ -25,7 +71,7 @@ public class OverflowChevronTests
         var wm = new StubWm();
 
         var view = new TaskbarView { DataContext = vm };
-        view.Initialize(new BevelSettings { TaskbarButtonWidth = 150, TaskbarButtonWidthMode = TaskbarButtonWidthMode.Fixed });
+        view.Initialize(TestSettings.NoStacks(new BevelSettings { TaskbarButtonWidth = 150, TaskbarButtonWidthMode = TaskbarButtonWidthMode.Fixed }));
         var window = new TaskbarWindow(null, rows: 1) { Content = view };
         window.Show();
         Dispatcher.UIThread.RunJobs();
@@ -69,7 +115,7 @@ public class OverflowChevronTests
         var wm = new StubWm();
 
         var view = new TaskbarView { DataContext = vm };
-        view.Initialize(new BevelSettings { TaskbarButtonWidth = 150, TaskbarButtonWidthMode = TaskbarButtonWidthMode.ShrinkToFit });
+        view.Initialize(TestSettings.NoStacks(new BevelSettings { TaskbarButtonWidth = 150, TaskbarButtonWidthMode = TaskbarButtonWidthMode.ShrinkToFit }));
         var window = new TaskbarWindow(null, rows: 1) { Content = view };
         window.Show();
         Dispatcher.UIThread.RunJobs();
@@ -87,20 +133,8 @@ public class OverflowChevronTests
         Assert.False(chevrons!.IsVisible, "chevrons should stay hidden when the buttons fit");
     }
 
-    private sealed class StubWm : IWindowManager
+    private sealed class StubWm : TestWindowManager
     {
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
+        public StubWm() => Capabilities = RepositionCapable;
     }
 }

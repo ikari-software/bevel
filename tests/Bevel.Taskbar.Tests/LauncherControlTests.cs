@@ -1,6 +1,7 @@
 using Bevel.App;
 using Bevel.App.Supervision;
 using Bevel.ShellCore.Ipc;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -13,8 +14,6 @@ namespace Bevel.Taskbar.Tests;
 /// </summary>
 public sealed class LauncherControlTests : IDisposable
 {
-    private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
-    private static CancellationToken Ct => new CancellationTokenSource(Timeout).Token;
 
     private readonly string _socketPath;
     private readonly byte[] _nonce;
@@ -61,6 +60,23 @@ public sealed class LauncherControlTests : IDisposable
         Assert.Null(LauncherControl.DecodeSpawnFiler(new byte[] { (byte)LauncherControl.Command.SpawnFiler, 0 }));     // no path at all
     }
 
+    [Fact]
+    public void ApplyUpdate_payload_round_trips()
+    {
+        const string feed = "https://github.com/ikari-software/bevel";
+        var payload = LauncherControl.EncodeApplyUpdate(feed);
+        Assert.Equal((byte)LauncherControl.Command.ApplyUpdate, payload[0]);
+        Assert.Equal(feed, LauncherControl.DecodeApplyUpdate(payload));
+    }
+
+    [Fact]
+    public void ApplyUpdate_decode_rejects_other_verbs_and_empty_payloads()
+    {
+        Assert.Null(LauncherControl.DecodeApplyUpdate(Array.Empty<byte>()));
+        Assert.Null(LauncherControl.DecodeApplyUpdate(new byte[] { (byte)LauncherControl.Command.ApplyUpdate }));
+        Assert.Null(LauncherControl.DecodeApplyUpdate(new byte[] { (byte)LauncherControl.Command.Quit, (byte)'x' }));
+    }
+
     // ── Live round-trip ─────────────────────────────────────────────────
 
     [Fact]
@@ -93,17 +109,11 @@ public sealed class LauncherControlTests : IDisposable
 
     // ── LauncherFilerSpawner routing ─────────────────────────────────────
 
-    private sealed class RecordingSpawner : IFilerSpawner
-    {
-        public List<(string Path, string? Select, bool Search)> Calls { get; } = new();
-        public void Spawn(string path, string? selectPath = null, bool search = false)
-            => Calls.Add((path, selectPath, search));
-    }
 
     [Fact]
     public async Task Supervised_spawn_with_ack_does_not_fall_back()
     {
-        var fallback = new RecordingSpawner();
+        var fallback = new TestFilerSpawner();
         await using var server = new UdsMessageServer(_socketPath, _nonce,
             (_, _, _) => ValueTask.FromResult(new byte[] { 1 }));
         server.Start();
@@ -117,7 +127,7 @@ public sealed class LauncherControlTests : IDisposable
     public void Unreachable_or_unsupervised_launcher_falls_back_in_process()
     {
         // Supervised but nothing listening at the socket → fallback (no launcher is the next case).
-        var fallback = new RecordingSpawner();
+        var fallback = new TestFilerSpawner();
         new LauncherFilerSpawner(fallback).Spawn("/tmp/a");
         Assert.Single(fallback.Calls);
 

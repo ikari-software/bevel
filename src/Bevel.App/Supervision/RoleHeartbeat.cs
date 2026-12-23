@@ -89,8 +89,7 @@ internal static class RoleHeartbeatStore
         var path = PathFor(role);
         try
         {
-            if (!File.Exists(path)) return null;
-            var text = File.ReadAllText(path);
+            var text = File.ReadAllText(path);   // a missing file throws into the catch below → null
             var parsed = Parse(text);
             if (parsed is null) return null;
             var stale = false;
@@ -110,7 +109,7 @@ internal static class RoleHeartbeatStore
         try
         {
             var path = PathFor(role);
-            if (File.Exists(path)) File.Delete(path);
+            File.Delete(path);   // a no-op for a missing file
         }
         catch { /* leftover file is worse than a missing heartbeat this tick */ }
     }

@@ -34,12 +34,16 @@ while IFS= read -r -d '' f; do
 		# releases — TCC keys the Accessibility / Screen Recording grants on the DR, so a stable identifier
 		# means the user grants BevelHelper once and every later release inherits it (matches dev-sign.sh).
 		codesign --force --options runtime "${TS[@]}" --identifier pl.ikari.bevel.helper --sign "$IDENTITY" "$f"
-	elif file -b "$f" | grep -q "executable"; then
-		# Secondary executables (bevelctl) need the same entitlements as the main app: the
-		# Homebrew-SDK apphost links /opt/homebrew brotli, which library validation rejects
-		# under the hardened runtime without disable-library-validation.
+	elif [ "$(basename "$f")" = "bevelctl" ]; then
+		# bevelctl is a .NET apphost like Bevel: under the hardened runtime CoreCLR needs the same JIT /
+		# executable-memory entitlements, or it dies at start with "Failed to create CoreCLR, HRESULT:
+		# 0x80070008" — which every release build shipped until this (bevel-n55b). Dev builds hid it
+		# (dev-sign.sh signs differently). Not the old brotli workaround (bevel-ka6c) coming back: that
+		# entitlements branch covered a Homebrew-linked dylib; this one is what CoreCLR needs to JIT at all.
+		# make-velopack.sh asserts the entitlement survives packing and that the signed binary launches.
 		codesign --force --options runtime "${TS[@]}" --entitlements "$ENT" --sign "$IDENTITY" "$f"
 	else
+		# Other nested Mach-O (native dylibs) need no entitlements.
 		codesign --force --options runtime "${TS[@]}" --sign "$IDENTITY" "$f"
 	fi
 	count=$((count + 1))

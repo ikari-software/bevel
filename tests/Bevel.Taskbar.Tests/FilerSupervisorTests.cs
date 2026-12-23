@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Bevel.App.Supervision;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -19,13 +20,8 @@ public sealed class FilerSupervisorTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(20);
 
-    private static async Task WaitFor(Func<bool> condition, string because)
-    {
-        var deadline = DateTime.UtcNow + Timeout;
-        while (!condition() && DateTime.UtcNow < deadline)
-            await Task.Delay(10);
-        Assert.True(condition(), because);
-    }
+    private static Task WaitFor(Func<bool> condition, string because)
+        => Settle.UntilAsync(condition, because, Timeout);
 
     /// <summary>Liveness is a mutable field the test flips; <see cref="IFilerProcess.ExitCode"/> is
     /// what separates a user close (0) from a crash (anything else). Optionally throws on Start to

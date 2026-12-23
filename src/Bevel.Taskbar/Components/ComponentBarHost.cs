@@ -376,6 +376,11 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// <summary>The control to place on the bar. Stable across <see cref="ApplyAsync"/> calls.</summary>
     public Control View => _panel;
 
+    /// <summary>When set, the owner places the slots itself (TaskbarView mounts each one among the
+    /// native tools, so list order holds across both kinds) and <see cref="View"/> stays empty.
+    /// Called on the UI thread after every apply and after a slot goes inert.</summary>
+    internal Action<IReadOnlyList<ComponentSlot>>? Arrange { get; set; }
+
     public IReadOnlyList<ComponentSlot> Slots => _slots;
 
     /// <summary>
@@ -583,10 +588,10 @@ public sealed class ComponentBarHost : IAsyncDisposable
 
             try
             {
-                // CreateChannel invokes a third-party factory (whole-branch review Fix 6, spec §6:
-                // "Validation rejects the component, never the bar"). It used to sit OUTSIDE this
-                // try, so one throwing factory aborted the whole apply and left the region silently
-                // empty instead of costing just its own slot.
+                // CreateChannel invokes a third-party factory (spec §6:
+                // "Validation rejects the component, never the bar"). Keep it INSIDE this try, so a
+                // throwing factory costs just its own slot instead of aborting the whole apply and
+                // leaving the region silently empty.
                 var channel = _registry.CreateChannel(inst);
                 if (channel is null)
                 {
@@ -662,8 +667,8 @@ public sealed class ComponentBarHost : IAsyncDisposable
                 {
                     // Whole-branch review Fix 5, spec §6: "Hangs count as failures." A timed-out
                     // component reports back via Inert: true rather than throwing, and this path
-                    // used to record nothing — so a hung component was retried on every settings
-                    // push forever and never reached the health budget's quarantine.
+                    // must record the hang — otherwise a hung component is retried on every settings
+                    // push forever and never reaches the health budget's quarantine.
                     var hungVerdict = _health.RecordCrash(inst.InstanceId);
                     plans.Add((inst, () => ComponentSlot.Inert(inst, hungVerdict == ComponentVerdict.Quarantine
                         ? "This component failed repeatedly and has been disabled."
@@ -775,7 +780,8 @@ public sealed class ComponentBarHost : IAsyncDisposable
             // reused slot closes an open flyout and throws away the layout pass — the visible half of
             // "every settings change blanks the stack". Reference comparison is the right test: a
             // reused slot is literally the same Control object.
-            if (!SameChildren(_panel.Children, built))
+            if (Arrange is not null) Arrange(_slots);
+            else if (!SameChildren(_panel.Children, built))
             {
                 _panel.Children.Clear();
                 foreach (var slot in _slots) _panel.Children.Add(slot.Content);
@@ -1096,9 +1102,18 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// </summary>
     private void SweepRegionDirectoryOnce()
     {
-        if (_regionsSwept) return;
-        _regionsSwept = true;
+        // ONCE PER PROCESS AND DIRECTORY, not per host: every display has its own bar, and a bar
+        // opened later must not unlink regions an earlier one has mapped. Held for the whole sweep,
+        // so a second bar cannot name a region while the first is still deleting.
+        lock (SweptDirectories)
+        {
+            if (!SweptDirectories.Add(Path.GetFullPath(_surfaces.RegionDirectory))) return;
+            SweepRegionDirectory();
+        }
+    }
 
+    private void SweepRegionDirectory()
+    {
         try
         {
             var directory = _surfaces.RegionDirectory;
@@ -1162,7 +1177,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
         }
     }
 
-    private bool _regionsSwept;
+    private static readonly HashSet<string> SweptDirectories = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The ONE subscriber to <c>IComponentChannel.RequestReceived</c> (stacks-switchover Task 6b).
@@ -1634,7 +1649,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
         var inertSlot = ComponentSlot.Inert(instance, "This component stopped responding.", type);
 
         _slots[idx] = inertSlot;
-        _panel.Children[idx] = inertSlot.Content;
+        if (Arrange is null) _panel.Children[idx] = inertSlot.Content;
 
         // The old slot's controls are gone from the panel; nothing may publish into them again.
         _renderTargets.Remove(instanceId);
@@ -1643,5 +1658,6 @@ public sealed class ComponentBarHost : IAsyncDisposable
         // match this id against a build signature whose slot has already been replaced by the inert
         // placeholder — that would "reuse" a control the user is looking at a failure message in.
         _builtWith.Remove(instanceId);
+        Arrange?.Invoke(_slots);
     }
 }

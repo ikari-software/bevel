@@ -51,7 +51,7 @@
     <Border Classes="SearchBorder" Padding="4">
         <DockPanel>
             <!-- Title bar: caption + close button -->
-            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+            <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6" x:Name="TitleBar">
                 <Button Classes="CloseBtn"
                         DockPanel.Dock="Right"
                         x:Name="CloseButton"

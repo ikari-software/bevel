@@ -1,7 +1,5 @@
-using System;
-using System.Collections.Generic;
 using Bevel.Core;
-using Bevel.UI.Luna;
+using Bevel.UI.Blue2001;
 
 namespace Bevel.UI;
 
@@ -35,15 +33,26 @@ public sealed record ThemeVariantSpec(
 
 /// <summary>
 /// The theme → appearance-options registry (bevel-luna-variants). Each theme OWNS its variant options
-/// here rather than the dialog knowing about them: Win2000 contributes its colour schemes, Luna its
-/// colour + gloss axes, and a future theme whatever it needs. <see cref="Apply"/> routes to the active
-/// theme's engine and deactivates the others, so shared chrome keys never bleed across themes.
+/// here rather than the dialog knowing about them: Bevel 1999 Industrial contributes its colour
+/// schemes, Bevel 2001 its colour + gloss axes, and a future theme whatever it needs. <see cref="Apply"/>
+/// routes to the active theme's engine and deactivates the others, so shared chrome keys never bleed
+/// across themes.
+///
+/// <para>Entries are keyed by <see cref="ThemeIds"/> constants, never by a string literal. The two
+/// flagship entries were once keyed on the pre-rename vendor ids and so could never be found — see
+/// the note on the dictionary below, and ThemeVariantRegistryTests, which fails if it recurs.</para>
 /// </summary>
 public static class ThemeVariants
 {
     private static readonly Dictionary<string, ThemeVariantSpec> ByTheme = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["win2000"] = new ThemeVariantSpec("win2000",
+        // KEY ON ThemeIds, NEVER ON A LITERAL (bevel-e14f). These two entries were keyed "win2000"
+        // and "luna" — ids ThemeIds says no longer exist and for which it deliberately provides no
+        // back-compat mapping. Since ThemeId persists as "industrial1999"/"blue2001", both lookups
+        // below could only MISS: OptionsFor returned empty, so the Appearance tab built from it had
+        // no pickers at all, and Apply's TryGetValue fell through, so a saved colourway or gloss was
+        // never applied. Nothing failed loudly — a dictionary miss just returns nothing.
+        [ThemeIds.Industrial1999] = new ThemeVariantSpec(ThemeIds.Industrial1999,
             new[]
             {
                 new ThemeOption("Colour scheme", ColorSchemeService.Schemes,
@@ -51,15 +60,24 @@ public static class ThemeVariants
             },
             s => ColorSchemeService.Apply(s.ColorScheme)),
 
-        ["luna"] = new ThemeVariantSpec("luna",
+        [ThemeIds.Blue2001] = new ThemeVariantSpec(ThemeIds.Blue2001,
             new[]
             {
-                new ThemeOption("Colour", LunaVariantService.Colors,
-                    s => s.LunaColor, (s, v) => s.LunaColor = v),
-                new ThemeOption("Gloss", LunaVariantService.Glosses,
-                    s => s.LunaGloss, (s, v) => s.LunaGloss = v),
+                new ThemeOption("Colour", Blue2001VariantService.Colors,
+                    s => s.Blue2001Color, (s, v) => s.Blue2001Color = v),
+                new ThemeOption("Gloss", Blue2001VariantService.Glosses,
+                    s => s.Blue2001Gloss, (s, v) => s.Blue2001Gloss = v),
             },
-            s => LunaVariantService.Apply(s.LunaColor, s.LunaGloss)),
+            s => Blue2001VariantService.Apply(s.Blue2001Color, s.Blue2001Gloss)),
+
+        [ThemeIds.Flat] = new ThemeVariantSpec(ThemeIds.Flat,
+            new[]
+            {
+                new ThemeOption("Watercolor variation", FlatVariantService.Variants,
+                    s => s.FlatVariant, (s, v) => s.FlatVariant = v),
+            },
+            s => FlatVariantService.Apply(s)),
+        [ThemeIds.Pastel] = new ThemeVariantSpec(ThemeIds.Pastel, Array.Empty<ThemeOption>(), _ => { }),
     };
 
     /// <summary>The active theme's option specs, or empty if the theme contributes none.</summary>
@@ -74,9 +92,11 @@ public static class ThemeVariants
         // Deactivate engines that own shared resource keys before applying the active theme's — each
         // engine merges Application-level resources that would otherwise linger and outrank the incoming
         // theme (e.g. a Win2000 scheme's WindowCaptionHeightKey=18 shrinking Luna's 25 caption — bevel-p3va).
-        if (!string.Equals(s.ThemeId, "luna", StringComparison.OrdinalIgnoreCase))
-            LunaVariantService.Clear();
-        if (!string.Equals(s.ThemeId, "win2000", StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(s.ThemeId, Bevel.Core.ThemeIds.Blue2001, StringComparison.OrdinalIgnoreCase))
+            Blue2001VariantService.Clear();
+        if (!string.Equals(s.ThemeId, Bevel.Core.ThemeIds.Flat, StringComparison.OrdinalIgnoreCase))
+            FlatVariantService.Clear();
+        if (!string.Equals(s.ThemeId, Bevel.Core.ThemeIds.Industrial1999, StringComparison.OrdinalIgnoreCase))
             ColorSchemeService.Clear();
 
         if (ByTheme.TryGetValue(s.ThemeId, out var spec))

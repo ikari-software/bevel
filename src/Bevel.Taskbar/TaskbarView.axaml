@@ -80,14 +80,29 @@
             <Setter Property="Background" Value="#55FFFFFF" />
         </Style>
     </UserControl.Styles>
-    <Panel>
+    <Panel Background="Transparent" ClipToBounds="True">
+    <Border x:Name="RevealStrip" IsVisible="False"
+            Background="{DynamicResource Bevel.Brush.TaskbarBackground}" />
     <Grid x:Name="RootGrid" ColumnDefinitions="Auto,*,Auto"
           ClipToBounds="False"
           Background="Transparent">
-        <!-- Right-click the empty taskbar (bevel-cust.ctxmenu). Cascade/Tile join in the superset pass. -->
+        <!-- Right-click the empty taskbar (bevel-cust.ctxmenu); Cascade/Tile are bevel-apm. -->
         <Grid.ContextFlyout>
             <MenuFlyout>
-                <MenuItem Header="Show the _Desktop" Command="{Binding ShowDesktopCommand}" />
+                <MenuItem x:Name="MenuDesktop" Header="{Binding Model.Desktop.MenuLabel}" Command="{Binding ShowDesktopCommand}" />
+                <Separator />
+                <MenuItem Header="_Cascade Windows" Command="{Binding CascadeCommand}" />
+                <MenuItem Header="Tile Windows _Horizontally" Command="{Binding TileHorizontallyCommand}" />
+                <MenuItem Header="Tile Windows _Vertically" Command="{Binding TileVerticallyCommand}" />
+                <Separator />
+                <MenuItem x:Name="MenuActivities" Header="_Activity and quiet mode…" Click="OnActivities" />
+                <MenuItem x:Name="MenuQuick" Header="_Quick settings and tray icons…" Click="OnQuickSettings" />
+                <MenuItem x:Name="MenuOverview" Header="_Find or arrange windows…" Click="OnWindowOverview" />
+                <MenuItem Header="{Binding Layouts.ReverseLabel}" Command="{Binding Layouts.ReverseCommand}"
+                          IsVisible="{Binding Layouts.CanReverse}" />
+                <MenuItem Header="Raise arranged windows" Click="OnRecallLayout" IsVisible="{Binding Layouts.CanReverse}" />
+                <MenuItem x:Name="MenuWindows" Header="Focus _windows" Click="OnFocusWindows" />
+                <MenuItem x:Name="MenuTray" Header="Focus _notification area" Click="OnFocusTray" />
                 <MenuItem Header="_Task Manager…" Click="OnTaskManagerClick" />
                 <Separator />
                 <MenuItem x:Name="LockMenuItem" Header="_Lock the Taskbar" Click="OnLockTaskbarClick" />
@@ -106,7 +121,7 @@
 
         <!-- The bar's top edge: a single theme-tokened highlight line (NOT a 4-sided win2k window frame),
              kept at full opacity so it still defines the bar when the fill is translucent. -->
-        <Border Grid.Column="0" Grid.ColumnSpan="3"
+        <Border x:Name="TopLine" Grid.Column="0" Grid.ColumnSpan="3"
                 VerticalAlignment="Top" Height="1" IsHitTestVisible="False"
                 Background="{DynamicResource Bevel.Brush.TaskbarDividerLight}" />
 
@@ -140,8 +155,16 @@
             </Button.ContextFlyout>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="5">
                 <!-- Badge injected in code (StartLogo): the Bevel mark, or Tux on Linux. It sizes itself from
-                     Bevel.Metric.StartBadgeSize, so no fixed Width/Height here. -->
-                <ContentControl x:Name="StartLogoHost" VerticalAlignment="Center" />
+                     Bevel.Metric.StartBadgeSize, so no fixed Width/Height here. The update dot is a
+                     non-interactive overlay shown while a downloaded update is waiting for a restart
+                     (bevel-ij3n / bevel-ym0). -->
+                <Panel VerticalAlignment="Center">
+                    <ContentControl x:Name="StartLogoHost" VerticalAlignment="Center" />
+                    <Border x:Name="StartUpdateBadge" Width="8" Height="8" CornerRadius="4"
+                            Background="{DynamicResource Bevel.Brush.Highlight}"
+                            HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                            IsVisible="False" IsHitTestVisible="False" />
+                </Panel>
                 <TextBlock x:Name="StartLabelText" Text="Bevel" VerticalAlignment="Center" TextTrimming="None" />
             </StackPanel>
         </Button>
@@ -165,7 +188,7 @@
              wraps into rows (width-constrained); when the rows exceed the bar height the up/down
              chevrons appear to scroll them. VerticalScrollBarVisibility=Hidden keeps the native
              scrollbar out — the chevrons are the affordance — while still allowing the offset to move. -->
-        <Grid Grid.Column="1">
+        <Grid x:Name="TaskStrip" Grid.Column="1">
         <ScrollViewer x:Name="WindowButtonScroller"
                       HorizontalScrollBarVisibility="Disabled"
                       VerticalScrollBarVisibility="Hidden"
@@ -185,12 +208,13 @@
                         <!-- A checked classic button renders with the authentic sunken/hatched active-
                              task state. TaskButton never self-toggles: IsChecked is a OneWay projection
                              of the shell's focus (bevel-zk4a), so the click can't diverge from it. -->
+                        <Grid>
                         <tb:TaskButton Command="{Binding ActivateCommand}"
                                       IsChecked="{Binding IsFocused, Mode=OneWay}"
                                       Focusable="True"
                                       AutomationProperties.Name="{Binding Title}"
-                                      Width="{Binding Width}"
-                                      Opacity="{Binding Opacity}"
+                                      AutomationProperties.HelpText="{Binding StatusText}"
+                                      Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       FontWeight="{Binding TitleWeight}"
                                       MinWidth="0"
                                       Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
@@ -207,40 +231,79 @@
                             <!-- App-centric right-click menu (bevel-ww71): app header, Windows submenu (per-
                                  window Activate/Minimize/Close), Quit (Alt → Force Quit). Built in code —
                                  see TaskButtonMenu / OnTaskButtonContextRequested. -->
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
-                                        HorizontalAlignment="{Binding ContentAlignment}"
+                            <Grid>
+                            <Grid ColumnDefinitions="Auto,Auto,*" VerticalAlignment="Center"
+                                        HorizontalAlignment="{Binding $parent[tb:TaskButton].ContentAlignment}"
                                         ClipToBounds="True" Opacity="{Binding ContentOpacity}"
                                         IsHitTestVisible="False">
                                 <!-- Glyph edge is the tier token, not a hardcoded 16 (bevel-c54t): Large/Big
                                      grow it to 24/32 from the helper's 64px source PNG (downscale, never
                                      an upscaled 16px bitmap), HighQuality so it stays smooth. -->
                                 <Image Source="{Binding IconSource}" RenderOptions.BitmapInterpolationMode="HighQuality"
+                                       IsVisible="{Binding IconSource, Converter={x:Static ObjectConverters.IsNotNull}}"
                                        Width="{DynamicResource Bevel.Metric.TaskbarIconSize}"
                                        Height="{DynamicResource Bevel.Metric.TaskbarIconSize}"
-                                       Margin="{Binding IconMargin}" VerticalAlignment="Center"
+                                       Margin="{Binding $parent[tb:TaskButton].IconMargin}" VerticalAlignment="Center"
                                        IsHitTestVisible="False" />
                                 <!-- Unread count BEFORE the title (bevel-ijln): stays put in the icon-only
                                      tier, where the label collapses but the badge must not. -->
-                                <ContentControl Theme="{DynamicResource Bevel.Theme.TaskBadge}"
+                                <ContentControl Grid.Column="1" Theme="{DynamicResource Bevel.Theme.TaskBadge}"
                                                 Content="{Binding BadgeText}"
                                                 IsVisible="{Binding HasBadge}" />
                                 <TextBlock Text="{Binding Title}" VerticalAlignment="Center"
-                                           IsVisible="{Binding ShowLabel}"
+                                           Grid.Column="2"
                                            FontStyle="{Binding TitleStyle}"
                                            TextTrimming="CharacterEllipsis"
-                                           IsHitTestVisible="False" />
-                            </StackPanel>
+                                           IsHitTestVisible="False">
+                                    <TextBlock.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.Or}">
+                                            <Binding Path="$parent[tb:TaskButton].ShowLabel" />
+                                            <Binding Path="IconSource" Converter="{x:Static ObjectConverters.IsNull}" />
+                                        </MultiBinding>
+                                    </TextBlock.IsVisible>
+                                </TextBlock>
+                            </Grid>
+                            <Border IsVisible="{Binding $parent[tb:TaskButton].RunningPin}"
+                                    Background="{DynamicResource Bevel.Brush.TrayText}" Height="2" Width="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom" IsHitTestVisible="False" />
+                            <TextBlock Text="{Binding $parent[tb:TaskButton].SlotNumber}"
+                                       IsVisible="{Binding $parent[tb:TaskButton].SlotNumber, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                       HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
+                                       Background="{DynamicResource Bevel.Brush.Highlight}" Foreground="{DynamicResource Bevel.Brush.HighlightText}"
+                                       FontSize="11" FontWeight="Bold" Padding="3,0" />
+                            </Grid>
                         </tb:TaskButton>
+                        <Grid IsVisible="{Binding Progress.Visible}" Height="3" Margin="4,0,4,3"
+                              VerticalAlignment="Bottom" IsHitTestVisible="False">
+                            <Border Background="{DynamicResource Bevel.Brush.Highlight}" RenderTransformOrigin="0%,50%"
+                                    IsVisible="{Binding !Progress.Indeterminate}">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleX="{Binding Progress.Fraction}" />
+                                </Border.RenderTransform>
+                            </Border>
+                            <Grid ColumnDefinitions="*,*,*,*,*" IsVisible="{Binding Progress.Indeterminate}">
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" />
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" Grid.Column="2" />
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" Grid.Column="4" />
+                            </Grid>
+                        </Grid>
+                        <!-- Attention overlay (bevel-qb19): vector/token-bound, sits over the button's
+                             face with the same margin; opacity/translate only, never hit-testable. -->
+                        <tb:TaskAttentionOverlay Mode="{Binding AttentionVisual}"
+                                                 Margin="1,2,0,2"
+                                                 IsHitTestVisible="False" />
+                        </Grid>
                     </DataTemplate>
 
                     <!-- Grouped app: one button showing icon + "Name (N)", opening a flyout that lists
                          the app's windows. IsChecked reflects whether any child window is focused. -->
                     <DataTemplate DataType="tb:TaskGroupViewModel">
+                      <Grid>
                         <tb:TaskButton IsChecked="{Binding IsFocused, Mode=OneWay}"
                                       Focusable="True"
                                       AutomationProperties.Name="{Binding Label}"
-                                      Width="{Binding Width}"
-                                      Opacity="{Binding Opacity}"
+                                      AutomationProperties.HelpText="{Binding StatusText}"
+                                      Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       MinWidth="0"
                                       Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
                                       HorizontalContentAlignment="Stretch"
@@ -257,58 +320,79 @@
                                  window Activate/Minimize/Close), Quit (Alt → Force Quit). Built in code. -->
                             <tb:TaskButton.Flyout>
                                 <Flyout Placement="Top">
-                                    <ItemsControl ItemsSource="{Binding Windows}" MinWidth="160">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate x:DataType="tb:TaskItemViewModel">
-                                                <Border Classes="flyoutrow" HorizontalAlignment="Stretch"
-                                                        Padding="6,3" Tapped="OnGroupWindowTapped"
-                                                        Focusable="True" KeyDown="OnGroupWindowKeyDown"
-                                                        AutomationProperties.Name="{Binding Title}">
-                                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                                        <Image Source="{Binding IconSource}" RenderOptions.BitmapInterpolationMode="HighQuality" Width="16" Height="16"
-                                                               VerticalAlignment="Center" />
-                                                        <TextBlock Text="{Binding Title}" VerticalAlignment="Center"
-                                                                   FontWeight="{Binding TitleWeight}"
-                                                                   TextTrimming="CharacterEllipsis" />
-                                                    </StackPanel>
-                                                </Border>
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
+                                    <tb:WindowPicker />
                                 </Flyout>
                             </tb:TaskButton.Flyout>
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center"
-                                        HorizontalAlignment="{Binding ContentAlignment}"
+                            <Grid>
+                            <Grid ColumnDefinitions="Auto,Auto,*" VerticalAlignment="Center"
+                                        HorizontalAlignment="{Binding $parent[tb:TaskButton].ContentAlignment}"
                                         ClipToBounds="True" IsHitTestVisible="False">
                                 <!-- Glyph edge is the tier token, not a hardcoded 16 (bevel-c54t): Large/Big
                                      grow it to 24/32 from the helper's 64px source PNG (downscale, never
                                      an upscaled 16px bitmap), HighQuality so it stays smooth. -->
                                 <Image Source="{Binding IconSource}" RenderOptions.BitmapInterpolationMode="HighQuality"
+                                       IsVisible="{Binding IconSource, Converter={x:Static ObjectConverters.IsNotNull}}"
                                        Width="{DynamicResource Bevel.Metric.TaskbarIconSize}"
                                        Height="{DynamicResource Bevel.Metric.TaskbarIconSize}"
-                                       Margin="{Binding IconMargin}" VerticalAlignment="Center"
+                                       Margin="{Binding $parent[tb:TaskButton].IconMargin}" VerticalAlignment="Center"
                                        IsHitTestVisible="False" />
                                 <!-- The APP's unread count (bevel-ijln). Distinct from the "(N)" window
                                      count in Label, which is the glomming count (R-TB-6). -->
-                                <ContentControl Theme="{DynamicResource Bevel.Theme.TaskBadge}"
+                                <ContentControl Grid.Column="1" Theme="{DynamicResource Bevel.Theme.TaskBadge}"
                                                 Content="{Binding BadgeText}"
                                                 IsVisible="{Binding HasBadge}" />
                                 <TextBlock Text="{Binding Label}" VerticalAlignment="Center"
-                                           IsVisible="{Binding ShowLabel}"
+                                           Grid.Column="2"
                                            TextTrimming="CharacterEllipsis"
-                                           IsHitTestVisible="False" />
-                            </StackPanel>
+                                           IsHitTestVisible="False">
+                                    <TextBlock.IsVisible>
+                                        <MultiBinding Converter="{x:Static BoolConverters.Or}">
+                                            <Binding Path="$parent[tb:TaskButton].ShowLabel" />
+                                            <Binding Path="IconSource" Converter="{x:Static ObjectConverters.IsNull}" />
+                                        </MultiBinding>
+                                    </TextBlock.IsVisible>
+                                </TextBlock>
+                            </Grid>
+                            <Border IsVisible="{Binding $parent[tb:TaskButton].RunningPin}"
+                                    Background="{DynamicResource Bevel.Brush.TrayText}" Height="2" Width="12"
+                                    HorizontalAlignment="Center" VerticalAlignment="Bottom" IsHitTestVisible="False" />
+                            <TextBlock Text="{Binding $parent[tb:TaskButton].SlotNumber}"
+                                       IsVisible="{Binding $parent[tb:TaskButton].SlotNumber, Converter={x:Static StringConverters.IsNotNullOrEmpty}}"
+                                       HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False"
+                                       Background="{DynamicResource Bevel.Brush.Highlight}" Foreground="{DynamicResource Bevel.Brush.HighlightText}"
+                                       FontSize="11" FontWeight="Bold" Padding="3,0" />
+                            </Grid>
                         </tb:TaskButton>
+                        <Grid IsVisible="{Binding Progress.Visible}" Height="3" Margin="4,0,4,3"
+                              VerticalAlignment="Bottom" IsHitTestVisible="False">
+                            <Border Background="{DynamicResource Bevel.Brush.Highlight}" RenderTransformOrigin="0%,50%"
+                                    IsVisible="{Binding !Progress.Indeterminate}">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleX="{Binding Progress.Fraction}" />
+                                </Border.RenderTransform>
+                            </Border>
+                            <Grid ColumnDefinitions="*,*,*,*,*" IsVisible="{Binding Progress.Indeterminate}">
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" />
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" Grid.Column="2" />
+                                <Border Background="{DynamicResource Bevel.Brush.Highlight}" Grid.Column="4" />
+                            </Grid>
+                        </Grid>
+                        <!-- Attention overlay (bevel-qb19): mirrors the first attentive child window. -->
+                        <tb:TaskAttentionOverlay Mode="{Binding AttentionVisual}"
+                                                 Margin="1,2,0,2"
+                                                 IsHitTestVisible="False" />
+                      </Grid>
                     </DataTemplate>
                 </ItemsControl.DataTemplates>
             </ItemsControl>
         </ScrollViewer>
 
-        <!-- Overflow chevrons: scroll the wrapped button rows a row at a time. Hidden until the rows
-             overflow the bar height (toggled in code). OVERLAID on the scroller's right edge (same
-             cell, not a width-stealing column) so showing/hiding them never changes the scroller's
-             width — that width-feedback caused a 1-row⇄2-row flip-flop (bevel-m2.10.2 regression).
-             Solid background so the arrows occlude the button underneath cleanly. -->
+        <!-- ReserveOverflow leaves the entire last button usable. Measure against TaskStrip
+             before reserving room, so the controls can disappear as soon as the windows fit. -->
+        <Button x:Name="OverflowList" Content="…" HorizontalAlignment="Right" VerticalAlignment="Center"
+                Padding="1" MinWidth="21" Width="21" Margin="0,0,20,0" IsVisible="False"
+                AutomationProperties.Name="Find a window" ToolTip.Tip="Show all windows"
+                Click="OnWindowOverview" />
         <StackPanel x:Name="OverflowChevrons" Orientation="Vertical"
                     HorizontalAlignment="Right" VerticalAlignment="Stretch"
                     Background="{DynamicResource Bevel.Brush.TrayWell}"
@@ -325,7 +409,7 @@
         </Grid>
 
         <!-- Divider before system tray area (full height) -->
-        <Border Grid.Column="2" Width="2" Margin="2,1,0,1"
+        <Border x:Name="TrayDivider" Grid.Column="2" Width="2" Margin="2,1,0,1"
                 VerticalAlignment="Stretch"
                 Background="{DynamicResource Bevel.Brush.TaskbarDividerLight}"
                 BorderBrush="{DynamicResource Bevel.Brush.TaskbarDividerDark}"
@@ -338,24 +422,20 @@
                     Orientation="Horizontal"
                     VerticalAlignment="Stretch"
                     Margin="0,1,2,1">
-            <!-- Folder stacks (bevel-12g), and from stacks-switchover Task 7 the ONLY thing this
-                 region holds: tray-adjacent buttons LEFT of the notification well (not inside it) —
-                 a folder whose flyout shows recent contents as a preview grid (bevel-9elh), with a
-                 cue for new items. They are no longer hand-built here. The hand-built ItemsControl
-                 that used to sit at this spot (bound to Stacks.Stacks) is gone: every stack is now a
-                 real component, composed from BevelSettings.TaskbarComponents by ApplyComponentRegion
-                 and rendered from StackComponentManifest's declared primitives into the host panel
-                 below (bevel-k3pr, bevel-5nx3). Keeping both would have rendered the Downloads stack
-                 TWICE on a stock install, since DefaultStacks is [~/Downloads] and the migration
-                 always emits one Stack instance for it.
-
-                 Spec §9's first clause — "the bar is composed from a component registry with an
-                 ordered list, multiple instances, per-instance settings and visibility" — is true of
-                 this one region only. Start, the window strip, the tray, the clock and Show Desktop
-                 are in the same persisted list but are still the hand-built XAML above and below;
-                 ApplyComponentRegion's filter is what keeps the migration incremental (spec §1). -->
-            <ContentControl x:Name="ComponentRegionHost" VerticalAlignment="Center" Margin="0,0,4,0" />
-
+            <Button x:Name="ActivityAlert" IsVisible="False" VerticalAlignment="Center" Focusable="True"
+                    MaxWidth="125" Padding="4,1" Margin="0,0,3,0" Click="OnActivities">
+                <TextBlock x:Name="ActivityText" TextTrimming="CharacterEllipsis" FontSize="11" />
+            </Button>
+            <Button x:Name="WindowOverviewButton" IsVisible="False"
+                    AutomationProperties.Name="Find a window" ToolTip.Tip="Find a window (Ctrl+F on the taskbar)"
+                    Padding="4,1" Margin="0,0,3,0" VerticalAlignment="Center"
+                    Content="Find" Click="OnWindowOverview" />
+            <ScrollViewer x:Name="ToolScroller" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                          VerticalAlignment="Center" IsVisible="False">
+                <ContentControl x:Name="ComponentRegionHost" VerticalAlignment="Center" Margin="0,0,4,0" />
+            </ScrollViewer>
+            <Button x:Name="MoreTools" Content="»" IsVisible="False" VerticalAlignment="Center" Padding="3,0"
+                    AutomationProperties.Name="Next toolbar items" ToolTip.Tip="Next toolbar items" />
             <classic:ClassicBorderDecorator BorderStyle="Sunken"
                                             BorderThickness="{DynamicResource Bevel.Metric.TrayWellBorder}"
                                             VerticalAlignment="Stretch"
@@ -363,7 +443,7 @@
               <!-- Inner fill paints OVER the Classic decorator's grey face: grey-on-grey in Win2000
                    (seamless, keeps the sunken bevel), blue-on-grey in Luna (covers it; bevel off). -->
               <Border Background="{DynamicResource Bevel.Brush.TrayWell}" Padding="4,0">
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="5">
+                <StackPanel x:Name="TrayContents" Orientation="Horizontal" VerticalAlignment="Center" Spacing="5">
                     <!-- Mirrored menu-bar status items (bevel-m3.1). No dark backing chip anymore: template
                          glyphs are recoloured to the bar's contrast ink (TrayIconTint, macOS model) so they
                          read directly on the tray; colourful/self-contained icons keep their own look.
@@ -492,15 +572,19 @@
                             </MenuFlyout>
                         </FlyoutBase.AttachedFlyout>
                     </Grid>
+                    <ContentControl x:Name="NotificationRegion" VerticalContentAlignment="Stretch" />
                     <tb:ClockWidget x:Name="Clock" VerticalAlignment="Center" />
 
-                    <!-- Show-desktop sliver (Win7 Aero Peek): minimizes every window. Off by default;
+                    <!-- Show-desktop sliver. Toggle the confirmed set of minimized windows. Off by default;
                          toggled via Taskbar Properties → Behavior (bevel-cust). -->
                     <Button x:Name="ShowDesktopButton" Width="10" MinWidth="10"
-                            Margin="4,1,0,1" Padding="0" Focusable="False" IsVisible="False"
+                            Margin="4,1,0,1" Padding="0" Focusable="True" IsVisible="False"
                             Command="{Binding ShowDesktopCommand}"
-                            ToolTip.Tip="Show desktop (minimize all windows)"
-                            VerticalAlignment="Stretch" />
+                            ToolTip.Tip="{Binding Model.Desktop.Description}" AutomationProperties.Name="{Binding Model.Desktop.Label}"
+                            VerticalAlignment="Stretch">
+                        <TextBlock x:Name="ShowDesktopSideLabel" IsVisible="False"
+                                   Text="{Binding Model.Desktop.ShortLabel}" />
+                    </Button>
                 </StackPanel>
               </Border>
             </classic:ClassicBorderDecorator>
@@ -526,7 +610,8 @@
                  black text) — the authentic look in BOTH Win2000 and Luna (styleguide). Via Bevel.Brush.*
                  tokens that actually resolve; the classic System*Brush keys are undefined in this app, so
                  they resolved to null and left the whole card transparent (content floated over desktop). -->
-            <Border Background="{DynamicResource Bevel.Brush.InfoWindow}"
+            <Border x:Name="TooltipCard"
+                    Background="{DynamicResource Bevel.Brush.InfoWindow}"
                     BorderBrush="{DynamicResource Bevel.Brush.InfoText}"
                     BorderThickness="1" Padding="4" MaxWidth="280">
                 <StackPanel Spacing="4">

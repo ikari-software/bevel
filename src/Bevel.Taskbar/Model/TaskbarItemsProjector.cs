@@ -1,9 +1,6 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Avalonia;
@@ -23,15 +20,46 @@ namespace Bevel.Taskbar;
 /// </summary>
 public sealed class TaskbarItemsProjector : IDisposable
 {
-    /// <summary>WhenFull groups only once the strip carries more than this many windows. Keyed off the
-    /// RAW window count (not the projected item count), so grouping — which shrinks the item count —
-    /// can't feed back and flip the decision (the same class of feedback loop as bevel-m2.10.2).</summary>
-    private const int WhenFullThreshold = 8;
+    // A view supplies the ungrouped capacity of its own strip. Before first measure keep all rows.
+    private int _capacity = int.MaxValue;
+    public void SetCapacity(int capacity)
+    {
+        capacity = Math.Max(0, capacity);
+        if (_capacity == capacity) return;
+        _capacity = capacity;
+        if (_mode == TaskbarGroupingMode.WhenFull) RePlan();
+    }
 
     private readonly ObservableCollection<TaskItemViewModel> _source;
+    internal Func<TaskItemViewModel, string?>? ResolvePin { get; set; }
+    internal void RefreshPins() => RePlan();
+    private Func<TaskItemViewModel, bool>? _displayFilter;
+    internal void OnDisplay(Func<TaskItemViewModel, bool>? include)
+    {
+        if (_displayFilter == null && include == null) return;
+        _displayFilter = include;
+        RePlan();
+    }
+
+    private bool _anchorPins;
+    public void SetAnchorPins(bool enabled)
+    {
+        if (_anchorPins == enabled) return;
+        _anchorPins = enabled;
+        RePlan();
+    }
     private TaskbarGroupingMode _mode;
     private TaskbarWindowSort _sort = TaskbarWindowSort.OpenOrder;
     private bool _windowlessLast;
+    private bool _showOtherSpaces = true;
+    /// <summary>bevel-be86: pinned bundle ids in pin order. A pin whose app already has a source entry
+    /// (a real window or a running-windowless presence entry) is covered by that entry — never duplicated.</summary>
+    private IReadOnlyList<string> _pinnedApps = Array.Empty<string>();
+    /// <summary>bevel-be86: factory for the synthetic button of a pinned app with no source entry.</summary>
+    private Func<string, TaskItemViewModel>? _createPinned;
+    /// <summary>bevel-be86: pinned-button VMs by bundle id, reused across re-plans so the button keeps
+    /// its identity (width/animation state, loaded icon) instead of rebuilding on every plan.</summary>
+    private readonly Dictionary<string, TaskItemViewModel> _pinnedItems = new(StringComparer.Ordinal);
 
     public TaskbarItemsProjector(ObservableCollection<TaskItemViewModel> source, TaskbarGroupingMode mode = TaskbarGroupingMode.Never)
     {
@@ -61,23 +89,60 @@ public sealed class TaskbarItemsProjector : IDisposable
         RePlan();
     }
 
-    /// <summary>Resolves the mode to a concrete group/don't-group decision for the current window set.</summary>
-    private bool ShouldGroup() => _mode switch
+    /// <summary>bevel-jt30: whether windows on other Spaces get a button. Applies live; a windowless
+    /// app-presence entry is never filtered. Re-plans immediately.</summary>
+    public void SetShowOtherSpaces(bool show)
     {
-        TaskbarGroupingMode.Always => true,
-        TaskbarGroupingMode.WhenFull => _source.Count > WhenFullThreshold,
-        _ => false,
-    };
+        if (_showOtherSpaces == show) return;
+        _showOtherSpaces = show;
+        RePlan();
+    }
+
+    /// <summary>bevel-be86: sets the pinned apps (bundle ids, pin order) and re-plans immediately.
+    /// Pinned apps with no window in the source get a synthetic button from <paramref name="createPinned"/>;
+    /// pins covered by a real window or a running-windowless presence entry add nothing (no duplicate).
+    /// An empty/null list unpins everything (the synthetic buttons leave the strip).
+    /// Note on ORDER: pin order is only preserved while the sort is <see cref="TaskbarWindowSort.OpenOrder"/> —
+    /// any other sort (Name/Colour) or windowless-last re-orders the whole strip INCLUDING the synthetic
+    /// pin buttons (<see cref="SortItems"/> does not exempt pins).</summary>
+    public void SetPinnedApps(IEnumerable<string>? pins, Func<string, TaskItemViewModel>? createPinned)
+    {
+        _pinnedApps = pins?.Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.Ordinal).ToArray()
+            ?? Array.Empty<string>();
+        _createPinned = createPinned;
+        // Drop cached buttons for pins that are gone — their next RePlan removes them from Items.
+        foreach (var gone in _pinnedItems.Keys.Where(k => !_pinnedApps.Contains(k)).ToList())
+            _pinnedItems.Remove(gone);
+        RePlan();
+    }
 
     private void OnSourceChanged(object? sender, NotifyCollectionChangedEventArgs e) => RePlan();
 
     private void RePlan()
     {
         UpdateHueSubscriptions();   // keep colour-sort re-ordering fresh as icons load
-        var plan = TaskbarGrouping.Plan(_source, ShouldGroup());
+        // bevel-jt30: filter in the PROJECTION (the helper keeps sending everything — activation and
+        // WorkAreaMitigator still need other-Space windows). App-presence entries are never filtered.
+        IReadOnlyList<TaskItemViewModel> visible = _showOtherSpaces && _displayFilter == null
+            ? _source
+            : _source.Where(w => w.IsAppPresence || ((_showOtherSpaces || !w.IsOnOtherSpace)
+                && (_displayFilter == null || _displayFilter(w)))).ToArray();
+        string[] uncovered = [];
+        if (_pinnedApps.Count > 0 && _createPinned != null)
+        {
+            var covered = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var w in visible)
+            {
+                var pin = ResolvePin == null ? w.BundleId ?? w.AppId : ResolvePin(w);
+                if (pin != null) covered.Add(pin);
+            }
+            uncovered = _pinnedApps.Where(p => !covered.Contains(p)).ToArray();
+        }
+        var plan = TaskbarGrouping.Plan(visible, _mode != TaskbarGroupingMode.Never,
+            _mode == TaskbarGroupingMode.WhenFull ? Math.Max(0, _capacity - uncovered.Length) : 0);
 
         // Reuse existing group view-models by key so width/animation + child subscriptions survive.
-        var existingGroups = Items.OfType<TaskGroupViewModel>().ToDictionary(g => "g:" + g.AppId);
+        var existingGroups = Items.OfType<TaskGroupViewModel>().ToDictionary(g => g.GroupKey);
 
         var desired = new List<ITaskbarItem>(plan.Count);
         foreach (var entry in plan)
@@ -85,7 +150,7 @@ public sealed class TaskbarItemsProjector : IDisposable
             if (entry.IsGroup)
             {
                 if (!existingGroups.TryGetValue(entry.Key, out var group))
-                    group = new TaskGroupViewModel(entry.AppId!);
+                    group = new TaskGroupViewModel(entry.AppId!, entry.Key);
                 group.SyncChildren(entry.Windows);
                 desired.Add(group);
             }
@@ -95,11 +160,43 @@ public sealed class TaskbarItemsProjector : IDisposable
             }
         }
 
+        // bevel-be86: pinned apps render as buttons even with no window. A pin whose app already has a
+        // live VISIBLE entry (a real window or a running-windowless presence entry, matched on bundle id
+        // or app id) is covered by that entry — the pin only guarantees the button exists, it never
+        // duplicates it. So "pin while running" adds no button, and "unpin a running app" leaves the
+        // window's button in place. The covered set is built from the VISIBLE items (respecting
+        // showOtherSpaces), not the unfiltered source — a window hidden by the other-Spaces filter must
+        // not cover its pin (bevel-be86 review). A CLOSING window still covers its pin until the removal
+        // commits, so its exit animation never flashes a duplicate synthetic button.
+        foreach (var pin in uncovered)
+        {
+            if (!_pinnedItems.TryGetValue(pin, out var pinned))
+                _pinnedItems[pin] = pinned = _createPinned!(pin);
+            desired.Add(pinned);
+        }
+
         // Order the strip per the user's sort + windowless-last preference (bevel-ww71 follow-up). Stable:
         // within an equal key items keep their open order, so the classic positional feel survives when
         // sort is OpenOrder, and Name/windowless-last only reorder what they must.
         if (_windowlessLast || _sort != TaskbarWindowSort.OpenOrder)
             desired = SortItems(desired);
+
+        if (_anchorPins && _pinnedApps.Count > 0)
+        {
+            // Reserve exactly one representative for each pin. Extra windows keep their normal order.
+            var slots = new Dictionary<string, ITaskbarItem>(StringComparer.Ordinal);
+            foreach (var item in desired)
+            {
+                var member = item is TaskGroupViewModel g ? g.Windows.FirstOrDefault() : item as TaskItemViewModel;
+                if (member == null) continue;
+                var key = ResolvePin != null ? ResolvePin(member) : member.BundleId ?? member.AppId;
+                if (key != null && _pinnedApps.Contains(key)) slots.TryAdd(key, item);
+            }
+            var ordered = _pinnedApps.Where(slots.ContainsKey).Select(k => slots[k]).ToList();
+            var claimed = ordered.ToHashSet();
+            ordered.AddRange(desired.Where(i => !claimed.Contains(i)));
+            desired = ordered;
+        }
 
         // Apply in place: remove vanished items (detaching group child subscriptions), then move/insert
         // to match desired order. A full clear would drop bindings and restart the width animations.
@@ -215,12 +312,8 @@ public sealed class TaskbarItemsProjector : IDisposable
 
     private void UpdateHueSubscriptions()
     {
-        if (_sort != TaskbarWindowSort.Colour)
-        {
-            foreach (var t in _hueSubs) t.PropertyChanged -= OnItemPropertyChanged;
-            _hueSubs.Clear();
-            return;
-        }
+        // Always subscribed: besides the colour-sort icon re-plan, bevel-jt30 needs IsOnOtherSpace
+        // changes to re-plan the projection when other-Space filtering is on.
         var current = new HashSet<TaskItemViewModel>(_source);
         foreach (var gone in _hueSubs.Where(t => !current.Contains(t)).ToList())
         {
@@ -235,6 +328,17 @@ public sealed class TaskbarItemsProjector : IDisposable
     {
         if (_sort == TaskbarWindowSort.Colour && e.PropertyName == nameof(TaskItemViewModel.IconSource))
             RePlan();
+        // bevel-jt30: a window that moved spaces appears/vanishes from the strip (when filtering).
+        if (_displayFilter != null && e.PropertyName == nameof(TaskItemViewModel.Bounds))
+            RePlan();
+        if (!_showOtherSpaces && e.PropertyName == nameof(TaskItemViewModel.IsOnOtherSpace))
+            RePlan();
+        // bevel-be86 review: a window's bundle id can be LEARNED after its VM was built (the platform
+        // attaches it late) — Update re-keys the VM in place, and the changed key decides which pin the
+        // window covers, so re-plan: a duplicate synthetic pin button heals (or a newly-covered pin
+        // drops out of the strip).
+        if (e.PropertyName == nameof(TaskItemViewModel.BundleId))
+            RePlan();
     }
 
     public void Dispose()
@@ -245,5 +349,6 @@ public sealed class TaskbarItemsProjector : IDisposable
         foreach (var g in Items.OfType<TaskGroupViewModel>())
             g.SyncChildren(Array.Empty<TaskItemViewModel>());
         Items.Clear();
+        _pinnedItems.Clear();   // bevel-be86
     }
 }

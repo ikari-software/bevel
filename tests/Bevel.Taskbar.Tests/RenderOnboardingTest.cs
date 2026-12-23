@@ -1,9 +1,4 @@
-using System;
-using System.IO;
-using System.Linq;
-using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Media;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
@@ -23,10 +18,7 @@ public class RenderOnboardingTest
     [AvaloniaFact]
     public void Render_start_tab_to_png()
     {
-        // Root settings at a TEMP dir: loading the window fires its control handlers, which PERSIST —
-        // pointing that at the real ~/.config/bevel/settings.db would clobber the user's live settings
-        // (themeId, taskbar layout, …) on every test run. Renders under the default theme (no global
-        // ThemeService toggle — that races with the parallel Luna tests).
+        // A render must never touch a real settings store, even if a future handler writes on load.
         var dir = Path.Combine(Path.GetTempPath(), "bevel-onb-" + Guid.NewGuid().ToString("N"));
         try
         {
@@ -50,6 +42,51 @@ public class RenderOnboardingTest
             var outPath = Environment.GetEnvironmentVariable("BEVEL_ONB_OUT")
                           ?? Path.Combine(Path.GetTempPath(), "bevel-onboarding-start.png");
             frame!.Save(outPath);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { /* best-effort cleanup */ } }
+    }
+
+    /// <summary>bevel-dw5: the Stacks tab renders the folder list and wires the four buttons
+    /// (disabled-with-reason until a row is selected).</summary>
+    [AvaloniaFact]
+    public async System.Threading.Tasks.Task Render_stacks_tab_to_png()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "bevel-onb-stacks-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(dir);   // SettingsService initialises lazily; the seed write needs the dir
+            var settings = new SettingsService(dir);
+            _ = settings.Current;             // force the load so the DB exists
+            // Seed two stacks so the Move Down button has somewhere to go.
+            await settings.UpdateAsync(s => s.TaskbarStacks = new[] { "/Users/x/Downloads", "/Users/x/Documents" });
+            var win = new OnboardingWindow(settings) { Width = 470, Height = 440 };
+            win.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            // General=0, Start=1, Buttons=2, Clock=3, Appearance=4, Tray=5, Stacks=6.
+            var tabs = win.GetVisualDescendants().OfType<TabControl>().First();
+            tabs.SelectedIndex = 6;
+            Dispatcher.UIThread.RunJobs();
+
+            var list = win.GetVisualDescendants().OfType<ListBox>().FirstOrDefault(l => l.Name == "StacksList");
+            Assert.NotNull(list);
+            Assert.Equal(2, list!.Items.Count);   // seeded from the setting
+
+            var remove = win.GetVisualDescendants().OfType<Button>().First(b => b.Name == "StackRemoveButton");
+            var up = win.GetVisualDescendants().OfType<Button>().First(b => b.Name == "StackUpButton");
+            Assert.False(remove.IsEnabled);   // nothing selected → cannot act
+            Assert.False(up.IsEnabled);
+
+            list.SelectedIndex = 0;
+            Dispatcher.UIThread.RunJobs();
+            Assert.True(remove.IsEnabled);
+            Assert.False(up.IsEnabled);       // already at the top
+            Assert.True(win.GetVisualDescendants().OfType<Button>().First(b => b.Name == "StackDownButton").IsEnabled);
+
+            var frame = win.CaptureRenderedFrame();
+            Assert.NotNull(frame);
+            frame!.Save(Environment.GetEnvironmentVariable("BEVEL_ONB_OUT")
+                        ?? Path.Combine(Path.GetTempPath(), "bevel-onboarding-stacks.png"));
         }
         finally { try { Directory.Delete(dir, true); } catch { /* best-effort cleanup */ } }
     }
@@ -81,6 +118,7 @@ public class RenderOnboardingTest
             Assert.NotNull(win.GetVisualDescendants().OfType<CheckBox>()
                 .FirstOrDefault(c => c.Name == "CrispBevelsCheck"));   // we are really on Appearance
 
+            Assert.True(string.IsNullOrEmpty(win.SaveStatus.Text), win.SaveStatus.Text);
             var frame = win.CaptureRenderedFrame();
             Assert.NotNull(frame);
 
@@ -106,7 +144,7 @@ public class RenderOnboardingTest
         var dir = Path.Combine(Path.GetTempPath(), "bevel-onb-luna-" + Guid.NewGuid().ToString("N"));
         try
         {
-            Bevel.UI.ThemeService.Apply("luna");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
             var settings = new SettingsService(dir);
             var win = new OnboardingWindow(settings) { Width = 470, Height = 460 };
             win.Show();
@@ -120,7 +158,7 @@ public class RenderOnboardingTest
         }
         finally
         {
-            Bevel.UI.ThemeService.Apply("win2000");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999);
             try { Directory.Delete(dir, true); } catch { /* best-effort cleanup */ }
         }
     }

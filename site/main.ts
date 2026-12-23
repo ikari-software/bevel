@@ -6,7 +6,8 @@
  * needs one, and a build step would be one more thing between a harvested screenshot and the live page.
  *
  * Serves from this directory: `/` and `/index.html` both return the page, `/shots/*` the real renders,
- * plus `/robots.txt`, `/agents.txt`, `/sitemap.xml`, and `/updates/*` (Velopack feed stubs).
+ * `/robots.txt`, `/agents.txt`, `/sitemap.xml`, `/updates/*` (Velopack feed stubs). Downloads are
+ * GitHub Release assets (the page links those); there is no /downloads/ route (bevel-ncey).
  *
  * Canonical host is https://bevel.run/ — ikari.software/bevel-desktop is a 301 alias.
  */

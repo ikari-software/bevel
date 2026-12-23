@@ -1,6 +1,5 @@
-using System.Collections.Generic;
-using System.Linq;
 using Avalonia.Headless.XUnit;
+using Bevel.Core;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
 using Xunit;
@@ -48,6 +47,28 @@ public class TrayViewModelTests
         Dispatcher.UIThread.RunJobs();
         Assert.Equal(2, vm.Items.Count);
         Assert.DoesNotContain(vm.Items, i => i.Id.Value == "1:10");
+    }
+
+    // bevel-ujx8(1): a stream event that lands while the initial pull is in flight must replay
+    // AFTER the (possibly stale) snapshot — otherwise an item removed in between is resurrected.
+    [AvaloniaFact]
+    public void An_item_removed_during_the_initial_pull_is_not_resurrected()
+    {
+        var alpha = Item("1:10", "Alpha");
+        var beta = Item("2:20", "Beta");
+        var host = new StubTray(alpha, beta)
+        {
+            PullGate = new TaskCompletionSource<IReadOnlyList<TrayItem>>(TaskCreationOptions.RunContinuationsAsynchronously),
+        };
+        var vm = new TrayViewModel(host);
+
+        vm.Start();
+        host.RaiseRemoved(alpha);   // removed on the host while the pull is still in flight
+        host.PullGate!.SetResult(new[] { alpha, beta });   // stale snapshot still lists alpha
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.DoesNotContain(vm.Items, i => i.Id.Value == "1:10");
+        Assert.Contains(vm.Items, i => i.Id.Value == "2:20");
     }
 
     [AvaloniaFact]
@@ -254,7 +275,9 @@ public class TrayViewModelTests
         // The grant arrives mid-session: the SAME item is re-delivered live, at full native resolution.
         host.RaiseUpdated(new TrayItem(new TrayItemId("5:50"), "Battery", IconPng: live, IsLive: true,
             Bounds: new PalRect(0, 0, 22, 22)));
-        await PumpUntil(() => item.IsLive);
+        // IsLive flips before the replacement PNG is decoded on a loaded CI runner; wait for the
+        // full-resolution bitmap too, or the assertion races the decode and reads the old 16x16.
+        await PumpUntil(() => item.IsLive && item.IconSource?.PixelSize == new Avalonia.PixelSize(44, 44));
 
         Assert.True(item.IsLive);
         Assert.Equal(new Avalonia.PixelSize(44, 44), item.IconSource!.PixelSize);   // not stuck at 16x16
@@ -296,6 +319,103 @@ public class TrayViewModelTests
         Assert.Equal(new[] { true, false, true }, host.HiddenCalls);
     }
 
+    // bevel-w3jp: the consolidation reflow repoke — adding/removing a real status item shifts its
+    // neighbours, so while consolidated the hide must be re-applied (the host recomputes the cover
+    // frame from fresh bounds); while not consolidated the reflow must NOT touch the native tray.
+    [AvaloniaFact]
+    public void Consolidation_is_repoked_when_the_menu_bar_reflows()
+    {
+        var host = new StubTray(Item("1:10", "Alpha"));
+        var vm = new TrayViewModel(host);
+        vm.Start();
+        Dispatcher.UIThread.RunJobs();
+
+        host.RaiseAdded(Item("2:20", "Beta"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Empty(host.HiddenCalls);   // not consolidated → no repoke
+
+        vm.SetConsolidated(true);
+        Assert.Equal(new[] { true }, host.HiddenCalls);
+
+        host.RaiseAdded(Item("3:30", "Gamma"));   // reflow while consolidated → repoke the hide
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, host.HiddenCalls.Count);
+        Assert.All(host.HiddenCalls, h => Assert.True(h));
+
+        host.RaiseRemoved(Item("3:30", "Gamma"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(3, host.HiddenCalls.Count);
+    }
+
+    [AvaloniaFact]
+    public void Mirrored_bars_share_one_feed_but_have_independent_overflow_and_lifetime()
+    {
+        var host = new StubTray(Item("1:10", "A"), Item("2:20", "B"));
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var a = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        using var b = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(1, host.Seeds);
+        a.Tray.Configure(1, 16);
+        b.Tray.Configure(3, 24);
+        Assert.Single(a.Tray.OverflowItems);
+        Assert.Empty(b.Tray.OverflowItems);
+        a.Tray.SetConsolidated(true);
+        b.Tray.SetConsolidated(true);
+        Assert.Single(host.HiddenCalls);
+        a.Dispose();
+        host.RaiseAdded(Item("3:30", "C"));
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal(2, a.Tray.Items.Count);
+        Assert.Equal(3, b.Tray.Items.Count);
+        Assert.Equal(2, host.HiddenCalls.Count);
+        b.Dispose();
+        Assert.Equal(0, host.Subscribers);
+    }
+
+    [AvaloniaFact]
+    public async Task Stable_policies_survive_new_window_numbers_and_temporary_hiding_expires_across_bars()
+    {
+        var one = Item("10:7", "Auto");
+        var two = Item("11:1", "Priority") with { OwnerBundleId = "org.Example.Status" };
+        var three = Item("11:2", "Overflow") with { OwnerBundleId = "org.example.extra" };
+        var host = new StubTray(one, two, three);
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var bar = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        using var second = new TaskbarViewModel(model, new StartMenuViewModel(model), tray: host);
+        Dispatcher.UIThread.RunJobs();
+        var tray = bar.Tray;
+        tray.Configure(1, 16);
+        Assert.Equal(one.Id, Assert.Single(tray.VisibleItems).Id);
+        Assert.True(await bar.SetTrayModeAsync(null, "org.example.status", TrayVisibility.Priority));
+        Assert.Equal(two.Id, Assert.Single(tray.VisibleItems).Id);
+        Assert.True(await bar.SetTrayModeAsync(null, "org.example.extra", TrayVisibility.Overflow));
+        tray.Configure(8, 16);
+        Assert.Equal(three.Id, Assert.Single(tray.OverflowItems).Id);
+        var transient = tray.Items.Single(i => i.Id == one.Id);
+        Assert.True(await bar.SetTrayModeAsync(transient, null, TrayVisibility.Hidden));
+        Assert.DoesNotContain(second.Tray.VisibleItems, i => i.Id == one.Id);
+        host.RaiseRemoved(one);
+        host.RaiseAdded(one);
+        host.RaiseRemoved(two);
+        host.RaiseAdded(two with { Id = new("89:6"), Tooltip = "New" });
+        Dispatcher.UIThread.RunJobs();
+        Assert.False(await bar.SetTrayModeAsync(transient, null, TrayVisibility.Hidden));
+        Assert.Equal(["New", "Auto"], tray.VisibleItems.Select(i => i.Tooltip));
+        Assert.Contains(second.Tray.VisibleItems, i => i.Id == one.Id);
+        Assert.Equal(["org.example.extra=Overflow", "org.example.status=Priority"],
+            TrayPolicy.Sanitize(["11:1=Hidden", "org.example.status=2", "org.example.extra=Overflow",
+                "com.invalid=automatic", "org.Example.Status=Priority"]));
+    }
+
+    [Fact]
+    public void Exclusions_support_partial_names_bundle_ids_and_a_bounded_helper_environment()
+    {
+        Assert.Equal(["Text Editor", "org.example.App", "Graph"],
+            TrayPolicy.Exclusions([" Text Editor ", "org.example.App,Graph", "text editor", "", "Nul\0"]));
+        Assert.Equal(64, TrayPolicy.Exclusions(Enumerable.Range(0, 100).Select(i => "app" + i).ToArray()).Length);
+    }
+
     private sealed class StubTray : ISystemTrayHost
     {
         private readonly List<TrayItem> _items;
@@ -309,8 +429,16 @@ public class TrayViewModelTests
         public List<bool> HiddenCalls { get; } = new();
 
         public Capabilities Capabilities => Capabilities.None;
-        public ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<TrayItem>>(_items.ToArray());
+        /// <summary>When set, the initial pull completes only when the gate is set — lets a test fire
+        /// stream events while the pull is in flight (bevel-ujx8).</summary>
+        public TaskCompletionSource<IReadOnlyList<TrayItem>>? PullGate { get; set; }
+
+        public async ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
+        {
+            Seeds++;
+            if (PullGate is { } gate) return await gate.Task;
+            return _items.ToArray();
+        }
         public Task SetNativeTrayHiddenAsync(bool hidden, CancellationToken ct = default)
         {
             HiddenCalls.Add(hidden);
@@ -328,6 +456,8 @@ public class TrayViewModelTests
             return true;
         }
 
+        public int Seeds { get; private set; }
+        public int Subscribers => ItemAdded?.GetInvocationList().Length ?? 0;
         public event EventHandler<TrayItem>? ItemAdded;
         public event EventHandler<TrayItem>? ItemRemoved;
         public event EventHandler<TrayItem>? ItemUpdated;

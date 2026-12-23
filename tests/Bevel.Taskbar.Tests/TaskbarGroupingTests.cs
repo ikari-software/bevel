@@ -1,7 +1,7 @@
 using System.Collections.ObjectModel;
-using System.Linq;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -104,12 +104,13 @@ public class TaskbarGroupingTests
     }
 
     [Fact]
-    public void Projector_whenfull_groups_only_once_the_window_count_passes_the_threshold()
+    public void Projector_whenfull_uses_the_measured_capacity_and_expands_again()
     {
-        // 8 same-app windows — at/under the WhenFull threshold → still one button each.
+        // With space for eight windows, the ninth folds. More space releases it.
         var src = new ObservableCollection<TaskItemViewModel>();
         for (var i = 0; i < 8; i++) src.Add(Win($"c{i}", "com.chrome"));
         using var proj = new TaskbarItemsProjector(src, mode: TaskbarGroupingMode.WhenFull);
+        proj.SetCapacity(8);
         Assert.Equal(8, proj.Items.Count);
         Assert.All(proj.Items, i => Assert.IsType<TaskItemViewModel>(i));
 
@@ -117,6 +118,33 @@ public class TaskbarGroupingTests
         src.Add(Win("c8", "com.chrome"));
         var group = Assert.IsType<TaskGroupViewModel>(Assert.Single(proj.Items));
         Assert.Equal(9, group.Count);
+        proj.SetCapacity(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 1600, 1, 160, 80, TaskbarButtonLabels.Always));
+        Assert.Equal(9, proj.Items.Count);
+    }
+
+    [Fact]
+    public void Measured_grouping_filters_spaces_accounts_for_pins_and_folds_only_the_largest_group()
+    {
+        var src = new ObservableCollection<TaskItemViewModel> { Win("1", "A"), Win("2", "A"),
+            Win("3", "B"), Win("4", "B"), Win("5", "B") };
+        using var projector = new TaskbarItemsProjector(src, TaskbarGroupingMode.WhenFull);
+        projector.SetShowOtherSpaces(false);
+        for (int i = 0; i < 5; i++)
+            src.Add(new TaskItemViewModel(new ForeignWindow(new("hidden" + i), "other", "A",
+                false, false, default, IsOnOtherSpace: true), Wm));
+        projector.SetCapacity(5);
+        Assert.Equal(5, projector.Items.Count);
+        projector.SetPinnedApps(["com.closed"], id => Win(id, id));
+        Assert.Equal("B", Assert.Single(projector.Items.OfType<TaskGroupViewModel>()).AppId);
+        Assert.Equal(4, projector.Items.Count);
+        var narrow = TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 1, 160, 80, TaskbarButtonLabels.Always);
+        Assert.Equal(3, narrow);
+        projector.SetCapacity(narrow);
+        Assert.Equal(2, projector.Items.OfType<TaskGroupViewModel>().Count());
+        projector.SetCapacity(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 2, 160, 80, TaskbarButtonLabels.Always));
+        Assert.Equal(6, projector.Items.Count);
+        Assert.Equal(1, TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.Fixed, 260, 1, 160, 80, TaskbarButtonLabels.Auto));
+        Assert.True(TaskbarView.ButtonCapacity(TaskbarButtonWidthMode.ShrinkToFit, 260, 1, 160, 80, TaskbarButtonLabels.IconOnly) > narrow);
     }
 
     [Fact]
@@ -168,6 +196,8 @@ public class TaskbarGroupingTests
         public System.Collections.Generic.List<string> Closed { get; } = new();
         public System.Collections.Generic.List<string> Minimized { get; } = new();
         public System.Collections.Generic.List<string> Restored { get; } = new();
+        /// <summary>bevel-w3jp: hook fired from CloseAsync, so a test can model the shell removing the window from the group mid-loop.</summary>
+        public Action<string>? OnClose { get; set; }
         public Capabilities Capabilities { get; } =
             new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
         public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
@@ -175,28 +205,40 @@ public class TaskbarGroupingTests
         public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) { Minimized.Add(id.Value); return Task.CompletedTask; }
         public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) { Restored.Add(id.Value); return Task.CompletedTask; }
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) { Closed.Add(id.Value); return Task.CompletedTask; }
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
+        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default)
+        {
+            Closed.Add(id.Value);
+            OnClose?.Invoke(id.Value);
+            return Task.CompletedTask;
+        }
+        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default) => Task.CompletedTask;
         public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
         public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
     }
 
-    private sealed class GroupStubWm : IWindowManager
+    // bevel-w3jp: RunOnAll snapshots the group before iterating — the shell removing windows from the
+    // group mid-loop (the reaction to each op) must skip nothing.
+    [Fact]
+    public void CloseAll_survives_membership_mutation_during_the_loop()
     {
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
+        var rec = new RecordingWm();
+        var group = new TaskGroupViewModel("com.apple.finder");
+        var f1 = FinderWin("f1", rec); var f2 = FinderWin("f2", rec); var f3 = FinderWin("f3", rec);
+        group.SyncChildren(new[] { f1, f2, f3 });
+
+        // Model the shell reacting to each close by dropping the window from the group.
+        rec.OnClose = id => group.Windows.Remove(group.Windows.First(w => w.Id.Value == id));
+
+        group.CloseAllCommand.Execute(null);
+
+        Assert.Equal(new[] { "f1", "f2", "f3" }, rec.Closed);
+        Assert.Empty(group.Windows);   // every member was visited despite the mutation
+    }
+
+    private sealed class GroupStubWm : TestWindowManager
+    {
+        public GroupStubWm() => Capabilities = RepositionCapable;
     }
 }

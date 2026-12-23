@@ -11,9 +11,12 @@
 
   <!-- Windows target: GUI subsystem so a double-clicked launcher / any role doesn't open a
        session-long console window (bevel-ncfp.1 / U1). Child-process stdout capture is orthogonal
-       (ProcessStartInfo redirection works regardless of subsystem), so CI logging is unaffected. -->
+       (ProcessStartInfo redirection works regardless of subsystem), so CI logging is unaffected.
+       The brand icon (generated from packaging/macos/Bevel.icns into branding/bevel.ico) is embedded
+       so Explorer, the taskbar and the MSI's Start-menu shortcut all show Bevel (bevel-9oyd). -->
   <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('Windows')) or $(RuntimeIdentifier.StartsWith('win'))">
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>$(MSBuildThisFileDirectory)../../branding/bevel.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- Native publish strategy (RID-guarded, so a plain/RID-less build is unaffected).
@@ -40,6 +43,8 @@
     <PackageReference Include="Avalonia.Themes.Fluent" />
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <!-- Velopack auto-update (bevel-ym0 / UPD-01) — Bevel.App only, never in Bevel.Core. -->
+    <PackageReference Include="Velopack" />
     <!-- Avalonia.Diagnostics (F12 dev tools) — Debug builds only. -->
     <PackageReference Include="Avalonia.Diagnostics" Condition="'$(Configuration)' == 'Debug'" />
   </ItemGroup>
@@ -53,8 +58,10 @@
     <ProjectReference Include="..\Bevel.Pal.MacOS\Bevel.Pal.MacOS.csproj" />
     <ProjectReference Include="..\Bevel.Pal.Windows\Bevel.Pal.Windows.csproj" />
     <ProjectReference Include="..\Bevel.ShellCore.Ipc\Bevel.ShellCore.Ipc.csproj" />
-    <ProjectReference Include="..\Bevel.Themes.Win2000\Bevel.Themes.Win2000.csproj" />
-    <ProjectReference Include="..\Bevel.Themes.Luna\Bevel.Themes.Luna.csproj" />
+    <ProjectReference Include="..\Bevel.Themes.Industrial1999\Bevel.Themes.Industrial1999.csproj" />
+    <ProjectReference Include="..\Bevel.Themes.Blue2001\Bevel.Themes.Blue2001.csproj" />
+    <ProjectReference Include="..\Bevel.Themes.Pastel\Bevel.Themes.Pastel.csproj" />
+    <ProjectReference Include="..\Bevel.Themes.Flat\Bevel.Themes.Flat.csproj" />
     <ProjectReference Include="..\Bevel.Desktop\Bevel.Desktop.csproj" />
     <ProjectReference Include="..\Bevel.Taskbar\Bevel.Taskbar.csproj" />
     <ProjectReference Include="..\Bevel.FileManager\Bevel.FileManager.csproj" />

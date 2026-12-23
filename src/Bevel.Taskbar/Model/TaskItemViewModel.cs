@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
@@ -17,12 +18,20 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
 {
     private readonly IWindowManager _windows;
     private readonly TaskButtonClickPolicy _clicks;
+    private readonly TaskAttentionPolicy _attention;
+    private readonly IAttentionTimer _attentionTimer;
     /// <summary>Optimistic focus claims go through the shell's exclusive projection (bevel-yslj /
     /// bevel-c04q). Null in unit tests that construct a lone VM with no strip.</summary>
     private readonly Action<string?>? _claimFocus;
+    /// <summary>bevel-be86: launch hook for a PINNED app button with no window (bundle id in).
+    /// Only synthetic pin entries carry one — a helper app-presence entry (running, windowless) still
+    /// activates, since there IS something to activate.</summary>
+    private readonly Func<string, Task>? _launchApp;
     private string _title = "";
     private bool _isFocused;
     private bool _isMinimized;
+    private bool _isFullscreen;
+    private bool _isOnOtherSpace;
     private double _width;
     private double _lastLiveWidth;
     private double _opacity;
@@ -36,17 +45,23 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     /// Optimistic click/minimize must use this — never write <see cref="IsFocused"/> directly when a
     /// strip of siblings exists, or two buttons can stay pressed (bevel-yslj).</param>
     public TaskItemViewModel(ForeignWindow w, IWindowManager windows, TaskButtonClickPolicy? clicks = null,
-        Action<string?>? claimFocus = null)
+        Action<string?>? claimFocus = null, Func<string, Task>? launchApp = null,
+        TaskAttentionPolicy? attention = null, IAttentionTimer? attentionTimer = null)
     {
         _windows = windows;
         _clicks = clicks ?? TaskButtonClickPolicy.Shared;
+        _attention = attention ?? TaskAttentionPolicy.Shared;
+        _attentionTimer = attentionTimer ?? new DispatcherAttentionTimer();
         _claimFocus = claimFocus;
+        _launchApp = launchApp;
         Id = w.Id;
         AppId = w.AppId;
         IsAppPresence = w.IsAppPresence;
         // Bundle id for app-level actions (Quit). Prefer the explicit field; for a windowless entry the
         // id is "app:<bundle>", so parse it as a fallback.
-        BundleId = w.BundleId ?? (w.Id.Value.StartsWith("app:") ? w.Id.Value["app:".Length..] : null);
+        BundleId = w.BundleId ?? (w.Id.Value.StartsWith(TaskbarPins.AppIdPrefix) ? w.Id.Value[TaskbarPins.AppIdPrefix.Length..] : null);
+        BundlePath = w.BundlePath;
+        Pid = w.Pid;
         Update(w);
         if (w.IsFocused)
             SetFocused(true);
@@ -54,25 +69,86 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
         CloseCommand = new AsyncRelayCommand(() => _windows.CloseAsync(Id));
         MinimizeCommand = new AsyncRelayCommand(() => _windows.MinimizeAsync(Id));
         RestoreCommand = new AsyncRelayCommand(() => _windows.RestoreAsync(Id));
+        ZoomCommand = new AsyncRelayCommand(() => _windows.ZoomAsync(Id));
         QuitCommand = new AsyncRelayCommand(() => TerminateAsync(force: false));
         ForceQuitCommand = new AsyncRelayCommand(() => TerminateAsync(force: true));
+        HideCommand = new AsyncRelayCommand(HideAsync);
     }
 
     private Task TerminateAsync(bool force) =>
         string.IsNullOrEmpty(BundleId) ? Task.CompletedTask : _windows.TerminateAppAsync(BundleId, force);
 
+    private Task HideAsync() =>
+        string.IsNullOrEmpty(BundleId) ? Task.CompletedTask : _windows.HideAppAsync(BundleId);
+
+    /// <summary>Move this window onto another Mission Control Space (bevel-44vg SPIKE, dev-flagged):
+    /// on macOS a private-SkyLight re-parent in the helper; a no-op on backends without the verb.
+    /// Carries the owner pid so the helper can refuse a recycled window id (bevel-44vg review).</summary>
+    public Task MoveToSpaceAsync(ulong spaceId) => _windows.MoveWindowToSpaceAsync(Id, spaceId, Pid);
+
     public ForeignWindowId Id { get; }
+    internal bool ObservedMinimized { get; private set; }
+    internal long ObservationRevision { get; private set; }
+    private PalRect _bounds;
+    internal long BoundsRevision { get; private set; }
+    public PalRect Bounds
+    {
+        get => _bounds;
+        private set
+        {
+            if (_bounds == value) return;
+            BoundsRevision++;
+            SetProperty(ref _bounds, value);
+        }
+    }
+    internal bool IsLocalWindow => !IsAppPresence && !IsClosing && !IsFullscreen && !IsOnOtherSpace;
+    internal LiveWindowRequest LiveRequest(LiveWindowAction action, PalRect? bounds = null,
+        PalRect? expected = null, bool preserveFocus = false) =>
+        new(Id, Pid, BundleId, ObservedMinimized, action, bounds, expected, preserveFocus, IsOnOtherSpace, IsFullscreen);
+    internal Task ApplyLiveAsync(LiveWindowAction action, CancellationToken ct, PalRect? bounds = null,
+        PalRect? expected = null, bool preserveFocus = false) =>
+        _windows.ApplyLiveAsync(LiveRequest(action, bounds, expected, preserveFocus), ct);
 
     /// <summary>Owning app's identifier (bundle id), used to collapse multi-window apps into a group
     /// (bevel-m2.10.3). Null/empty for windows with no known app — those never group.</summary>
     public string? AppId { get; }
+    internal string? GroupKey => !string.IsNullOrEmpty(BundleId) ? BundleId : AppId;
+    internal bool IsLauncher => _launchApp != null;
+    internal void RefreshLauncher(string title) { if (IsLauncher) Title = title; }
+
+    /// <summary>A picker selection always activates. It never uses the re-click-to-minimize policy.</summary>
+    internal async Task SelectWindowAsync(CancellationToken ct = default)
+    {
+        if (IsClosing || IsAppPresence) return;
+        if (Progress.Visible && await RevealProgressAsync()) return;
+        try
+        {
+            if (Pid > 0 || !string.IsNullOrEmpty(BundleId))
+                await ApplyLiveAsync(IsMinimized ? LiveWindowAction.RestoreAndActivate : LiveWindowAction.Activate, ct);
+            else if (IsMinimized) await _windows.RestoreAndActivateAsync(Id, ct);
+            else await _windows.ActivateAsync(Id, ct);
+        }
+        catch (Exception ex) { TaskbarLog.Swallowed("Select window", ex); }
+    }
 
     /// <summary>True for a running-but-windowless app entry (bevel-ww71): rendered dim + icon-only, and a
     /// click just reopens the app (no minimize/toggle, since there's no window).</summary>
     public bool IsAppPresence { get; }
 
-    /// <summary>Owning app's bundle id (stable key), used by <see cref="QuitCommand"/>. Null when unknown.</summary>
-    public string? BundleId { get; }
+    /// <summary>Owning app's bundle id (stable key), used by <see cref="QuitCommand"/> and pin keying.
+    /// Null when unknown. Updatable in place (bevel-be86 review): the platform can attach a window's
+    /// bundle id only after the VM was built, so <see cref="Update"/> re-keys it and raises
+    /// PropertyChanged, letting the projector re-plan which pin the window covers.</summary>
+    public string? BundleId { get => _bundleId; private set => SetProperty(ref _bundleId, value); }
+    private string? _bundleId;
+
+    /// <summary>Owning app's bundle path on disk (bevel-4nct), carried for the context menu's
+    /// "Show in Finder" verb. Null when the window manager did not know it — the verb is omitted then.</summary>
+    public string? BundlePath { get; private set; }
+
+    /// <summary>Owning process id (bevel-44vg review): sent with MoveToSpace so the helper can verify
+    /// the window id has not been recycled since this button was built. 0 when unknown.</summary>
+    public int Pid { get; private set; }
 
     public string Title
     {
@@ -105,6 +181,16 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
             OnPropertyChanged(nameof(StatusText));
         }
     }
+
+    /// <summary>Native fullscreen (own Space) — arrange actions must skip it (bevel-apm). False when
+    /// unknown, never guessed.</summary>
+    public bool IsFullscreen { get => _isFullscreen; private set => SetProperty(ref _isFullscreen, value); }
+
+    /// <summary>Window's Space is known and not on the current display (bevel-apm arrange filter;
+    /// bevel-jt30 projector filter). Carried so neither has to re-ask the PAL; raising
+    /// PropertyChanged lets the projector re-plan when a window MOVES spaces. False when unknown.</summary>
+    public bool IsOnOtherSpace { get => _isOnOtherSpace; private set => SetProperty(ref _isOnOtherSpace, value); }
+
     public Bitmap? IconSource { get => _iconSource; set => SetProperty(ref _iconSource, value); }
 
     /// <summary>
@@ -144,10 +230,27 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     /// follows the reclick policy (bevel-au94), so the button never advertises a minimize this click won't
     /// actually do; the unread badge (bevel-ijln) is appended so a screen reader announces the count the
     /// pill shows visually.</summary>
+    internal FileActivity[] Operations { get; private set; } = [];
+    private Func<FileActivityId, Task<bool>>? _showOperation;
+    public OperationIndicator Progress { get; private set; }
+
+    internal void SetOperations(FileActivity[] items, Func<FileActivityId, Task<bool>>? show)
+    {
+        _showOperation = show;
+        Operations = items;
+        Progress = OperationIndicator.For(items);
+        OnPropertyChanged(nameof(Progress));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    private Task<bool> RevealProgressAsync() => Operations.Length > 0 && _showOperation != null
+        ? _showOperation(Operations[0].Id) : Task.FromResult(false);
+
     public string StatusText
     {
         get
         {
+            if (Progress.Visible) return $"{Title} — {Progress.Description} (click to show)";
             var state = IsMinimized
                 ? $"{Title} — Minimized (click to restore)"
                 : IsFocused
@@ -219,6 +322,8 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     /// <summary>Right-click context-menu verbs (bevel-cust.ctxmenu): the taskbar-button system menu.</summary>
     public ICommand MinimizeCommand { get; }
     public ICommand RestoreCommand { get; }
+    /// <summary>Zoom/maximize this window (bevel-kpkx): the green-button zoom on macOS.</summary>
+    public ICommand ZoomCommand { get; }
 
     /// <summary>Quit the owning app (graceful terminate) — the app-level action every button offers.</summary>
     public ICommand QuitCommand { get; }
@@ -226,18 +331,170 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     /// <summary>Force-quit the owning app (Alt/Option in the menu).</summary>
     public ICommand ForceQuitCommand { get; }
 
+    /// <summary>Hide the whole owning app (bevel-d2j9) — NSRunningApplication.hide() on macOS; the app
+    /// keeps running with no visible windows. App-level like Quit: keyed on <see cref="BundleId"/>.</summary>
+    public ICommand HideCommand { get; }
+
     /// <summary>Refreshes the label/focus/minimized state from a fresh window snapshot in place,
     /// keeping the same VM object so the list row and its icon survive the update.</summary>
     public void Update(ForeignWindow w)
     {
+        // Count only host transitions. An optimistic click is never evidence for a later undo.
+        if (ObservedMinimized != w.IsMinimized || Pid != w.Pid ||
+            (w.BundleId is not null && BundleId != w.BundleId) ||
+            IsOnOtherSpace != w.IsOnOtherSpace || IsFullscreen != w.IsFullscreen)
+            ObservationRevision++;
+        ObservedMinimized = w.IsMinimized;
+        Bounds = w.Bounds;
         Title = string.IsNullOrEmpty(w.Title) ? w.AppId ?? "" : w.Title;
         IsMinimized = w.IsMinimized;
+        IsFullscreen = w.IsFullscreen;
+        IsOnOtherSpace = w.IsOnOtherSpace;
+        BundlePath = w.BundlePath;
+        // bevel-be86 review: re-key when the snapshot finally carries a bundle id (learned late) —
+        // the projector re-plans on the change, so a pin covered by this window heals.
+        if (w.BundleId is { Length: > 0 } b) BundleId = b;
+        Pid = w.Pid;
         // IsFocused is owned by ShellModel.ApplyExclusiveFocus — per-event isFocused flags
         // go stale and were leaving multiple buttons in the pressed state.
+        // Attention (bevel-qb19): only a STRICTLY NEWER non-zero stamp is an event (the helper
+        // suppresses re-stamps within its min-re-trigger interval, and the 500ms poll re-sends the
+        // sticky value — both must be no-ops), unless this window is already focused (activation is
+        // the acknowledgement). App-presence (windowless) entries never animate: the icon-only
+        // button must not pulse.
+        if (!IsAppPresence && w.AttentionAt > 0 && w.AttentionAt > _attentionAt)
+        {
+            _attentionAt = w.AttentionAt;
+            if (!IsFocused)
+                StartAttention();
+        }
     }
 
     /// <summary>Sets focus from the shell's exclusive foreground projection.</summary>
-    public void SetFocused(bool focused) => IsFocused = focused;
+    public void SetFocused(bool focused)
+    {
+        IsFocused = focused;
+        // bevel-qb19: activating/focusing the window acknowledges its attention request.
+        if (focused)
+            StopAttention();
+    }
+
+    // ── Attention state (bevel-qb19) ─────────────────────────────────────
+    //
+    // The helper stamps attention_at when a window NEWLY APPEARS or its TITLE CHANGES while its app
+    // is NOT foreground (never inferred from title/badge CONTENT). The stamp flows WindowChange ->
+    // ForeignWindow.AttentionAt -> here. Active animates; bounded settles into a static tint after
+    // MaxPulses cycles; until-activated runs until activation/close.
+
+    private long _attentionAt;
+    private long _attentionFirstStamp;   // first stamp of the current Active run — the settle deadline anchors here
+    private bool _settleArmed;           // a bounded settle timer is pending (don't re-arm while armed)
+    private TaskAttentionState _attentionState;
+
+    /// <summary>Raw attention stamp (unix ms, 0 = none) exactly as the helper last reported it.</summary>
+    public long AttentionAt => _attentionAt;
+
+    /// <summary>Attention state machine: Idle → Active → (bounded) Settled, back to Idle on
+    /// activation/close.</summary>
+    public TaskAttentionState AttentionState
+    {
+        get => _attentionState;
+        private set
+        {
+            if (!SetProperty(ref _attentionState, value)) return;
+            OnPropertyChanged(nameof(AttentionVisual));
+        }
+    }
+
+    /// <summary>The overlay visual, resolved live from the state + the shared policy (settings and
+    /// reduced-motion can change it under a running animation).</summary>
+    private bool _quiet;
+    public TaskAttentionVisual AttentionVisual
+    {
+        get
+        {
+            var visual = TaskAttentionPolicy.ResolveVisual(_attentionState, _attention);
+            return _quiet && visual != TaskAttentionVisual.None ? TaskAttentionVisual.Tint : visual;
+        }
+    }
+
+    internal void SetQuiet(bool quiet)
+    {
+        if (_quiet == quiet) return;
+        _quiet = quiet;
+        if (quiet && AttentionState == TaskAttentionState.Active) SettleAttention();
+        OnPropertyChanged(nameof(AttentionVisual));
+    }
+
+    private void StartAttention()
+    {
+        var wasActive = AttentionState == TaskAttentionState.Active;
+        if (!wasActive)
+            _attentionFirstStamp = _attentionAt;   // the settle deadline anchors at the FIRST stamp
+        if (_quiet) { AttentionState = TaskAttentionState.Settled; return; }
+        AttentionState = TaskAttentionState.Active;
+        // Bounded mode arms the settle timer; until-activated (and the static modes, which resolve
+        // to a tint immediately) run no timer and stop only on activation/close.
+        if (_attention.EffectiveDuration == TaskbarAttentionDuration.Bounded &&
+            _attention.EffectiveAnimation is TaskbarAttentionAnimation.Pulse or TaskbarAttentionAnimation.Sweep)
+        {
+            if (!wasActive)
+            {
+                _attentionTimer.Start(TaskAttentionPolicy.BoundedSettleDelay, SettleAttention);
+                _settleArmed = true;
+            }
+            else if (!_settleArmed)
+            {
+                // The policy flipped into bounded mid-run (settings live-apply): arm with the
+                // REMAINING budget measured from the first stamp, not a fresh full delay.
+                _attentionTimer.Start(RemainingSettleDelay(), SettleAttention);
+                _settleArmed = true;
+            }
+            // Already Active with the settle timer pending: a newer stamp NEVER re-arms it —
+            // the deadline stays firstStamp + BoundedSettleDelay, so a title-chatty background
+            // app still settles instead of pulsing forever.
+        }
+        else
+        {
+            _attentionTimer.Stop();
+            _settleArmed = false;
+        }
+    }
+
+    /// <summary>The bounded budget left, measured from the first stamp of this Active run
+    /// (both are helper unix-ms stamps on the same machine clock). Never negative.</summary>
+    private TimeSpan RemainingSettleDelay()
+    {
+        var elapsedMs = Math.Max(0, _attentionAt - _attentionFirstStamp);
+        var remaining = TaskAttentionPolicy.BoundedSettleDelay - TimeSpan.FromMilliseconds(elapsedMs);
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    private void SettleAttention()
+    {
+        _settleArmed = false;
+        if (AttentionState == TaskAttentionState.Active)
+            AttentionState = TaskAttentionState.Settled;
+    }
+
+    /// <summary>Stops the attention animation (window activated, closed, app quit, button clicked).
+    /// Idempotent.</summary>
+    public void StopAttention()
+    {
+        _attentionTimer.Stop();
+        _settleArmed = false;
+        AttentionState = TaskAttentionState.Idle;
+    }
+
+    /// <summary>Re-resolves the visual after the shared policy changed (settings apply / reduced-motion
+    /// probe) and re-arms the settle timer if a bounded animation is still running under new semantics.</summary>
+    internal void RefreshAttentionVisual()
+    {
+        if (AttentionState == TaskAttentionState.Active)
+            StartAttention();
+        // Always raise: the state may be unchanged while the resolved visual moved (mode/reduced-motion).
+        OnPropertyChanged(nameof(AttentionVisual));
+    }
 
     /// <summary>Optimistic focus edit: prefer the shell claim so exclusivity holds; fall back to a
     /// direct write only when this VM was built without a strip (lone-unit tests).</summary>
@@ -305,10 +562,22 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     /// </summary>
     private async Task ToggleAsync()
     {
+        if (Progress.Visible && await RevealProgressAsync()) return;
         // App-presence button (bevel-ww71): no window to minimize/toggle — a click just reopens the app.
         // The helper's activateWindow resolves the "app:<bundle>" id to NSRunningApplication.activate().
         if (IsAppPresence)
         {
+            // bevel-be86: a PINNED app with no window is (almost certainly) not running, so there is
+            // nothing to activate — launch it instead (IAppEnvironment.LaunchAsync resolves the bundle
+            // id and also re-activates an already-running app). Helper presence entries carry no launch
+            // hook and keep the activate path.
+            if (_launchApp is not null && BundleId is { Length: > 0 } bundle)
+            {
+                TaskbarLog.Debug($"CLICK id={Id.Value} pinned -> launch {bundle}");
+                try { await _launchApp(bundle); }
+                catch (Exception ex) { TaskbarLog.Swallowed("PinnedApp.Launch", ex); }
+                return;
+            }
             TaskbarLog.Debug($"CLICK id={Id.Value} app-presence -> reopen");
             try { await _windows.ActivateAsync(Id); }
             catch (Exception ex) { TaskbarLog.Debug($"CLICK app-presence failed id={Id.Value}: {ex.Message}"); }

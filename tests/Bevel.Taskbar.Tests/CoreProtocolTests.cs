@@ -1,4 +1,3 @@
-using System.Linq;
 using Bevel.App.ShellCore;
 using Bevel.Pal.Abstractions;
 using Xunit;
@@ -19,7 +18,9 @@ public sealed class CoreProtocolTests
         IsMinimized: false,
         IsFocused: true,
         Bounds: new PalRect(10, 20, 800, 600),
-        IconPng: new byte[] { 1, 2, 3, 4, 250, 251, 252 });
+        IconPng: new byte[] { 1, 2, 3, 4, 250, 251, 252 },
+        BundleId: "com.apple.finder",
+        BundlePath: "/System/Library/CoreServices/Finder.app");   // bevel-4nct
 
     private static T RoundTrip<T>(T value) => CoreProtocol.Deserialize<T>(CoreProtocol.Serialize(value));
 
@@ -38,6 +39,20 @@ public sealed class CoreProtocolTests
         Assert.True(w.IsFocused);
         Assert.Equal(new PalRect(10, 20, 800, 600), w.Bounds);
         Assert.Equal(SampleWindow.IconPng, w.IconPng); // byte[] survives (base64)
+        // bevel-4nct: the bundle path rides the wire too (the "Show in Finder" verb's data).
+        Assert.Equal("com.apple.finder", w.BundleId);
+        Assert.Equal("/System/Library/CoreServices/Finder.app", w.BundlePath);
+    }
+
+    [Fact]
+    public void Window_with_null_bundle_path_round_trips_null()   // bevel-4nct: unknown path stays null
+    {
+        var evt = new CoreEvent(CoreEventKind.WindowForeground, Window: SampleWindow with { BundlePath = null });
+
+        var back = RoundTrip(evt);
+
+        Assert.Equal("cg-1618", back.Window!.Id.Value);
+        Assert.Null(back.Window.BundlePath);   // null survives the core→UI JSON, not "" or a default
     }
 
     [Fact]
@@ -48,6 +63,20 @@ public sealed class CoreProtocolTests
         Assert.Equal(CoreEventKind.WindowForeground, back.Kind);
         Assert.Null(back.Windows);
         Assert.Equal("cg-1618", back.Window!.Id.Value);
+    }
+
+    [Fact]
+    public void Window_change_event_round_trips_the_attention_stamp()   // bevel-qb19
+    {
+        // The helper stamps attention_at when a window newly appears or changes title while its app
+        // is backgrounded; the stamp must survive core→taskbar JSON verbatim (0 = none).
+        var stamped = SampleWindow with { AttentionAt = 1_763_500_000_123 };
+        var back = RoundTrip(new CoreEvent(CoreEventKind.WindowChanged, Window: stamped));
+
+        Assert.Equal(1_763_500_000_123, back.Window!.AttentionAt);
+
+        var unstamped = RoundTrip(new CoreEvent(CoreEventKind.WindowChanged, Window: SampleWindow));
+        Assert.Equal(0, unstamped.Window!.AttentionAt);
     }
 
     [Fact]
@@ -88,6 +117,16 @@ public sealed class CoreProtocolTests
     }
 
     [Fact]
+    public void HideApp_command_round_trips_with_bundle_id(/* bevel-d2j9 */)
+    {
+        var back = RoundTrip(new CoreCommand(CoreCommandKind.HideApp, AppIdOrPath: "com.apple.Safari"));
+
+        Assert.Equal(CoreCommandKind.HideApp, back.Kind);
+        Assert.Equal("com.apple.Safari", back.AppIdOrPath);
+        Assert.False(back.Force);   // HideApp never sets Force; the flag belongs to TerminateApp
+    }
+
+    [Fact]
     public void Response_carries_query_results_and_failure()
     {
         var ok = RoundTrip(new CoreResponse(Ok: true, RunningApps: new[] { new RunningApp("com.a", "Alpha", 42) }));
@@ -102,7 +141,7 @@ public sealed class CoreProtocolTests
     [Fact]
     public void Settings_envelopes_round_trip_json_blob_and_version(/* bevel-6nve */)
     {
-        const string blob = """{ "themeId": "luna", "taskbarOpacity": 70 }""";
+        const string blob = """{ "themeId": ThemeIds.Blue2001, "taskbarOpacity": 70 }""";
 
         // core→UI snapshot / change event
         var evt = RoundTrip(new CoreEvent(CoreEventKind.SettingsSnapshot, SettingsJson: blob, SettingsVersion: 42));

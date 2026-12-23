@@ -1,4 +1,4 @@
-using Bevel.Ipc;
+using System.Runtime.CompilerServices;
 using Bevel.Ipc.V1;
 using Bevel.Pal.Abstractions;
 using Grpc.Core;
@@ -26,6 +26,10 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
     private Task? _streamTask;
     private bool _disposed;
 
+    /// <summary>What this adapter has raised and not yet removed, by id (bevel-voqo / bevel-35r9).
+    /// Touched only by the stream loop (and by tests through the same two methods), so it needs no lock.</summary>
+    private readonly Dictionary<string, AbstractionsTrayItem> _raised = new(StringComparer.Ordinal);
+
     private static readonly Capabilities TrayCapabilities = new(
         Available: true,
         TrayMode: TrayCapability.Mirrored,
@@ -44,19 +48,30 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
     }
 
     internal MacOSSystemTrayHost(HelperLifecycle helperLifecycle, ILogger<MacOSSystemTrayHost> logger,
-        IClock clock, TimeSpan streamRetryInterval)
+        IClock clock, TimeSpan streamRetryInterval,
+        Func<CancellationToken, IAsyncEnumerable<TrayChange>>? changesSource = null)
     {
         _helperLifecycle = helperLifecycle;
         _logger = logger;
         _clock = clock;
         _streamRetryInterval = streamRetryInterval;
+        _changesSource = changesSource;
     }
+
+    // bevel-umgr test seam: null means the real gRPC stream (GrpcChanges); tests inject a fake.
+    private readonly Func<CancellationToken, IAsyncEnumerable<TrayChange>>? _changesSource;
 
     // ── ISystemTrayHost ─────────────────────────────────────────────────
 
     public async ValueTask<IReadOnlyList<AbstractionsTrayItem>> GetItemsAsync(CancellationToken ct = default)
+        => await TrySeedItemsAsync(ct).ConfigureAwait(false) ?? Array.Empty<AbstractionsTrayItem>();
+
+    /// <summary>Null = the helper could not be reached (disposed / TrayService Unavailable); a list (maybe
+    /// empty) = the helper answered. <see cref="GetItemsAsync"/> folds the null into empty for UI callers;
+    /// the core's seed uses this so a down helper is not published as an authoritative empty tray (bevel-ri8c).</summary>
+    public async ValueTask<IReadOnlyList<AbstractionsTrayItem>?> TrySeedItemsAsync(CancellationToken ct = default)
     {
-        if (_disposed) return Array.Empty<AbstractionsTrayItem>();
+        if (_disposed) return null;
         try
         {
             var tray = GetTrayClient();
@@ -67,7 +82,7 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
         catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
         {
             _logger.LogWarning("TrayService unavailable: {Message}", ex.Message);
-            return Array.Empty<AbstractionsTrayItem>();
+            return null;
         }
     }
 
@@ -146,29 +161,16 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
         {
             try
             {
-                var tray = GetTrayClient();
-                using var call = tray.Changes(new TrayChangesRequest(), headers: AuthHeader(), cancellationToken: ct);
-
-                await foreach (var change in call.ResponseStream.ReadAllAsync(ct))
+                var source = _changesSource ?? GrpcChanges;
+                await foreach (var change in source(ct))
                 {
                     if (change.Item is null) continue;
-                    var item = Map(change.Item);
-                    switch (change.Kind)
-                    {
-                        case TrayChange.Types.Kind.Snapshot:
-                        case TrayChange.Types.Kind.Added:
-                            ItemAdded?.Invoke(this, item);
-                            break;
-                        case TrayChange.Types.Kind.Updated:
-                            ItemUpdated?.Invoke(this, item);
-                            break;
-                        case TrayChange.Types.Kind.Removed:
-                            ItemRemoved?.Invoke(this, item);
-                            break;
-                    }
+                    Apply(change.Kind, Map(change.Item));
                 }
             }
-            catch (OperationCanceledException) { break; }
+            // Only our own shutdown ends the stream loop (bevel-bg5o): any other cancellation falls through
+            // to the retry below instead of silently ending the subscription for the session.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
             {
                 _logger.LogWarning("Tray Changes stream unavailable, retrying: {Message}", ex.Message);
@@ -179,6 +181,73 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
                 _logger.LogWarning(ex, "Tray Changes stream failed");
                 await _clock.Delay(_streamRetryInterval, ct);
             }
+        }
+    }
+
+    /// <summary>The production changes source: subscribe to the gRPC stream, then — subscribe FIRST,
+    /// then list, so a removal that happens after the list is already on its way down the stream is
+    /// not lost — reconcile, then yield the live deltas.</summary>
+    private async IAsyncEnumerable<TrayChange> GrpcChanges([EnumeratorCancellation] CancellationToken ct)
+    {
+        var tray = GetTrayClient();
+        using var call = tray.Changes(new TrayChangesRequest(), headers: AuthHeader(), cancellationToken: ct);
+        await ReconcileAfterResubscribeAsync(TrySeedItemsAsync, ct).ConfigureAwait(false);
+        await foreach (var change in call.ResponseStream.ReadAllAsync(ct))
+            yield return change;
+    }
+
+    /// <summary>How long the reconcile's one list may take before the stream is read without it.</summary>
+    internal static readonly TimeSpan ReconcileListDeadline = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Removes what vanished while the stream was down (bevel-voqo, the tray half of bevel-35r9). The
+    /// stream's snapshot burst is upsert-only and has no end marker, so it can never say "this item is
+    /// gone"; without this an item that quit during a helper restart stays in the core's projection,
+    /// and on the taskbar, for good. One list per (re)subscribe, never periodic.
+    /// <para>A null list means the helper could not be asked. That is not an empty tray: nothing is
+    /// removed, and the next resubscribe tries again. A list that fails or does not answer within
+    /// <see cref="ReconcileListDeadline"/> is the same: this is a cleanup, and it must never cost
+    /// the subscription it runs in front of.</para>
+    /// </summary>
+    internal async ValueTask ReconcileAfterResubscribeAsync(
+        Func<CancellationToken, ValueTask<IReadOnlyList<AbstractionsTrayItem>?>> list, CancellationToken ct)
+    {
+        if (_raised.Count == 0) return; // first subscribe: nothing raised, nothing to take back
+        IReadOnlyList<AbstractionsTrayItem>? listed;
+        using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bounded.CancelAfter(ReconcileListDeadline);
+        try
+        {
+            listed = await list(bounded.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning("Tray reconcile list failed, nothing removed: {Message}", ex.Message);
+            return;
+        }
+        if (listed is null) return;
+        foreach (var gone in SnapshotReconcile.Absent(_raised, listed, i => i.Id.Value))
+            Apply(TrayChange.Types.Kind.Removed, gone);
+    }
+
+    /// <summary>One stream change: raise its event and keep <see cref="_raised"/> in step.</summary>
+    internal void Apply(TrayChange.Types.Kind kind, AbstractionsTrayItem item)
+    {
+        switch (kind)
+        {
+            case TrayChange.Types.Kind.Snapshot:
+            case TrayChange.Types.Kind.Added:
+                _raised[item.Id.Value] = item;
+                ItemAdded?.Invoke(this, item);
+                break;
+            case TrayChange.Types.Kind.Updated:
+                _raised[item.Id.Value] = item;
+                ItemUpdated?.Invoke(this, item);
+                break;
+            case TrayChange.Types.Kind.Removed:
+                _raised.Remove(item.Id.Value);
+                ItemRemoved?.Invoke(this, item);
+                break;
         }
     }
 
@@ -193,7 +262,7 @@ public sealed class MacOSSystemTrayHost : ISystemTrayHost, IDisposable
     }
 
     private Grpc.Core.Metadata AuthHeader()
-        => HelperClient.BuildAuthMetadata(_helperLifecycle.NonceToken, "tray");
+        => _helperLifecycle.AuthFor("tray");
 
     private static AbstractionsTrayItem Map(WireTrayItem w)
         => new(

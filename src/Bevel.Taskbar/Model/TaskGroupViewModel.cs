@@ -1,12 +1,9 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows.Input;
 using Avalonia;
 using Avalonia.Layout;
+using Bevel.Core;
 using Avalonia.Media.Imaging;
 
 namespace Bevel.Taskbar;
@@ -25,8 +22,9 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     private double _opacity = 1;
     private bool _showLabel = true;
 
-    public TaskGroupViewModel(string appId)
+    public TaskGroupViewModel(string appId, string? groupKey = null)
     {
+        GroupKey = groupKey ?? "g:" + appId;
         AppId = appId;
         DisplayName = TaskbarGrouping.DisplayName(appId);
 
@@ -39,11 +37,18 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
         // Quit acts on the whole app (all members share one bundle) — delegate to any member's command.
         QuitCommand = new AsyncRelayCommand(() => { Windows.FirstOrDefault()?.QuitCommand.Execute(null); return Task.CompletedTask; });
         ForceQuitCommand = new AsyncRelayCommand(() => { Windows.FirstOrDefault()?.ForceQuitCommand.Execute(null); return Task.CompletedTask; });
+        // Hide likewise acts on the whole app — delegate to any member's command.
+        HideCommand = new AsyncRelayCommand(() => { Windows.FirstOrDefault()?.HideCommand.Execute(null); return Task.CompletedTask; });
     }
 
     /// <summary>The app's bundle id (all members share it) for app-level actions like Quit.</summary>
     public string? BundleId => Windows.FirstOrDefault()?.BundleId;
 
+    /// <summary>The app's bundle path for the "Show in Finder" verb (bevel-4nct): the first member
+    /// that carries one — members of a group share one app, so any non-null path is the app's.</summary>
+    public string? BundlePath => Windows.FirstOrDefault(w => w.BundlePath is not null)?.BundlePath;
+
+    internal string GroupKey { get; }
     public string AppId { get; }
     public string DisplayName { get; }
 
@@ -55,6 +60,9 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     /// <summary>Quit / force-quit the whole app (bevel-ww71).</summary>
     public ICommand QuitCommand { get; }
     public ICommand ForceQuitCommand { get; }
+
+    /// <summary>Hide the whole app (bevel-d2j9) — every window disappears, the app keeps running.</summary>
+    public ICommand HideCommand { get; }
 
     /// <summary>Runs one per-window command across the whole group. Snapshots the collection first —
     /// closing/minimizing mutates <see cref="Windows"/> as the shell reacts to each window op.</summary>
@@ -80,6 +88,12 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     /// <summary>Any child window focused → the group button shows the sunken/active state.</summary>
     public bool IsFocused => Windows.Any(w => w.IsFocused);
 
+    /// <summary>bevel-qb19: the first child with a live attention visual wins, so a grouped app's
+    /// button flashes too when one of its windows asks for attention.</summary>
+    public TaskAttentionVisual AttentionVisual =>
+        Windows.FirstOrDefault(w => w.AttentionVisual != TaskAttentionVisual.None)?.AttentionVisual
+        ?? TaskAttentionVisual.None;
+
     /// <summary>
     /// The app's unread badge (bevel-ijln). Every member window belongs to ONE app, so they all carry
     /// the same platform label — take the first non-empty rather than summing. Deliberately NOT the
@@ -93,7 +107,10 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     public bool HasBadge => !string.IsNullOrEmpty(BadgeText);
 
     /// <summary>Accessible summary for the group button.</summary>
-    public string StatusText => HasBadge
+    public OperationIndicator Progress => OperationIndicator.For(Windows.SelectMany(w => w.Operations).ToArray());
+    public string StatusText => Progress is { Visible: true } running
+        ? $"{DisplayName} — {Count} windows, {running.Description} (click to choose)"
+        : HasBadge
         ? $"{DisplayName} — {Count} windows, {BadgeText} unread (click to choose)"
         : $"{DisplayName} — {Count} windows (click to choose)";
 
@@ -168,6 +185,13 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
             OnPropertyChanged(nameof(IconSource));
         else if (e.PropertyName is nameof(TaskItemViewModel.BadgeText))
             RaiseBadge();
+        else if (e.PropertyName is nameof(TaskItemViewModel.Progress))
+        {
+            OnPropertyChanged(nameof(Progress));
+            OnPropertyChanged(nameof(StatusText));
+        }
+        else if (e.PropertyName is nameof(TaskItemViewModel.AttentionVisual))
+            OnPropertyChanged(nameof(AttentionVisual));
     }
 
     private void RaiseBadge()
@@ -181,9 +205,11 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     private void RaiseAggregates()
     {
         OnPropertyChanged(nameof(Count));
+        OnPropertyChanged(nameof(Progress));
         OnPropertyChanged(nameof(Label));
         OnPropertyChanged(nameof(IconSource));
         OnPropertyChanged(nameof(IsFocused));
+        OnPropertyChanged(nameof(AttentionVisual));
         OnPropertyChanged(nameof(StatusText));
         RaiseBadge();
     }

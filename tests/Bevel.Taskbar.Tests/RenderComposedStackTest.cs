@@ -87,10 +87,14 @@ public class RenderComposedStackTest
         Assert.Equal(2, strip.Children.Count);
 
         var glyphButton = Assert.IsType<Button>(strip.Children[0]);
+        var glyphWindow = new Window { Content = host.View };
+        glyphWindow.Show();   // a GlyphIcon builds only while attached
         // GlyphIcon host (fix-wave item 2 (whole-branch review Finding 2)) around the same Viewbox/Canvas.
         var viewbox = Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(glyphButton.Content).Child);
         var canvas = Assert.IsType<Canvas>(viewbox.Child);
         Assert.NotEmpty(canvas.Children);   // a glyph that renders an empty Canvas is blank, not drawn
+        glyphWindow.Content = null;
+        glyphWindow.Close();
 
         // The attention cue: hidden, because nothing truthy has been published for it by this test's
         // stub channel — which is the correct default, not a missing primitive.

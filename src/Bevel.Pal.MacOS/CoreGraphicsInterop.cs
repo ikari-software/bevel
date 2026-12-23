@@ -1,4 +1,3 @@
-using System;
 using System.Runtime.InteropServices;
 
 namespace Bevel.Pal.MacOS;
@@ -49,6 +48,20 @@ internal static class CoreGraphicsInterop
 
     [DllImport(Frameworks.CoreGraphics)]
     public static extern IntPtr CGBitmapContextGetData(IntPtr c);
+
+    /// <summary>A <paramref name="w"/>×<paramref name="h"/> bitmap context in Avalonia's pixel layout:
+    /// AlphaPremultipliedFirst (2) | ByteOrder32Little (2&lt;&lt;12) puts B,G,R,A premultiplied in memory —
+    /// Bgra8888 + AlphaFormat.Premul. Zero when the colour space or the context can't be created; the
+    /// caller owns (and releases) the context.</summary>
+    public static IntPtr CreateBgraPremulContext(int w, int h)
+    {
+        var colorSpace = CGColorSpaceCreateDeviceRGB();
+        if (colorSpace == IntPtr.Zero) return IntPtr.Zero;
+        const uint bitmapInfo = 2u | (2u << 12);
+        var ctx = CGBitmapContextCreate(IntPtr.Zero, (nuint)w, (nuint)h, 8, (nuint)(w * 4), colorSpace, bitmapInfo);
+        CGColorSpaceRelease(colorSpace);
+        return ctx;
+    }
 
     [DllImport(Frameworks.CoreGraphics)]
     public static extern nuint CGBitmapContextGetBytesPerRow(IntPtr c);

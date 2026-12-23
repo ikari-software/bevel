@@ -393,6 +393,16 @@ public sealed class WindowsIconProvider : IIconProvider
     {
         try
         {
+            // Packaged (MSIX/UWP) apps keep their logo in the package assets, not the exe, and have no
+            // filesystem path at all. WindowsAppEnvironment stores "shell:AppsFolder\{AUMID}"; the
+            // shell image factory (the same one Explorer uses) decodes the real artwork. SHGetFileInfo
+            // on that string would only take the USEFILEATTRIBUTES path and return a generic icon.
+            if (pathOrExtension.StartsWith(WindowsAppsFolder.ParsingPrefix, StringComparison.OrdinalIgnoreCase)
+                && WindowsAppsFolder.TryLoadIcon(pathOrExtension, size, out var packagedIcon))
+            {
+                return packagedIcon;
+            }
+
             // A bare extension (".txt") or a path that doesn't exist on disk uses SHGFI_USEFILEATTRIBUTES
             // so the shell resolves the generic per-type icon without touching the filesystem.
             bool bare = pathOrExtension.StartsWith('.')

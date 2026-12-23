@@ -1,4 +1,3 @@
-using System.Linq;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
@@ -10,7 +9,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
-using Bevel.UI.Luna;
+using Bevel.UI.Blue2001;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -28,7 +27,7 @@ public class RenderPressedTaskButtonTest
     private const int FaceSampleWidth = 40; // the label-free right end of a 150px button
 
     [AvaloniaFact]
-    public void Win2000_focused_button_is_sunken_and_distinct_from_its_neighbour()
+    public void Industrial1999_focused_button_is_sunken_and_distinct_from_its_neighbour()
     {
         var (window, view, _, _) = BuildBar(
             Win("w0", "Window 1", focused: true),
@@ -65,11 +64,11 @@ public class RenderPressedTaskButtonTest
     /// where a static-only colour would vanish.
     /// </summary>
     [AvaloniaFact]
-    public void Luna_focused_button_is_distinct_under_the_default_and_darkest_variants()
+    public void Blue2001_focused_button_is_distinct_under_the_default_and_darkest_variants()
     {
         try
         {
-            Bevel.UI.ThemeService.Apply("luna");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
             var (window, view, _, _) = BuildBar(
                 Win("w0", "Window 1", focused: true),
                 Win("w1", "Window 2"));
@@ -80,7 +79,7 @@ public class RenderPressedTaskButtonTest
                 ("Purple", "BEVEL_PRESSED_LUNA_PURPLE_OUT", "bevel-pressed-luna-purple.png"),
             })
             {
-                LunaVariantService.Apply(color, "Hybrid");
+                Blue2001VariantService.Apply(color, "Hybrid");
                 var frame = CaptureStable(window);
                 Save(frame, env, file);
                 var (focused, other) = ButtonRects(view, window);
@@ -94,8 +93,8 @@ public class RenderPressedTaskButtonTest
         }
         finally
         {
-            LunaVariantService.Clear();
-            Bevel.UI.ThemeService.Apply("win2000");
+            Blue2001VariantService.Clear();
+            Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999);
         }
     }
 
@@ -185,11 +184,11 @@ public class RenderPressedTaskButtonTest
         var model = new ShellModel(wm, null, null, usage: TestUsage.Scratch());
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
         var view = new TaskbarView { DataContext = vm };
-        view.Initialize(new BevelSettings
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
         {
             TaskbarButtonWidth = 150,
             TaskbarGrouping = grouping ? TaskbarGroupingMode.Always : TaskbarGroupingMode.Never,
-        });
+        }));
         var window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
         window.Show();
         Dispatcher.UIThread.RunJobs();
@@ -316,28 +315,4 @@ public class RenderPressedTaskButtonTest
         frame.Save(outPath);
     }
 
-    /// <summary>Minimal window manager: a fixed live set plus a way to raise focus events.</summary>
-    private sealed class StubWindowManager : IWindowManager
-    {
-        public IReadOnlyList<ForeignWindow> Live { get; set; } = [];
-
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: [], SupportsReposition: true);
-
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult(Live);
-
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
-
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged;
-
-        public void RaiseForeground(ForeignWindow w) => ForegroundChanged?.Invoke(this, w);
-    }
 }

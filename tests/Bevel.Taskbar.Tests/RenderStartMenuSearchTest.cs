@@ -1,11 +1,9 @@
-using System;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia.Controls;
-using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
+using Avalonia.Media;
+using Bevel.TestSupport;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Xunit;
 
@@ -21,8 +19,8 @@ namespace Bevel.Taskbar.Tests;
 public class RenderStartMenuSearchTest
 {
     [AvaloniaTheory]
-    [InlineData("win2000")]
-    [InlineData("luna")]
+    [InlineData(ThemeIds.Industrial1999)]
+    [InlineData(ThemeIds.Blue2001)]
     public async Task Render_searching_start_menu_to_png(string theme)
     {
         try
@@ -36,13 +34,12 @@ public class RenderStartMenuSearchTest
                 new InstalledApp("com.term", "Terminal", null, "Developer Tools"));
             using var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
             model.Start();
-            for (var i = 0; i < 50 && model.Programs.Count < 4; i++)
-            {
-                Dispatcher.UIThread.RunJobs();
-                await Task.Delay(10);
-            }
+            model.StartProgramsAsync();
+            Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
 
-            var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("31"), "Team calendar",
+                "Notes", false, false, default, Pid: 42, BundleId: "test.notes"), new TestWindowManager()));
+            var menu = new StartMenu(programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
             var placement = new Window { SystemDecorations = SystemDecorations.None, Content = button };
             placement.Show();
@@ -57,6 +54,7 @@ public class RenderStartMenuSearchTest
                 RoutedEvent = Avalonia.Input.InputElement.TextInputEvent,
                 Text = "cal",
             });
+            Dispatcher.UIThread.RunJobs();   // search publishes are posted (bevel-6sk6)
             Assert.Equal(3, menu.SearchResults.Count);
 
             // Detach WITHOUT closing (closing would clear the query) and host the content for capture.
@@ -66,34 +64,34 @@ public class RenderStartMenuSearchTest
             {
                 SystemDecorations = SystemDecorations.None,
                 SizeToContent = SizeToContent.WidthAndHeight,
-                Content = content,
+                // Keep the ListBox composition layer on screen. RenderTargetBitmap at
+                // twice the DPI clips the rows inside its intermediate layer.
+                Content = new LayoutTransformControl
+                {
+                    LayoutTransform = new ScaleTransform(SiteShot.Scale, SiteShot.Scale), Child = content
+                },
             };
             window.Show();
             Dispatcher.UIThread.RunJobs();
 
-            var strip = menu.FindControl<Control>(theme == "luna" ? "LunaSearchStrip" : "ClassicSearchStrip")!;
+            var strip = menu.FindControl<Control>(theme == ThemeIds.Blue2001 ? "Blue2001SearchStrip" : "ClassicSearchStrip")!;
             Assert.True(strip.IsVisible);
+            string count = theme == ThemeIds.Blue2001 ? "Blue2001SearchCount" : "ClassicSearchCount";
+            Assert.Equal("4 matches", strip.FindControl<TextBlock>(count)!.Text);
             Assert.True(strip.Bounds.Height > 0, $"search strip has no height: {strip.Bounds}");
 
             // Settle before capturing. A single capture returns null under a full-solution run (test
             // assemblies run in parallel, so the first frame can still be pending) even though the strip
-            // above already has real bounds — the same flake class as RenderLunaStartMenuTest, fixed the
+            // above already has real bounds — the same flake class as RenderBlue2001StartMenuTest, fixed the
             // same way: poll the FRAME itself on a time-based deadline, not the window's bounds.
-            Avalonia.Media.Imaging.WriteableBitmap? frame = null;
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-            while (DateTime.UtcNow < deadline)
-            {
-                Dispatcher.UIThread.RunJobs();
-                frame = window.CaptureRenderedFrame();
-                if (frame is not null && frame.PixelSize.Width > 0) break;
-                await Task.Delay(10);
-            }
-
-            Assert.NotNull(frame);
             var outPath = Environment.GetEnvironmentVariable("BEVEL_RENDER_OUT")
                           ?? Path.Combine(Path.GetTempPath(), $"bevel-startmenu-search-{theme}.png");
-            Bevel.TestSupport.SiteShot.Save(window, outPath);
+            using var frame = SiteShot.CaptureSettled(window, what: "Start search results");
+            frame.Save(outPath);
+            window.Close();
+            menu.Close();
+            placement.Close();
         }
-        finally { Bevel.UI.ThemeService.Apply("win2000"); }
+        finally { Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999); }
     }
 }

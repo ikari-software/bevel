@@ -1,9 +1,7 @@
 namespace Bevel.Pal.Abstractions;
 
-// Capability-oriented, async PAL interfaces (PAL-01/03). These are M0 stubs: the
-// signatures name the shell's needs, not any platform mechanism. Full contracts
-// (events with snapshot+delta semantics, progress/undo/conflict jobs, thumbnails)
-// are fleshed out per track and pinned by Bevel.Pal.ContractTests.
+// Capability-oriented, async PAL interfaces (PAL-01/03). The signatures name the shell's
+// needs, not any platform mechanism; contracts are pinned by Bevel.Pal.ContractTests.
 
 /// <summary>Foreign top-level windows: enumeration and control (taskbar backend).</summary>
 public interface IWindowManager
@@ -11,10 +9,44 @@ public interface IWindowManager
     Capabilities Capabilities { get; }
 
     ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default);
+
+    /// <summary>Seed-grade variant of <see cref="EnumerateAsync"/> (bevel-wheq, the window twin of
+    /// <see cref="ISystemTrayHost.TrySeedItemsAsync"/>): returns <c>null</c> when the window source could NOT
+    /// be reached (e.g. the helper is down), and a list — possibly empty — only when the source actually
+    /// answered. <see cref="EnumerateAsync"/> may swallow an unreachable source into an empty list for its
+    /// UI callers; a snapshot publisher must not mistake that for "no windows are open". The default reports
+    /// every <see cref="EnumerateAsync"/> result as an answer, which is right for managers whose enumeration
+    /// cannot fail softly.</summary>
+    async ValueTask<IReadOnlyList<ForeignWindow>?> TrySeedWindowsAsync(CancellationToken ct = default)
+        => await EnumerateAsync(ct).ConfigureAwait(false);
+
+    /// <summary>Submit once against a validated live target. Completion only confirms dispatch.
+    /// The caller still has to observe the new window state before recording an undo.</summary>
+    Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default) => request.Action switch
+    {
+        LiveWindowAction.Minimize => MinimizeAsync(request.Id, ct),
+        LiveWindowAction.Restore => RestoreAsync(request.Id, ct),
+        LiveWindowAction.RestoreAndActivate => RestoreAndActivateAsync(request.Id, ct),
+        LiveWindowAction.Activate => ActivateAsync(request.Id, ct),
+        LiveWindowAction.Close => CloseAsync(request.Id, ct),
+        LiveWindowAction.Reposition when request.Bounds is { } bounds
+            => RepositionAsync(request.Id, bounds, request.ExpectedBounds, ct),
+        _ => throw new ArgumentOutOfRangeException(nameof(request))
+    };
+
     Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default);
     Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default);
     Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default);
     Task CloseAsync(ForeignWindowId id, CancellationToken ct = default);
+
+    /// <summary>Zoom/maximize a window (bevel-kpkx): on macOS the green-button zoom — the helper
+    /// presses the window's AXZoomButton, toggling it between its user state and the zoomed state;
+    /// on Windows <c>ShowWindow(SW_MAXIMIZE)</c>. The platforms differ in toggle semantics:
+    /// macOS <b>toggles</b> (a second ZoomAsync press un-zooms back to the user state), while
+    /// Windows SW_MAXIMIZE is <b>one-way</b> — it maximizes only and never restores the previous
+    /// frame. Default: unsupported — backends and test stubs without a native zoom verb no-op.</summary>
+    Task ZoomAsync(ForeignWindowId id, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     /// <summary>De-miniaturize (if minimized) and activate in ONE atomic operation (bevel-nxic): the
     /// taskbar's minimized→click path. Backends that own the real activation collapse this into a single
@@ -26,7 +58,12 @@ public interface IWindowManager
         await RestoreAsync(id, ct).ConfigureAwait(false);
         await ActivateAsync(id, ct).ConfigureAwait(false);
     }
-    Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default);
+    /// <summary>Moves/resizes a window to <paramref name="bounds"/>. With <paramref name="expected"/>, it is
+    /// a compare-and-set (bevel-tm1n): the move lands only if the window's LIVE frame still matches
+    /// <paramref name="expected"/> (<see cref="FrameGuard"/>), and is otherwise a silent no-op (callers get no
+    /// signal that it was skipped). A caller that computed <paramref name="bounds"/> from a snapshot passes the
+    /// snapshot's frame, so an out-of-date snapshot can never stamp its stale x/y/width onto the window.</summary>
+    Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default);
 
     /// <summary>Capture a PNG thumbnail of a window's current pixels for hover previews (bevel-cust).
     /// Null when unavailable (no Screen Recording permission, window gone, or unsupported PAL).
@@ -38,6 +75,31 @@ public interface IWindowManager
     /// force-quit (true) a whole app by bundle id — the app-level action every taskbar button offers,
     /// including windowless-running ones (bevel-ww71). Default: unsupported (non-macOS backends / stubs).</summary>
     Task TerminateAppAsync(string bundleId, bool force, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Hide a whole app by bundle id (bevel-d2j9): on macOS <c>NSRunningApplication.hide()</c> —
+    /// the Cmd-H equivalent; the app keeps running with no visible windows. On Windows the closest
+    /// analog is minimizing every window of the app. Default: unsupported (stubs).</summary>
+    Task HideAppAsync(string bundleId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>List every Mission Control Space on every display (bevel-44vg SPIKE): on macOS the
+    /// helper reads them from private SkyLight (<c>CGSCopyManagedDisplaySpaces</c>); an empty list
+    /// means "unknown/unavailable", never "no Spaces". When <paramref name="windowId"/> is given, the
+    /// reply also names the Space that window currently lives on (the helper reads it via
+    /// <c>SkyLight.spaceIDs(ofWindow:)</c>), so the caller can disable that row in its "Move to
+    /// Space" menu — the disabled row is the WINDOW's Space, not the display's current one.
+    /// Default: unsupported — stubs and non-macOS backends answer empty.</summary>
+    ValueTask<SpaceList> ListSpacesAsync(ForeignWindowId? windowId = null, CancellationToken ct = default)
+        => ValueTask.FromResult(new SpaceList(Array.Empty<SpaceInfo>()));
+
+    /// <summary>Move a window onto another Mission Control Space (bevel-44vg SPIKE): on macOS the
+    /// helper calls private SkyLight <c>CGSMoveWindowsToManagedSpace</c> — the window is re-parented
+    /// onto the target Space without switching any display. No public API and no entitlement is
+    /// involved; a symbol miss or refusal is a silent no-op. <paramref name="ownerPid"/> (the pid the
+    /// caller saw when it enumerated the window, 0 = unknown) is verified against the resolved
+    /// window before moving, so a recycled window id is never moved. Default: unsupported (stubs).</summary>
+    Task MoveWindowToSpaceAsync(ForeignWindowId id, ulong spaceId, int ownerPid = 0, CancellationToken ct = default)
         => Task.CompletedTask;
 
     event EventHandler<ForeignWindow>? WindowOpened;
@@ -52,6 +114,16 @@ public interface ISystemTrayHost
     Capabilities Capabilities { get; }
 
     ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default);
+
+    /// <summary>Seed-grade variant of <see cref="GetItemsAsync"/> (bevel-ri8c): returns <c>null</c> when the
+    /// tray source could NOT be reached (e.g. the helper is down), and a list — possibly empty — only when
+    /// the source actually answered. <see cref="GetItemsAsync"/> swallows an unreachable source into an empty
+    /// list for its UI callers; a snapshot publisher must not mistake that for "the tray is empty". The
+    /// default reports every <see cref="GetItemsAsync"/> result as an answer, which is right for hosts whose
+    /// listing cannot fail softly.</summary>
+    async ValueTask<IReadOnlyList<TrayItem>?> TrySeedItemsAsync(CancellationToken ct = default)
+        => await GetItemsAsync(ct).ConfigureAwait(false);
+
     Task SetNativeTrayHiddenAsync(bool hidden, CancellationToken ct = default);
 
     /// <summary>Forwards a click on a mirrored item to the real status item so its menu/popover opens
@@ -208,6 +280,31 @@ public interface IFileOpener
         => ValueTask.FromResult<IReadOnlyList<OpenWithHandler>>(System.Array.Empty<OpenWithHandler>());
 }
 
+/// <summary>
+/// An optional companion to <see cref="IWindowManager"/> for a manager that is a PROXY over
+/// something else's window list and keeps a local projection of it (bevel-ougs).
+///
+/// <para>In the split shell the taskbar's <c>IWindowManager</c> is a client of the shell core, so
+/// every <see cref="IWindowManager.EnumerateAsync"/> is a JSON round-trip to the core and from there
+/// a fresh CG + AX enumeration in the Swift helper — the same helper that has to answer the next
+/// Activate promptly. The core already maintains an authoritative window projection from the live
+/// delta stream, so a caller that only needs "where are the windows right now" can read that
+/// instead, with icons omitted (nobody who asks this question wants a base64 PNG per window).</para>
+///
+/// <para><b>This is not a faster EnumerateAsync.</b> A projection is built from the same events a
+/// reconcile exists to double-check, so a backstop that polls it would only ever confirm itself —
+/// <c>ShellModel</c>'s reconcile loop must keep using <see cref="IWindowManager.EnumerateAsync"/>.
+/// Implement this only where the projection is genuinely a cache of a remote source; a PAL that IS
+/// the source leaves it unimplemented, and callers then simply use the ordinary enumerate.</para>
+/// </summary>
+public interface IProjectedWindowSource
+{
+    /// <summary>The current window list from the local projection: no round trip to the real source,
+    /// and <see cref="ForeignWindow.IconPng"/> omitted. As fresh as the delta stream, which is what
+    /// makes it right for a consumer that is itself reacting to those deltas.</summary>
+    ValueTask<IReadOnlyList<ForeignWindow>> EnumerateProjectedAsync(CancellationToken ct = default);
+}
+
 /// <summary>Per-app tab enumeration and activation for tab-capable apps — browsers and terminals
 /// (bevel-a40b). Purely process-local (like <see cref="IFileOpener"/>): the macOS backend talks
 /// Apple Events to the target app, so no shell-core round-trip and no helper involvement. The
@@ -228,8 +325,24 @@ public interface ITabProvider
     ValueTask<IReadOnlyList<AppTab>> GetTabsAsync(string bundleId, CancellationToken ct = default);
 
     /// <summary>Focuses <paramref name="tab"/>: selects it inside its window, raises the window,
-    /// activates the app. Best-effort — a tab closed since enumeration is a silent no-op.</summary>
-    Task ActivateAsync(AppTab tab, CancellationToken ct = default);
+    /// activates the app. The row may be stale (tab closed/reordered since enumeration), so the tab
+    /// is re-resolved by identity first (bevel-6asm), per engine:
+    /// <list type="bullet">
+    /// <item>AppleScript browsers (Chromium family, Safari): identity is the URL (title only when the
+    /// row has no url). If the remembered window+position still carries it, that tab is selected
+    /// even when twins exist elsewhere; otherwise a match that is UNIQUE across ALL windows is
+    /// selected, and zero or several matches select nothing.</item>
+    /// <item>iTerm2: identity is <see cref="AppTab.SessionId"/> (session unique id); same position-
+    /// then-unique-across-all-windows rule; a row without a session id selects nothing.</item>
+    /// <item>Gecko (Zen/Firefox, accessibility): identity is the title, searched ONLY in the
+    /// remembered window — the remembered index if it still carries the title, else a unique title
+    /// match in that window, else nothing.</item>
+    /// </list>
+    /// "Selects nothing" is reported, not silent (bevel-bw1v): the returned
+    /// <see cref="TabActivationResult"/> tells the caller whether the tab was activated, the row was
+    /// stale (<see cref="TabActivationResult.NotFound"/> — refresh the list), or the attempt failed
+    /// (<see cref="TabActivationResult.Failed"/>). The method still never throws for those.</summary>
+    Task<TabActivationResult> ActivateAsync(AppTab tab, CancellationToken ct = default);
 }
 
 /// <summary>TCC / permission brokering — macOS-heavy, no-op elsewhere.</summary>
@@ -250,7 +363,6 @@ public interface IAudioPlayback
     Task PlayAsync(string wavPath, CancellationToken ct = default);
 }
 
-/// <summary>
 /// <summary>Native display labels for mounted volumes (My Computer, bevel-1cc). .NET on Unix reports
 /// DriveInfo.VolumeLabel as the mount path itself, so real labels ("Macintosh HD") need a
 /// platform lookup. Implementations must be cheap and synchronous — called once per volume
@@ -303,22 +415,4 @@ public sealed class AlwaysConnectedShellStatus : IShellConnectionStatus
 {
     public bool IsConnected => true;
     public event EventHandler<bool>? ConnectionChanged { add { } remove { } }
-}
-
-/// <summary>An <see cref="ISystemTrayHost"/> that never surfaces items — a stand-in for roles that
-/// don't own the tray source yet (e.g. the split taskbar process before the shell-core tray bridge,
-/// bevel-m3.1). Reports an unavailable, mirrored tray and no-ops the reclaim call.</summary>
-public sealed class EmptySystemTrayHost : ISystemTrayHost
-{
-    public Capabilities Capabilities { get; } =
-        Capabilities.None with { Notes = new[] { "tray: no source in this role" } };
-
-    public ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
-        => ValueTask.FromResult<IReadOnlyList<TrayItem>>(Array.Empty<TrayItem>());
-
-    public Task SetNativeTrayHiddenAsync(bool hidden, CancellationToken ct = default) => Task.CompletedTask;
-
-    public event EventHandler<TrayItem>? ItemAdded { add { } remove { } }
-    public event EventHandler<TrayItem>? ItemRemoved { add { } remove { } }
-    public event EventHandler<TrayItem>? ItemUpdated { add { } remove { } }
 }

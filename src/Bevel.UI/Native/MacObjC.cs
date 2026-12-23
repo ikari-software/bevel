@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
@@ -50,6 +49,12 @@ public static class MacObjC
     [DllImport(ObjC, EntryPoint = "objc_msgSend")]
     public static extern byte SendByte_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg);
 
+    /// <summary>objc_msgSend returning ObjC BOOL as a raw byte, no arguments (e.g.
+    /// <c>accessibilityDisplayShouldReduceMotion</c>). Same byte-not-bool marshalling note as
+    /// <see cref="SendByte_IntPtr"/>.</summary>
+    [DllImport(ObjC, EntryPoint = "objc_msgSend")]
+    public static extern byte SendByte(IntPtr receiver, IntPtr selector);
+
     // ── Selectors ─────────────────────────────────────────────────────────
 
     [DllImport(ObjC, EntryPoint = "sel_registerName")]
@@ -61,4 +66,39 @@ public static class MacObjC
     public static IntPtr Sel(string name) => _selectors.GetOrAdd(name, static n => sel_registerName(n));
 
     private static readonly ConcurrentDictionary<string, IntPtr> _selectors = new();
+
+    // ── Window-level calls both chrome windows make ──────────────────────
+    // Selectors resolve through Sel at call time, never in a type initializer: libobjc exists only on
+    // macOS, and every caller already runs these on macOS only.
+
+    // NSWindowCollectionBehavior flags
+    public const int NSWindowCollectionBehaviorCanJoinAllSpaces = 1 << 0;
+    public const int NSWindowCollectionBehaviorStationary = 1 << 4;
+    public const int NSWindowCollectionBehaviorIgnoresCycle = 1 << 5;
+    public const int NSWindowCollectionBehaviorFullScreenAuxiliary = 1 << 17;
+
+    /// <summary>
+    /// Resolves the NSWindow for a native handle. Avalonia hands back the content NSView on macOS,
+    /// but setLevel:/setCollectionBehavior: are NSWindow methods. If the object already responds to
+    /// setLevel: it is the window; otherwise fetch <c>[nsView window]</c>. Checking respondsToSelector:
+    /// first avoids "unrecognized selector" crashes across Avalonia versions that hand back the
+    /// window directly (bevel-rj8).
+    /// </summary>
+    public static IntPtr ResolveWindow(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return IntPtr.Zero;
+        var respondsToSelector = Sel("respondsToSelector:");
+        if (SendByte_IntPtr(handle, respondsToSelector, Sel("setLevel:")) != 0)
+            return handle; // already an NSWindow
+        var window = Sel("window");
+        if (SendByte_IntPtr(handle, respondsToSelector, window) != 0)
+            return SendIntPtr(handle, window); // NSView → its NSWindow
+        return IntPtr.Zero;
+    }
+
+    public static void SetWindowLevel(IntPtr nsWindow, int level)
+        => SendVoid_Int(nsWindow, Sel("setLevel:"), level);
+
+    public static void SetCollectionBehavior(IntPtr nsWindow, int behavior)
+        => SendVoid_Int(nsWindow, Sel("setCollectionBehavior:"), behavior);
 }

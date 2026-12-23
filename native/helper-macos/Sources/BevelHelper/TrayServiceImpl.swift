@@ -37,7 +37,8 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// bar), Control Center's own menu chrome (BentoBox), Ice's control separators, and modules Bevel
     /// already provides (its clock / Siri). Extend at launch via BEVEL_TRAY_DENY (comma-separated).
     private let denyList: [String] = {   // eager (not lazy) — read concurrently from ListTrayItems + the Changes poll (review: swift-ios)
-        var list = ["istatmenus", "bentobox", "ice.controlitem", "clock", "siri"]
+        // "ice bar": Ice's own floating panel is a status-layer window in the band (bevel-lezo).
+        var list = ["istatmenus", "bentobox", "ice.controlitem", "ice bar", "clock", "siri"]
         if let extra = ProcessInfo.processInfo.environment["BEVEL_TRAY_DENY"] {
             list += extra.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
                         .filter { !$0.isEmpty }
@@ -52,11 +53,28 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     }
 
     /// App-icon PNG cache keyed by bundle id — the icon render is off the hot path (limited mode).
+    // What enumeration saw for each AX-only item, so a click can recognise it again (review 2026-11-21:
+    // ids are positional and an app can reorder its extras between enumeration and click).
+    let axIdentityLock = NSLock()
+    var axIdentity: [String: AxTrayMerge.Identity] = [:]
+    // Last raw matte crop + its PNG per AX item: the 250 ms glyph tick re-encodes only on a real change.
+    private let axPngCacheLock = NSLock()
+    private var axPngCache: [String: (raw: Data, png: Data)] = [:]
+    // bevel-m3.2.1: window-capture cache — pixel hash + last PNG per item id — so an unchanged
+    // frame skips the trim scan + PNG encode. Pruned to the live item ids on each full pass.
+    private let captureCacheLock = NSLock()
+    private var captureCache: [String: (hash: UInt64, png: Data)] = [:]
+    // bevel-ye27: AX-resolved display names by item id, so AX is asked once per item (not per poll)
+    // and a name learned while on-screen survives the push off-screen. Pruned to live ids per pass.
+    private let nameCacheLock = NSLock()
+    private var nameCache: [String: String] = [:]
+    // A self-test that had nothing to capture retries after this, instead of on every 250 ms tick.
+    private var selfTestRetryAfter: UInt64 = 0
     private let iconCacheLock = NSLock()
     private var iconCache: [String: Data] = [:]
 
     private let debug = ProcessInfo.processInfo.environment["BEVEL_DEBUG_TRAY"] == "1"
-    private func dbg(_ msg: @autoclosure () -> String) {
+    func dbg(_ msg: @autoclosure () -> String) {
         guard debug else { return }
         FileHandle.standardError.write(Data(("[BEVEL-TRAY] " + msg() + "\n").utf8))
     }
@@ -68,6 +86,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     /// Hard feature flag: BEVEL_TRAY_DISABLE=1 turns the systray subsystem off entirely (empty tray),
     /// leaving the rest of the shell untouched (Req 10.1). The escape hatch when a build breaks it.
+    static func allowsCapture(_ environment: [String: String]) -> Bool {
+        environment["BEVEL_TRAY_CAPTURE"] != "0"
+    }
+    private let allowCapture = TrayServiceImpl.allowsCapture(ProcessInfo.processInfo.environment)
     private let subsystemDisabled = ProcessInfo.processInfo.environment["BEVEL_TRAY_DISABLE"] == "1"
 
     // Self-test gate (§5.10): live pixel capture is enabled only once a launch-time self-test proves
@@ -75,6 +97,9 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     // rather than showing black/wrong frames. Guarded because enumerateWithCapture runs concurrently.
     private let selfTestLock = NSLock()
     private var selfTestDone = false
+    // bevel-yg7h: a detached self-test task owns the run while set, so every poll's kick-off is a
+    // no-op except the one that actually starts it (guarded by selfTestLock).
+    private var selfTestRunning = false
     private var liveMirroringEnabled = true
     // The grant state the self-test last observed (bevel-qcd9). On a normal cold start Screen Recording
     // is usually absent, so the ONE self-test run takes runSelfTest's granted=false branch — it proves
@@ -123,8 +148,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     func forwardClickWithReveal(
         itemID: String, button: Bevel_Helper_V1_ForwardClickRequest.Button, modifiers: UInt32,
         park: Bool) -> Bool {
-        if park { return revealParkAndClick(itemID: itemID, button: button, modifiers: modifiers) }
-        return forwardClick(itemID: itemID, button: button, modifiers: modifiers)
+        switch AxTrayMerge.clickRoute(itemID: itemID, park: park) {
+        case .parkWindow: return revealParkAndClick(itemID: itemID, button: button, modifiers: modifiers)
+        case .axItem, .window: return forwardClick(itemID: itemID, button: button, modifiers: modifiers)
+        }
     }
 
     /// Single-item reveal via Ice's SELF-ADDRESSED-event move (bevel-6fin; studied from jordanbaird/Ice).
@@ -167,6 +194,25 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         _ = moveItemTargeted(windowID: windowID, pid: pid, to: dropPoint, targetWindowID: ctrlWin)
     }
 
+    /// The CGWindowList entry's bounds as a CGRect, when present and well-formed.
+    private func cgWindowFrame(_ w: [String: Any]) -> CGRect? {
+        guard let bd = w[kCGWindowBounds as String] as? [String: Any] else { return nil }
+        return CGRect(dictionaryRepresentation: bd as CFDictionary)
+    }
+
+    /// Menu-bar band for status-item windows: pinned near the top, menu-bar-ish height, narrow.
+    /// (Distinct from AxTrayMerge.isInMenuBarBand.)
+    private func isStatusItemBand(_ r: CGRect) -> Bool {
+        r.origin.y <= 40 && r.height >= 8 && r.height <= 40 && r.width >= 8 && r.width <= 400
+    }
+
+    private func pixelRect(_ r: CGRect) -> Bevel_Helper_V1_PixelRect {
+        var pr = Bevel_Helper_V1_PixelRect()
+        pr.x = Int32(r.origin.x); pr.y = Int32(r.origin.y)
+        pr.width = Int32(r.width); pr.height = Int32(r.height)
+        return pr
+    }
+
     /// The app-side BevelTrayControl status item's frame + window number (by window name), even when the
     /// expanded control itself sits on-screen and everything left of it is hidden.
     private func controlWindow() -> (CGRect, Int)? {
@@ -174,8 +220,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowName as String] as? String) == "BevelTrayControl" {
             if let num = w[kCGWindowNumber as String] as? Int,
-               let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary) { return (r, num) }
+               let r = cgWindowFrame(w) { return (r, num) }
         }
         return nil
     }
@@ -188,8 +233,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
               let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowNumber as String] as? Int) == num {
-            if let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 { return (r, num) }
+            if let r = cgWindowFrame(w), r.origin.y <= 40 { return (r, num) }
         }
         return nil
     }
@@ -201,8 +245,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 as? [[String: Any]] else { return nil }
         for w in wins where (w[kCGWindowName as String] as? String) == "Clock" {
             if let num = w[kCGWindowNumber as String] as? Int,
-               let bd = w[kCGWindowBounds as String] as? [String: Any],
-               let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 { return (r, num) }
+               let r = cgWindowFrame(w), r.origin.y <= 40 { return (r, num) }
         }
         return nil
     }
@@ -307,10 +350,28 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                     // then, so liveness matters most), slower in plain mirror mode to save CPU. The state
                     // comes from the app's SetConsolidation notify (bevel-qpir) — the hide itself is
                     // app-side; this helper owns no status item.
+                    // Between full enumerations, a fast tick re-captures only the glyph PIXELS of the items
+                    // already known (a seconds clock, blinking colons, iStat graphs): 250 ms catches a
+                    // half-second blink. Static icons capture byte-identical (measured on 27.3: only the
+                    // clock and the live graphs differ run to run), so the diff below emits nothing for them.
+                    // Only AX items get the fast tick: window-backed items (all of them on macOS 26) keep the
+                    // one-capture-per-enumeration cadence they always had (review 2026-11-21).
+                    var lastEnumerated = DispatchTime.now().uptimeNanoseconds
                     while !Task.isCancelled {
                         let interval: UInt64 = self.consolidationActive ? 900_000_000 : 2_000_000_000
-                        try await Task.sleep(nanoseconds: interval)
-                        let current = await self.enumerateWithCapture()
+                        let hasAxItems = lastByID.keys.contains { AxTrayMerge.parse(itemID: $0) != nil }
+                        try await Task.sleep(nanoseconds: Self.tickDelay(hasAxItems: hasAxItems,
+                                                                         enumerationInterval: interval))
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let current: [Bevel_Helper_V1_TrayItem]
+                        if Self.isFullEnumerationDue(elapsed: now - lastEnumerated, interval: interval) {
+                            current = await self.enumerateWithCapture()
+                            lastEnumerated = now
+                        } else {
+                            var refreshed = Array(lastByID.values)
+                            await self.captureGlyphs(into: &refreshed, axOnly: true)
+                            current = refreshed
+                        }
                         var currentByID: [String: Bevel_Helper_V1_TrayItem] = [:]
                         for item in current { currentByID[item.itemID] = item }
 
@@ -398,6 +459,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// crucially, works for the Control-Center-hosted items on macOS 26 that ignore synthetic mouse
     /// clicks. Falls back to CGEvent synthesis for older OS / non-CC items. Needs Accessibility.
     func forwardClick(itemID: String, button: Bevel_Helper_V1_ForwardClickRequest.Button, modifiers: UInt32) -> Bool {
+        if case let .axItem(pid, index) = AxTrayMerge.clickRoute(itemID: itemID, park: false) {
+            // bevel-lezo: an AX-only item has no window
+            return pressAxExtra(pid: pid, index: index, itemID: itemID, button: button, modifiers: modifiers)
+        }
         let parts = itemID.split(separator: ":")
         guard parts.count == 2, let expectedPID = Int(parts[0]), let windowNumber = Int(parts[1]) else { return false }
         // Validate the resolved window is STILL the intended status item before synthesizing input: match
@@ -411,9 +476,8 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                       && ($0[kCGWindowOwnerPID as String] as? Int) == expectedPID
                       && ($0[kCGWindowLayer as String] as? Int) == statusWindowLayer
               }),
-              let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
-              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
-              rect.origin.y <= 40, rect.height >= 8, rect.height <= 40, rect.width >= 8, rect.width <= 400 else {
+              let rect = cgWindowFrame(w),
+              isStatusItemBand(rect) else {
             return false
         }
         let point = CGPoint(x: rect.midX, y: rect.midY)
@@ -478,7 +542,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return nil
     }
 
-    private func clickViaCGEvent(at point: CGPoint, itemID: String,
+    func clickViaCGEvent(at point: CGPoint, itemID: String,
                                  button: Bevel_Helper_V1_ForwardClickRequest.Button, modifiers: UInt32) -> Bool {
         let (downType, upType, cgButton): (CGEventType, CGEventType, CGMouseButton) =
             button == .right ? (.rightMouseDown, .rightMouseUp, .right) : (.leftMouseDown, .leftMouseUp, .left)
@@ -528,17 +592,20 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         }
 
         var found: [(x: CGFloat, item: Bevel_Helper_V1_TrayItem)] = []
+        var windowItems: [AxTrayMerge.WindowItem] = []
         for w in windows {
             guard let layer = w[kCGWindowLayer as String] as? Int, layer == statusWindowLayer else { continue }
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != ownPID, pid != parentPID else { continue }
-            guard let boundsDict = w[kCGWindowBounds as String] as? [String: Any],
-                  let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+            guard let rect = cgWindowFrame(w) else { continue }
 
             // Menu-bar band: pinned near the top with a menu-bar-ish height; status items are narrow.
-            guard rect.origin.y <= 40, rect.height >= 8, rect.height <= 40,
-                  rect.width >= 8, rect.width <= 400 else { continue }
+            guard isStatusItemBand(rect) else { continue }
 
             let windowNumber = (w[kCGWindowNumber as String] as? Int) ?? 0
+            // Every in-band status window is a twin, INCLUDING the ones dropped just below (our own ◂
+            // control item, denied items): a window this path chose to skip must also suppress its AX
+            // copy, or on macOS 26 (where AX lists everything too) denied items come straight back.
+            windowItems.append(AxTrayMerge.WindowItem(windowNumber: windowNumber, pid: pid, frame: rect))
             let ownerName = (w[kCGWindowOwnerName as String] as? String) ?? ""
             let windowName = (w[kCGWindowName as String] as? String) ?? ""
             // Self-exclusion (U3): never mirror Bevel's own app-side control item (its ◂◂ marker title —
@@ -558,30 +625,61 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
             let identity = resolveItem(windowName: windowName, ownerPID: pid, ownerName: ownerName)
             // A generic AppKit window name ("Item-0" → "Item", empty → "Menu item") carries no identity,
             // and every item's owner PID is Control Center on macOS 26 — so the app's real label only
-            // lives in accessibility. Query the AX element at the item's centre so the tooltip reads
-            // "EXO"/"Weather"/… instead of a useless "Item".
-            var displayName = identity.name
-            if displayName == "Item" || displayName == "Menu item",
+            // lives in accessibility. bevel-ye27: ask AX ONCE per item (cached by item id, and only
+            // while the window is on-screen — the hit-test reads a screen point), so the tooltip reads
+            // "EXO"/"Weather"/… instead of a useless "Item", and the learned name survives the
+            // consolidation push off-screen.
+            let itemID = "\(pid):\(windowNumber)"
+            let cachedName = nameCacheLock.withLock { nameCache[itemID] }
+            var displayName = Self.displayName(windowName: identity.name, axName: nil, cached: cachedName)
+            if (displayName == "Item" || displayName == "Menu item"), cachedName == nil,
+               (w[kCGWindowIsOnscreen as String] as? Bool) == true,
                let axName = axTitle(at: CGPoint(x: rect.midX, y: rect.midY)) {
-                displayName = axName
+                displayName = Self.displayName(windowName: identity.name, axName: axName, cached: nil)
+                nameCacheLock.withLock { nameCache[itemID] = displayName }
             }
 
+            // Match the resolved identity as well. On newer systems the raw owner may be
+            // Control Center for every item and its window name a generic placeholder.
+            if isDenied(windowName: displayName, ownerName: identity.bundleID) { continue }
             var item = Bevel_Helper_V1_TrayItem()
-            item.itemID = "\(pid):\(windowNumber)"
+            item.itemID = itemID
             item.ownerPid = pid
             item.ownerBundleID = identity.bundleID
             item.ownerName = displayName
             item.tooltip = displayName
-            var pr = Bevel_Helper_V1_PixelRect()
-            pr.x = Int32(rect.origin.x); pr.y = Int32(rect.origin.y)
-            pr.width = Int32(rect.width); pr.height = Int32(rect.height)
-            item.bounds = pr
+            item.bounds = pixelRect(rect)
             item.iconPng = identity.icon
             item.isLive = false   // limited mode (§5.5) until SCK capture (M3-B)
             found.append((rect.origin.x, item))
         }
 
+        // bevel-lezo: items only Accessibility still reports (macOS 27 dropped status items from the
+        // window list). On macOS 26 every AX item has a window twin, so this adds nothing there.
+        var identities: [String: AxTrayMerge.Identity] = [:]
+        defer { axIdentityLock.withLock { axIdentity = identities } }
+        for a in AxTrayMerge.unmatched(ax: axExtrasItems(), windows: windowItems) {
+            guard a.pid != ownPID, a.pid != parentPID else { continue }
+            let bundleID = NSRunningApplication(processIdentifier: a.pid)?.bundleIdentifier ?? ""
+            if a.label.contains("◂") || isDenied(windowName: a.label, ownerName: a.appName + " " + bundleID) { continue }
+            let name = a.label.isEmpty ? a.appName : a.label
+            var item = Bevel_Helper_V1_TrayItem()
+            item.itemID = AxTrayMerge.itemID(a)
+            identities[item.itemID] = AxTrayMerge.Identity(label: a.label, frame: a.frame)
+            item.ownerPid = a.pid
+            item.ownerBundleID = bundleID
+            item.ownerName = name
+            item.tooltip = name
+            item.bounds = pixelRect(a.frame)
+            item.iconPng = cachedAppIconPNG(bundleID: bundleID)   // limited mode: no window to capture
+            item.isLive = false
+            found.append((a.frame.origin.x, item))
+        }
+
         let sorted = found.sorted { $0.x < $1.x }.map { $0.item }
+        // bevel-ye27: prune the name cache to the ids still alive, so closed items don't pin names.
+        let liveIds = Set(sorted.map { $0.itemID })
+        nameCacheLock.withLock { nameCache = nameCache.filter { liveIds.contains($0.key) } }
         dbg("enumerated \(sorted.count) status items: " + sorted.map { $0.ownerName }.joined(separator: ", "))
         return sorted
     }
@@ -597,8 +695,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         var rows: [(Double, String)] = []
         for w in wins {
             guard (w[kCGWindowLayer as String] as? Int) == statusWindowLayer,
-                  let bd = w[kCGWindowBounds as String] as? [String: Any],
-                  let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.origin.y <= 40 else { continue }
+                  let r = cgWindowFrame(w), r.origin.y <= 40 else { continue }
             let owner = (w[kCGWindowOwnerName as String] as? String) ?? "?"
             let name = (w[kCGWindowName as String] as? String) ?? ""
             let on = (w[kCGWindowIsOnscreen as String] as? Bool) ?? false
@@ -612,6 +709,28 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         try? text.write(toFile: "/tmp/bevel-geo-\(getpid()).log", atomically: true, encoding: .utf8)
     }
 
+    /// Cadence of the glyph-only refresh between full enumerations (see the Changes stream).
+    static let glyphRefreshInterval: UInt64 = 250_000_000
+
+    /// How long the Changes loop sleeps per tick: the fast glyph tick only when there are AX items to
+    /// refresh, otherwise straight to the next full enumeration (macOS 26's unchanged cadence).
+    static func tickDelay(hasAxItems: Bool, enumerationInterval: UInt64) -> UInt64 {
+        hasAxItems ? min(glyphRefreshInterval, enumerationInterval) : enumerationInterval
+    }
+
+    static func isFullEnumerationDue(elapsed: UInt64, interval: UInt64) -> Bool { elapsed >= interval }
+
+    /// Index → frame of every AX-only item: what `MenuBarStripCapture` needs. One builder, shared by the
+    /// product path and the self-test so the two can't drift.
+    static func axGlyphFrames(_ items: [Bevel_Helper_V1_TrayItem]) -> [Int: CGRect] {
+        var frames: [Int: CGRect] = [:]
+        for (i, item) in items.enumerated() where AxTrayMerge.parse(itemID: item.itemID) != nil {
+            let b = item.bounds
+            frames[i] = CGRect(x: Int(b.x), y: Int(b.y), width: Int(b.width), height: Int(b.height))
+        }
+        return frames
+    }
+
     // MARK: - Live capture (ScreenCaptureKit, §5.3)
 
     /// Enumerates the tray items and, when Screen Recording is granted, overlays a live per-window
@@ -621,11 +740,28 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     func enumerateWithCapture() async -> [Bevel_Helper_V1_TrayItem] {
         var items = enumerateTrayItems()
         dumpGeometry()   // TEMP (bevel-7hf4): geometry probe for single-item reveal; self-gated by /tmp/bevel-geo
-        await ensureSelfTested()
-        // Limited mode (§5.5) when Screen Recording isn't granted OR the self-test disabled live
-        // mirroring on this OS build (§5.10) — never show black/wrong frames.
+        await captureGlyphs(into: &items)
+        return items
+    }
+
+    /// The live half of `enumerateWithCapture`: overlays fresh glyph pixels on already-enumerated items.
+    /// Also run on its own by the Changes stream's fast glyph tick (`glyphRefreshInterval`), between full
+    /// enumerations, so a ticking clock or a live graph keeps up without re-walking Accessibility.
+    /// `axOnly` (the fast tick) skips window-backed items: they refresh with the full enumeration.
+    func captureGlyphs(into items: inout [Bevel_Helper_V1_TrayItem], axOnly: Bool = false) async {
+        // A disabled capture policy skips the self-test too. It takes real screenshots.
+        guard allowCapture else { return }
+        // bevel-yg7h: NEVER block an enumeration on the self-test. Kick it off once, detached at
+        // utility priority; the first poll returns limited-mode (app icon) items immediately and
+        // the next tick upgrades them to live capture through the existing Updated path.
+        Task.detached(priority: .utility) { [weak self] in await self?.ensureSelfTested() }
+        // Limited mode (§5.5) until the self-test has completed AND enabled live mirroring AND
+        // Screen Recording is granted (§5.10) — never show black/wrong frames.
         let granted = CGPreflightScreenCaptureAccess()
-        guard isLiveMirroringEnabled, granted else {
+        let capture = selfTestLock.withLock {
+            Self.shouldCaptureLive(selfTestDone: selfTestDone, liveEnabled: liveMirroringEnabled, granted: granted)
+        }
+        guard capture else {
             // Say so in the log, once per state (bevel-yduf): from the taskbar, limited mode is
             // indistinguishable from a broken capture — both show app icons (or nothing, for items
             // whose owner has no bundle). The grant is keyed to THIS binary's path + cdhash, so a
@@ -635,7 +771,7 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 ? "live capture OFF: self-test disabled live mirroring on this build → limited mode (app icons)"
                 : "live capture OFF: Screen Recording not granted to \(binary) → limited mode (app icons); " +
                   "grant it in System Settings › Privacy & Security › Screen & System Audio Recording")
-            return items
+            return
         }
 
         // Capture each item's window by ID via the legacy CG path (U1/KTD1). Unlike ScreenCaptureKit
@@ -644,20 +780,47 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // falling back to the limited-mode app icon. Keyed on the windowNumber half of item_id — no
         // on-screen SCShareableContent gate.
         var noImage = 0, blank = 0
-        for i in items.indices {
+        for i in items.indices where !axOnly {
             let parts = items[i].itemID.split(separator: ":")
             guard parts.count == 2, let num = UInt32(parts[1]) else { continue }
             guard let cgImage = LegacyWindowCapture.image(windowID: CGWindowID(num)) else {
                 noImage += 1   // no backing store at all (window gone, or the private symbol failed)
                 continue
             }
+            // bevel-m3.2.1: hash the raw pixels BEFORE trim+encode — an unchanged frame reuses the
+            // cached PNG and skips pngFromCGImage (the full-pixel trim scan + PNG encode was the waste).
+            // A nil hash (no readable pixel bytes) never matches, so the frame is always re-encoded.
+            let hash = Self.pixelHash(cgImage)
+            if let hash, let hit = captureCacheLock.withLock({ captureCache[items[i].itemID] }), hit.hash == hash {
+                if !hit.png.isEmpty {   // empty PNG must not overwrite the limited-mode icon
+                    items[i].iconPng = hit.png
+                    items[i].isLive = true
+                }
+                continue
+            }
             let png = pngFromCGImage(cgImage)
             if png.isEmpty { blank += 1 }   // captured, but fully transparent — see bevel-sd6n
+            if let hash { captureCacheLock.withLock { captureCache[items[i].itemID] = (hash, png) } }
             if !png.isEmpty {   // empty PNG must not overwrite the limited-mode icon (review: correctness)
                 items[i].iconPng = png
                 items[i].isLive = true
             }
         }
+        // Prune the capture cache to the ids still alive, so closed items don't pin their PNGs.
+        let liveIds = Set(items.map { $0.itemID })
+        captureCacheLock.withLock { captureCache = captureCache.filter { liveIds.contains($0.key) } }
+        // Items only Accessibility reports (macOS 27) have no window to read: matte their glyphs out of the
+        // composited menu-bar strip instead (MenuBarStripCapture). Without this they keep the owner's app
+        // icon, which for system items is MenuBarAgent's generic one rather than Wi-Fi, Sound, etc.
+        for (i, glyph) in await MenuBarStripCapture.glyphs(for: Self.axGlyphFrames(items)) {
+            let png = cachedGlyphPNG(itemID: items[i].itemID, glyph: glyph)
+            if !png.isEmpty {
+                items[i].iconPng = png
+                items[i].isLive = true
+            }
+        }
+        if axOnly { return }   // the ratio below describes a full pass; the fast tick doesn't move it
+
         // The live/total ratio, split by failure reason, is the one number that distinguishes "mirroring
         // is on but nothing captures" from "mirroring is off" — the two look identical in the taskbar
         // (both show limited-mode app icons), which is exactly where bevel-p6g4 hid. `blank` counts
@@ -666,7 +829,40 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // could not tell "0 live" from "never looked"; every poll still traces it under debug.
         let summary = "captured \(items.filter(\.isLive).count)/\(items.count) items live (noImage=\(noImage) blank=\(blank))"
         if !logCaptureStateIfChanged(summary) { dbg(summary) }
-        return items
+    }
+
+    /// bevel-m3.2.1: FNV-1a over the raw pixel bytes plus width/height — identical bytes hash equal,
+    /// any pixel change or resize changes the hash. Pure static seam, unit-testable.
+    /// Returns nil when the image has no readable pixel bytes (some CGImages have a nil dataProvider):
+    /// a width/height-only hash would make every same-size frame a cache "hit" and serve a stale PNG
+    /// forever (ce-code-review), so nil means "always changed" and the caller skips the cache.
+    static func pixelHash(_ image: CGImage) -> UInt64? {
+        pixelHash(width: image.width, height: image.height, data: image.dataProvider?.data as Data?)
+    }
+
+    static func pixelHash(width: Int, height: Int, data: Data?) -> UInt64? {
+        guard let data else { return nil }   // no pixel bytes → never a cache hit
+        var hash: UInt64 = 14695981039346656037
+        let prime: UInt64 = 1099511628211
+        func mix(_ value: UInt64) {
+            for shift in stride(from: 0, to: 64, by: 8) {
+                hash = (hash ^ ((value >> shift) & 0xff)) &* prime
+            }
+        }
+        mix(UInt64(width))
+        mix(UInt64(height))
+        for byte in data { hash = (hash ^ UInt64(byte)) &* prime }
+        return hash
+    }
+
+    /// PNG for an AX glyph, re-encoded only when its pixels changed since the last tick. A static icon
+    /// mattes byte-identical frame to frame, so at 4 Hz the trim + encode was almost always wasted.
+    private func cachedGlyphPNG(itemID: String, glyph: CGImage) -> Data {
+        guard let raw = glyph.dataProvider?.data as Data? else { return pngFromCGImage(glyph) }
+        if let hit = axPngCacheLock.withLock({ axPngCache[itemID] }), hit.raw == raw { return hit.png }
+        let png = pngFromCGImage(glyph)
+        axPngCacheLock.withLock { axPngCache[itemID] = (raw, png) }
+        return png
     }
 
     // The last capture-state line we logged. `enumerateWithCapture` runs on the 2 s poll (and
@@ -706,40 +902,6 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) ?? Data()
     }
 
-    /// Output layout for a trimmed tray glyph — the sizing math, PURE so it can be regression-tested
-    /// without a real capture. This sizing oscillated repeatedly: a 1.35× boost made "one big, others
-    /// tiny", forcing every glyph to one height blew short TEXT up, and scaling by raw trimmed height made
-    /// full-bleed app icons much bigger than padded system glyphs. The shipped rule normalizes each glyph's
-    /// cell-padding against an assumed `standardFill`, so a typical system glyph reaches the full box and
-    /// app icons cap there too (icons UNIFORM, like the real menu bar), while short glyphs stay
-    /// proportionally small. Width is proportional (true width) and clamped so an extreme-aspect strip
-    /// shrinks vertically rather than squashing to full height. Glyph is centred vertically in the box.
-    struct TrayGlyphLayout: Equatable {
-        let canvasW: Int
-        let canvasH: Int
-        let drawnW: CGFloat
-        let drawnH: CGFloat
-        let dstY: CGFloat
-    }
-
-    /// Scales a captured status-item CELL (the whole menu-bar window — pass its width as `gw`, height as
-    /// `gh`) uniformly to the tray box. The caller does NOT trim: the window is a uniform menu-bar cell
-    /// with its glyph/text padded inside exactly as macOS draws it, so scaling the whole cell preserves
-    /// each item's true proportion (icons large, text small with padding) — a faithful shrink of the bar.
-    /// The cell fills the box height; width is proportional (true width) and clamped so an extreme-aspect
-    /// strip shrinks vertically rather than squashing. `fullH` is unused (kept for API/test stability).
-    static func trayGlyphLayout(gw: CGFloat, gh: CGFloat, fullH: CGFloat, boxH: CGFloat = 32) -> TrayGlyphLayout {
-        _ = fullH
-        let glyphH = boxH
-        let glyphW = glyphH * (gw / gh)
-        let canvasW = max(1, min(Int(glyphW.rounded()), 512))
-        let canvasH = Int(boxH)
-        let drawnW = CGFloat(canvasW)
-        let drawnH = min(glyphH, drawnW * (gh / gw))
-        let dstY = (CGFloat(canvasH) - drawnH) / 2
-        return TrayGlyphLayout(canvasW: canvasW, canvasH: canvasH, drawnW: drawnW, drawnH: drawnH, dstY: dstY)
-    }
-
     /// Crops a captured image to the bounding box of its non-transparent pixels, discarding the
     /// menu-bar padding around the glyph. Returns nil (caller keeps the original) if it's fully
     /// transparent or the pixels can't be read.
@@ -765,9 +927,11 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return cg.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))
     }
 
-    /// Diff signature that EXCLUDES the icon bytes, so a re-capture (whose pixels can differ frame to
-    /// frame, e.g. an iStat graph) doesn't churn the change stream — only identity/geometry changes
-    /// count as an UPDATE.
+    /// Diff signature covering IDENTITY only (bundle/name/tooltip/isLive) — it deliberately excludes
+    /// the icon bytes. Pixel changes are detected separately at the diff site, which compares
+    /// `iconPng` byte-for-byte and emits an UPDATE only when a live item's pixels actually changed
+    /// (bevel-m3.2.1); unchanged frames are now cheap because the capture path hashes raw pixels
+    /// before encoding and reuses the cached PNG.
     private func signature(_ item: Bevel_Helper_V1_TrayItem) -> String {
         // Deliberately EXCLUDES bounds: the menu bar reflows by a pixel constantly, and keying the
         // diff on x/width fired a spurious UPDATE for every item each poll — re-decoding icons and
@@ -788,16 +952,34 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
             let run = Self.selfTestShouldRun(
                 granted: granted, selfTestDone: selfTestDone, grantPreviouslySeen: grantSeenBySelfTest)
             grantSeenBySelfTest = granted
+            // bevel-yg7h: once-only — while a detached task owns the run, later callers exit here.
+            if run && selfTestRunning { return false }
+            if run { selfTestRunning = true }
             return run
         }
         guard shouldRun else { return }
-        let ok = await runSelfTest()
+        defer { selfTestLock.withLock { selfTestRunning = false } }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if selfTestLock.withLock({ !selfTestDone && now < selfTestRetryAfter }) { return }
+        guard let ok = await runSelfTest() else {
+            // Nothing was capturable (everything parked off-display, no menu-bar window yet): no verdict,
+            // so stay as we are and look again in a few seconds rather than latch mirroring off.
+            selfTestLock.withLock { selfTestRetryAfter = now + 5_000_000_000 }
+            return
+        }
         selfTestLock.withLock { liveMirroringEnabled = ok; selfTestDone = true }
     }
 
+    /// bevel-yg7h: pure gate for `captureGlyphs`, unit-testable like `selfTestShouldRun`. Live
+    /// capture only once the self-test has COMPLETED and enabled it and the grant is present —
+    /// before the verdict, enumerations return limited-mode items without waiting.
+    static func shouldCaptureLive(selfTestDone: Bool, liveEnabled: Bool, granted: Bool) -> Bool {
+        selfTestDone && liveEnabled && granted
+    }
+
     /// Pure decision for `ensureSelfTested` (bevel-qcd9), extracted so the re-arm rule is unit-testable
-    /// without a real self-test or a real Screen Recording grant (same seam pattern as
-    /// `trayGlyphLayout`). Runs when the self-test has never completed, OR when the grant has just
+    /// without a real self-test or a real Screen Recording grant (a pure static seam). Runs when the
+    /// self-test has never completed, OR when the grant has just
     /// transitioned from absent to present — the only two moments a fresh verdict is worth its cost.
     static func selfTestShouldRun(granted: Bool, selfTestDone: Bool, grantPreviouslySeen: Bool) -> Bool {
         if !selfTestDone { return true }
@@ -811,23 +993,31 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// and confirm it's non-blank. A granted-but-broken capture disables live mirroring (→ limited
     /// mode); a missing grant is NOT a failure (limited mode is the expected no-grant path). Result +
     /// OS build are written to the offline diagnostic log.
-    private func runSelfTest() async -> Bool {
+    /// Nil when inconclusive: the grant is there but nothing could be captured at all.
+    private func runSelfTest() async -> Bool? {
         let build = osBuild()
         let discovered = !enumerateTrayItems().isEmpty
         let axOk = AXIsProcessTrusted()
 
-        var captureOk = true
+        var captureOk: Bool? = true
         let granted = CGPreflightScreenCaptureAccess()
         if granted && discovered {
-            captureOk = selfTestCapture()
+            captureOk = await selfTestCapture()
         }
 
         // Live mirroring is safe iff a granted capture actually worked; without a grant we stay in
         // limited mode regardless. Discovery/AX are logged for diagnosis but don't gate capture.
-        let live = granted ? captureOk : true
+        let live: Bool? = granted ? captureOk : true
         log("self-test build=\(build) discovered=\(discovered) ax=\(axOk) grant=\(granted) " +
-            "capture=\(captureOk) → liveMirroring=\(live)")
+            "capture=\(captureOk.map(String.init) ?? "inconclusive") → liveMirroring=\(live.map(String.init) ?? "undecided")")
         return live
+    }
+
+    /// The self-test's verdict on capture: it works if anything captured non-blank, is broken if things
+    /// captured but all blank, and is UNKNOWN when nothing could be captured at all. Latching "broken" on
+    /// the unknown case is the bevel-p6g4 shape again (review 2026-11-21).
+    static func captureVerdict(attempted: Bool, nonBlank: Bool) -> Bool? {
+        nonBlank ? true : (attempted ? false : nil)
     }
 
     /// Captures a status-item window through the SAME path `enumerateWithCapture` uses and reports
@@ -843,17 +1033,28 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// live capture for every item. Self-reinforcing: the better the hiding worked, the more certainly
     /// the gate failed. A self-test that tests a different pipeline than the product uses is worse than
     /// no self-test — it fails closed on healthy code.
-    private func selfTestCapture() -> Bool {
-        guard LegacyWindowCapture.isAvailable else { return false }   // private symbol gone on this build
+    ///
+    /// Both live paths are probed, for the same reason: window-backed items through `LegacyWindowCapture`,
+    /// and the Accessibility-only items of macOS 27 through `MenuBarStripCapture`. Probing only the first
+    /// latched mirroring off on 27, where almost no item has a window left.
+    private func selfTestCapture() async -> Bool? {
+        let items = enumerateTrayItems()
+        var attempted = false
         // Try every discovered item, not just the first: some items legitimately capture blank
         // (bevel-sd6n), and one of those must not condemn the whole pipeline.
-        for item in enumerateTrayItems() {
-            let parts = item.itemID.split(separator: ":")
-            guard parts.count == 2, let num = UInt32(parts[1]),
-                  let cgImage = LegacyWindowCapture.image(windowID: CGWindowID(num)) else { continue }
-            if isNonBlank(cgImage) { return true }
+        if LegacyWindowCapture.isAvailable {   // private symbol may be gone on this build
+            for item in items {
+                let parts = item.itemID.split(separator: ":")
+                guard parts.count == 2, let num = UInt32(parts[1]),
+                      let cgImage = LegacyWindowCapture.image(windowID: CGWindowID(num)) else { continue }
+                attempted = true
+                if isNonBlank(cgImage) { return true }
+            }
         }
-        return false   // nothing captured a single non-transparent pixel → genuinely broken
+        let glyphs = await MenuBarStripCapture.glyphs(for: Self.axGlyphFrames(items))
+        attempted = attempted || !glyphs.isEmpty
+        let nonBlank = glyphs.values.contains { isNonBlank($0) }
+        return Self.captureVerdict(attempted: attempted, nonBlank: nonBlank)
     }
 
     /// True when the image has any meaningfully non-transparent pixel (sampled every 4px, as the
@@ -919,12 +1120,21 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         //    owning process's icon (Control Center on macOS 26) with a friendly name.
         let app = NSRunningApplication(processIdentifier: ownerPID)
         let icon = app?.bundleIdentifier.map { cachedAppIconPNG(bundleID: $0) } ?? Data()
-        return (app?.bundleIdentifier ?? "", friendlyName(windowName.isEmpty ? ownerName : windowName), icon)
+        return (app?.bundleIdentifier ?? "", Self.friendlyName(windowName.isEmpty ? ownerName : windowName), icon)
+    }
+
+    /// bevel-ye27: name precedence for a tray item — a name cached while the item was on-screen
+    /// (survives the consolidation push off-screen) beats a fresh AX read, which beats the friendly
+    /// window name. Pure static seam, unit-testable.
+    static func displayName(windowName: String, axName: String?, cached: String?) -> String {
+        if let cached, !cached.isEmpty { return cached }
+        if let axName, !axName.isEmpty { return axName }
+        return friendlyName(windowName)
     }
 
     /// Humanizes a raw window/system name: strips the `com.apple.menuextra.` prefix, drops a trailing
     /// `-0` suffix, and leaves already-friendly names (WiFi, Sound, Clock) as-is.
-    private func friendlyName(_ raw: String) -> String {
+    static func friendlyName(_ raw: String) -> String {
         var s = raw
         if let r = s.range(of: "com.apple.menuextra.") { s.removeSubrange(r) }
         if s.hasSuffix("-0") { s = String(s.dropLast(2)) }
@@ -933,10 +1143,10 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
     }
 
     /// Test seam for `friendlyName`.
-    func friendlyNameForTest(_ raw: String) -> String { friendlyName(raw) }
+    func friendlyNameForTest(_ raw: String) -> String { Self.friendlyName(raw) }
 
     /// Test seams for the self-test (§5.10).
-    func runSelfTestForTest() async -> Bool { await runSelfTest() }
+    func runSelfTestForTest() async -> Bool? { await runSelfTest() }
     func osBuildForTest() -> String { osBuild() }
 
     // MARK: - Icons (limited mode)
@@ -973,19 +1183,6 @@ final class TrayServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         let points = 32.0                                   // the tray-size slider's maximum
         let pixels = Int((points * scale).rounded())
-        let target = NSSize(width: points, height: points)
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
-            return Data()
-        }
-        rep.size = target
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        icon.draw(in: NSRect(origin: .zero, size: target), from: .zero, operation: .copy, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .png, properties: [:]) ?? Data()
+        return renderIconPNG(icon, pixels: pixels, points: CGFloat(points))
     }
 }

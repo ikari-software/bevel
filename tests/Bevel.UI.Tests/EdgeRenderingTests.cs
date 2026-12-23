@@ -3,7 +3,6 @@ using Avalonia;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Bevel.UI;
 using Classic.Avalonia.Theme;
 using Xunit;
 

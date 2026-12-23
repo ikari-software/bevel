@@ -1,4 +1,3 @@
-using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
@@ -6,6 +5,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -24,11 +24,11 @@ public class GroupedTaskbarViewTests
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
         var wm = new GroupViewStubWm();
         var view = new TaskbarView { DataContext = vm };
-        view.Initialize(new BevelSettings
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
         {
             TaskbarButtonWidth = 150,
             TaskbarGrouping = grouping ? TaskbarGroupingMode.Always : TaskbarGroupingMode.Never,
-        });
+        }));
         var window = new TaskbarWindow(null, rows: 1) { Content = view };
         window.Show();
         Dispatcher.UIThread.RunJobs();
@@ -92,22 +92,71 @@ public class GroupedTaskbarViewTests
         Assert.False(anyGroup);
     }
 
+    [AvaloniaFact]
+    public void Group_picker_searches_all_members_and_recovers_when_one_closes()
+    {
+        var view = BuildView(true, Enumerable.Range(1, 50)
+            .Select(i => W("w" + i, "Document " + i, "com.editor")).ToArray());
+        var vm = (TaskbarViewModel)view.DataContext!;
+        var button = view.WindowButtonAreaControl.GetRealizedContainers().Select(FindToggle).OfType<TaskButton>().Single();
+        var flyout = Assert.IsType<Flyout>(button.Flyout);
+        try
+        {
+            flyout.ShowAt(button);
+            Dispatcher.UIThread.RunJobs();
+            var picker = Assert.IsType<WindowPicker>(flyout.Content);
+            Assert.Equal(50, picker.Count);
+            picker.SearchBox.Text = "document 50";
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(1, picker.Count);
+            vm.Windows.RemoveAt(49);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(0, picker.Count);
+            picker.SearchBox.Text = "";
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(49, picker.Count);
+            flyout.Hide();
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(0, picker.Count);
+        }
+        finally
+        {
+            (TopLevel.GetTopLevel(view) as Window)?.Close();
+            vm.Dispose();
+            vm.Model.Dispose();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Start_search_uses_the_grouped_filtered_scope_and_drops_stale_activations()
+    {
+        var view = BuildView(true, W("1", "Notes", "Editor"), W("2", "More notes", "Editor"),
+            W("3", "Hidden notes", "Other") with { IsOnOtherSpace = true });
+        using var vm = (TaskbarViewModel)view.DataContext!;
+        vm.SetShowOtherSpaces(false);
+        var provider = new WindowsSearchProvider(vm.StartMenu);
+        int activations = 0;
+        vm.StartMenu.OnSelectWindow = () => activations++;
+        IReadOnlyList<Bevel.Core.Search.SearchHit> hits = [];
+        await provider.QueryAsync("notes", 8, found => hits = found, default);
+        Assert.Equal(["Notes", "More notes"], hits.Select(h => h.Title));
+        vm.Windows.RemoveAt(0);
+        await hits[0].ActivateAsync();
+        Assert.Equal(0, activations);
+        await hits[1].ActivateAsync();
+        Assert.Equal(1, activations);
+        vm.SetShowOtherSpaces(true);
+        await provider.QueryAsync("notes", 8, found => hits = found, default);
+        Assert.Contains(hits, h => h.Title == "Hidden notes");
+        (TopLevel.GetTopLevel(view) as Window)?.Close();
+        vm.Model.Dispose();
+    }
+
     private static ToggleButton? FindToggle(Control c)
         => c as ToggleButton ?? c.GetVisualDescendants().OfType<ToggleButton>().FirstOrDefault();
 
-    private sealed class GroupViewStubWm : IWindowManager
+    private sealed class GroupViewStubWm : TestWindowManager
     {
-        public Capabilities Capabilities { get; } = new(true, TrayCapability.Mirrored, Array.Empty<string>(), true);
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
+        public GroupViewStubWm() => Capabilities = RepositionCapable;
     }
 }

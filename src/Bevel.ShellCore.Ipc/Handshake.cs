@@ -19,11 +19,7 @@ public static class Handshake
     /// same construction as the helper client, so both sides agree byte-for-byte.
     /// </summary>
     public static string ComputeHmac(byte[] nonce, string capability)
-    {
-        using var hmac = new HMACSHA256(nonce);
-        var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(capability));
-        return Convert.ToHexStringLower(hash);
-    }
+        => Convert.ToHexStringLower(HMACSHA256.HashData(nonce, Encoding.UTF8.GetBytes(capability)));
 
     /// <summary>Builds the HandshakeHello payload: UTF-8 <c>"capability:hmacHex"</c>.</summary>
     public static byte[] BuildHelloPayload(byte[] nonce, string capability)

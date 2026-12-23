@@ -1,7 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Threading;
-using System.Threading.Tasks;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Xunit;
@@ -28,7 +24,7 @@ public class TaskbarViewModelSubscriptionOrderTests
     private sealed class OrderTrackingSettings : ISettingsService
     {
         public readonly List<string> CallOrder = new();
-        private readonly BevelSettings _current = new();
+        private readonly BevelSettings _current = TestSettings.NoStacks(new BevelSettings());   // never watch the real ~/Downloads
 
         public event Action? Changed
         {
@@ -66,7 +62,7 @@ public class TaskbarViewModelSubscriptionOrderTests
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         var settings = new OrderTrackingSettings();
 
-        _ = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model), settings: settings);
 
         // Exactly one pair, in the right order. There used to be a read BEFORE this one —
         // StacksViewModel's one-shot folder seed (settings.Current.TaskbarStacks), from the era when

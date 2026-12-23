@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Bevel.Pal.Abstractions;
+using Bevel.Core;
 
 namespace Bevel.App.ShellCore;
 
@@ -73,6 +74,8 @@ public enum CoreEventKind
     /// <summary>Settings changed in the core (its own write, or an applied UI update); pushed to every UI
     /// process so peers re-project without opening the DB. Same payload slots as the snapshot.</summary>
     SettingsChanged,
+    ActivitySnapshot,
+    ShowOperation,
 }
 
 // ── Session protocol (bevel-4zfs) ─────────────────────────────────────────
@@ -101,13 +104,21 @@ public sealed record CoreEvent(
     string? SettingsJson = null,
     /// <summary>SettingsSnapshot / SettingsChanged: the settings store version the blob was read at.</summary>
     int? SettingsVersion = null,
-    /// <summary>Session stamp (bevel-4zfs): which projection generation this event belongs to. The epoch
-    /// bumps on every discontinuous rebuild (startup seed completion); a client seeing a new epoch adopts
+    /// <summary>Session stamp (bevel-4zfs): which projection generation this event belongs to. EVERY
+    /// server push carries it — deltas included (bevel-b79z), because the client's sequence tracker ignores
+    /// events without an epoch. The epoch bumps on every discontinuous rebuild (startup seed completion); a client seeing a new epoch adopts
     /// the accompanying snapshot burst as its fresh baseline.</summary>
     int? Epoch = null,
     /// <summary>Session stamp (bevel-4zfs): gapless within an epoch. A gap means a lost frame — the client
     /// re-issues Hello (rate-limited) rather than diverging silently.</summary>
-    long? Seq = null);
+    long? Seq = null,
+    /// <summary>TraySnapshot: the core tray host's capabilities, forwarded verbatim (bevel-mhvu).
+    /// Null keeps an older core wire-compatible (WhenWritingNull omits it).</summary>
+    Capabilities? TrayCapabilities = null,
+    /// <summary>WindowSnapshot: the core window manager's capabilities, forwarded verbatim (bevel-mhvu).</summary>
+    Capabilities? WindowCapabilities = null,
+    FileActivity[]? Operations = null,
+    FileActivityId? ShowOperation = null);
 
 /// <summary>Which <c>IWindowManager</c>/<c>IAppEnvironment</c> action a <see cref="CoreCommand"/> requests.</summary>
 public enum CoreCommandKind
@@ -119,6 +130,9 @@ public enum CoreCommandKind
     /// <summary>Atomic restore-if-minimized + activate (bevel-nxic): one core round-trip, one helper op.</summary>
     RestoreAndActivate,
     Close,
+    /// <summary>Zoom/maximize a window (bevel-kpkx): green-button AXZoomButton press on macOS,
+    /// SW_MAXIMIZE on Windows.</summary>
+    Zoom,
     Reposition,
     EnumerateInstalledApps,
     GetRunningApps,
@@ -126,6 +140,9 @@ public enum CoreCommandKind
     ForwardTrayClick,
     CaptureWindow,
     TerminateApp,
+    /// <summary>UI→core: hide the whole app by bundle id (bevel-d2j9) — NSRunningApplication.hide()
+    /// on macOS. Bundle id rides <see cref="CoreCommand.AppIdOrPath"/>.</summary>
+    HideApp,
     /// <summary>UI→core: fetch the current settings blob (the on-connect bootstrap, bevel-6nve). The reply
     /// carries <see cref="CoreResponse.SettingsJson"/> + <see cref="CoreResponse.SettingsVersion"/>.</summary>
     GetSettings,
@@ -146,6 +163,29 @@ public enum CoreCommandKind
     /// <summary>UI→core: pull the mirrored tray items (bevel-4zfs) — the tray's backstop; every other
     /// projection already had a pull (EnumerateWindows / EnumerateInstalledApps / GetSettings).</summary>
     GetTrayItems,
+    /// <summary>UI→core: the window list from the core's OWN projection, icons omitted (bevel-ougs).
+    /// <see cref="EnumerateWindows"/> re-enumerates the helper on every call — a full CG + AX pass in
+    /// the process that must also answer the next Activate — and base64s an app icon per window into
+    /// the reply. A consumer that only needs current geometry, and is itself driven by the delta
+    /// stream that built the projection, asks for this instead. NOT for a reconcile backstop: a
+    /// projection polled against itself can only ever agree (see IProjectedWindowSource).</summary>
+    EnumerateWindowsProjected,
+    /// <summary>UI→core: pull the core's latest update-availability answer (bevel-ij3n). The reply
+    /// carries <see cref="CoreResponse.UpdateAvailable"/> + <see cref="CoreResponse.UpdateVersion"/>.</summary>
+    GetUpdateAvailability,
+    /// <summary>UI→core: pull every Mission Control Space (bevel-44vg SPIKE). The window id rides
+    /// <see cref="CoreCommand.WindowId"/>; the reply carries <see cref="CoreResponse.Spaces"/> plus
+    /// <see cref="CoreResponse.WindowSpaceId"/> — the Space that window currently lives on, which the
+    /// caller disables in its "Move to Space" menu.</summary>
+    ListSpaces,
+    /// <summary>UI→core: move a window onto another Space (bevel-44vg SPIKE). Window id rides
+    /// <see cref="CoreCommand.WindowId"/>, target Space <see cref="CoreCommand.SpaceId"/>, and the
+    /// owner pid the caller saw at enumeration time <see cref="CoreCommand.OwnerPid"/> (recycled-id
+    /// guard). NOT replayable — a replayed move could hit a recycled window id.</summary>
+    MoveWindowToSpace,
+    ApplyLiveWindow,
+    ReportOperations,
+    ShowOperation,
 }
 
 /// <summary>A UI-&gt;core request. The core executes it against the real PAL and replies with a
@@ -154,6 +194,9 @@ public sealed record CoreCommand(
     CoreCommandKind Kind,
     string? WindowId = null,
     PalRect? Bounds = null,
+    /// <summary>Reposition only: the frame the caller computed <see cref="Bounds"/> from; the move lands
+    /// only if the window is still there (compare-and-set, bevel-tm1n).</summary>
+    PalRect? ExpectedBounds = null,
     string? AppIdOrPath = null,
     string? TrayItemId = null,
     TrayButton? TrayButton = null,
@@ -168,7 +211,19 @@ public sealed record CoreCommand(
     /// must be parked + pressed rather than clicked in place (bevel-6fin).</summary>
     bool Park = false,
     /// <summary>SetTrayHidden: the new consolidation state (true = the native menu bar is hidden).</summary>
-    bool Hidden = false);
+    bool Hidden = false,
+    /// <summary>MoveWindowToSpace: the target Space id (CGS id64).</summary>
+    ulong? SpaceId = null,
+    /// <summary>MoveWindowToSpace: the owner pid the caller saw when it enumerated the window
+    /// (bevel-44vg review) — the helper verifies it against the resolved window before moving,
+    /// so a recycled window id is never moved. 0/null = unknown, check skipped.</summary>
+    int? OwnerPid = null,
+    LiveWindowRequest? LiveWindow = null,
+    ActivityReport? Activity = null,
+    FileActivityId? ShowOperation = null);
+
+/// <summary>One peer's current operations plus outcomes since its last acknowledged report.</summary>
+public sealed record ActivityReport(Guid Session, long Sequence, FileActivity[] Items);
 
 /// <summary>The core's reply to a <see cref="CoreCommand"/>. <see cref="Ok"/>=false carries <see cref="Error"/>;
 /// the query commands fill the matching list.</summary>
@@ -185,7 +240,18 @@ public sealed record CoreResponse(
     /// <summary>GetSettings: the settings store version the blob was read at.</summary>
     int? SettingsVersion = null,
     /// <summary>GetTrayItems: the core's current mirrored-tray projection (bevel-4zfs).</summary>
-    IReadOnlyList<TrayItem>? TrayItems = null)
+    IReadOnlyList<TrayItem>? TrayItems = null,
+    /// <summary>GetUpdateAvailability: whether a newer version exists (bevel-ij3n).</summary>
+    bool? UpdateAvailable = null,
+    /// <summary>GetUpdateAvailability: the newer version string, if any (bevel-ij3n).</summary>
+    string? UpdateVersion = null,
+    /// <summary>GetUpdateAvailability: the package is downloaded and a restart can apply it (bevel-ym0).</summary>
+    bool? UpdateReady = null,
+    /// <summary>ListSpaces: every Mission Control Space on every display (bevel-44vg SPIKE).</summary>
+    IReadOnlyList<SpaceInfo>? Spaces = null,
+    /// <summary>ListSpaces: the Space <see cref="CoreCommand.WindowId"/> currently lives on
+    /// (null when unknown / no window was named) — the row the caller disables in its menu.</summary>
+    ulong? WindowSpaceId = null)
 {
     public static CoreResponse Success() => new(Ok: true);
     public static CoreResponse Fail(string error) => new(Ok: false, Error: error);

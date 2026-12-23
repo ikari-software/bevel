@@ -52,7 +52,8 @@ public sealed class BarGeometry
     public int TaskbarHeight => RowHeight + 2;
 
     /// <summary>Total bar height for this bar's row count.</summary>
-    public int Height => TaskbarHeight + (_rows - 1) * RowHeight;
+    public int Height => HeightForRows(_rows);
+    public int HeightForRows(int rows) => TaskbarHeight + (Math.Max(1, rows) - 1) * RowHeight;
 
     /// <summary>
     /// Records an anonymous contribution under the reserved <see cref="AnonymousKey"/>, in the same
@@ -137,14 +138,6 @@ public sealed class BarGeometry
         TaskbarButtonSize.Large => 30,
         TaskbarButtonSize.Big => 40,
         _ => DefaultButtonHeight,
-    };
-
-    /// <summary>Glyph edge for a size tier. Icons arrive at 64px, so every value is a downscale.</summary>
-    public static int TaskIconSizeFor(TaskbarButtonSize size) => size switch
-    {
-        TaskbarButtonSize.Large => 24,
-        TaskbarButtonSize.Big => 32,
-        _ => 16,
     };
 
     private static int IconSizeForButtonHeight(int h) => h switch

@@ -1,7 +1,4 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Threading.Tasks;
+using System.Globalization;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
@@ -21,9 +18,19 @@ public sealed class PropertiesDialogTests : IDisposable
 {
     private readonly string _dir;
     private readonly VfsRoot _vfsRoot = new();
+    private readonly CultureInfo _previousCulture = CultureInfo.CurrentCulture;
+    private readonly CultureInfo? _previousDefaultCulture = CultureInfo.DefaultThreadCurrentCulture;
 
     public PropertiesDialogTests()
     {
+        // The dialog formats sizes with the current culture (by design), so pin one: the literals
+        // below ("12.1 KB (12,345 bytes)") would otherwise fail on e.g. a pl-PL machine.
+        // The default is pinned too because the folder scans finish in a Dispatcher.InvokeAsync
+        // callback, which does not inherit this flow's CurrentCulture.
+        var culture = new CultureInfo("en-US");
+        CultureInfo.CurrentCulture = culture;
+        CultureInfo.DefaultThreadCurrentCulture = culture;
+
         _dir = Path.Combine(Path.GetTempPath(), $"bevel-properties-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_dir);
         _vfsRoot.Register(new LocalFsProvider());
@@ -31,6 +38,8 @@ public sealed class PropertiesDialogTests : IDisposable
 
     public void Dispose()
     {
+        CultureInfo.CurrentCulture = _previousCulture;
+        CultureInfo.DefaultThreadCurrentCulture = _previousDefaultCulture;
         try { Directory.Delete(_dir, recursive: true); } catch { /* best effort */ }
     }
 
@@ -80,6 +89,20 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("-", dialog.CreatedValue.Text);   // not exposed by IVfsNode
         Assert.Equal("-", dialog.AccessedValue.Text);  // not exposed by IVfsNode
         Assert.Null(dialog.ContainsScanTask);           // only folders scan
+    }
+
+    [AvaloniaFact]
+    public void Sizes_follow_the_current_culture()
+    {
+        var polish = new CultureInfo("pl-PL");
+        CultureInfo.CurrentCulture = polish; // Dispose restores the original
+        var node = new FakeFileNode { Path = new VfsPath("file", "/x/a.txt"), DisplayName = "a.txt", Size = 12345 };
+
+        var dialog = new PropertiesDialog(_vfsRoot, node);
+
+        // The group separator is a no-break space whose exact code point varies by ICU/NLS version.
+        var group = polish.NumberFormat.NumberGroupSeparator;
+        Assert.Equal($"12,1 KB (12{group}345 bytes)", dialog.SizeValue.Text);
     }
 
     [AvaloniaFact]
@@ -141,7 +164,6 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public async Task Single_folder_computes_size_and_contents_via_background_scan()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia headless can't PushFrame a nested dispatcher loop on Windows (framework limit); passes on Linux+macOS
         Directory.CreateDirectory(Path.Combine(_dir, "sub"));
         File.WriteAllBytes(Path.Combine(_dir, "one.bin"), new byte[100]);
         File.WriteAllBytes(Path.Combine(_dir, "two.bin"), new byte[200]);
@@ -212,7 +234,6 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public async Task Multi_selection_with_a_folder_recurses_and_combines_sizes()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia headless can't PushFrame a nested dispatcher loop on Windows (framework limit); passes on Linux+macOS
         Directory.CreateDirectory(Path.Combine(_dir, "sub"));
         File.WriteAllBytes(Path.Combine(_dir, "sub", "inner.bin"), new byte[500]);
 
@@ -252,7 +273,6 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public async Task Apply_button_tracks_dirty_state_for_name_and_attribute_edits()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia headless can't PushFrame a nested dispatcher loop on Windows (framework limit); passes on Linux+macOS
         var path = Path.Combine(_dir, "dirty.txt");
         File.WriteAllText(path, "x");
         var node = await _vfsRoot.ResolveAsync(new VfsPath("file", path), default);
@@ -276,7 +296,6 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public async Task Ok_commits_a_pending_rename_for_a_single_file()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia headless can't PushFrame a nested dispatcher loop on Windows (framework limit); passes on Linux+macOS
         var original = Path.Combine(_dir, "old-name.txt");
         File.WriteAllText(original, "hello");
         var node = await _vfsRoot.ResolveAsync(new VfsPath("file", original), default);
@@ -294,7 +313,6 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public async Task Apply_commits_an_attribute_toggle_and_stays_open()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia headless can't PushFrame a nested dispatcher loop on Windows (framework limit); passes on Linux+macOS
         var path = Path.Combine(_dir, "toggle.txt");
         File.WriteAllText(path, "x");
         var node = await _vfsRoot.ResolveAsync(new VfsPath("file", path), default);

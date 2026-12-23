@@ -21,6 +21,16 @@ public sealed class ShellCoreSystemTrayHost : ISystemTrayHost
     /// <c>TrayNotifyWnd</c> toggle on Windows). Null on PALs with no native hide.</summary>
     private readonly Action<bool>? _applyLocalHide;
 
+    /// <summary>What this adapter has raised and not yet removed, by id (bevel-ri8c). A TraySnapshot is a
+    /// full reconcile: whatever is in here but absent from the snapshot vanished while the link was down and
+    /// must be removed. Also makes the <see cref="GetItemsAsync"/> pull order-safe (see
+    /// <see cref="ProjectionMirror{T}"/>); events arrive on the transport thread, so it is thread-safe.</summary>
+    private readonly ProjectionMirror<TrayItem> _known = new(t => t.Id.Value);
+
+    /// <summary>Test seam: awaited after the pull's reply arrives and before it is merged — lets a test land a
+    /// remove delta deterministically in that window.</summary>
+    internal Func<Task>? BeforePullMergeForTest;
+
     public ShellCoreSystemTrayHost(ShellCoreClient core, Action<bool>? applyLocalHide = null)
     {
         _core = core;
@@ -28,40 +38,52 @@ public sealed class ShellCoreSystemTrayHost : ISystemTrayHost
         _core.EventReceived += OnCoreEvent;
     }
 
-    /// <summary>
-    /// Capabilities of the tray this proxy fronts. This used to be hardcoded to
-    /// <see cref="TrayCapability.Mirrored"/> with a "macos-tray" note — but the proxy backs the taskbar
-    /// role on EVERY platform, so on Windows it claimed to mirror a menu bar that does not exist
-    /// (bevel-traycaps). Anything gating on TrayMode therefore got the macOS answer everywhere.
-    ///
-    /// <para>Reported per-platform to match what the core's real PAL says: macOS can only ever mirror
-    /// another process's menu bar, while Windows shells own the tray protocol outright. This duplicates
-    /// the truth that lives in the core's PAL, which is why it is still wrong in principle — the core
-    /// should FORWARD its capabilities over the IPC snapshot and this proxy should report those verbatim.
-    /// Tracked separately; this at least stops the proxy asserting a platform it isn't on.</para>
-    /// </summary>
-    public Capabilities Capabilities { get; } = OperatingSystem.IsMacOS()
+    /// <summary>bevel-mhvu: the core FORWARDs its tray host's capabilities on the TraySnapshot; this
+    /// proxy reports them verbatim. The per-platform literal remains only as the pre-snapshot fallback
+    /// (older cores send no capability slot — the nullable field keeps them wire-compatible).</summary>
+    private volatile Capabilities? _forwarded;
+    private static Capabilities Fallback => OperatingSystem.IsMacOS()
         ? new Capabilities(Available: true, TrayMode: TrayCapability.Mirrored,
             Notes: new[] { "macos-tray: mirrored via shell-core" }, SupportsReposition: false)
         : new Capabilities(Available: true, TrayMode: TrayCapability.Authoritative,
             Notes: new[] { "tray: authoritative, via shell-core" }, SupportsReposition: false);
 
-    private void OnCoreEvent(CoreEvent e)
+    public Capabilities Capabilities => _forwarded ?? Fallback;
+
+    // internal = test seam: tests feed synthetic CoreEvents without a live server.
+    internal void OnCoreEvent(CoreEvent e)
     {
         switch (e.Kind)
         {
-            case CoreEventKind.TraySnapshot when e.TrayItems is not null:
-                // Replay the snapshot as Added events — TrayViewModel upserts idempotently by id.
-                foreach (var t in e.TrayItems)
+            case CoreEventKind.TraySnapshot:
+                if (e.TrayCapabilities is { } caps) _forwarded = caps;   // bevel-mhvu: forward verbatim
+                if (e.TrayItems is null) break;
+            {
+                // (fall through to the snapshot merge below)
+
+                // A snapshot is authoritative (bevel-ri8c): remove what it omits, add what is new, and
+                // update what was already known — re-adding existing items on every snapshot/reconnect made
+                // tray icons re-add themselves (bevel-adu8 sibling), but an icon/tooltip that changed while
+                // the link was down must still land.
+                var diff = _known.ApplySnapshot(e.TrayItems);
+                foreach (var g in diff.Gone)
+                    ItemRemoved?.Invoke(this, g);
+                foreach (var t in diff.Added)
                     ItemAdded?.Invoke(this, t);
+                foreach (var t in diff.Known)
+                    ItemUpdated?.Invoke(this, t);
                 break;
+            }
             case CoreEventKind.TrayItemAdded when e.TrayItem is { } ta:
+                _known.Upsert(ta);
                 ItemAdded?.Invoke(this, ta);
                 break;
             case CoreEventKind.TrayItemUpdated when e.TrayItem is { } tu:
+                _known.Upsert(tu);
                 ItemUpdated?.Invoke(this, tu);
                 break;
             case CoreEventKind.TrayItemRemoved when e.TrayItem is { } tr:
+                _known.Remove(tr);
                 ItemRemoved?.Invoke(this, tr);
                 break;
             // Window/app events are handled by the other shell-core adapters on the same connection.
@@ -74,14 +96,24 @@ public sealed class ShellCoreSystemTrayHost : ISystemTrayHost
     /// stream (Hello snapshot + deltas) remains the primary feed; this is the reconcile path.</summary>
     public async ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
     {
+        var start = _known.BeginPull();
         try
         {
             var r = await _core.SendAsync(new CoreCommand(CoreCommandKind.GetTrayItems), ct).ConfigureAwait(false);
-            return r.TrayItems ?? Array.Empty<TrayItem>();
+            var items = r.TrayItems ?? Array.Empty<TrayItem>();
+            if (BeforePullMergeForTest is { } gate) await gate().ConfigureAwait(false);
+            // Record pulled items too (bevel-ri8c) so a later snapshot can reap them — except any removed
+            // since this pull began: the pull is older than that removal. They are dropped from the result
+            // as well, so the caller (TrayViewModel upserts it) cannot resurrect them either.
+            return _known.MergePull(start, items);
         }
         catch
         {
             return Array.Empty<TrayItem>(); // a pull during a dropped link is just empty — the stream re-syncs
+        }
+        finally
+        {
+            _known.EndPull();
         }
     }
 

@@ -1,6 +1,5 @@
 using Avalonia;
 using Avalonia.Controls;
-using Path = Avalonia.Controls.Shapes.Path;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Threading;
@@ -8,6 +7,7 @@ using Avalonia.VisualTree;
 using Bevel.FileManager.Components;
 using Bevel.UI;
 using Xunit;
+using Path = Avalonia.Controls.Shapes.Path;
 
 namespace Bevel.FileManager.Tests;
 
@@ -71,7 +71,7 @@ public sealed class AddressBarFolderGlyphTests
         Assert.NotEqual(Colors.Red, original);
 
         // A recolour engine changes a token at Application level, then invalidates Glyphs' brush cache —
-        // exactly what LunaVariantService / ColorSchemeService / ThemeService do on a switch.
+        // exactly what Blue2001VariantService / ColorSchemeService / ThemeService do on a switch.
         var resources = Application.Current!.Resources;
         resources[ThemeTokens.ColorIconFolderBackTop] = Colors.Red;
         try

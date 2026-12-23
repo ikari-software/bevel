@@ -4,26 +4,43 @@
              x:Class="Bevel.FileManager.Components.ItemView"
              Focusable="True">
 
+    <!-- Filename label colours (bevel-5rel): tokens, not brush objects, so a live theme switch
+         recolours realized rows in place. NameCell builds Border.namecell > NameLabel and binds the
+         "selected" class to ItemViewModel.IsSelected; NameLabel's StyleKey is TextBlock. -->
+    <UserControl.Styles>
+        <Style Selector="Border.namecell > TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.WindowText}" />
+        </Style>
+        <Style Selector="Border.namecell.selected">
+            <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
+        </Style>
+        <Style Selector="Border.namecell.selected > TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
+        </Style>
+    </UserControl.Styles>
+
     <Grid RowDefinitions="Auto,*">
         <!-- Details column headers -->
         <!-- Raised button-style column headers (ButtonHighlight top-left, ButtonShadow
              bottom-right — the thin-raised bevel), on the theme face colour (bevel-38y). -->
         <Border x:Name="ColumnHeaders"
                 Grid.Row="0"
-                Background="{DynamicResource Bevel.Brush.ButtonFace}"
+                Background="{DynamicResource Bevel.Brush.ColumnHeader}"
+                BorderBrush="{DynamicResource Bevel.Brush.ColumnSeparator}"
+                BorderThickness="0,0,0,1"
                 IsVisible="False"
                 Height="18">
             <Grid x:Name="HeaderGrid" ColumnDefinitions="*,80,120,140">
-                <Border Grid.Column="0" BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}" BorderThickness="0,0,1,1">
-                    <Border BorderBrush="{DynamicResource Bevel.Brush.ButtonHighlight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ButtonFace}">
+                <Border Grid.Column="0" BorderBrush="{DynamicResource Bevel.Brush.ColumnSeparator}" BorderThickness="0,0,1,1">
+                    <Border BorderBrush="{DynamicResource Bevel.Brush.ColumnHeaderLight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ColumnHeader}">
                         <TextBlock x:Name="SortName" Tag="Name" Text=" Name" FontSize="11"
                                    VerticalAlignment="Center" HorizontalAlignment="Stretch" Padding="4,0"
                                    Cursor="Hand" PointerPressed="OnHeaderClick" />
                     </Border>
                 </Border>
-                <Border Grid.Column="1" BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}" BorderThickness="0,0,1,1">
+                <Border Grid.Column="1" BorderBrush="{DynamicResource Bevel.Brush.ColumnSeparator}" BorderThickness="0,0,1,1">
                     <Panel>
-                        <Border BorderBrush="{DynamicResource Bevel.Brush.ButtonHighlight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ButtonFace}">
+                        <Border BorderBrush="{DynamicResource Bevel.Brush.ColumnHeaderLight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ColumnHeader}">
                             <TextBlock x:Name="SortSize" Tag="Size" Text=" Size" FontSize="11"
                                        VerticalAlignment="Center" HorizontalAlignment="Stretch" Padding="4,0"
                                        Cursor="Hand" PointerPressed="OnHeaderClick" />
@@ -33,9 +50,9 @@
                         </Thumb>
                     </Panel>
                 </Border>
-                <Border Grid.Column="2" BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}" BorderThickness="0,0,1,1">
+                <Border Grid.Column="2" BorderBrush="{DynamicResource Bevel.Brush.ColumnSeparator}" BorderThickness="0,0,1,1">
                     <Panel>
-                        <Border BorderBrush="{DynamicResource Bevel.Brush.ButtonHighlight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ButtonFace}">
+                        <Border BorderBrush="{DynamicResource Bevel.Brush.ColumnHeaderLight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ColumnHeader}">
                             <TextBlock x:Name="SortType" Tag="Type" Text=" Type" FontSize="11"
                                        VerticalAlignment="Center" HorizontalAlignment="Stretch" Padding="4,0"
                                        Cursor="Hand" PointerPressed="OnHeaderClick" />
@@ -45,9 +62,9 @@
                         </Thumb>
                     </Panel>
                 </Border>
-                <Border Grid.Column="3" BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}" BorderThickness="0,0,1,1">
+                <Border Grid.Column="3" BorderBrush="{DynamicResource Bevel.Brush.ColumnSeparator}" BorderThickness="0,0,1,1">
                     <Panel>
-                        <Border BorderBrush="{DynamicResource Bevel.Brush.ButtonHighlight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ButtonFace}">
+                        <Border BorderBrush="{DynamicResource Bevel.Brush.ColumnHeaderLight}" BorderThickness="1,1,0,0" Background="{DynamicResource Bevel.Brush.ColumnHeader}">
                             <TextBlock x:Name="SortModified" Tag="Modified" Text=" Date Modified" FontSize="11"
                                        VerticalAlignment="Center" HorizontalAlignment="Stretch" Padding="4,0"
                                        Cursor="Hand" PointerPressed="OnHeaderClick" />

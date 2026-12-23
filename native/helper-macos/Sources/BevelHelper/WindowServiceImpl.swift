@@ -69,6 +69,8 @@ private func clampToInt32(_ v: CGFloat) -> Int32 {
 /// - `Minimize`        — minimize a window into the Dock
 /// - `Restore`         — restore a minimized window
 /// - `Close`           — close a window
+/// - `Zoom`            — green-button zoom via an AXZoomButton press (bevel-kpkx)
+/// - `ListSpaces` / `MoveWindowToSpace` — Mission Control Spaces via private SkyLight only (bevel-44vg SPIKE)
 /// - `Changes`         — snapshot-then-deltas stream (server-streaming)
 ///
 /// Correlation between CGWindowIDs and AXUIElements uses the private
@@ -94,13 +96,39 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Current window snapshot keyed by CGWindowID, updated by reconciliation poll.
     private let stateLock = NSLock()
     /// Off-screen + AX-less windows: live (other Space / AX-less app) vs closed-window tombstone.
-    private let offscreenTracker = OffscreenWindowTracker()
+    let offscreenTracker = OffscreenWindowTracker()   // internal for @testable unit coverage
     private var windowStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
+    /// Fast-path announcements the snapshot has yet to confirm, and the generation of the latest
+    /// reconcile pass to begin (both under `stateLock`; see `FastPathLedger`, bevel-bg5o).
+    private var fastPathLedger = FastPathLedger()
+    private var passGeneration: UInt64 = 0
+
+    /// Last successfully resolved Dock app per window-owning PID — the third rung of
+    /// `RunningAppResolver`, so a one-pass LaunchServices glitch can't read as "the app quit".
+    /// Pruned each reconcile to the PIDs CG still lists. Guarded by `stateLock`.
+    private var resolvedAppCache: [pid_t: NSRunningApplication] = [:]
+
+    /// Last non-empty AX title seen per window, from the snapshot or the AX fast path, with the PID it
+    /// belonged to (bevel-uidk). Without Screen Recording, kCGWindowName is blank and AX is a
+    /// window's only title source — so when its app stops answering AX (a hung main thread: OrbStack
+    /// at 100% CPU timed out on every query), the window lost its title, died at the no-title gate,
+    /// and only flashed in when a stray AX event got through. Pruned each reconcile to the windows CG
+    /// still lists. Guarded by `stateLock`.
+    private var axTitleMemory: [CGWindowID: (pid: pid_t, title: String)] = [:]
 
     /// Running-but-windowless regular apps (bevel-ww71), keyed by bundle id. Each is a synthetic
     /// TaskbarWindow (windowID "app:<bundle>", isAppPresence=true, no frame) diffed + emitted on the
     /// Changes stream exactly like windows. Guarded by `stateLock` alongside `windowStore`.
     private var appStore: [String: Bevel_Helper_V1_TaskbarWindow] = [:]
+
+    /// True once `appStore` holds a real computation — by the first reconcile, or seeded by an
+    /// `enumerateWindows` call that beat it (bevel-p7ia). Guarded by `stateLock`.
+    private var appStorePrimed = false
+
+    /// False until the first reconcile pass has populated `windowStore`/`appStore` (bevel-qb19):
+    /// the initial fill must not count as "every window newly appeared", or every background app
+    /// would raise attention the moment the helper starts. Guarded by `stateLock`.
+    private var storePrimed = false
 
     /// App-icon PNG cache keyed by bundle id. The reconciliation poll now builds
     /// full descriptors (icons included) every ~1s, so re-rendering each app's icon
@@ -233,8 +261,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                     expectedKey: self.expectedKey,
                     expectedCapability: "window"
                 )
-                _ = try await ServerRequest(stream: request)
-                let windows = self.enumerateWindows()
+                let req = try await ServerRequest(stream: request)
+                let windows = self.enumerateWindows(skipIcons: req.message.skipIcons)
                 var reply = Bevel_Helper_V1_ListWindowsReply()
                 reply.windows = windows
                 return StreamingServerResponse(single: ServerResponse(message: reply))
@@ -351,6 +379,28 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
         )
 
+        // ── Zoom (bevel-kpkx) ────────────────────────────────────────────
+        router.registerHandler(
+            forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "Zoom"),
+            deserializer: ProtobufDeserializer<Bevel_Helper_V1_WindowRef>(),
+            serializer: ProtobufSerializer<Bevel_Helper_V1_ZoomReply>(),
+            handler: { [weak self] request, context in
+                guard let self else {
+                    throw RPCError(code: .internalError, message: "WindowService deallocated")
+                }
+                try AuthInterceptor.authenticate(
+                    request.metadata,
+                    expectedKey: self.expectedKey,
+                    expectedCapability: "window"
+                )
+                let req = try await ServerRequest(stream: request)
+                try self.zoomWindow(windowID: req.message.windowID)
+                return StreamingServerResponse(
+                    single: ServerResponse(message: Bevel_Helper_V1_ZoomReply())
+                )
+            }
+        )
+
         // ── TerminateApp ─────────────────────────────────────────────────
         router.registerHandler(
             forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "TerminateApp"),
@@ -373,6 +423,28 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
         )
 
+        // ── HideApp (bevel-d2j9) ──────────────────────────────────────
+        router.registerHandler(
+            forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "HideApp"),
+            deserializer: ProtobufDeserializer<Bevel_Helper_V1_HideAppRequest>(),
+            serializer: ProtobufSerializer<Bevel_Helper_V1_HideAppReply>(),
+            handler: { [weak self] request, context in
+                guard let self else {
+                    throw RPCError(code: .internalError, message: "WindowService deallocated")
+                }
+                try AuthInterceptor.authenticate(
+                    request.metadata,
+                    expectedKey: self.expectedKey,
+                    expectedCapability: "window"
+                )
+                let req = try await ServerRequest(stream: request)
+                let ok = self.hideApp(bundleID: req.message.bundleID)
+                var reply = Bevel_Helper_V1_HideAppReply()
+                reply.ok = ok
+                return StreamingServerResponse(single: ServerResponse(message: reply))
+            }
+        )
+
         // ── Reposition ────────────────────────────────────────────────
         router.registerHandler(
             forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "Reposition"),
@@ -390,7 +462,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 let req = try await ServerRequest(stream: request)
                 try self.repositionWindow(
                     windowID: req.message.windowID,
-                    target: req.message.target
+                    target: req.message.target,
+                    expected: req.message.hasExpected ? req.message.expected : nil
                 )
                 return StreamingServerResponse(
                     single: ServerResponse(message: Bevel_Helper_V1_RepositionReply())
@@ -421,6 +494,57 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                         maxHeight: Int(req.message.maxHeight)
                     )
                 }
+                return StreamingServerResponse(single: ServerResponse(message: reply))
+            }
+        )
+
+        // ── ListSpaces (bevel-44vg SPIKE) ─────────────────────────────────
+        router.registerHandler(
+            forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "ListSpaces"),
+            deserializer: ProtobufDeserializer<Bevel_Helper_V1_ListSpacesRequest>(),
+            serializer: ProtobufSerializer<Bevel_Helper_V1_ListSpacesReply>(),
+            handler: { [weak self] request, context in
+                guard let self else {
+                    throw RPCError(code: .internalError, message: "WindowService deallocated")
+                }
+                try AuthInterceptor.authenticate(
+                    request.metadata,
+                    expectedKey: self.expectedKey,
+                    expectedCapability: "window"
+                )
+                let req = try await ServerRequest(stream: request)
+                var reply = Bevel_Helper_V1_ListSpacesReply()
+                reply.spaces = self.listSpaces(windowID: req.message.windowID)
+                // The Space the requested window lives on, 0 when none/unknown (bevel-44vg review):
+                // the "Move to Space" menu disables THAT row, not the display's current Space.
+                if let cgID = CGWindowID(req.message.windowID) {
+                    reply.windowSpaceID = UInt64(SkyLight.spaceIDs(ofWindow: cgID).first ?? 0)
+                }
+                return StreamingServerResponse(single: ServerResponse(message: reply))
+            }
+        )
+
+        // ── MoveWindowToSpace (bevel-44vg SPIKE) ──────────────────────────
+        router.registerHandler(
+            forMethod: MethodDescriptor(fullyQualifiedService: serviceName, method: "MoveWindowToSpace"),
+            deserializer: ProtobufDeserializer<Bevel_Helper_V1_MoveWindowToSpaceRequest>(),
+            serializer: ProtobufSerializer<Bevel_Helper_V1_MoveWindowToSpaceReply>(),
+            handler: { [weak self] request, context in
+                guard let self else {
+                    throw RPCError(code: .internalError, message: "WindowService deallocated")
+                }
+                try AuthInterceptor.authenticate(
+                    request.metadata,
+                    expectedKey: self.expectedKey,
+                    expectedCapability: "window"
+                )
+                let req = try await ServerRequest(stream: request)
+                // Int(exactly:) — a plain Int(...) would TRAP on a space id ≥ 2^63 (bevel-44vg review).
+                let ok = try self.moveWindowToSpace(
+                    windowID: req.message.windowID, spaceID: req.message.spaceID,
+                    ownerPID: req.message.ownerPid)
+                var reply = Bevel_Helper_V1_MoveWindowToSpaceReply()
+                reply.ok = ok
                 return StreamingServerResponse(single: ServerResponse(message: reply))
             }
         )
@@ -487,10 +611,12 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let maxW = maxWidth > 0 ? Double(maxWidth) : 240
         let maxH = maxHeight > 0 ? Double(maxHeight) : 160
 
-        // Fast path (bevel-c04q): CGWindowListCreateImage is ~10–50× cheaper than a cold
-        // SCShareableContent + SCScreenshotManager round-trip for hover thumbnails. Prefer it when
-        // it returns pixels; fall back to ScreenCaptureKit for minimized / complex windows.
-        if let fast = Self.cgWindowListThumbnail(windowID: windowID, maxW: maxW, maxH: maxH), !fast.isEmpty {
+        // Fast path (bevel-c04q, unified in bevel-tzx): the legacy CG capture now lives in ONE place —
+        // LegacyWindowCapture.image(windowID:) + png(from:maxW:maxH:). ~10–50× cheaper than a cold
+        // SCShareableContent + SCScreenshotManager round-trip for hover thumbnails; fall back to
+        // ScreenCaptureKit for minimized / complex windows when it returns no pixels.
+        if let cg = LegacyWindowCapture.image(windowID: windowID),
+           let fast = LegacyWindowCapture.png(from: cg, maxW: maxW, maxH: maxH), !fast.isEmpty {
             return fast
         }
 
@@ -522,45 +648,6 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]) ?? Data()
         }
         return result ?? Data()
-    }
-
-    /// Best-effort hover thumbnail via the legacy CGWindowList path (dlsym — SDK marks it
-    /// unavailable since macOS 15, but the symbol still exists and is ~10–50× cheaper than SCK for
-    /// on-screen windows). Returns nil/empty when unavailable — caller falls back to SCK.
-    private static func cgWindowListThumbnail(windowID: CGWindowID, maxW: Double, maxH: Double) -> Data? {
-        typealias CreateImageFn = @convention(c) (
-            CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption
-        ) -> Unmanaged<CGImage>?
-        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
-            return nil
-        }
-        let create = unsafeBitCast(sym, to: CreateImageFn.self)
-        guard let unmanaged = create(
-            .null,
-            .optionIncludingWindow,
-            windowID,
-            [.boundsIgnoreFraming, .bestResolution]
-        ) else { return nil }
-        let cgImage = unmanaged.takeRetainedValue()
-        guard cgImage.width > 1, cgImage.height > 1 else { return nil }
-        let w = Double(cgImage.width), h = Double(cgImage.height)
-        let fit = min(maxW / w, maxH / h, 1.0)
-        let outW = max(2, Int((w * fit).rounded()))
-        let outH = max(2, Int((h * fit).rounded()))
-        let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: outW, pixelsHigh: outH,
-            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        )
-        guard let rep else { return nil }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        NSGraphicsContext.current?.imageInterpolation = .medium
-        NSImage(cgImage: cgImage, size: NSSize(width: w, height: h))
-            .draw(in: NSRect(x: 0, y: 0, width: outW, height: outH),
-                  from: .zero, operation: .copy, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
-        return rep.representation(using: .png, properties: [:])
     }
 
     /// Runs `operation` but returns nil if it hasn't finished within `seconds` — a bound around a
@@ -612,6 +699,20 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         /// Rank of each on-screen window in true front-to-back order (0 = frontmost). Sourced from the
         /// on-screen-only CG list — the `.optionAll` list's order is NOT depth.
         let zRank: [CGWindowID: Int]
+        /// True once the first reconcile has primed the stores — before that, "not in the store"
+        /// just means "initial fill", not "newly appeared" (bevel-qb19).
+        let primed: Bool
+        /// PIDs whose AX tree answered the window query this pass (bevel-rozb) — see
+        /// `correlateAXElementsReportingAnswered`.
+        let axAnsweredPIDs: Set<pid_t>
+        /// Unix-ms clock read ONCE per pass (bevel-qb19 review: one read per pass, not per window,
+        /// so every stamp in a pass shares one timestamp).
+        let nowMs: UInt64
+        /// `NSWorkspace.runningApplications` read ONCE per pass, keyed by PID. Window admission falls
+        /// back to it and app presence reads it, so the two can never disagree within a pass.
+        let runningApps: [pid_t: NSRunningApplication]
+        /// Which windows needed a fallback rung this pass — reported by `reportResolution`, always on.
+        let resolution = ResolutionTally()
 
         func isOnScreen(_ id: CGWindowID) -> Bool { onScreen.contains(id) }
     }
@@ -623,7 +724,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         let entries = layer0Entries(options: .optionAll)
         let pids = Set(entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
         if forReconcile { ensureObservers(for: pids) }
-        let axMap = correlateAXElements(forPIDs: pids, entries: entries)
+        let correlation = correlateAXElementsReportingAnswered(forPIDs: pids, entries: entries)
+        let axMap = correlation.map
         let ids = entries.compactMap { $0[kCGWindowNumber as String] as? CGWindowID }
         let onScreen = Set(entries.compactMap { entry -> CGWindowID? in
             (entry[kCGWindowIsOnscreen as String] as? Bool) == true ? entry[kCGWindowNumber as String] as? CGWindowID : nil
@@ -634,13 +736,21 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             foregroundPID: effectiveForeignFrontmost(NSWorkspace.shared.frontmostApplication?.processIdentifier),
             spaces: SpaceContext.capture(),
             onScreen: onScreen,
-            zRank: trueZOrder()
+            zRank: trueZOrder(),
+            primed: stateLock.withLock { storePrimed },
+            axAnsweredPIDs: correlation.answered,
+            nowMs: AttentionPolicy.nowUnixMs(),
+            runningApps: Dictionary(
+                NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) },
+                uniquingKeysWith: { first, _ in first })
         )
         if forReconcile {
             offscreenTracker.advance(
                 candidates: Set(ids.filter { axMap[$0] == nil && !onScreen.contains($0) }),
                 listed: Set(ids)
             )
+            let listed = Set(ids)
+            stateLock.withLock { axTitleMemory = axTitleMemory.filter { listed.contains($0.key) } }
         }
         return pass
     }
@@ -657,8 +767,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     /// The taskbar's windows for a pass, with the pressed state resolved. This is the
     /// single readable chain: admit each CG entry (`describe`) → resolve which one has focus.
-    private func listWindows(_ pass: SnapshotPass) -> [Bevel_Helper_V1_TaskbarWindow] {
-        var kept = pass.entries.compactMap { describe(entry: $0, pass: pass) }
+    private func listWindows(_ pass: SnapshotPass, skipIcons: Bool = false) -> [Bevel_Helper_V1_TaskbarWindow] {
+        var kept = pass.entries.compactMap { describe(entry: $0, pass: pass, skipIcons: skipIcons) }
         markFocusedWindow(in: &kept, pass: pass)
         return kept
     }
@@ -689,6 +799,52 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     // MARK: - Admission
 
+    /// bevel-qb19: the attention stamp for one admitted WINDOW in a pass — the call site that owns
+    /// the pass-level guards, extracted as internal so tests drive it without a live WindowServer:
+    /// - the initial fill (`!primed`) NEVER stamps. Before the first reconcile primes the store,
+    ///   "not in the store" means initial fill, not "newly appeared" — stamping there pulsed every
+    ///   background window at helper start (a pulse storm, permanent until activated);
+    /// - the clock is `pass.nowMs`, read once per pass in `beginPass`.
+    internal static func attentionStamp(
+        primed: Bool,
+        previousMatches: Bool,
+        previous: Bevel_Helper_V1_TaskbarWindow?,
+        currentTitle: String,
+        pid: pid_t,
+        foregroundPID: pid_t?,
+        nowMs: UInt64
+    ) -> UInt64 {
+        if !primed { return 0 }
+        return AttentionPolicy.attentionAt(
+            existed: previousMatches,
+            previousTitle: previousMatches ? previous!.title : "",
+            previousAttentionAt: previousMatches ? previous!.attentionAt : 0,
+            currentTitle: currentTitle,
+            pid: pid,
+            foregroundPID: foregroundPID,
+            nowMs: nowMs)
+    }
+
+    /// bevel-qb19: the attention stamp for an app-presence (windowless) entry — stamped only on a
+    /// GENUINE app launch while backgrounded. The last window of a backgrounded app closing also
+    /// surfaces the app as a presence entry, but that is NOT a launch bounce (the icon-only button
+    /// must not pulse), so `ownedWindowLastPass` suppresses it. Internal so tests drive the call site.
+    internal static func appPresenceStamp(
+        primed: Bool,
+        previouslyPresent: Bool,
+        previousAttentionAt: UInt64,
+        appPID: pid_t,
+        foregroundPID: pid_t?,
+        ownedWindowLastPass: Bool,
+        nowMs: UInt64
+    ) -> UInt64 {
+        if previouslyPresent { return previousAttentionAt }   // sticky across passes
+        if !primed { return 0 }                                // initial fill
+        if appPID == 0 || appPID == foregroundPID { return 0 } // foreground app never raises
+        if ownedWindowLastPass { return 0 }                    // last-window-close ≠ launch
+        return nowMs
+    }
+
     /// Build a full `TaskbarWindow` descriptor for a CGWindowList entry, or nil when the entry is not
     /// a taskbar window. Shared by BOTH `enumerateWindows()` (ListWindows + Changes snapshot) AND the
     /// reconciliation poll so the two paths produce identical descriptors (bevel-m2.1 / bevel-m2.3).
@@ -696,17 +852,20 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Reads top to bottom as the admission pipeline: Dock app? → descriptor → AX state → stable
     /// title → ordered drop gates. Focus is NOT decided here — it is per-app, so the pass resolves it
     /// once for the foreground app (`markFocusedWindow`).
-    private func describe(entry: [String: Any], pass: SnapshotPass) -> Bevel_Helper_V1_TaskbarWindow? {
+    private func describe(entry: [String: Any], pass: SnapshotPass, skipIcons: Bool = false) -> Bevel_Helper_V1_TaskbarWindow? {
         guard let cgID = entry[kCGWindowNumber as String] as? CGWindowID else { return nil }
         let pid = entry[kCGWindowOwnerPID as String] as? pid_t ?? 0
-        guard let app = dockApp(pid: pid, cgID: cgID, ownerName: entry[kCGWindowOwnerName as String] as? String ?? "?")
+        guard let app = dockApp(pid: pid, cgID: cgID, ownerName: entry[kCGWindowOwnerName as String] as? String ?? "?", pass: pass)
         else { return nil }
 
-        var win = baseDescriptor(entry: entry, cgID: cgID, pid: pid, app: app)
+        var win = baseDescriptor(entry: entry, cgID: cgID, pid: pid, app: app, skipIcons: skipIcons)
 
-        if let axWin = pass.axMap[cgID], let reason = applyAXState(to: &win, axWin: axWin) {
-            dbg("drop cg=\(cgID) '\(win.appName)' reason=\(reason)")
-            return nil
+        if let axWin = pass.axMap[cgID] {
+            if let reason = applyAXState(to: &win, axWin: axWin) {
+                dbg("drop cg=\(cgID) '\(win.appName)' reason=\(reason)")
+                return nil
+            }
+            rememberAXTitle(win.title, cgID: cgID, pid: pid)
         }
 
         // AX/CG can expose an empty title for one reconciliation tick while an existing window is
@@ -714,25 +873,64 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // accepted title while that same PID/window remains AX-correlated. Without this, the no-title
         // gate below emits CLOSED then OPENED on the next 500ms poll, making the button shrink and
         // regrow instead of updating in place.
-        let previousTitle: String? = stateLock.withLock {
-            guard let previous = windowStore[cgID], previous.pid == win.pid else { return nil }
-            return previous.title
-        }
-        win.title = titleForStableDiff(current: win.title, previous: previousTitle, hasAXWindow: pass.axMap[cgID] != nil)
+        let (previous, remembered) = stateLock.withLock { (windowStore[cgID], axTitleMemory[cgID]) }
+        let previousMatches = previous != nil && previous!.pid == win.pid
+        let lastTitle = previousMatches && !previous!.title.isEmpty
+            ? previous!.title
+            : (remembered?.pid == pid ? remembered?.title : nil)
+        win.title = titleForStableDiff(current: win.title, previous: lastTitle, hasAXWindow: pass.axMap[cgID] != nil,
+                                       appAXAnswered: pass.axAnsweredPIDs.contains(pid))
+
+        // Attention signal (bevel-qb19): stamp the moment this window newly appeared or its title
+        // changed while its app is NOT the foreground app. The Dock AX tree exposes no
+        // requestUserAttention state (spike 2026-11), so this is the observable proxy. Sticky
+        // across passes (a re-poll or frame-only change never retriggers), cleared when the app
+        // is foreground, and suppressed on the initial fill (pass.primed) so shell start doesn't
+        // pulse every background app. Never inferred from title CONTENT — only the fact of change.
+        win.attentionAt = Self.attentionStamp(
+            primed: pass.primed,
+            previousMatches: previousMatches,
+            previous: previous,
+            currentTitle: win.title,
+            pid: pid,
+            foregroundPID: pass.foregroundPID,
+            nowMs: pass.nowMs)
 
         if let reason = dropReason(for: win, cgID: cgID, entry: entry, pass: pass) {
             dbg("drop cg=\(cgID) '\(win.appName)' reason=\(reason)")
             return nil
         }
 
-        dbg("keep cg=\(cgID) '\(win.appName)' title='\(win.title)' min=\(win.isMinimized) frame=\(win.frame.width)x\(win.frame.height) hasAX=\(pass.axMap[cgID] != nil)")
+        // Spaces facts, resolved ONCE per admitted window and only after the drop gates — a rejected
+        // entry must not cost a WindowServer round trip, and `CGSCopySpacesForWindows` is per-window.
+        // These two tell a consumer acting on geometry what the frame alone cannot: whether an
+        // overlap with shell chrome is real (bevel-ex8n). Both fail closed on a dlsym miss.
+        let spaceIDs = pass.spaces.spaceIDs(of: cgID)
+        win.isOnOtherSpace = pass.spaces.isOnOtherSpace(spaces: spaceIDs)
+        win.isFullscreen = pass.spaces.isOnFullscreenSpace(spaces: spaceIDs)
+
+        dbg("keep cg=\(cgID) '\(win.appName)' title='\(win.title)' min=\(win.isMinimized) frame=\(win.frame.width)x\(win.frame.height) hasAX=\(pass.axMap[cgID] != nil) fs=\(win.isFullscreen) otherSpace=\(win.isOnOtherSpace)")
         return win
     }
 
     /// Only apps that appear in the Dock (regular activation policy) belong on the taskbar — this
     /// drops menu-bar-only agents (.accessory) and background daemons (.prohibited).
-    private func dockApp(pid: pid_t, cgID: CGWindowID, ownerName: String) -> NSRunningApplication? {
-        guard let app = NSRunningApplication(processIdentifier: pid) else {
+    /// The owner is resolved through `RunningAppResolver` (per-PID lookup → pass snapshot → cached
+    /// answer for a still-alive process) — a single nil from the per-PID call is not proof of exit.
+    private func dockApp(pid: pid_t, cgID: CGWindowID, ownerName: String, pass: SnapshotPass) -> NSRunningApplication? {
+        let cached = stateLock.withLock { resolvedAppCache[pid] }
+        guard let (app, source) = RunningAppResolver.resolve(
+            pid: pid,
+            lookup: { NSRunningApplication(processIdentifier: $0) },
+            snapshot: pass.runningApps,
+            cached: cached,
+            isAlive: RunningAppResolver.isAlive,
+            sameProcess: { app, pid in
+                guard let expected = app.executableURL?.path else { return false }
+                return RunningAppResolver.executablePath(of: pid) == expected
+            })
+        else {
+            if cached != nil, RunningAppResolver.isAlive(pid) { pass.resolution.lostAlive.append((pid, ownerName)) }
             dbg("drop cg=\(cgID) '\(ownerName)' pid=\(pid) reason=no-running-app")
             return nil
         }
@@ -740,21 +938,25 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             dbg("drop cg=\(cgID) '\(app.localizedName ?? ownerName)' pid=\(pid) reason=activationPolicy=\(app.activationPolicy.rawValue)")
             return nil
         }
+        if source != .lookup { pass.resolution.rescued.append((pid, app.localizedName ?? ownerName, source)) }
+        if source != .cache { stateLock.withLock { resolvedAppCache[pid] = app } }
         return app
     }
 
     private func baseDescriptor(
-        entry: [String: Any], cgID: CGWindowID, pid: pid_t, app: NSRunningApplication
+        entry: [String: Any], cgID: CGWindowID, pid: pid_t, app: NSRunningApplication, skipIcons: Bool = false
     ) -> Bevel_Helper_V1_TaskbarWindow {
         var win = Bevel_Helper_V1_TaskbarWindow()
         win.windowID = String(cgID)
         win.title = entry[kCGWindowName as String] as? String ?? ""
         win.appName = app.localizedName ?? (entry[kCGWindowOwnerName as String] as? String ?? "")
         win.appBundleID = app.bundleIdentifier ?? ""
+        win.appBundlePath = Self.bundlePath(of: app)
         win.pid = Int32(pid)
 
         // App icon as PNG (best-effort; empty when unavailable), cached per bundle id.
-        if !win.appBundleID.isEmpty {
+        // Skip when skipIcons is true to avoid IPC overhead on reconcile polls.
+        if !skipIcons && !win.appBundleID.isEmpty {
             win.appIconPng = cachedAppIconPNG(bundleID: win.appBundleID)
         }
 
@@ -767,6 +969,13 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             win.frame = rect
         }
         return win
+    }
+
+    /// The owning app's on-disk path (bevel-4nct): the bundle URL for a bundled app
+    /// ("/Applications/Safari.app"), falling back to the executable URL for an unbundled process.
+    /// Empty when neither is known. Drives the taskbar's "Show in Finder" verb.
+    private static func bundlePath(of app: NSRunningApplication) -> String {
+        app.bundleURL?.path ?? app.executableURL?.path ?? ""
     }
 
     /// Fold the window's live AX state into the descriptor: minimized flag, AX title fallback.
@@ -809,48 +1018,119 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     ) -> String? {
         let pid = pid_t(win.pid)
         let hasAX = pass.axMap[cgID] != nil
-        let gates: [() -> String?] = [
-            // A zero-area layer-0 window is a system overlay / off-screen scaffolding, not a user
-            // window. Minimized windows are exempt (they may report no on-screen frame).
-            { (win.frame.width <= 0 || win.frame.height <= 0) && !win.isMinimized ? "zero-frame" : nil },
-            // Every genuine user window exposes a title (AX or CG); the flood of title-less layer-0
-            // windows (30px strips, 1x1/64x64/500x500 placeholders) are not real windows.
-            { win.title.isEmpty && !win.isMinimized ? "no-title hasAX=\(hasAX)" : nil },
-            // Costly (a WindowServer round-trip per off-screen window), so it runs AFTER the cheap gates
-            // above have already dropped the flood of title-less / zero-area ghosts.
-            { self.isUnconfirmedOffscreenGhost(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces)
-                ? "offscreen-no-ax (unconfirmed tombstone)" : nil },
-            // Bevel hosts shell chrome AND ordinary apps (Filer) in the parent process: drop only
-            // the reserved chrome surfaces and transient Avalonia popups, never the whole PID.
-            { self.isShellChrome(pid: pid, title: win.title) ? "shell-chrome title='\(win.title)'" : nil },
-            { self.isBevelTransient(
-                pid: pid, cgID: cgID, axMap: pass.axMap, isMinimized: win.isMinimized,
-                frameWidth: Int(win.frame.width), frameHeight: Int(win.frame.height))
-                ? "bevel-transient title='\(win.title)'" : nil },
-        ]
-        for gate in gates { if let reason = gate() { return reason } }
+        // A zero-area layer-0 window is a system overlay / off-screen scaffolding, not a user
+        // window. Minimized windows are exempt (they may report no on-screen frame).
+        if (win.frame.width <= 0 || win.frame.height <= 0) && !win.isMinimized { return "zero-frame" }
+        // Every genuine user window exposes a title (AX or CG); the flood of title-less layer-0
+        // windows (30px strips, 1x1/64x64/500x500 placeholders) are not real windows.
+        if win.title.isEmpty && !win.isMinimized { return "no-title hasAX=\(hasAX)" }
+        // bevel-2hk9: a TITLED but tiny ON-SCREEN window with no AX element is Electron-style
+        // scaffolding, not a user window — Beeper keeps a 10x10 shadow window (cg=16747) that
+        // sails past the on-screen gate and becomes a second taskbar button. Real small
+        // panels (136x32) expose an AX element, so they are exempt via hasAX. The gate is
+        // scoped to on-screen entries: hasAX is also false for windows on OTHER Spaces
+        // (AX lists only the current Space), and those must stay listed so activation can
+        // switch to them — offscreenGhostReason gate 4 owns that decision, not this one.
+        if let reason = tinyNoAXReason(width: Int(win.frame.width), height: Int(win.frame.height),
+                                       hasAX: hasAX, isMinimized: win.isMinimized,
+                                       isOnScreen: (entry[kCGWindowIsOnscreen as String] as? Bool) == true) {
+            return reason
+        }
+        // Costly (a WindowServer round-trip per off-screen window), so it runs AFTER the cheap gates
+        // above have already dropped the flood of title-less / zero-area ghosts.
+        if let reason = offscreenGhostReason(cgID: cgID, hasAX: hasAX, entry: entry, spaces: pass.spaces,
+                                             appAXAnswered: pass.axAnsweredPIDs.contains(pid)) {
+            return reason
+        }
+        // Bevel hosts shell chrome AND ordinary apps (Filer) in the parent process: drop only
+        // the reserved chrome surfaces and transient Avalonia popups, never the whole PID.
+        if isShellChrome(pid: pid, title: win.title) { return "shell-chrome title='\(win.title)'" }
+        if isBevelTransient(
+            pid: pid, cgID: cgID, axMap: pass.axMap, isMinimized: win.isMinimized,
+            frameWidth: Int(win.frame.width), frameHeight: Int(win.frame.height)) {
+            return "bevel-transient title='\(win.title)'"
+        }
         return nil
+    }
+
+    /// bevel-2hk9: pure gate for tiny AX-less windows. A user window smaller than 64x64 in BOTH
+    /// dimensions with no AX element is scaffolding (measured: Beeper phantom 10x10; real small
+    /// panels like 136x32 carry AX). Zero-area is handled by the earlier zero-frame gate, and
+    /// minimized windows are exempt everywhere (they may report a stale tiny frame).
+    internal func tinyNoAXReason(width: Int, height: Int, hasAX: Bool, isMinimized: Bool, isOnScreen: Bool) -> String? {
+        guard isOnScreen, !isMinimized, !hasAX, width > 0, height > 0, width < 64, height < 64 else { return nil }
+        return "tiny-no-ax \(width)x\(height)"
     }
 
     /// Closed-window removal (bevel-m2.3): a just-closed window leaves a CGWindowList tombstone whose
     /// name and bounds survive for a while, so it sails past every title/frame gate and the button
     /// lingers. A tombstone has no AX element and is off-screen — which is ALSO what a live window
     /// on another Space looks like (AX only lists the current Space). Only those two facts are
-    /// ambiguous, so resolve them in order of certainty:
+    /// ambiguous, so resolve them in order of certainty.
     ///
-    /// 1. On a Space no display is showing → definitely live (a tombstone stays on the Space it died
-    ///    on). Keep it, and activation will switch Spaces.
-    /// 2. Otherwise, live only once `OffscreenWindowTracker` has watched it survive long enough
-    ///    (hidden AX-less apps); until then treat it as a tombstone.
+    /// EXECUTION ORDER (each gate's reason it can sit where it does):
+    /// 0. Observe the window's alpha every pass — a window ever seen opaque was rendered, so a
+    ///    later alpha=0 is an opacity hide, not an ordered-out window.
+    /// 1. On-screen → always live. FIRST, so a transient known-empty Spaces answer during
+    ///    fullscreen/Space-warp transitions can never drop a visible window.
+    /// 2. On NO Space at all → ordered out, never shown (bevel-0mur). Runs even WITH an AX
+    ///    element — minimized/hidden windows keep their Space, so only an ordered-out window
+    ///    can be on no Space.
+    /// 3. AX-correlated → live signal (minimized/hidden). Keep.
+    /// 4. On a Space no display is showing → definitely live (a tombstone stays on the Space it
+    ///    died on). Keep it, and activation will switch Spaces.
+    /// 5. Off-screen, AX-less, alpha == 0 AND never observed opaque → also never shown: an
+    ///    Electron `show: false` window reports alpha=0, and current macOS places it on the
+    ///    CURRENT Space, so gate 2 no longer catches it (bevel-j48j). A Cmd-H hidden window keeps
+    ///    alpha=1 (measured 2026-11-24), and an opacity-hidden window was once seen alpha>0, so
+    ///    neither hits this gate. A missing alpha key (older macOS) reads as nil and fails open.
+    /// 6. Off-screen, on the current Space, and the app's AX ANSWERED without listing it → closed
+    ///    (bevel-rozb). An answering app lists its minimized and Cmd-H hidden windows too (measured:
+    ///    HideTest cg=9848 hidden → still in AX), so absence is proof. Device 2026-11-28: Calendar
+    ///    cg=7348 — app AX answered with zero windows — passed the tracker after ~4s and lived for
+    ///    HOURS as a button whose preview was its last-drawn frame and whose Activate always failed.
+    /// 7. Otherwise (the app's AX could not answer) live only once `OffscreenWindowTracker` has watched
+    ///    it survive long enough; until then treat it as a tombstone.
     ///
-    /// On-screen windows and AX-correlated windows (incl. minimized) carry a live signal and are
-    /// never affected.
-    private func isUnconfirmedOffscreenGhost(
-        cgID: CGWindowID, hasAX: Bool, entry: [String: Any], spaces: SpaceContext
-    ) -> Bool {
-        guard !hasAX, (entry[kCGWindowIsOnscreen as String] as? Bool) != true else { return false }
-        if spaces.isOnOtherSpace(cgID) { return false }
-        return !offscreenTracker.isConfirmedLive(cgID)
+    /// Internal for focused unit coverage via `@testable import BevelHelper`.
+    func offscreenGhostReason(
+        cgID: CGWindowID, hasAX: Bool, entry: [String: Any], spaces: SpaceContext,
+        appAXAnswered: Bool = false
+    ) -> String? {
+        // Gate 0: record alpha before any early return, so a window seen opaque on-screen in an
+        // earlier pass is never mistaken for ordered-out later.
+        offscreenTracker.noteObservedAlpha(cgID, entry[kCGWindowAlpha as String] as? CGFloat)
+
+        // Gate 1: on-screen windows are never ghosts.
+        if (entry[kCGWindowIsOnscreen as String] as? Bool) == true { return nil }
+
+        // One WindowServer round trip for both Space predicates (CGSCopySpacesForWindows is
+        // per-window; `spaceIDs(of:)` collapses unknown to [], so use knownSpaceIDs to keep the
+        // nil/[] distinction isOnNoSpace relies on).
+        let sids = spaces.knownSpaceIDs(of: cgID)
+
+        // Gate 2: never placed on any Space = ordered out, not hidden (Cmd-H / minimize keep their
+        // Space). Time can't tell these apart — an unshown window outlives the tracker's window
+        // forever — so this is decided before the tracker ever gets a vote (bevel-0mur).
+        if spaces.isOnNoSpace(spaces: sids) { return "on-no-space (ordered out)" }
+
+        // Gate 3: AX-correlated windows carry a live signal.
+        guard !hasAX else { return nil }
+
+        // Gate 4: a live window on an unshown Space stays listed so activation can switch to it.
+        if spaces.isOnOtherSpace(spaces: sids ?? []) { return nil }
+
+        // Gate 5: fully transparent AND never observed opaque = never rendered = ordered out
+        // (bevel-j48j). Missing alpha key (older macOS) reads as nil → fails open to the tracker.
+        if (entry[kCGWindowAlpha as String] as? CGFloat) == 0,
+           offscreenTracker.maxObservedAlpha(cgID) == 0 {
+            return "offscreen-no-ax alpha=0 (ordered out)"
+        }
+
+        // Gate 6: the app's AX answered and does not list this window → it was closed (bevel-rozb).
+        if appAXAnswered { return "offscreen-no-ax (app AX lists no such window: closed)" }
+
+        return offscreenTracker.isConfirmedLive(cgID) ? nil : "offscreen-no-ax (unconfirmed tombstone)"
     }
 
     /// Internal for focused unit coverage via `@testable import BevelHelper`.
@@ -919,23 +1199,62 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     }
 
     /// Preserve presentation data across a transient observation gap without changing identity.
+    /// The last title is kept while the window is still AX-correlated (a rename tick), or while its
+    /// app's AX could not answer at all this pass (bevel-uidk): a timeout is "unknown", not "this
+    /// window has no title". An app that ANSWERED without listing the window gets no carry-over —
+    /// that is the closed/phantom case, which the gates must still see title-less.
     /// Internal for focused unit coverage via `@testable import BevelHelper`.
-    func titleForStableDiff(current: String, previous: String?, hasAXWindow: Bool) -> String {
+    func titleForStableDiff(current: String, previous: String?, hasAXWindow: Bool, appAXAnswered: Bool = true) -> String {
         guard current.isEmpty,
-              hasAXWindow,
+              hasAXWindow || !appAXAnswered,
               let previous,
               !previous.isEmpty
         else { return current }
         return previous
     }
 
+    /// Record a window's AX-sourced title (blank titles are not evidence and are ignored).
+    private func rememberAXTitle(_ title: String, cgID: CGWindowID, pid: pid_t) {
+        guard !title.isEmpty else { return }
+        stateLock.withLock { axTitleMemory[cgID] = (pid, title) }
+    }
+
     /// Enumerate all layer-0 windows (including minimized), each with a full
     /// AX-correlated descriptor. Backs ListWindows and the Changes snapshot.
-    func enumerateWindows() -> [Bevel_Helper_V1_TaskbarWindow] {
-        var windows = listWindows(beginPass(forReconcile: false))
-        // Append the last-computed app-presence entries (bevel-ww71) so ListWindows + the Changes snapshot
-        // carry windowless-running apps too. The 500ms reconcile keeps `appStore` current.
-        windows.append(contentsOf: stateLock.withLock { Array(appStore.values) })
+    func enumerateWindows(skipIcons: Bool = false) -> [Bevel_Helper_V1_TaskbarWindow] {
+        let pass = beginPass(forReconcile: false)
+        var windows = listWindows(pass, skipIcons: skipIcons)
+        reportResolution(pass, forReconcile: false)
+        // Append the app-presence entries (bevel-ww71) so ListWindows + the Changes snapshot carry
+        // windowless-running apps too. The 500ms reconcile keeps `appStore` current — but the FIRST
+        // reconcile runs in a Task started at init, and the core's seed ListWindows routinely beats it
+        // (AX correlation across every app is slow at boot). Reading the still-empty store then shipped a
+        // snapshot with NO windowless apps, and the first reconcile diffed them against that empty store
+        // as OPENED — so every one of them grew in on the taskbar as "new", seconds after boot (bevel-p7ia).
+        // Compute them here instead and seed the store, so the snapshot is complete and the first
+        // reconcile sees them as already present.
+        let primedApps: [Bevel_Helper_V1_TaskbarWindow]? = stateLock.withLock {
+            appStorePrimed ? Array(appStore.values) : nil
+        }
+        var appWindows: [Bevel_Helper_V1_TaskbarWindow]
+        if let primedApps {
+            appWindows = primedApps
+        } else {
+            let fresh = computeAppPresence(windowPIDs: Set(windows.map { $0.pid }), runningApps: pass.runningApps)
+            stateLock.withLock {
+                if !appStorePrimed {
+                    appStore = fresh
+                    appStorePrimed = true
+                }
+            }
+            appWindows = Array(fresh.values)
+        }
+        if skipIcons {
+            for i in 0..<appWindows.count {
+                appWindows[i].appIconPng = Data()
+            }
+        }
+        windows.append(contentsOf: appWindows)
         return windows
     }
 
@@ -972,27 +1291,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // 64x64 is the sweet spot: the taskbar button is 16pt = 32px on a 2x display (48px on 3x), so 64
         // gives a crisp source with headroom (downscaled, never upscaled — 16px looked blocky on Retina),
         // yet each PNG is only ~4-8 KB and icons are cached per bundle id, so the aggregate stays tiny.
-        let target = NSSize(width: 64, height: 64)
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: 64, pixelsHigh: 64,
-            bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0, bitsPerPixel: 0
-        ) else {
-            return Data()
-        }
-        rep.size = target
-
-        guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return Data() }
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = ctx
-        icon.draw(in: NSRect(origin: .zero, size: target),
-                  from: .zero, operation: .copy, fraction: 1.0)
-        NSGraphicsContext.restoreGraphicsState()
-
-        return rep.representation(using: .png, properties: [:]) ?? Data()
+        return renderIconPNG(icon, pixels: 64, points: 64)
     }
 
     // MARK: - AXUIElement correlation
@@ -1017,7 +1316,22 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         forPIDs pids: Set<pid_t>,
         entries: [[String: Any]]
     ) -> [CGWindowID: AXUIElement] {
+        correlateAXElementsReportingAnswered(forPIDs: pids, entries: entries).map
+    }
+
+    /// As `correlateAXElements`, plus the PIDs whose AX tree ANSWERED the window query (bevel-rozb).
+    /// An answering app lists every window it owns on the current Space — including minimized and
+    /// Cmd-H hidden ones — so an off-screen window of that app missing from its list is closed, not
+    /// hidden. Only apps whose AX cannot answer (Electron with the AX API off, a wedged app) leave
+    /// that question to the time-based `OffscreenWindowTracker`.
+    private func correlateAXElementsReportingAnswered(
+        forPIDs pids: Set<pid_t>,
+        entries: [[String: Any]]
+    ) -> (map: [CGWindowID: AXUIElement], answered: Set<pid_t>) {
         var map: [CGWindowID: AXUIElement] = [:]
+        // Always equal to Set(map.keys): maintained on every insert instead of rebuilt per fallback.
+        var claimed = Set<CGWindowID>()
+        var answered = Set<pid_t>()
 
         // Group CG candidates by owner PID for the frame-comparison fallback. Only same-PID
         // windows are compared so identical frames across different apps can't cross-correlate.
@@ -1049,12 +1363,18 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                 dbg("correlate pid=\(pid) AXWindows unavailable (\(result.rawValue)) — \(cgByPID[pid]?.count ?? 0) CG window(s) stay AX-less")
                 continue
             }
+            answered.insert(pid)
 
+            var mapped = 0
+            var viaFrame = 0
+            var unmapped = 0
             for axWin in windowList {
                 var cgId: CGWindowID = 0
                 let mapResult = _AXUIElementGetWindow(axWin, &cgId)
                 if mapResult == .success, cgId != 0 {
                     map[cgId] = axWin
+                    claimed.insert(cgId)
+                    mapped += 1
                     continue
                 }
                 // SPI could not resolve the CGWindowID (observed for Finder folder windows).
@@ -1064,14 +1384,26 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
                    let matched = frameMatchedCGID(
                        axFrame: axFrame,
                        candidates: candidates,
-                       claimed: Set(map.keys)
+                       claimed: claimed
                    ) {
                     map[matched] = axWin
+                    claimed.insert(matched)
+                    viaFrame += 1
+                } else {
+                    unmapped += 1
                 }
+            }
+            // Correlation outcome per app. Worth a line even on success: an AX window that maps to no
+            // CGWindowID is invisible in the drop log (the CG entry is simply never AX-correlated and
+            // dies at the no-title gate), which makes "my window is missing" undiagnosable. A run where
+            // mappedBySPI is 0 for EVERY app means AX itself is not answering this process — the
+            // signature of a client without a real Accessibility grant, not of a misbehaving app.
+            if mapped > 0 || viaFrame > 0 || unmapped > 0 {
+                dbg("correlate pid=\(pid) axWindows=\(windowList.count) bySPI=\(mapped) byFrame=\(viaFrame) unmapped=\(unmapped)")
             }
         }
 
-        return map
+        return (map, answered)
     }
 
     /// Read an AX window's on-screen frame (top-left origin, global screen coordinates —
@@ -1223,9 +1555,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// Emit `.focused` for the window the taskbar asked to activate — not whatever AX still
     /// reports as focused mid-ladder (Jump sibling on another Space).
     private func broadcastPinnedFocus(_ target: WindowTarget) {
-        if let axWin = target.axWin, let change = focusedWindowChange(cgID: target.cgID, element: axWin) {
+        if let axWin = target.axWin, let (change, fromAX) = focusedWindowChange(cgID: target.cgID, element: axWin) {
             dbg("activate-focus-pin pid=\(target.pid) cg=\(target.cgID) '\(change.window.appName)' title='\(change.window.title)'")
-            broadcast(change)
+            broadcast(change, announcedFromAX: fromAX ? target.cgID : nil)
             return
         }
         stateLock.lock()
@@ -1254,6 +1586,78 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             any = any || quit
         }
         return any
+    }
+
+    /// Well-known system bundle ids the shell must never hide (bevel-d2j9 review): hiding the Dock,
+    /// Finder, SystemUIServer or Control Center takes the whole desktop chrome down with the app.
+    private static let hideDenylist: Set<String> = [
+        "com.apple.dock",
+        "com.apple.finder",
+        "com.apple.systemuiserver",
+        "com.apple.controlcenter",
+    ]
+
+    /// Hide the whole app (bevel-d2j9): NSRunningApplication.hide() — the Cmd-H equivalent. The app
+    /// keeps running with no visible windows; unlike terminate() it never prompts to save.
+    /// Only `.regular` (Dock) apps are hidden — the same activation-policy gate the window enumeration
+    /// uses — and the denylisted system agents above are never touched.
+    /// Returns false when no hideable running app matches the bundle id.
+    func hideApp(bundleID: String) -> Bool {
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == bundleID
+                && $0.activationPolicy == .regular
+                && !Self.hideDenylist.contains(bundleID)
+        }
+        var any = false
+        for app in apps {
+            // Attempt hide() on EVERY match — several processes can share one bundle id, and
+            // `any = any || app.hide()` would short-circuit and skip the rest after the first success.
+            let did = app.hide()
+            any = did || any
+        }
+        return any
+    }
+
+    /// Every Mission Control Space on every display (bevel-44vg): private SkyLight only. Empty when
+    /// the symbols are missing — the caller then offers no "Move to Space" submenu at all.
+    /// `windowID` (may be empty) only feeds the reply's window_space_id via the ListSpaces handler.
+    func listSpaces(windowID: String = "") -> [Bevel_Helper_V1_SpaceInfo] {
+        SkyLight.managedSpaces().map { space in
+            var info = Bevel_Helper_V1_SpaceInfo()
+            info.id = UInt64(space.id)
+            info.type = Int32(space.type)
+            info.name = space.name
+            info.displayUuid = space.displayUUID
+            info.isCurrent = space.isCurrent
+            return info
+        }
+    }
+
+    /// Move a window onto another Space (bevel-44vg SPIKE): `CGSMoveWindowsToManagedSpace` via
+    /// SkyLight. The window is re-parented — it leaves its current Space and appears on the target
+    /// one — without switching any display. Returns false (window untouched) when the private
+    /// symbol is missing or the WindowServer call refuses; throws notFound/invalidArgument for a
+    /// window id that no longer resolves, same as the other window verbs.
+    ///
+    /// Guards (bevel-44vg review): `spaceID` goes through `Int(exactly:)` — a plain `Int(...)`
+    /// traps on a value ≥ 2^63 — and is validated against the ids `managedSpaces()` actually
+    /// reports, so a bogus id is invalidArgument instead of a WindowServer refusal; and when
+    /// `ownerPID` is non-zero it must match the resolved entry's `kCGWindowOwnerPID`, so a
+    /// recycled window id (the number now belongs to a different process) is never moved.
+    func moveWindowToSpace(windowID: String, spaceID: UInt64, ownerPID: Int32 = 0) throws -> Bool {
+        guard let spaceID = Int(exactly: spaceID) else {
+            throw RPCError(code: .invalidArgument, message: "Invalid space_id: \(spaceID)")
+        }
+        let target = try resolveWindow(windowID: windowID)
+        if ownerPID != 0, target.pid != ownerPID {
+            // The window number was recycled since the caller enumerated it — moving "it"
+            // would move the wrong window entirely.
+            return false
+        }
+        guard SkyLight.managedSpaces().contains(where: { $0.id == spaceID }) else {
+            throw RPCError(code: .invalidArgument, message: "Unknown space_id: \(spaceID)")
+        }
+        return SkyLight.moveWindowToSpace(cgID: target.cgID, spaceID: spaceID)
     }
 
     func minimizeWindow(windowID: String) throws {
@@ -1291,10 +1695,66 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         }
     }
 
+    /// Zoom a window (bevel-kpkx): the green-button zoom. Find the window's AXZoomButton
+    /// (the macOS "zoom" caption button) and press it — the window toggles between its user
+    /// state and the zoomed state, exactly as if the user had clicked the green button.
+    /// Same CFTypeID verification as closeWindow: a hostile AX server could return a
+    /// non-AXUIElement CFType, and a force cast would crash the whole helper.
+    /// A MINIMIZED window is de-miniaturized first (kAXMinimized=false, as restoreAndActivate
+    /// does) — the macOS twin of the Windows SW_RESTORE-if-iconic before SW_MAXIMIZE — so the
+    /// zoom press lands on a real window, not one parked in the Dock.
+    func zoomWindow(windowID: String) throws {
+        let axWin = try axWindow(for: windowID)
+        // R18: bound the AX round-trips on BOTH elements — a hung/slow target must not stall
+        // the caller (same 1.0s cap as correlateAXElements / activateWindow / broadcastFocusForApp).
+        _ = _AXUIElementSetMessagingTimeout(axWin, 1.0)
+        // Best-effort de-miniaturize first: a non-minimized window no-ops here.
+        AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, false as CFTypeRef)
+        var zoomButton: CFTypeRef?
+        let attrResult = AXUIElementCopyAttributeValue(
+            axWin, kAXZoomButtonAttribute as CFString, &zoomButton)
+        guard attrResult == .success, let button = zoomButton,
+              CFGetTypeID(button) == AXUIElementGetTypeID() else {
+            // A missing/unreadable zoom button is a precondition problem, not an internal error:
+            // attributeUnsupported/noValue = this window exposes no zoom button to press;
+            // cannotComplete = transient AX failure. (.internalError stays for the
+            // hostile-CFType case where the attribute read "succeeded" with a wrong type.)
+            switch attrResult {
+            case .attributeUnsupported, .noValue:
+                throw RPCError(code: .failedPrecondition,
+                               message: "Window \(windowID) has no zoom button")
+            case .cannotComplete:
+                throw RPCError(code: .unavailable,
+                               message: "Zoom button for window \(windowID) cannot be read right now")
+            default:
+                throw RPCError(code: .internalError,
+                               message: "Zoom button not found for window \(windowID)")
+            }
+        }
+        let zoomButtonAX = button as! AXUIElement
+        _ = _AXUIElementSetMessagingTimeout(zoomButtonAX, 1.0)
+        let result = AXUIElementPerformAction(zoomButtonAX, kAXPressAction as CFString)
+        guard result == .success else {
+            throw axErrorToRPC(result, windowID: windowID)
+        }
+    }
+
     /// Reposition/resize a window to an absolute target rect (device pixels, AppKit
     /// bottom-left origin) via AXPosition + AXSize.
-    func repositionWindow(windowID: String, target: Bevel_Helper_V1_PixelRect) throws {
+    ///
+    /// With `expected`, a compare-and-set (bevel-tm1n): the window's LIVE AX frame must still match
+    /// (`FrameGuard`), else FAILED_PRECONDITION and nothing moves. The caller's snapshot was stale.
+    func repositionWindow(windowID: String, target: Bevel_Helper_V1_PixelRect,
+                          expected: Bevel_Helper_V1_PixelRect? = nil) throws {
         let axWin = try axWindow(for: windowID)
+
+        if let expected {
+            let want = CGRect(x: Int(expected.x), y: Int(expected.y), width: Int(expected.width), height: Int(expected.height))
+            guard let live = axWindowFrame(axWin), FrameGuard.matches(live: live, expected: want) else {
+                throw RPCError(code: .failedPrecondition,
+                               message: "Window \(windowID) is no longer at the frame the reposition was computed from")
+            }
+        }
 
         var point = CGPoint(x: CGFloat(target.x), y: CGFloat(target.y))
         guard let posValue = AXValueCreate(.cgPoint, &point) else {
@@ -1455,6 +1915,8 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             if var fresh = buildTaskbarWindowFromAX(element: elementForBuild, cgID: cgID) {
                 if kind == .focused { fresh.isFocused = true }
                 change.window = fresh
+                broadcast(change, announcedFromAX: cgID)
+                return
             }
         }
 
@@ -1489,9 +1951,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         var cgID: CGWindowID = 0
         guard _AXUIElementGetWindow(focusedAX, &cgID) == .success, cgID != 0 else { return }
 
-        guard let change = focusedWindowChange(cgID: cgID, element: focusedAX) else { return }
+        guard let (change, fromAX) = focusedWindowChange(cgID: cgID, element: focusedAX) else { return }
         dbg("activate-focus pid=\(pid) cg=\(cgID) '\(change.window.appName)' title='\(change.window.title)'")
-        broadcast(change)
+        broadcast(change, announcedFromAX: fromAX ? cgID : nil)
     }
 
     /// Build a `.focused` WindowChange for `cgID`, preferring the enumerated `windowStore`
@@ -1499,7 +1961,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// `buildTaskbarWindowFromAX`. Shared by the app-activation hook and any caller that has
     /// already resolved the focused window's `(cgID, element)`. Returns nil when the window is
     /// ineligible — nothing to broadcast.
-    private func focusedWindowChange(cgID: CGWindowID, element: AXUIElement) -> Bevel_Helper_V1_WindowChange? {
+    private func focusedWindowChange(cgID: CGWindowID, element: AXUIElement) -> (change: Bevel_Helper_V1_WindowChange, fromAX: Bool)? {
         stateLock.lock()
         let stored = windowStore[cgID]
         stateLock.unlock()
@@ -1510,13 +1972,26 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var updated = stored
             updated.isFocused = true
             change.window = updated
+            return (change, false)
         } else if var fresh = buildTaskbarWindowFromAX(element: element, cgID: cgID) {
             fresh.isFocused = true
             change.window = fresh
+            return (change, true)
         } else {
             return nil
         }
-        return change
+    }
+
+    /// Broadcast a change whose window was built from AX rather than taken from `windowStore` (pass nil
+    /// when it came from the store). The snapshot must later confirm such a window or take it back
+    /// (`FastPathLedger`, bevel-bg5o). It is recorded AFTER the broadcast is queued: recording first let a
+    /// reconcile that settled in between queue its take-back CLOSED ahead of this OPENED, and the late
+    /// OPENED then left exactly the ghost the ledger exists to prevent. Recording after costs at most one
+    /// extra pass before a take-back.
+    private func broadcast(_ change: Bevel_Helper_V1_WindowChange, announcedFromAX cgID: CGWindowID?) {
+        broadcast(change)
+        guard let cgID else { return }
+        stateLock.withLock { fastPathLedger.note(cgID, generation: passGeneration) }
     }
 
     /// Build a minimal TaskbarWindow from an AXUIElement + CGWindowID.
@@ -1531,6 +2006,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         if let app = NSRunningApplication(processIdentifier: pid) {
             win.appName = app.localizedName ?? ""
             win.appBundleID = app.bundleIdentifier ?? ""
+            win.appBundlePath = Self.bundlePath(of: app)
         }
 
         var title: CFTypeRef?
@@ -1591,6 +2067,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             return nil
         }
 
+        // Only a window that passed every gate lends its title to later passes — a panel's title
+        // must not let it in once its app stops answering and its subrole can no longer be read.
+        rememberAXTitle(win.title, cgID: cgID, pid: pid)
         return win
     }
 
@@ -1796,10 +2275,10 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     /// already surfaced via the systray mirror, aren't double-represented), minus Bevel's own processes.
     /// Keyed by bundle id — stable across the app's window lifecycle. `windowPIDs` is the set of PIDs that
     /// own a real kept window this poll.
-    private func computeAppPresence(windowPIDs: Set<pid_t>) -> [String: Bevel_Helper_V1_TaskbarWindow] {
+    private func computeAppPresence(windowPIDs: Set<pid_t>, runningApps: [pid_t: NSRunningApplication]) -> [String: Bevel_Helper_V1_TaskbarWindow] {
         let ownPID = getpid()
         var result: [String: Bevel_Helper_V1_TaskbarWindow] = [:]
-        for app in NSWorkspace.shared.runningApplications {
+        for app in runningApps.values {
             guard app.activationPolicy == .regular else { continue }
             let pid = app.processIdentifier
             if pid == ownPID || pid == parentPID { continue }
@@ -1808,6 +2287,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var win = Bevel_Helper_V1_TaskbarWindow()
             win.windowID = "app:" + bundle
             win.appBundleID = bundle
+            win.appBundlePath = Self.bundlePath(of: app)
             win.appName = app.localizedName ?? bundle
             win.pid = pid
             win.isAppPresence = true
@@ -1817,11 +2297,41 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return result
     }
 
+    /// Always-on, at most one line per pass and only when something needed a fallback: the witness for
+    /// the one-pass LaunchServices glitch. Called by reconcile AND ListWindows/Changes-snapshot passes;
+    /// only reconcile prunes the owner cache and re-arms the dedupe. `[BEVEL-WIN]` lines reach
+    /// bevel-restart.log even without BEVEL_DEBUG_WINDOWS (HelperProcessHost).
+    private func reportResolution(_ pass: SnapshotPass, forReconcile: Bool) {
+        let picture = OwnerLookupReport.picture(pass.resolution)
+        // Only the reconcile pass prunes the owner cache, so only it needs the listed-PID set.
+        let listedPIDs: Set<pid_t> = forReconcile
+            ? Set(pass.entries.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }) : []
+
+        // Passes can overlap (poll task, post-Space-switch queue, gRPC calls): decide under the lock,
+        // write outside it.
+        let shouldWrite: Bool = stateLock.withLock {
+            if forReconcile { resolvedAppCache = resolvedAppCache.filter { listedPIDs.contains($0.key) } }
+            let d = OwnerLookupReport.decide(key: picture.key, last: lastResolutionKey, forReconcile: forReconcile)
+            lastResolutionKey = d.last
+            return d.write
+        }
+        guard shouldWrite else { return }
+        FileHandle.standardError.write(Data(OwnerLookupReport.line(picture, runningApplications: pass.runningApps.count).utf8))
+    }
+
+    /// Last owner-lookup glitch picture written; consecutive repeats are suppressed. Guarded by `stateLock`.
+    private var lastResolutionKey = ""
+
     private func reconcile() {
+        // Begin a generation BEFORE reading CG: only fast-path announcements made before this point
+        // may be taken back by this pass (FastPathLedger).
+        let generation: UInt64 = stateLock.withLock { passGeneration += 1; return passGeneration }
         // One pass = one consistent picture. `.optionAll` inside `beginPass` keeps minimized windows in
         // the set (else they'd be diffed as CLOSED every poll, bevel-m2.3); the SAME builder ListWindows
         // uses means the poll path carries icons + minimized state (bevel-m2.1 / bevel-m2.3).
-        let kept = listWindows(beginPass(forReconcile: true))
+        let pass = beginPass(forReconcile: true)
+        let kept = listWindows(pass)
+        reportResolution(pass, forReconcile: true)
         var newStore: [CGWindowID: Bevel_Helper_V1_TaskbarWindow] = [:]
         for win in kept {
             if let id = CGWindowID(win.windowID) { newStore[id] = win }
@@ -1831,8 +2341,17 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // drops phantom zero-frame windows, so opened/closed reflect the taskbar's view.
         let currentSet = Set(newStore.keys)
         let previousSet: Set<CGWindowID> = stateLock.withLock { Set(windowStore.keys) }
+        // bevel-qb19 review: captured BEFORE the store swap below — an app whose last window just
+        // closed owns a window last pass, which is what tells "last-window-close" apart from a
+        // genuine windowless launch in the presence stamp.
+        let prevWindowPIDs: Set<pid_t> = stateLock.withLock { Set(windowStore.values.map { $0.pid }) }
         let opened = currentSet.subtracting(previousSet)
         let closed = previousSet.subtracting(currentSet)
+        // Fast-path-only windows this pass did not confirm: never in the store, so `closed` cannot
+        // cover them, and without this they stayed on the taskbar for good (bevel-bg5o).
+        let takenBack = stateLock.withLock {
+            fastPathLedger.settle(kept: currentSet, passGeneration: generation)
+        }.filter { !previousSet.contains($0) }
 
         // Emit OPENED events.
         for cgID in opened {
@@ -1840,6 +2359,18 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             var change = Bevel_Helper_V1_WindowChange()
             change.kind = .opened
             change.window = win
+            broadcast(change)
+        }
+
+        // Take back unconfirmed fast-path announcements (id-only stub, like a closed window the store
+        // no longer describes).
+        for cgID in takenBack {
+            dbg("fast-path take-back cg=\(cgID): announced by an AX event, not kept by the snapshot")
+            var change = Bevel_Helper_V1_WindowChange()
+            change.kind = .closed
+            var stub = Bevel_Helper_V1_TaskbarWindow()
+            stub.windowID = String(cgID)
+            change.window = stub
             broadcast(change)
         }
 
@@ -1903,8 +2434,12 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
         }
 
-        // Update the store atomically.
-        stateLock.withLock { windowStore = newStore }
+        // Update the store atomically. `storePrimed` flips here so the NEXT pass can tell a genuine
+        // "newly appeared" from the initial fill (bevel-qb19).
+        stateLock.withLock {
+            windowStore = newStore
+            storePrimed = true
+        }
 
         // App-presence (bevel-ww71): windowless-running apps = running .regular apps minus those owning a
         // kept window this poll. Diffed + emitted as OPENED/CLOSED synthetic windows, exactly like windows,
@@ -1912,9 +2447,27 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // entry drops (CLOSED) while the real window arrives (OPENED); the C# projector suppresses the
         // presence entry for that bundle in the overlap frame so there's never a visible duplicate.
         let windowPIDs = Set(newStore.values.map { $0.pid })
-        let newApps = computeAppPresence(windowPIDs: windowPIDs)
-        let prevAppKeys: Set<String> = stateLock.withLock { Set(appStore.keys) }
+        var newApps = computeAppPresence(windowPIDs: windowPIDs, runningApps: pass.runningApps)
+        let prevApps: [String: Bevel_Helper_V1_TaskbarWindow] = stateLock.withLock { appStore }
+        let prevAppKeys = Set(prevApps.keys)
         let curAppKeys = Set(newApps.keys)
+
+        // App-presence entries carry the attention signal too (bevel-qb19): a windowless app
+        // APPEARING while not foreground is the launch-bounce moment. Sticky for entries that
+        // persist across passes, stamped only on genuine appearance (not the initial fill, and
+        // NOT when the app merely lost its last window — that would pulse the icon-only button).
+        for (bundle, var app) in newApps {
+            let prev = prevApps[bundle]
+            app.attentionAt = Self.appPresenceStamp(
+                primed: pass.primed,
+                previouslyPresent: prev != nil,
+                previousAttentionAt: prev?.attentionAt ?? 0,
+                appPID: app.pid,
+                foregroundPID: pass.foregroundPID,
+                ownedWindowLastPass: prevWindowPIDs.contains(app.pid),
+                nowMs: pass.nowMs)
+            newApps[bundle] = app
+        }
 
         for bundle in curAppKeys.subtracting(prevAppKeys) {
             guard let app = newApps[bundle] else { continue }
@@ -1936,6 +2489,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
             }
             broadcast(change)
         }
-        stateLock.withLock { appStore = newApps }
+        stateLock.withLock {
+            appStore = newApps
+            appStorePrimed = true
+        }
     }
 }

@@ -1,14 +1,9 @@
-using System;
 using System.Collections;
 using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Reflection;
-using System.Threading;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.Components;
 using Bevel.FileManager.FileOperations;
 using Xunit;
@@ -95,6 +90,41 @@ public sealed class TabbedBrowsingTests : IDisposable
         return tabStrip.GetHeader(stripId);
     }
 
+    [AvaloniaFact]
+    public void Watcher_event_after_tab_switch_reloads_the_active_tab_only()
+    {
+        var provider = new DecoratingVfsProvider(new LocalFsProvider());
+        var vfs = new VfsRoot();
+        vfs.Register(provider);
+        var dirA = new VfsPath("file", _dir);
+        var dirB = new VfsPath("file", _sub);
+        var controller = new FileManagerController(vfs, new FileOperationService(vfs, new DefaultConflictHandler()));
+        var win = new FileManagerWindow();
+        win.SetVfsRoot(vfs);
+        win.SetController(controller, dirA);
+        win.Show();
+        WaitUntil(() => Rows(win).Contains("apple.txt"));
+
+        win.NewTab();
+        ActiveController(win).NavigateTo(dirB);
+        WaitUntil(() => Rows(win).Contains("banana.txt"));
+        var countA = provider.EnumerationCountFor(dirA);
+        var countB = provider.EnumerationCountFor(dirB);
+
+        // A change reported for the INACTIVE tab's directory: the debounce must reload only the active
+        // listing, never disturb the background tab (bevel-onyp test gap).
+        typeof(FileManagerWindow).GetMethod("OnDirectoryChanged", NI)!.Invoke(win, new object[]
+        {
+            new FsChangeBatch(Array.Empty<VfsPath>(), Array.Empty<VfsPath>(), new[] { dirA },
+                Array.Empty<(VfsPath OldPath, VfsPath NewPath)>()),
+        });
+        WaitUntil(() => provider.EnumerationCountFor(dirB) > countB);
+
+        Assert.Equal(countA, provider.EnumerationCountFor(dirA));
+        Assert.Contains("banana.txt", Rows(win));
+        Assert.Equal(dirB.Value, ActiveController(win).CurrentDirectory.Value);
+    }
+
     // ── New Tab ────────────────────────────────────────────────────────────
     [AvaloniaFact]
     public void NewTab_adds_a_tab_and_makes_it_active_at_the_current_directory()
@@ -176,7 +206,6 @@ public sealed class TabbedBrowsingTests : IDisposable
     [AvaloniaFact]
     public void CloseTab_removes_the_active_tab_and_falls_back_to_a_remaining_one()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia's headless backend can't PushFrame a nested dispatcher loop on Windows (framework limit, not Bevel); passes on Linux+macOS
         var (win, _, _) = BuildWindow(_dir);
         win.NewTab(); // tab 1 active
         Assert.Equal(2, win.TabCount);
@@ -191,7 +220,6 @@ public sealed class TabbedBrowsingTests : IDisposable
     [AvaloniaFact]
     public void CloseTab_on_a_non_active_tab_does_not_disturb_the_active_one()
     {
-        if (OperatingSystem.IsWindows()) return;   // Avalonia's headless backend can't PushFrame a nested dispatcher loop on Windows (framework limit, not Bevel); passes on Linux+macOS
         var (win, _, _) = BuildWindow(_dir);
         win.NewTab();
         var activeBefore = ActiveController(win);

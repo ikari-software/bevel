@@ -1,4 +1,3 @@
-using Bevel.Core;
 using Xunit;
 
 namespace Bevel.Core.Tests;
@@ -38,23 +37,23 @@ public sealed class SettingsServiceSqliteTests : IDisposable
             await writer.LoadAsync();
             await writer.UpdateAsync(s =>
             {
-                s.ThemeId = "luna";
+                s.ThemeId = ThemeIds.Blue2001;
                 s.ShowHiddenFiles = true;
                 s.TaskbarRows = 3;
                 s.WorkAreaStrategy = WorkAreaStrategy.DockShim;
             });
-            await writer.UpdateThemeOverridesAsync("luna", o => o.CrispBevels = true);
+            await writer.UpdateThemeOverridesAsync(ThemeIds.Blue2001, o => o.CrispBevels = true);
         }
 
         // A brand-new instance (a stand-in for a different process) reads it all back identically.
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();
 
-        Assert.Equal("luna", reader.Current.ThemeId);
+        Assert.Equal(ThemeIds.Blue2001, reader.Current.ThemeId);
         Assert.True(reader.Current.ShowHiddenFiles);
         Assert.Equal(3, reader.Current.TaskbarRows);
         Assert.Equal(WorkAreaStrategy.DockShim, reader.Current.WorkAreaStrategy);
-        Assert.True(reader.ThemeOverridesFor("luna").CrispBevels);
+        Assert.True(reader.ThemeOverridesFor(ThemeIds.Blue2001).CrispBevels);
     }
 
     [Fact]
@@ -103,17 +102,41 @@ public sealed class SettingsServiceSqliteTests : IDisposable
     }
 
     [Fact]
+    public async Task InfoPaneStyle_unknown_persisted_value_falls_back_to_Auto()
+    {
+        // bevel-zvo0: the enum members are renamed by era, so a persisted OLD name ("WinXP") no
+        // longer parses — the read must fall back to Auto, never crash.
+        using (var writer = new SettingsService(_dir))
+        {
+            await writer.LoadAsync();
+            await writer.UpdateAsync(s => s.TaskbarRows = 4);   // creates the row
+        }
+
+        await using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={System.IO.Path.Combine(_dir, "settings.db")}"))
+        {
+            await conn.OpenAsync();
+            var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE settings SET json = '{\"infoPaneStyle\":\"WinXP\"}' WHERE id = 1;";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        using var reader = new SettingsService(_dir);
+        await reader.LoadAsync();
+        Assert.Equal(InfoPaneStyle.Auto, reader.Current.InfoPaneStyle);
+    }
+
+    [Fact]
     public async Task InfoPaneStyle_Modern_round_trips_across_instances()
     {
         using (var writer = new SettingsService(_dir))
         {
             await writer.LoadAsync();
-            await writer.UpdateAsync(s => s.InfoPaneStyle = InfoPaneStyle.Modern);
+            await writer.UpdateAsync(s => s.InfoPaneStyle = InfoPaneStyle.Navigation2006);
         }
 
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();
-        Assert.Equal(InfoPaneStyle.Modern, reader.Current.InfoPaneStyle);
+        Assert.Equal(InfoPaneStyle.Navigation2006, reader.Current.InfoPaneStyle);
     }
 
     [Fact]
@@ -123,13 +146,13 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         using (var writer = new SettingsService(_dir))
         {
             await writer.LoadAsync();
-            await writer.UpdateAsync(s => { s.FilerLeftPaneWidth = 260; s.FilerFoldersOpen = true; });
+            await writer.UpdateAsync(s => { s.FilerLeftPaneWidth = 260; s.FilerBar = "Folders"; });
         }
 
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();
         Assert.Equal(260, reader.Current.FilerLeftPaneWidth);
-        Assert.True(reader.Current.FilerFoldersOpen);
+        Assert.Equal("Folders", reader.Current.FilerBar);
     }
 
     [Fact]
@@ -156,7 +179,7 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         await r.LoadAsync();
         Assert.Equal("Menu", r.Current.TaskbarStartLabel);
         Assert.Equal(16, r.Current.TaskbarTrayIconSize);
-        Assert.Equal("win2000", r.Current.ThemeId);
+        Assert.Equal(ThemeIds.Industrial1999, r.Current.ThemeId);
     }
 
     [Fact]
@@ -258,13 +281,13 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         using var writer = new SettingsService(_dir);
         await writer.LoadAsync();
 
-        await writer.UpdateAsync(s => s.ThemeId = "luna");
-        await writer.UpdateThemeOverridesAsync("luna", o => o.CrispBevels = true); // must not drop themeId
+        await writer.UpdateAsync(s => s.ThemeId = ThemeIds.Blue2001);
+        await writer.UpdateThemeOverridesAsync(ThemeIds.Blue2001, o => o.CrispBevels = true); // must not drop themeId
 
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();
-        Assert.Equal("luna", reader.Current.ThemeId);              // the plain setting survived
-        Assert.True(reader.ThemeOverridesFor("luna").CrispBevels); // the override survived
+        Assert.Equal(ThemeIds.Blue2001, reader.Current.ThemeId);              // the plain setting survived
+        Assert.True(reader.ThemeOverridesFor(ThemeIds.Blue2001).CrispBevels); // the override survived
     }
 
     [Fact]

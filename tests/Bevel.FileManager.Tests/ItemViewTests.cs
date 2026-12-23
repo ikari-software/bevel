@@ -1,13 +1,18 @@
-using System.Linq;
+using Avalonia;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.Components;
+using Bevel.UI;
 using Xunit;
+using Path = Avalonia.Controls.Shapes.Path;
 
 namespace Bevel.FileManager.Tests;
 
+[Collection("TaskbarTheme")]   // one test overrides an Application-level icon token
 public class ItemViewTests
 {
     private static IVfsNode Node(string name, VfsNodeKind kind = VfsNodeKind.File, long? size = null)
@@ -26,6 +31,51 @@ public class ItemViewTests
     {
         new Avalonia.Controls.Window { Content = view, Width = w, Height = h }.Show();
         Dispatcher.UIThread.RunJobs();
+    }
+
+    [AvaloniaFact]
+    public void Rename_left_unchanged_with_hidden_extension_raises_nothing()
+    {
+        var previous = ItemViewModel.HideKnownExtensions;
+        ItemViewModel.HideKnownExtensions = true;
+        try
+        {
+            var view = new ItemView { ViewMode = ViewMode.Details };
+            PumpAndShow(view);
+            view.Items = new[] { Node("notes.txt") };
+            Dispatcher.UIThread.RunJobs();
+            view.SelectPath(new VfsPath("test", "notes.txt"));
+            Dispatcher.UIThread.RunJobs();
+
+            view.BeginRenameSelected();
+            bool raised = false;
+            view.RenameCommitted += (_, _) => raised = true;
+
+            // The rename box opens with RealName; committing it unchanged must be a no-op even though
+            // the row DISPLAYS "notes" (extension hidden) (bevel-onyp test gap).
+            const System.Reflection.BindingFlags NI = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            typeof(ItemView).GetMethod("FinishRename", NI)!.Invoke(view, new object[] { true });
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(raised);
+        }
+        finally { ItemViewModel.HideKnownExtensions = previous; }
+    }
+
+    [AvaloniaFact]
+    public void Type_ahead_cursor_survives_rows_streaming_in_above_it()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        PumpAndShow(view);
+        view.Items = new[] { Node("b.txt"), Node("c.txt"), Node("d.txt") };
+        Dispatcher.UIThread.RunJobs();
+
+        const System.Reflection.BindingFlags NI = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+        typeof(ItemView).GetMethod("MoveTo", NI)!.Invoke(view, new object[] { 1, false, false });   // c.txt
+        view.AddItems(new[] { Node("a.txt") });   // streams in ABOVE the cursor
+        Dispatcher.UIThread.RunJobs();
+
+        typeof(ItemView).GetMethod("Navigate", NI)!.Invoke(view, new object[] { Avalonia.Input.Key.Down, false });
+        Assert.Equal("d.txt", view.SelectedItem?.DisplayName);   // still relative to c, not to index 1 (now b)
     }
 
     [AvaloniaFact]
@@ -238,6 +288,127 @@ public class ItemViewTests
         Assert.Single(view.SelectedItems);
         Assert.Equal("b.txt", view.SelectedItems[0].DisplayName);
         Assert.True(view.SelectedItems[0].IsSelected);
+    }
+
+    [AvaloniaTheory]
+    [InlineData(ViewMode.LargeIcons)]
+    [InlineData(ViewMode.SmallIcons)]
+    [InlineData(ViewMode.List)]
+    [InlineData(ViewMode.Details)]
+    [InlineData(ViewMode.Thumbnails)]
+    public void Row_icons_are_GlyphIcon_hosts_and_rebuild_on_invalidation(ViewMode mode)
+    {
+        // A row icon is a GlyphIcon (bevel-yfkw), not a one-shot Glyphs.Icon() snapshot: a snapshot holds
+        // the brushes it was built with forever, so a live theme/scheme/colourway switch never recoloured
+        // the listing until it was re-listed.
+        var view = new ItemView { ViewMode = mode };
+        var window = new Avalonia.Controls.Window { Content = view, Width = 600, Height = 400 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            view.Items = new IVfsNode[]
+            {
+                new TestNode { Path = new VfsPath("test", "dir"), DisplayName = "dir", Kind = VfsNodeKind.Folder,
+                               MightHaveChildren = true, TypeDescription = "File Folder", IconKey = IconKey.Folder() },
+            };
+            Dispatcher.UIThread.RunJobs();
+
+            var icon = Assert.Single(view.GetVisualDescendants().OfType<GlyphIcon>());
+            Assert.Equal("folder", icon.Glyph);
+            var before = icon.Child;
+            var original = BackTop(icon);
+            Assert.NotEqual(Colors.Red, original);
+
+            var resources = Application.Current!.Resources;
+            resources[ThemeTokens.ColorIconFolderBackTop] = Colors.Red;
+            try
+            {
+                Glyphs.InvalidateThemeCache();
+                Dispatcher.UIThread.RunJobs();
+
+                Assert.NotSame(before, icon.Child);   // rebuilt, not the stale snapshot with the evicted brush
+                Assert.Equal(Colors.Red, BackTop(icon));
+            }
+            finally
+            {
+                resources.Remove(ThemeTokens.ColorIconFolderBackTop);
+                Glyphs.InvalidateThemeCache();
+                Dispatcher.UIThread.RunJobs();
+            }
+            Assert.Equal(original, BackTop(icon));
+        }
+        finally { window.Close(); }   // a failed assert must not leave subscribed GlyphIcons alive
+    }
+
+    // ── bevel-5rel: selection colours are live theme resources ───────────
+
+    static Avalonia.Controls.Border NameCellOf(ItemView view, string name)
+        => view.ItemsControl.GetRealizedContainers()
+            .First(c => (c.DataContext as ItemViewModel)?.DisplayName == name)
+            .GetVisualDescendants().OfType<Avalonia.Controls.Border>().First(b => b.Classes.Contains("namecell"));
+
+    /// <summary>Overwrite an Application-level brush token for the duration of <paramref name="body"/>.</summary>
+    static void WithToken(string key, IBrush brush, Action body)
+    {
+        var resources = Application.Current!.Resources;
+        bool had = resources.TryGetValue(key, out var old);
+        resources[key] = brush;
+        try { Dispatcher.UIThread.RunJobs(); body(); }
+        finally
+        {
+            if (had) resources[key] = old; else resources.Remove(key);
+            Dispatcher.UIThread.RunJobs();
+        }
+    }
+
+    [AvaloniaFact]
+    public void Selection_colours_follow_a_live_token_change_without_reselecting()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        PumpAndShow(view);
+        view.Items = new[] { Node("a.txt"), Node("b.txt") };
+        Dispatcher.UIThread.RunJobs();
+        view.SelectPath(new VfsPath("test", "a.txt"));
+        Dispatcher.UIThread.RunJobs();
+
+        var red = new SolidColorBrush(Colors.Red);
+        WithToken(ThemeTokens.BrushHighlight, red, () =>
+            Assert.Same(red, NameCellOf(view, "a.txt").Background));
+    }
+
+    [AvaloniaFact]
+    public void Unselected_text_follows_a_live_token_change()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        PumpAndShow(view);
+        view.Items = new[] { Node("a.txt"), Node("b.txt") };
+        Dispatcher.UIThread.RunJobs();
+
+        var green = new SolidColorBrush(Colors.Green);
+        WithToken(ThemeTokens.BrushWindowText, green, () =>
+            Assert.Same(green, NameCellOf(view, "b.txt").GetVisualDescendants().OfType<NameLabel>().Single().Foreground));
+    }
+
+    [AvaloniaFact]
+    public void Selected_text_uses_the_highlight_text_token()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        PumpAndShow(view);
+        view.Items = new[] { Node("a.txt"), Node("b.txt") };
+        Dispatcher.UIThread.RunJobs();
+        view.SelectPath(new VfsPath("test", "a.txt"));
+        Dispatcher.UIThread.RunJobs();
+
+        var yellow = new SolidColorBrush(Colors.Yellow);
+        WithToken(ThemeTokens.BrushHighlightText, yellow, () =>
+            Assert.Same(yellow, NameCellOf(view, "a.txt").GetVisualDescendants().OfType<NameLabel>().Single().Foreground));
+    }
+
+    private static Color BackTop(GlyphIcon icon)
+    {
+        var back = icon.GetVisualDescendants().OfType<Path>().First();
+        return Assert.IsType<LinearGradientBrush>(back.Fill).GradientStops[0].Color;
     }
 }
 

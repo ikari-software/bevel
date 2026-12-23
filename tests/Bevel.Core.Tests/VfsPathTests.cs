@@ -46,6 +46,29 @@ public class VfsPathTests
         Assert.Equal("Users", VfsPath.Combine(root, "Users").Value);
     }
 
+    [Fact]
+    public void Combine_onto_posix_root_slash_does_not_double_slash()
+    {
+        // VfsPath("file", "/") is the POSIX root; combining must not yield "//Users" (bevel-u2x6).
+        var rootSlash = new VfsPath("file", "/");
+        Assert.True(rootSlash.IsRoot);
+        Assert.Equal("/Users", VfsPath.Combine(rootSlash, "Users").Value);
+        Assert.Equal("/Users/x", VfsPath.Combine(rootSlash, "/Users/x").Value);
+    }
+
+    [Theory]
+    [InlineData(@"\\server\share\x", "//server/share/x")]   // Windows UNC, backslash form
+    [InlineData("//server/share/x", "//server/share/x")]      // UNC, already forward-slash
+    public void Constructor_keeps_a_unc_path_a_unc_path(string input, string expected)
+    {
+        // Collapsing the doubled leading separator would turn a network path into the local
+        // "/server/share/x" - a different location (bevel-u2x6 review).
+        var path = new VfsPath("file", input);
+        Assert.Equal(expected, path.Value);
+        Assert.Equal("x", path.FileName);
+        Assert.Equal("//server/share/x/y", VfsPath.Combine(path, "y").Value);
+    }
+
     [Theory]
     [InlineData("/a/b/", "docs/")]   // trailing slashes on both sides
     [InlineData("/a/b", "/docs")]    // leading slash on child
@@ -163,3 +186,4 @@ public class VfsPathTests
     public void IsAtOrUnder_is_scheme_scoped()
         => Assert.False(new VfsPath("zip", "/a/b").IsAtOrUnder(new VfsPath("file", "/a")));
 }
+

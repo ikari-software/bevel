@@ -102,19 +102,19 @@ public class BevelBorder : Decorator
         // Crisp: mitered frame of hard 1-DIP bands — each edge clipped to a 45°-cornered
         // trapezoid so adjacent edges meet on the diagonal (highlight-L meets shadow-L),
         // the authentic Win2000 3-D corner.
-        DrawMiteredEdge(ctx, Side.Top,    new Rect(0, 0, w, t),     light, mode, w, h, t);
-        DrawMiteredEdge(ctx, Side.Bottom, new Rect(0, h - t, w, t), dark,  mode, w, h, t);
-        DrawMiteredEdge(ctx, Side.Left,   new Rect(0, 0, t, h),     light, mode, w, h, t);
-        DrawMiteredEdge(ctx, Side.Right,  new Rect(w - t, 0, t, h), dark,  mode, w, h, t);
+        DrawMiteredEdge(ctx, Side.Top,    new Rect(0, 0, w, t),     light, w, h, t);
+        DrawMiteredEdge(ctx, Side.Bottom, new Rect(0, h - t, w, t), dark,  w, h, t);
+        DrawMiteredEdge(ctx, Side.Left,   new Rect(0, 0, t, h),     light, w, h, t);
+        DrawMiteredEdge(ctx, Side.Right,  new Rect(w - t, 0, t, h), dark,  w, h, t);
     }
 
     private enum Side { Top, Bottom, Left, Right }
 
     private void DrawMiteredEdge(DrawingContext ctx, Side side, Rect bbox, Color[] bands,
-                                 EdgeRendering mode, double w, double h, double t)
+                                 double w, double h, double t)
     {
         using (ctx.PushGeometryClip(Trapezoid(side, w, h, t)))
-            DrawEdgeFill(ctx, side, bbox, bands, mode);
+            DrawEdgeFill(ctx, side, bbox, bands);
     }
 
     /// <summary>The 45°-mitered trapezoid an edge occupies (outer full-length side → inner short side).</summary>
@@ -137,7 +137,7 @@ public class BevelBorder : Decorator
         return g;
     }
 
-    private void DrawEdgeFill(DrawingContext ctx, Side side, Rect edge, Color[] bands, EdgeRendering mode)
+    private void DrawEdgeFill(DrawingContext ctx, Side side, Rect edge, Color[] bands)
     {
         if (edge.Width <= 0 || edge.Height <= 0 || bands.Length == 0) return;
 

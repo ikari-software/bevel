@@ -1,0 +1,274 @@
+# Release lane (bevel-4b2v): one workflow, three platforms.
+#
+#   macOS   : build -> sign -> notarize -> DMG -> Velopack (osx-arm64-stable)
+#   Windows : publish/package -> Velopack Setup + portable + MSI + feed (win-x64-stable)
+#   Linux   : publish/package -> tarball + Velopack AppImage + feed (linux-x64-stable)
+#
+# Windows signing is deliberately deferred (bevel-80h8); the Setup/MSI are documented as unsigned.
+# macOS signing/notarization secrets live in the gated "release" environment.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, e.g. 0.2.1'
+        required: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  macos:
+    name: macOS arm64
+    # macos-latest, not macos-15: the helper's grpc-swift-nio-transport dependency fails to compile
+    # under macos-15's Xcode 16 toolchain (non-Sendable SecCertificate in a Sendable struct), while
+    # the CI Swift job on macos-latest passes. macos-latest is still macOS 15+.
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          [ -z "$V" ] && V="${GITHUB_REF_NAME#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Velopack CLI
+        run: dotnet tool install --global vpk --version 1.2.161
+
+      - name: Import Developer ID certs into an ephemeral keychain
+        env:
+          CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          CERT_PW: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          INSTALLER_CERT_P12: ${{ secrets.INSTALLER_CERT_P12 }}
+          INSTALLER_CERT_PW: ${{ secrets.INSTALLER_CERT_PASSWORD }}
+          KC_PW: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/bevel-signing.keychain-db"
+          security create-keychain -p "$KC_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KC_PW" "$KEYCHAIN"
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/app-cert.p12"
+          security import "$RUNNER_TEMP/app-cert.p12" -k "$KEYCHAIN" -P "$CERT_PW" -T /usr/bin/codesign
+          # The .pkg is signed by the packer (make-velopack.sh) with a Developer ID INSTALLER cert —
+          # a SEPARATE identity from the Application one (Apple requires it for package signing).
+          echo "$INSTALLER_CERT_P12" | base64 --decode > "$RUNNER_TEMP/installer-cert.p12"
+          security import "$RUNNER_TEMP/installer-cert.p12" -k "$KEYCHAIN" -P "$INSTALLER_CERT_PW" -T /usr/bin/productbuild
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PW" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f "$RUNNER_TEMP/app-cert.p12" "$RUNNER_TEMP/installer-cert.p12"
+
+      - name: Provision notarization API key + keychain profile
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/bevel-signing.keychain-db"
+          echo "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          # vpk's --notaryProfile resolves a keychain profile: store the same App Store Connect API
+          # key under the default profile name (bevel) so the in-packer notarize (app zip + .pkg)
+          # uses the identical credentials as notarize-app.sh. The keychain is already unlocked.
+          xcrun notarytool store-credentials bevel \
+            --key "$RUNNER_TEMP/notary.p8" \
+            --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER" \
+            --keychain "$KEYCHAIN"
+
+      - name: Build -> sign -> notarize -> DMG -> Velopack
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TIMESTAMP: '1'
+          NOTARY_KEY: ${{ runner.temp }}/notary.p8
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          bash packaging/macos/build-app.sh
+          bash packaging/macos/sign-app.sh
+          bash packaging/macos/notarize-app.sh
+          bash packaging/macos/make-dmg.sh
+          bash packaging/macos/make-velopack.sh
+
+      - name: Clean up secrets
+        if: always()
+        run: rm -f "$RUNNER_TEMP/notary.p8" "$RUNNER_TEMP/bevel-signing.keychain-db"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bevel-macos-${{ steps.ver.outputs.version }}
+          path: |
+            dist/Bevel-*.dmg
+            dist/velopack/*
+          if-no-files-found: error
+          retention-days: 7
+
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          [ -z "$V" ] && V="${GITHUB_REF_NAME#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Velopack CLI
+        run: dotnet tool install --global vpk --version 1.2.161
+
+      - name: Publish + package + Velopack
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          packaging/windows/publish.sh
+          packaging/windows/package.sh "$VERSION"
+          packaging/windows/velopack.sh "$VERSION"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bevel-windows-${{ steps.ver.outputs.version }}
+          path: dist/velopack/*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux:
+    name: Linux x64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${{ github.event.inputs.version }}"
+          [ -z "$V" ] && V="${GITHUB_REF_NAME#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - name: Install Velopack CLI
+        run: dotnet tool install --global vpk --version 1.2.161
+
+      - name: Publish + package + Velopack
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          packaging/linux/publish.sh
+          packaging/linux/package.sh "$VERSION"
+          packaging/linux/velopack.sh "$VERSION"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bevel-linux-${{ steps.ver.outputs.version }}
+          path: |
+            dist/velopack-linux/*
+            dist/Bevel-*-linux-x64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release + site feed
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows, linux]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write        # create the release and push the site-feed branch
+      pull-requests: write   # open the site-feed PR (main only accepts changes via the merge queue)
+    steps:
+      - name: Checkout main for the site feed
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: ver
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: Bevel-*
+          merge-multiple: true
+
+      - name: Create release with all assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          shopt -s nullglob
+          mapfile -t assets < <(find dist -type f | sort)
+          if [ ${#assets[@]} -eq 0 ]; then echo '::error::no release assets downloaded'; exit 1; fi
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            # Notes start at the last PUBLISHED release: a tag whose release never got created
+            # (v0.4.0) must not swallow its changes from the next release's notes.
+            PREV=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --title "Bevel Desktop $VERSION" \
+              --generate-notes \
+              ${PREV:+--notes-start-tag "$PREV"} \
+              --verify-tag
+          fi
+
+      # Runs AFTER the release exists, so a site-feed problem can never again cost the release
+      # (v0.3.0 and v0.4.0 both built every platform, then died pushing the feed to main).
+      # main is merge-queue only (ruleset: "changes must be made through a pull request"), so the
+      # feed goes up as a PR. Whoever merges it through the queue also triggers deploy-site.yml
+      # (push to main under site/**), which a GITHUB_TOKEN push could not.
+      - name: Open site download links + Velopack feed PR
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tools/sh/bump-site.sh "$VERSION"
+          # Artifacts are downloaded with their upload roots: the mac/Linux Velopack outputs live
+          # under dist/velopack*/ because their upload path globs shared a directory with the DMG/
+          # tarball. Search recursively so feeds, AppImages and nupkgs are not silently skipped.
+          find dist -name 'releases.*.json' -type f -exec cp {} site/updates/ \;
+          git config user.name "bevel-release-bot"
+          git config user.email "release@bevel.run"
+          git add site
+          if git diff --cached --quiet; then
+            echo "site feed already current"
+            exit 0
+          fi
+          BRANCH="release/site-feed-v$VERSION"
+          git switch -c "$BRANCH"
+          git commit -m "chore(site): v$VERSION downloads + Velopack feed"
+          git push --force origin "$BRANCH"
+          if url=$(gh pr view "$BRANCH" --json url --jq .url 2>/dev/null) && [ -n "$url" ]; then
+            echo "site-feed PR already open: $url"
+          else
+            url=$(gh pr create --base main --head "$BRANCH" \
+              --title "chore(site): publish v$VERSION downloads and Velopack feed" \
+              --body "Points the landing page's download links and the Velopack update feed at the v$VERSION release. Opened by the release workflow; merge it through the queue to deploy the site.")
+          fi
+          echo "::notice title=Site feed PR::$url — merge it to publish v$VERSION on bevel.run and the update feed"

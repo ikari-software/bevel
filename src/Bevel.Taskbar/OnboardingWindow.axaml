@@ -1,6 +1,7 @@
 <ui:BevelWindow xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:ui="using:Bevel.UI"
+        xmlns:tb="using:Bevel.Taskbar"
         x:Class="Bevel.Taskbar.OnboardingWindow"
         Title="Taskbar and Start Menu Properties"
         Width="460" Height="480"
@@ -19,53 +20,16 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Spacing="10" Margin="2,8,2,2">
 
-                    <HeaderedContentControl x:Name="AccessibilitySection" Header="Accessibility Permission" HorizontalContentAlignment="Stretch">
-                        <StackPanel Spacing="6">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Border x:Name="PermStatusDot" Width="15" Height="15" CornerRadius="3"
-                                        Background="#9AA0A6" Margin="0,1,0,0" VerticalAlignment="Center">
-                                    <!-- Neutral filled dot + dash until the async permission check resolves
-                                         (UpdatePermissionUI swaps in the real colour + check/cross/dash). -->
-                                    <Path x:Name="PermStatusGlyph" Stroke="White" StrokeThickness="1.8"
-                                          StrokeLineCap="Round" StrokeJoin="Round" Data="M0,3 L7,3"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                                <TextBlock x:Name="PermStatusText"
-                                           Text="Checking..."
-                                           FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                            <Button x:Name="GrantAccessibilityBtn"
-                                    Content="Open Security &#38; Privacy Settings"
-                                    FontSize="11" Padding="8,4"
-                                    IsVisible="False" />
-                            <TextBlock x:Name="PermHint"
-                                       Text="Grant Accessibility to enable window management."
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" />
-                        </StackPanel>
-                    </HeaderedContentControl>
-
-                    <HeaderedContentControl x:Name="ScreenRecordingSection" Header="Screen Recording Permission" HorizontalContentAlignment="Stretch">
-                        <StackPanel Spacing="6">
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Border x:Name="ScreenRecStatusDot" Width="15" Height="15" CornerRadius="3"
-                                        Background="#9AA0A6" Margin="0,1,0,0" VerticalAlignment="Center">
-                                    <Path x:Name="ScreenRecStatusGlyph" Stroke="White" StrokeThickness="1.8"
-                                          StrokeLineCap="Round" StrokeJoin="Round" Data="M0,3 L7,3"
-                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                                <TextBlock x:Name="ScreenRecStatusText"
-                                           Text="Checking..."
-                                           FontSize="11" VerticalAlignment="Center" />
-                            </StackPanel>
-                            <Button x:Name="GrantScreenRecBtn"
-                                    Content="Open Screen Recording Settings"
-                                    FontSize="11" Padding="8,4"
-                                    IsVisible="False" />
-                            <TextBlock x:Name="ScreenRecHint"
-                                       Text="Grant Screen Recording for live window titles and tray icon mirroring. Takes effect after a relaunch."
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" />
+                    <!-- One row per ShellPermission (bevel-ct7): the gating test fails if an enum
+                         value ships without a row. Rows hide themselves on platforms where the
+                         permission is NotApplicable. -->
+                    <HeaderedContentControl x:Name="PermissionsSection" Header="Permissions" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="12">
+                            <tb:PermissionRow x:Name="PermRowAccessibility" Permission="Accessibility" />
+                            <tb:PermissionRow x:Name="PermRowScreenRecording" Permission="ScreenRecording" />
+                            <tb:PermissionRow x:Name="PermRowFullDiskAccess" Permission="FullDiskAccess" />
+                            <tb:PermissionRow x:Name="PermRowAppleEvents" Permission="AppleEvents" />
+                            <tb:PermissionRow x:Name="PermRowInputMonitoring" Permission="InputMonitoring" />
                         </StackPanel>
                     </HeaderedContentControl>
 
@@ -110,6 +74,56 @@
                                       Content="Launch Bevel at login"
                                       FontSize="11" />
                             <TextBlock Text="Starts the desktop and taskbar when you log in."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+
+                            <!-- bevel-14yw: hover-preview size, live-applied -->
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,8,0,0">
+                                <TextBlock Text="Preview width" FontSize="11" VerticalAlignment="Center" Width="84" />
+                                <Slider x:Name="PreviewWidthSlider" Minimum="120" Maximum="480" TickFrequency="8"
+                                        AutomationProperties.Name="Hover preview width"
+                                        Width="150" VerticalAlignment="Center" />
+                                <TextBlock x:Name="PreviewWidthValue" FontSize="11" VerticalAlignment="Center" Width="56" />
+                            </StackPanel>
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                <TextBlock Text="Preview height" FontSize="11" VerticalAlignment="Center" Width="84" />
+                                <Slider x:Name="PreviewHeightSlider" Minimum="80" Maximum="320" TickFrequency="8"
+                                        AutomationProperties.Name="Hover preview height"
+                                        Width="150" VerticalAlignment="Center" />
+                                <TextBlock x:Name="PreviewHeightValue" FontSize="11" VerticalAlignment="Center" Width="56" />
+                            </StackPanel>
+                            <TextBlock Text="Size of the window hover preview. Click a preview to activate its window."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+
+                    <!-- Diagnostics (bevel-tak): durable crash logs + offline zip export -->
+                    <HeaderedContentControl Header="Diagnostics" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="6">
+                            <Button x:Name="ExportCrashLogsBtn"
+                                    Content="Export crash logs…"
+                                    FontSize="11" HorizontalAlignment="Left" />
+                            <TextBlock x:Name="CrashLogStatus"
+                                       Text="No crashes recorded"
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+
+                    <!-- Updates (bevel-ct7): cadence only — the feed URL is NOT exposed here (the
+                         owner flips the default). Status line is read-only. -->
+                    <HeaderedContentControl x:Name="UpdatesSection" Header="Updates" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <TextBlock Text="Check for updates every"
+                                           FontSize="11" VerticalAlignment="Center" />
+                                <NumericUpDown x:Name="UpdateIntervalMinutes"
+                                               Minimum="30" Maximum="10080" Increment="30" Width="80" FontSize="11" />
+                                <TextBlock Text="minutes"
+                                           FontSize="11" VerticalAlignment="Center" />
+                            </StackPanel>
+                            <TextBlock x:Name="UpdateStatusText"
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
                         </StackPanel>
@@ -157,6 +171,9 @@
                             <TextBlock Text="How many programs the left column keeps — your most-used, with newly-installed ones on top."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="0,2,0,0" />
+                            <CheckBox x:Name="ExcludeOpenCheck"
+                                      Content="Hide apps that are already open (they're on the taskbar)"
+                                      FontSize="11" Margin="0,6,0,0" />
                         </StackPanel>
                     </HeaderedContentControl>
                 </StackPanel>
@@ -228,6 +245,10 @@
                                       Content="Show windowless apps (dock-dots) last"
                                       FontSize="11" Margin="0,4,0,0" />
 
+                            <CheckBox x:Name="OtherSpacesCheck" Checked="OnOtherSpacesChanged" Unchecked="OnOtherSpacesChanged"
+                                      Content="List windows on other Spaces"
+                                      FontSize="11" Margin="0,4,0,0" />
+
                             <CheckBox x:Name="MiddleClickCloseCheck"
                                       Content="Middle-click a button to close its window"
                                       FontSize="11" Margin="0,4,0,0" />
@@ -242,6 +263,32 @@
                             </StackPanel>
                             <TextBlock x:Name="ReclickHint"
                                        Text="What clicking the ACTIVE window's own button does. Classic Win2000 minimizes it; the other modes keep a click to raising only. Minimize stays on the button's right-click menu either way."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                <TextBlock Text="Attention" FontSize="11" VerticalAlignment="Center" Width="86" />
+                                <ComboBox x:Name="AttentionAnimationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
+                                    <ComboBoxItem>Pulse (default)</ComboBoxItem>
+                                    <ComboBoxItem>Light sweep</ComboBoxItem>
+                                    <ComboBoxItem>Tint only</ComboBoxItem>
+                                    <ComboBoxItem>Off</ComboBoxItem>
+                                </ComboBox>
+                            </StackPanel>
+                            <TextBlock x:Name="AttentionAnimationHint"
+                                       Text="How a button flashes when its window asks for attention (a window appearing or changing title while its app is in the background). 'Off' disables attention visuals entirely; 'Tint only' is also forced automatically when macOS Reduce Motion is on."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                <TextBlock Text="Attention stop" FontSize="11" VerticalAlignment="Center" Width="86" />
+                                <ComboBox x:Name="AttentionDurationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
+                                    <ComboBoxItem>Stop after a few pulses (classic)</ComboBoxItem>
+                                    <ComboBoxItem>Until the window is activated</ComboBoxItem>
+                                </ComboBox>
+                            </StackPanel>
+                            <TextBlock x:Name="AttentionDurationHint"
+                                       Text="Classic stops the flash after about 3 pulses (~4s) and leaves a static tint. 'Until activated' keeps animating until the window is clicked/focused or closed — closer to the macOS Dock bounce. Ignored when the animation is Tint only or Off."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
@@ -265,9 +312,29 @@
                                         Width="150" VerticalAlignment="Center" />
                                 <TextBlock x:Name="RowsValue" FontSize="11" VerticalAlignment="Center" Width="56" />
                             </StackPanel>
-                            <TextBlock Text="How many rows of buttons the bar grows to (also draggable from the taskbar's top edge)."
+                            <TextBlock Text="The number of rows sets the height. On a side edge, extra rows make the bar wider."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+                    <HeaderedContentControl x:Name="PinSection" Header="Pinned apps"
+                                            IsVisible="False" HorizontalContentAlignment="Stretch">
+                        <StackPanel Margin="8" Spacing="6">
+                            <TextBlock Text="The first ten pins have number shortcuts. Moving a pin keeps pinned apps first."
+                                       TextWrapping="Wrap" FontSize="11" />
+                            <ListBox x:Name="PinsList" Height="98" FontSize="11"
+                                     AutomationProperties.Name="Pinned apps in shortcut order" />
+                            <WrapPanel>
+                                <Button x:Name="Unpin" Content="Unpin" Margin="0,0,6,0" />
+                                <Button x:Name="PinEarlier" Content="Earlier" Margin="0,0,6,0" />
+                                <Button x:Name="PinLater" Content="Later" />
+                            </WrapPanel>
+                            <Grid ColumnDefinitions="*,Auto">
+                                <ComboBox x:Name="PinPrograms" FontSize="11" HorizontalAlignment="Stretch"
+                                          AutomationProperties.Name="Installed app to pin" />
+                                <Button Grid.Column="1" x:Name="AddPin" Margin="6,0,0,0" Content="Pin app" />
+                            </Grid>
+                            <TextBlock x:Name="PinHint" TextWrapping="Wrap" FontSize="11" />
                         </StackPanel>
                     </HeaderedContentControl>
                 </StackPanel>
@@ -297,6 +364,11 @@
 
                             <CheckBox x:Name="ClockDateCheck"
                                       Content="Show the date beside the time" FontSize="11" />
+                            <TextBlock Text="Additional time zones in the calendar" FontSize="11" Margin="0,6,0,0" />
+                            <ComboBox x:Name="ZoneOne" AutomationProperties.Name="First additional time zone"
+                                      HorizontalAlignment="Stretch" MaxWidth="420" IsEnabled="False" />
+                            <ComboBox x:Name="ZoneTwo" AutomationProperties.Name="Second additional time zone"
+                                      HorizontalAlignment="Stretch" MaxWidth="420" IsEnabled="False" />
                         </StackPanel>
                     </HeaderedContentControl>
                 </StackPanel>
@@ -314,6 +386,9 @@
                             <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
                                 <TextBlock Text="Theme" FontSize="11" VerticalAlignment="Center" Width="84" />
                                 <ComboBox x:Name="ThemeCombo" FontSize="11" Width="160" VerticalAlignment="Center" />
+                                <Button x:Name="PreviewThemeButton" Width="28" Height="26" Padding="0" ToolTip.Tip="Preview the selected theme" AutomationProperties.Name="Preview selected theme">
+                                    <Path Data="M2,2 L18,2 18,14 2,14 Z M5,17 L15,17" Stroke="{DynamicResource Bevel.Brush.HotTracking}" StrokeThickness="1.4" StrokeLineCap="Round" StrokeJoin="Round"/>
+                                </Button>
                             </StackPanel>
                             <TextBlock Text="The visual style engine (chrome geometry, bevels, metrics). The colour scheme and font below layer on top."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" TextWrapping="Wrap" Margin="20,0,0,0" />
@@ -375,7 +450,7 @@
             </TabItem>
 
             <!-- ── Tray (bevel-cust.tray) ───────────────────────────────── -->
-            <TabItem Header="Tray">
+            <TabItem x:Name="TrayTab" Header="Tray">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Spacing="10" Margin="2,8,2,2">
                     <HeaderedContentControl x:Name="TraySection" Header="System Tray" HorizontalContentAlignment="Stretch">
@@ -405,12 +480,75 @@
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
+                            <CheckBox x:Name="LiveTrayCheck" Content="Capture live menu bar icons" FontSize="11" />
+                            <TextBlock Text="Exclude items from mirroring" FontSize="11" />
+                            <TextBox x:Name="TrayExclusions" MaxLength="2000" Watermark="Names or bundle IDs, separated by commas"
+                                     AutomationProperties.Name="Exclude menu bar items from mirroring" />
+                            <TextBlock Text="Exclusions match part of an item’s name or bundle ID. Turn off live capture to use app icons without reading menu bar pixels. Restart Bevel for these two changes to take effect."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="TrayExclusionError" TextWrapping="Wrap" IsVisible="False" FontSize="11" />
                             <CheckBox x:Name="ConsolidateCheck"
                                       Content="Consolidate the menu bar into the tray"
                                       Margin="0,10,0,0" />
-                            <TextBlock Text="Hides the macOS menu-bar icons and shows them here as live icons. Click one to reveal its menu at the top of the screen."
+                            <TextBlock Text="Hides the macOS menu-bar icons and shows the mirrored items here. Click one to reveal its menu at the top of the screen."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+                </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- ── Stacks (bevel-dw5) ──────────────────────────────── -->
+            <TabItem Header="Toolbars">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Spacing="10" Margin="2,8,2,2">
+                    <HeaderedContentControl Header="Stacked folders" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Folders shown as a stack on the taskbar, in this order. Changes apply immediately."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" TextWrapping="Wrap" />
+                            <ListBox x:Name="StacksList" MinHeight="120" MaxHeight="220"
+                                     SelectionMode="Single" SelectionChanged="OnStacksSelectionChanged"
+                                     AutomationProperties.Name="Stack folders" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Button x:Name="StackAddButton" Content="Add…" Click="OnStackAdd" />
+                                <Button x:Name="StackRemoveButton" Content="Remove" Click="OnStackRemove" />
+                                <Button x:Name="StackUpButton" Content="Move Up" Click="OnStackMoveUp" />
+                                <Button x:Name="StackDownButton" Content="Move Down" Click="OnStackMoveDown" />
+                            </StackPanel>
+                        </StackPanel>
+                    </HeaderedContentControl>
+                    <HeaderedContentControl Header="Toolbars and controls" HorizontalContentAlignment="Stretch">
+                        <StackPanel Spacing="6">
+                            <TextBlock Text="Quick Launch opens a shortcut even if the app is already running. Move items within their part of the taskbar."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" TextWrapping="Wrap" />
+                            <ListBox x:Name="ToolsList" MinHeight="64" MaxHeight="132"
+                                     SelectionMode="Single" AutomationProperties.Name="Taskbar toolbars and controls" />
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <Button x:Name="ToolRemove" Content="Remove" />
+                                <Button x:Name="ToolEarlier" Content="Earlier" />
+                                <Button x:Name="ToolLater" Content="Later" />
+                                <Button x:Name="ToolReset" Content="Reset toolbars" ToolTip.Tip="Keep folder stacks and remove optional controls" />
+                            </StackPanel>
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="5">
+                                <ComboBox x:Name="ToolKind" HorizontalAlignment="Stretch"
+                                          AutomationProperties.Name="Type of toolbar" SelectedIndex="0">
+                                    <ComboBoxItem>Quick Launch shortcut</ComboBoxItem>
+                                    <ComboBoxItem>Folder toolbar…</ComboBoxItem>
+                                    <ComboBoxItem>Desktop toolbar</ComboBoxItem>
+                                    <ComboBoxItem>Web link</ComboBoxItem>
+                                    <ComboBoxItem>Address field</ComboBoxItem>
+                                    <ComboBoxItem>Spacer</ComboBoxItem>
+                                    <ComboBoxItem>Quick settings</ComboBoxItem>
+                                    <ComboBoxItem>Activity and quiet mode</ComboBoxItem>
+                                </ComboBox>
+                                <Button Grid.Column="1" x:Name="ToolAdd" Content="Add" />
+                            </Grid>
+                            <ComboBox x:Name="ToolPrograms" HorizontalAlignment="Stretch" MaxDropDownHeight="200"
+                                      AutomationProperties.Name="Installed application for Quick Launch" />
+                            <TextBox x:Name="ToolUrl" Watermark="https://…" IsVisible="False"
+                                     AutomationProperties.Name="Web address" />
+                            <TextBlock x:Name="ToolMessage" TextWrapping="Wrap" FontSize="11" />
                         </StackPanel>
                     </HeaderedContentControl>
                 </StackPanel>
@@ -421,14 +559,72 @@
             <TabItem Header="Behavior">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Spacing="10" Margin="2,8,2,2">
+                    <HeaderedContentControl Header="Taskbar arrangement" HorizontalContentAlignment="Stretch">
+                        <StackPanel Margin="10,6,6,6" Spacing="6">
+                            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                                <ComboBox x:Name="ArrangementCombo" AutomationProperties.Name="Taskbar arrangement"
+                                          HorizontalAlignment="Stretch" />
+                                <Button x:Name="TryArrangement" Grid.Column="1" Content="Try on taskbar" />
+                                <Button x:Name="UndoArrangement" Grid.Column="2" Content="Undo" />
+                            </Grid>
+                            <TextBlock x:Name="ArrangementDetail" FontSize="11" TextWrapping="Wrap" />
+                            <TextBlock Text="Try a layout on the bottom edge of your primary display. Changes apply immediately. Pins and toolbars stay saved."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+                    <HeaderedContentControl Header="Taskbar shortcuts" HorizontalContentAlignment="Stretch">
+                        <StackPanel Margin="10,6,6,6" Spacing="6">
+                            <TextBlock Text="Right-click the taskbar to focus windows or the notification area. The two focus shortcuts also work from Start. Other shortcuts apply while navigating the bar."
+                                       TextWrapping="Wrap" FontSize="11" />
+                            <Grid ColumnDefinitions="*,132" ColumnSpacing="8">
+                                <ComboBox x:Name="ShortcutAction" HorizontalAlignment="Stretch"
+                                          AutomationProperties.Name="Taskbar action" />
+                                <TextBox x:Name="ShortcutKey" Grid.Column="1" IsReadOnly="True"
+                                         AutomationProperties.Name="Press a new shortcut" />
+                            </Grid>
+                            <TextBlock x:Name="ShortcutMessage" TextWrapping="Wrap" FontSize="11" />
+                            <TextBlock Text="Use Tab to change area. Keys 1–9 and 0 activate pins. Add Shift to launch or Ctrl for actions. Ctrl with Left or Right moves a pin. Ctrl with Up or Down cycles a group."
+                                       TextWrapping="Wrap" FontSize="11" />
+                            <Button x:Name="ResetShortcuts" Content="Restore shortcut defaults" HorizontalAlignment="Left" />
+                        </StackPanel>
+                    </HeaderedContentControl>
+                    <HeaderedContentControl Header="Position and displays" HorizontalContentAlignment="Stretch">
+                        <StackPanel Margin="10,6,6,6" Spacing="6">
+                            <Grid ColumnDefinitions="104,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="5">
+                                <TextBlock Text="Screen edge" FontSize="11" VerticalAlignment="Center" />
+                                <ComboBox Grid.Column="1" x:Name="EdgeCombo" FontSize="11" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem>Bottom</ComboBoxItem>
+                                    <ComboBoxItem>Top</ComboBoxItem>
+                                    <ComboBoxItem>Left</ComboBoxItem>
+                                    <ComboBoxItem>Right</ComboBoxItem>
+                                </ComboBox>
+                                <TextBlock Grid.Row="1" Text="Window buttons" FontSize="11" VerticalAlignment="Center" />
+                                <ComboBox Grid.Row="1" Grid.Column="1" x:Name="AlignmentCombo" FontSize="11" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem>Start</ComboBoxItem>
+                                    <ComboBoxItem>Center</ComboBoxItem>
+                                    <ComboBoxItem>End</ComboBoxItem>
+                                </ComboBox>
+                                <TextBlock Grid.Row="2" Text="Show taskbar" FontSize="11" VerticalAlignment="Center" />
+                                <ComboBox Grid.Row="2" Grid.Column="1" x:Name="DisplayCombo" FontSize="11" HorizontalAlignment="Stretch">
+                                    <ComboBoxItem>Primary display only</ComboBoxItem>
+                                    <ComboBoxItem>All displays, all windows</ComboBoxItem>
+                                    <ComboBoxItem>All displays, local windows</ComboBoxItem>
+                                    <ComboBoxItem>All on primary, local elsewhere</ComboBoxItem>
+                                </ComboBox>
+                            </Grid>
+                            <CheckBox x:Name="ReplaceExplorerCheck" Content="Hide Explorer’s taskbar and tray" FontSize="11"
+                                      ToolTip.Tip="Other apps’ notification icons remain in Explorer. Hiding it makes those icons unavailable." />
+                            <CheckBox x:Name="AutoHideCheck" Content="Auto-hide the taskbar" FontSize="11" />
+                        </StackPanel>
+                    </HeaderedContentControl>
                     <HeaderedContentControl Header="Behavior" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="6">
                             <TextBlock Text="Changes apply immediately." FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}" />
 
                             <CheckBox x:Name="LockCheck"
-                                      Content="Lock the taskbar (disable resizing)"
+                                      Content="Lock the taskbar layout"
                                       FontSize="11" Margin="0,4,0,0" />
-                            <TextBlock Text="Hides the row-resize gripper so the taskbar height can't be dragged."
+                            <TextBlock Text="Prevent resizing the bar or dragging pins and toolbars."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
@@ -439,10 +635,19 @@
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
+                            <CheckBox x:Name="AnchorPinsCheck" FontSize="11" Margin="0,4,0,0"
+                                      Content="Keep pinned apps first, in pin order" />
+                            <TextBlock Text="Drag a pinned button to move it. Use 1–9 or 0 while navigating the bar, or Ctrl with Left or Right to reorder it."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                            <CheckBox x:Name="WheelCycleCheck" FontSize="11" Margin="0,4,0,0"
+                                      Content="Use the wheel over a group to switch windows" />
+                            <CheckBox x:Name="OverviewCheck" FontSize="11" Margin="0,4,0,0"
+                                      Content="Show a Find a window button" />
                             <CheckBox x:Name="ShowDesktopCheck"
-                                      Content="Show a &quot;Show desktop&quot; button (far right)"
+                                      Content="Show a desktop button at the end of the bar"
                                       FontSize="11" Margin="0,4,0,0" />
-                            <TextBlock Text="A Win7-style sliver at the end of the bar that minimizes every window."
+                            <TextBlock Text="Minimize eligible windows on this desktop. Click again to restore them."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
                         </StackPanel>
@@ -453,8 +658,9 @@
 
         </TabControl>
 
-        <!-- OK / Cancel / Apply (XP property-sheet convention). OK keeps the live changes; Cancel reverts
-             everything to the state when the dialog opened; Apply re-baselines (greyed until next change). -->
+        <!-- Cancel only undoes edits made here since the last Apply. -->
+        <TextBlock x:Name="SaveStatus" Grid.Row="1" MaxWidth="170" TextWrapping="Wrap" FontSize="11"
+                   HorizontalAlignment="Left" VerticalAlignment="Center" />
         <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right"
                     Spacing="6" Margin="0,10,0,0">
             <Button x:Name="OkBtn" Content="OK" Width="75" />

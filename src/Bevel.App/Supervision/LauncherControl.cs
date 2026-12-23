@@ -27,6 +27,8 @@ internal static class LauncherControl
         CloseDesktop = 5, // terminate + de-supervise the desktop child (Start ▸ Hide Desktop)
         QueryDesktop = 6, // ask whether the desktop child is running; reply byte is 1 (up) / 0 (down)
         SpawnFiler = 7,   // open a Filer window (bevel-t48y): payload = [flags][openPath][NUL][selectPath?]
+        ApplyUpdate = 8,  // apply the pending update, then restart the whole shell (bevel-ym0):
+                          // payload = [verb][utf8 feedUrl]
     }
 
     /// <summary>Encodes a <see cref="Command.SpawnFiler"/> request (bevel-t48y). Wire layout:
@@ -83,6 +85,7 @@ internal static class LauncherControl
     public static (string SocketPath, byte[] Nonce) CreateServerEndpoint()
     {
         var socketPath = Environment.GetEnvironmentVariable(SocketEnv) is { Length: > 0 } s ? s : DefaultSocketPath;
+        BevelRuntimeDir.GuardSocketPathInRuntimeDir(socketPath);
         var dir = Path.GetDirectoryName(socketPath);
         if (!string.IsNullOrEmpty(dir))
         {
@@ -96,14 +99,6 @@ internal static class LauncherControl
         return (socketPath, nonce);
     }
 
-    /// <summary>Launcher side: the environment pairs to inject into every child so it can reach us.</summary>
-    public static IReadOnlyDictionary<string, string> ChildEnvironment(string socketPath, byte[] nonce) =>
-        new Dictionary<string, string>
-        {
-            [SocketEnv] = socketPath,
-            [TokenEnv] = Convert.ToHexString(nonce),
-        };
-
     /// <summary>
     /// Child side: send one control command to the launcher and return whether it was delivered. Returns
     /// false immediately when unsupervised (no env). Fully synchronous with a short timeout — callers are
@@ -112,34 +107,26 @@ internal static class LauncherControl
     /// </summary>
     public static bool TrySend(Command command) => TrySendPayload(new[] { (byte)command });
 
+    /// <summary>Encodes a <see cref="Command.ApplyUpdate"/> request: <c>[verb][utf8 feedUrl]</c>.</summary>
+    internal static byte[] EncodeApplyUpdate(string feedUrl)
+        => System.Text.Encoding.UTF8.GetBytes(feedUrl).Prepend((byte)Command.ApplyUpdate).ToArray();
+
+    /// <summary>Decodes a full ApplyUpdate payload (verb byte included); null when malformed.</summary>
+    internal static string? DecodeApplyUpdate(ReadOnlySpan<byte> payload)
+        => payload.Length > 1 && payload[0] == (byte)Command.ApplyUpdate
+            ? System.Text.Encoding.UTF8.GetString(payload[1..])
+            : null;
+
+    /// <summary>Child side: ask the launcher to apply the downloaded update and restart the whole
+    /// shell. False when unsupervised, unreachable or the updater could not arm.</summary>
+    public static bool TryApplyUpdate(string feedUrl)
+        => !string.IsNullOrWhiteSpace(feedUrl) && TrySendPayload(EncodeApplyUpdate(feedUrl));
+
     /// <summary>The one bounded launcher send: <paramref name="payload"/> as-is, ack when the reply's
     /// first byte is 1 (bevel-t48y: a verb handler may NACK with 0). Unsupervised or unreachable →
     /// false, so callers fall back to in-process behaviour — never a throw, never a long block.</summary>
     private static bool TrySendPayload(ReadOnlyMemory<byte> payload)
-    {
-        var socketPath = Environment.GetEnvironmentVariable(SocketEnv);
-        var token = Environment.GetEnvironmentVariable(TokenEnv);
-        if (string.IsNullOrEmpty(socketPath) || string.IsNullOrEmpty(token))
-            return false;
-
-        try
-        {
-            var nonce = Convert.FromHexString(token);
-            // Task.Run detaches from any UI SynchronizationContext so the blocking wait can't deadlock.
-            return Task.Run(async () =>
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await using var client = new UdsMessageClient(socketPath, nonce, "launcher");
-                await client.ConnectAsync(cts.Token).ConfigureAwait(false);
-                var reply = await client.RequestAsync(payload.ToArray(), cts.Token).ConfigureAwait(false);
-                return reply.Length >= 1 && reply[0] == 1;
-            }).GetAwaiter().GetResult();
-        }
-        catch
-        {
-            return false; // launcher gone / socket stale — caller falls back to in-process behaviour
-        }
-    }
+        => SendRaw(payload) is { Length: >= 1 } reply && reply[0] == 1;
 
     /// <summary>
     /// Child side: ask the launcher whether the desktop child is currently supervised/running.
@@ -150,27 +137,34 @@ internal static class LauncherControl
     /// caller for up to the timeout, so callers on the UI thread MUST invoke this off the UI thread.
     /// </summary>
     public static bool? QueryDesktopRunning()
+        => SendRaw(new[] { (byte)Command.QueryDesktop }) is { } reply ? reply.Length >= 1 && reply[0] == 1 : null;
+
+    /// <summary>Sends <paramref name="payload"/> over the launcher's control socket and returns the reply,
+    /// or null when unsupervised (no control env) or the launcher is unreachable (gone, stale socket, the
+    /// 3 s bound) — never a throw. Runs the exchange on a pool thread, so the blocking wait cannot deadlock
+    /// on a UI SynchronizationContext, but the caller still blocks for up to the bound.</summary>
+    private static byte[]? SendRaw(ReadOnlyMemory<byte> payload)
     {
         var socketPath = Environment.GetEnvironmentVariable(SocketEnv);
         var token = Environment.GetEnvironmentVariable(TokenEnv);
         if (string.IsNullOrEmpty(socketPath) || string.IsNullOrEmpty(token))
-            return null; // unsupervised (all-in-one / no launcher) — caller degrades to a default
+            return null;
 
         try
         {
             var nonce = Convert.FromHexString(token);
+            // Task.Run detaches from any UI SynchronizationContext so the blocking wait can't deadlock.
             return Task.Run(async () =>
             {
                 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 await using var client = new UdsMessageClient(socketPath, nonce, "launcher");
                 await client.ConnectAsync(cts.Token).ConfigureAwait(false);
-                var reply = await client.RequestAsync(new[] { (byte)Command.QueryDesktop }, cts.Token).ConfigureAwait(false);
-                return (bool?)(reply.Length >= 1 && reply[0] == 1);
+                return await client.RequestAsync(payload, cts.Token).ConfigureAwait(false);
             }).GetAwaiter().GetResult();
         }
         catch
         {
-            return null; // launcher gone / socket stale — treat as "unknown", caller shows the default label
+            return null; // launcher gone / socket stale — each caller's fallback applies
         }
     }
 }

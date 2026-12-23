@@ -1,0 +1,145 @@
+using Avalonia.Threading;
+using Bevel.Core;
+using Bevel.Pal.Abstractions;
+
+namespace Bevel.Taskbar;
+
+/// <summary>One coordinator per taskbar process. The primary window owns host integration for its
+/// entire lifetime. Additional windows have their own presentation and borrow the same ShellModel.</summary>
+public sealed class TaskbarDisplays : IDisposable
+{
+    private readonly TaskbarWindow _primary;
+    private readonly ISettingsService _settings;
+    private readonly Func<TaskbarDisplay, TaskbarWindow> _create;
+    private readonly Dictionary<TaskbarDisplay, TaskbarWindow> _secondary = new();
+    private TaskbarWindow[] _bars;
+    private bool _disposed;
+    private int _queued;
+    private TaskbarDisplayMode _mode;
+    private TaskbarDisplay[] _displays = [];
+    public event Action? Changed;
+
+    public TaskbarDisplays(TaskbarWindow primary, ISettingsService settings, Func<TaskbarDisplay, TaskbarWindow> create)
+    {
+        _primary = primary;
+        _settings = settings;
+        _create = create;
+        _bars = [primary];
+        primary.Closed += OnClosed;
+        primary.WorkAreaChanged += OnWorkArea;
+        primary.Screens.Changed += OnScreensChanged;
+        settings.Changed += OnSettingsChanged;
+        Refresh();
+    }
+
+    private void OnClosed(object? sender, EventArgs e) => Dispose();
+    private void OnWorkArea() => Changed?.Invoke();
+    private void OnScreensChanged(object? sender, EventArgs e) => Schedule();
+    private void OnSettingsChanged()
+    {
+        if (_settings.Current.TaskbarDisplayMode != _mode) Schedule();
+    }
+
+    private void Schedule()
+    {
+        if (Interlocked.Exchange(ref _queued, 1) != 0) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            Interlocked.Exchange(ref _queued, 0);
+            if (!_disposed) Refresh();
+        }, DispatcherPriority.Background);
+    }
+
+    private void Refresh()
+    {
+        var screens = _primary.Screens;
+        var displays = screens.All.Where(s => s.Bounds.Width > 0 && s.Bounds.Height > 0)
+            .OrderByDescending(s => s.IsPrimary).ThenBy(s => s.Bounds.X).ThenBy(s => s.Bounds.Y)
+            .Select(TaskbarDisplay.FromScreen).DistinctBy(d => d.Bounds).ToArray();
+        Reconcile(displays, _settings.Current.TaskbarDisplayMode);
+    }
+
+    internal void Reconcile(TaskbarDisplay[] displays, TaskbarDisplayMode mode)
+    {
+        if (_disposed || displays.Length == 0 || (_mode == mode && _displays.SequenceEqual(displays))) return;
+        if (!_displays.SequenceEqual(displays))
+            foreach (var existing in _bars)
+                if (existing.Content is TaskbarView { DataContext: TaskbarViewModel vm }) vm.Layouts.Invalidate();
+        _mode = mode;
+        _displays = displays;
+        var targets = mode == TaskbarDisplayMode.Primary ? [] : displays.Skip(1).ToArray();
+        foreach (var removed in _secondary.Keys.Except(targets).ToArray()) Remove(removed);
+        foreach (var display in targets)
+        {
+            if (_secondary.ContainsKey(display)) continue;
+            try
+            {
+                var bar = _create(display);
+                _secondary.Add(display, bar);
+                bar.WorkAreaChanged += OnWorkArea;
+                bar.Show();
+            }
+            catch (Exception ex)
+            {
+                Remove(display);
+                TaskbarLog.Swallowed("Open additional taskbar", ex);
+            }
+        }
+        var active = displays.Where((d, i) => i == 0 || _secondary.ContainsKey(d)).ToArray();
+        var bars = active.Select((d, i) => i == 0 ? _primary : _secondary[d]).ToArray();
+        Volatile.Write(ref _bars, bars);
+        var bounds = active.Select(d => d.ToWindowSpace(d.Bounds, OperatingSystem.IsWindows())).ToArray();
+        for (int i = 0; i < bars.Length; i++)
+            if (bars[i].Content is TaskbarView { DataContext: TaskbarViewModel vm } view)
+            {
+                vm.OnDisplay(bounds, i, mode);
+                view.RouteStart = () => RouteStart(bounds);
+                view.BroadcastSettings = BroadcastSettings;
+            }
+        Changed?.Invoke();
+    }
+
+    private void BroadcastSettings(BevelSettings settings)
+    {
+        if (_disposed) return;
+        if (_mode != settings.TaskbarDisplayMode) Refresh();
+        foreach (var bar in _bars)
+            if (bar.Content is TaskbarView view) view.ApplyLiveSettings(settings);
+    }
+
+    // Only the primary owns a native monitor. Route its gesture to the display with the focused window.
+    private void RouteStart(PalRect[] displays)
+    {
+        if (_disposed || _primary.Content is not TaskbarView { DataContext: TaskbarViewModel vm }) return;
+        var focused = vm.Model.Windows.FirstOrDefault(w => w.IsFocused && !w.IsClosing);
+        int target = focused == null ? 0 : TaskbarPlacement.DisplayFor(focused.Bounds, displays);
+        if (target >= _bars.Length) target = 0;
+        if (_bars[target].Content is TaskbarView view) view.ToggleStartMenu(fromKeyboard: true);
+    }
+
+    public IReadOnlyList<TaskbarReservation> Reservations() =>
+        Volatile.Read(ref _bars).Select(b => b.Reservation()).OfType<TaskbarReservation>().ToArray();
+
+    private void Remove(TaskbarDisplay display)
+    {
+        if (!_secondary.Remove(display, out var bar)) return;
+        bar.WorkAreaChanged -= OnWorkArea;
+        var view = bar.Content as TaskbarView;
+        bar.Close();
+        view?.Release();
+        (view?.DataContext as TaskbarViewModel)?.Dispose();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _settings.Changed -= OnSettingsChanged;
+        _primary.Screens.Changed -= OnScreensChanged;
+        _primary.Closed -= OnClosed;
+        _primary.WorkAreaChanged -= OnWorkArea;
+        Volatile.Write(ref _bars, []);
+        foreach (var display in _secondary.Keys.ToArray()) Remove(display);
+        if (_primary.Content is TaskbarView view) view.Release();
+    }
+}

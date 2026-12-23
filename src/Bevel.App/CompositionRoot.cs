@@ -1,12 +1,11 @@
 using Bevel.Core;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Bevel.Desktop;
 using Bevel.FileManager;
 using Bevel.Pal.Abstractions;
 using Bevel.Taskbar;
 using Bevel.UI;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Bevel.App;
 
@@ -26,13 +25,16 @@ public static class CompositionRoot
     /// peers; if each peer polled its own feed a five-process shell would make five times the requests and
     /// five processes would each have to decide what to do with the answer.
     ///
-    /// The source is <see cref="Bevel.Core.Updates.NoUpdateSource"/> until Velopack is wired (bevel-ym0,
-    /// UPD-01). Registered explicitly rather than left unbound so "no update source on this build" is a
-    /// stated fact in the container, not a resolve-time failure — the same reason NullAppBadgeSource and
-    /// NullThumbnailProvider exist.</summary>
+    /// Velopack-backed when running from an installed .app bundle (bevel-ym0 / UPD-01);
+    /// <see cref="Bevel.Core.Updates.NoUpdateSource"/> for dev builds (dotnet run / tests) so they
+    /// never phone home. Registered explicitly rather than left unbound so "no update source on this
+    /// build" is a stated fact in the container, not a resolve-time failure.</summary>
     private static void AddUpdateChecking(IServiceCollection services)
     {
-        services.AddSingleton<Bevel.Core.Updates.IUpdateSource>(_ => Bevel.Core.Updates.NoUpdateSource.Instance);
+        // bevel-4b2v/bevel-ym0: Velopack owns installed updates on Windows/macOS/Linux now. The source is
+        // harmless in a dev/portable run — an empty updateFeedUrl short-circuits before any network call.
+        services.AddSingleton<Bevel.Core.Updates.IUpdateSource>(_ => new Updates.VelopackUpdateSource());
+        services.AddSingleton<Bevel.Core.Updates.IUpdatePreparer, Updates.VelopackUpdatePreparer>();
         services.AddSingleton(_ => new Bevel.Core.Updates.UpdateCheckState(BevelConfigDir.Path));
         // Registered by TYPE rather than through a factory so the descriptor carries the implementation
         // name: RoleSelectorTests tells the helper apart from other hosted services that way, and a
@@ -43,17 +45,13 @@ public static class CompositionRoot
     /// <summary>Settings for a PEER role — Taskbar / Filer / Desktop (core-owns-settings, bevel-6nve):
     /// reads and writes flow through the shell core so the peer never opens settings.db. Three pieces:
     /// <list type="bullet">
-    ///   <item>Its OWN shell-core client, keyed <c>"settings"</c>, NOT the shared window/app/tray client the
-    ///     taskbar also has: <c>RemoteSettingsService</c> connects during startup <c>LoadAsync</c>, and sharing
-    ///     the tray client would make that early connect consume the core's on-connect TraySnapshot before
-    ///     the tray adapter subscribes — leaving the split taskbar's tray empty (the tray has no reconcile
-    ///     backstop to re-derive it). A separate client keeps each connection's on-connect snapshot flowing
-    ///     to its own subscriber. Filer / Desktop have no other client at all (their window/app/tray stay
-    ///     direct-PAL), so for them this IS the only link to the core.</item>
+    ///   <item>The process's ONE shell-core client (bevel-4zfs), shared with the taskbar's window/app/tray
+    ///     adapters when the taskbar registered it first. Filer / Desktop have no other client at all (their
+    ///     window/app/tray stay direct-PAL), so for them this IS the only link to the core.</item>
     ///   <item>The on-disk snapshot cache (bevel-7s9n) the peer paints its FIRST frame from, with zero IPC,
     ///     and writes every applied snapshot through to. Rooted at the real config dir: this is the one
     ///     place a peer touches <c>~/.config/bevel</c>, and it is a cache of the core's state, not a store.</item>
-    ///   <item>The remote service itself, which pulls the keyed client via <c>[FromKeyedServices("settings")]</c>.</item>
+    ///   <item>The remote service itself, constructed from that client and the cache.</item>
     /// </list>
     /// DI owns the client's disposal.</summary>
     private static void AddSettingsPeer(IServiceCollection services)
@@ -69,12 +67,43 @@ public static class CompositionRoot
         services.AddSingleton<ISettingsService, ShellCore.RemoteSettingsService>();
     }
 
+    /// <summary>The taskbar process's link to the shell core: ONE client (one UDS connection) backing the
+    /// window manager and app environment, and the link-health source the tray indicator tracks. The core
+    /// owns the real helper stream and app watchers; the taskbar only mirrors them.</summary>
+    private static void AddShellCoreClient(IServiceCollection services)
+    {
+        services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
+        services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
+        services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
+        services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+    }
+
     // Shared icon-pool geometry (bevel-gww.6). Co-located with the shell-core runtime dir so a
-    // supervisor cleaning that dir clears the pool too. 512 slots × up to 96×96 BGRA (covers 48pt@2x
-    // Retina) ≈ 19 MB, sparse: only pages for actually-published icons ever become resident.
-    private static string IconPoolPath => Path.Combine(BevelRuntimeDir.CoreDir, "icons.pool");
-    private const int IconPoolSlotCapacity = 512;
-    private const int IconPoolMaxBgraBytes = 96 * 96 * 4;
+    // supervisor cleaning that dir clears the pool too. 2048 slots × up to 96×96 BGRA (covers 48pt@2x
+    // Retina) ≈ 75 MB, sparse: only pages for actually-published icons ever become resident
+    // (bevel-web5 raised it from 512 ≈ 19 MB; a full pool silently stops sharing). Internal so the
+    // launcher's boot-time reset uses the same values (Program.RunLauncher).
+    internal static string IconPoolPath => Path.Combine(BevelRuntimeDir.CoreDir, "icons.pool");
+    internal const int IconPoolSlotCapacity = 2048;
+    internal const int IconPoolMaxBgraBytes = 96 * 96 * 4;
+
+    /// <summary>Creates/attaches the pool; the writer also gets a one-shot fill log 60 s after start
+    /// (bevel-web5) so pool pressure is measurable instead of silent.</summary>
+    private static MmfBgraPool CreatePool(bool isWriter)
+    {
+        var pool = MmfBgraPool.CreateOrOpen(
+            IconPoolPath, IconPoolSlotCapacity, IconPoolMaxBgraBytes, isWriter: isWriter);
+        if (isWriter)
+        {
+            _ = Task.Run(async () =>
+            {
+                try { await Task.Delay(TimeSpan.FromSeconds(60)).ConfigureAwait(false); }
+                catch { return; }
+                RestartDiag.Log($"icon pool: {pool.PublishedCount}/{pool.SlotCapacity} slots published");
+            });
+        }
+        return pool;
+    }
 
     /// <summary>
     /// Registers the selected concrete PAL's implementation of every abstraction. <paramref name="role"/>
@@ -132,9 +161,25 @@ public static class CompositionRoot
         // is a container-owned singleton (disposed with the container); the decorator just borrows it.
         // The isWriter flag is now ALSO passed to the pool itself so a reader role opens the file
         // read-only and never creates/resizes/inits it (ce-review bevel-lha4).
-        var poolIsWriter = role is ShellRole.Core;
-        services.AddSingleton(_ => MmfBgraPool.CreateOrOpen(
-            IconPoolPath, IconPoolSlotCapacity, IconPoolMaxBgraBytes, isWriter: poolIsWriter));
+        //
+        // THE WRITER IS THE TASKBAR, NOT THE CORE (bevel-3gad). The pool was designed with Core as the
+        // single writer, but RunShellCore resolves only IWindowManager/IAppEnvironment/ISystemTrayHost/
+        // ISettingsService (Program.cs) and never IIconProvider. DI singletons are lazy, so the core
+        // never constructed PooledIconProvider and never called TryAdd — meaning NOTHING ever wrote a
+        // slot. Every role was a reader, readers never create the file, and a reader with no file
+        // degrades to a detached always-misses pool (MmfBgraPool.OpenReadOnly). The shared icon cache
+        // was fully implemented, correct, and completely inert: no icons.pool existed on disk at all.
+        //
+        // The taskbar is the right owner on both counts: it is a supervised singleton, so the
+        // single-WRITER invariant still holds, and it is the process that actually renders icons. The
+        // core is headless and would have to render through NSWorkspace with no UI session to justify
+        // keeping it — a bigger change for no extra benefit here.
+        //
+        // This also survives a restart: the writer path only re-initialises when the file is new or the
+        // geometry mismatches, so a taskbar crash respawn or RestartAll re-attaches to a populated pool
+        // instead of re-rendering everything.
+        var poolIsWriter = role is ShellRole.Taskbar;
+        services.AddSingleton(_ => CreatePool(poolIsWriter));
         services.AddSingleton<IIconProvider>(sp => new PooledIconProvider(
             new Pal.MacOS.MacOSIconProvider(),
             sp.GetRequiredService<MmfBgraPool>(),
@@ -148,6 +193,7 @@ public static class CompositionRoot
         services.AddSingleton<IPermissionBroker, Pal.MacOS.MacOSPermissionBroker>();
         // Opening a document is a purely local `open`(1) spawn — no shell-core proxy, every role direct.
         services.AddSingleton<IFileOpener, Pal.MacOS.MacOSFileOpener>();
+        services.AddSingleton<ISystemControls, Pal.MacOS.MacOSSystemControls>();
         services.AddSingleton<IAudioPlayback, Pal.MacOS.MacOSAudioPlayback>();
         services.AddSingleton<IDockController, Pal.MacOS.MacOSDockController>();
         services.AddSingleton<IVolumeLabelSource, Pal.MacOS.MacOSVolumeLabelSource>();
@@ -164,11 +210,7 @@ public static class CompositionRoot
         // roles they are the DIRECT macOS implementations.
         if (role is ShellRole.Taskbar)
         {
-            services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
-            services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
-            services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
-            // The one core connection IS the link-health source the taskbar's tray indicator tracks.
-            services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+            AddShellCoreClient(services);
             // The split taskbar mirrors the tray via the shell core (bevel-m3.1.1): the core owns the
             // real TrayService stream and pushes items here, exactly like windows. The NATIVE hide applies
             // IN this taskbar process (bevel-qpir): the macOS control NSStatusItem needs a serviced AppKit
@@ -177,8 +219,8 @@ public static class CompositionRoot
             services.AddSingleton<ISystemTrayHost>(sp => new ShellCore.ShellCoreSystemTrayHost(
                 sp.GetRequiredService<ShellCore.ShellCoreClient>(),
                 applyLocalHide: hidden => Pal.MacOS.MacMenuBarControl.SetHidden(hidden)));
-            // Settings peer: its own keyed "settings" client (never the shared tray client above — see
-            // AddSettingsPeer for why) + the first-paint snapshot cache + the remote service.
+            // Settings peer: the same client (TryAdd keeps the one registered above) + the first-paint
+            // snapshot cache + the remote service.
             AddSettingsPeer(services);
         }
         else
@@ -215,7 +257,7 @@ public static class CompositionRoot
 
     /// <summary>
     /// Windows PAL wiring (bevel-ncfp, the Windows port). Mirrors <see cref="AddMacOSPal"/>'s role split
-    /// exactly — same shared icon pool (single-writer = Core), same shell-core CLIENT wiring for the
+    /// exactly — same shared icon pool (single-writer = Taskbar), same shell-core CLIENT wiring for the
     /// Taskbar/peer roles, same core-owns-settings gating — but with the <c>Windows*</c> PAL impls and
     /// NO Swift helper: on Windows, window discovery is in-process (the Core owns an EnumWindows +
     /// SetWinEventHook pump thread, U3), so there is no helper lifecycle to host. U1 ships stubs.
@@ -230,11 +272,12 @@ public static class CompositionRoot
         services.AddSingleton<IFileOperations, Pal.Windows.WindowsFileOperations>();
 
         // Shared memory-mapped BGRA icon pool (bevel-gww.6), identical to macOS: single-writer = the
-        // shell-core owner (Core); UI roles are readers (miss -> private render). The isWriter flag also
-        // gates whether the pool file is created/resized (reader opens read-only).
-        var poolIsWriter = role is ShellRole.Core;
-        services.AddSingleton(_ => MmfBgraPool.CreateOrOpen(
-            IconPoolPath, IconPoolSlotCapacity, IconPoolMaxBgraBytes, isWriter: poolIsWriter));
+        // TASKBAR, which owns the pool; other UI roles are readers (miss -> private render), and the
+        // isWriter flag also gates whether the pool file is created/resized. See the macOS branch above
+        // for why this is the taskbar and not the core (bevel-3gad): the core never resolves
+        // IIconProvider, so with Core as writer nothing ever wrote a slot and the cache was inert.
+        var poolIsWriter = role is ShellRole.Taskbar;
+        services.AddSingleton(_ => CreatePool(poolIsWriter));
         services.AddSingleton<IIconProvider>(sp => new PooledIconProvider(
             new Pal.Windows.WindowsIconProvider(),
             sp.GetRequiredService<MmfBgraPool>(),
@@ -242,6 +285,7 @@ public static class CompositionRoot
 
         services.AddSingleton<IPermissionBroker, Pal.Windows.WindowsPermissionBroker>();
         services.AddSingleton<IFileOpener, Pal.Windows.WindowsFileOpener>();
+        services.AddSingleton<ISystemControls, Pal.Windows.WindowsSystemControls>();
         services.AddSingleton<IAudioPlayback, Pal.Windows.WindowsAudioPlayback>();
         services.AddSingleton<IDockController>(sp => new Pal.Windows.WindowsDockController(
             sp.GetRequiredService<Pal.Windows.WindowsDesktopEnvironment>()));
@@ -260,10 +304,7 @@ public static class CompositionRoot
         // (lazy) filer/desktop roles they are the DIRECT Windows implementations.
         if (role is ShellRole.Taskbar)
         {
-            services.AddSingleton(_ => ShellCore.ShellCoreEndpoint.CreateClient());
-            services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
-            services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
-            services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+            AddShellCoreClient(services);
             // Same local-hide seam as macOS (bevel-qpir): the Windows TrayNotifyWnd toggle is in-proc Win32,
             // so the split taskbar applies it directly — the headless core must not be the one to.
             services.AddSingleton<Pal.Windows.WindowsSystemTrayHost>();
@@ -271,8 +312,7 @@ public static class CompositionRoot
                 sp.GetRequiredService<ShellCore.ShellCoreClient>(),
                 applyLocalHide: hidden => { _ = sp.GetRequiredService<Pal.Windows.WindowsSystemTrayHost>()
                     .SetNativeTrayHiddenAsync(hidden); }));
-            // Settings peer + dedicated keyed "settings" client + first-paint cache (bevel-6nve / 7s9n),
-            // same rationale as macOS.
+            // Settings peer on the same client + first-paint cache (bevel-6nve / 7s9n), as on macOS.
             AddSettingsPeer(services);
         }
         else
@@ -344,6 +384,10 @@ public static class CompositionRoot
         // Supervised opens go through the launcher's SpawnFiler verb (bevel-t48y); the registration
         // self-degrades to the in-process spawner when unsupervised, so one registration covers both.
         services.AddSingleton<IFilerSpawner>(sp => new LauncherFilerSpawner());
+        // bevel-hsvx: the taskbar stack's "Open folder" routes through the SAME supervised Filer
+        // spawn as the Start menu (App.SpawnFilerSupervised), not Finder. TaskbarViewModel takes it
+        // as an optional constructor parameter, so tests/hosts without the registration get null.
+        services.AddSingleton<Action<string>>(sp => path => App.SpawnFilerSupervised(sp, path));
 
         // Taskbar↔Filer automation channel (bevel-uldj). The Filer process REGISTERS by hosting a
         // control server that answers forwarded select/query against its own in-process
@@ -351,6 +395,8 @@ public static class CompositionRoot
         // Filers. Both reuse the shell-core UDS transport + HMAC-nonce auth (FilerControlEndpoint).
         if (role is ShellRole.Filer)
         {
+            if (services.Any(d => d.ServiceType == typeof(ShellCore.ShellCoreClient)))
+                services.AddSingleton<ShellCore.FilerActivityPublisher>();
             services.AddHostedService<FilerControlServer>();
             // Parked pre-warm (bevel-t48y): the --park Filer's hidden window waits on this host for
             // the launcher's Show dial. Non-Filer roles never register it (the server isn't hosted).

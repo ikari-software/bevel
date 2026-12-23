@@ -4,8 +4,8 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
-using Bevel.Taskbar;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -81,7 +81,7 @@ public class DisconnectedIndicatorTests
     {
         try
         {
-            foreach (var theme in new[] { "win2000", "luna" })
+            foreach (var theme in new[] { ThemeIds.Industrial1999, ThemeIds.Blue2001 })
             {
                 Bevel.UI.ThemeService.Apply(theme);
                 var (view, _, _) = Build(connected: false);
@@ -102,7 +102,7 @@ public class DisconnectedIndicatorTests
         }
         finally
         {
-            Bevel.UI.ThemeService.Apply("win2000");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999);
         }
     }
 
@@ -113,13 +113,13 @@ public class DisconnectedIndicatorTests
 
         // Unsupervised: no launcher to respawn the core, so that repair must not be offered as if it
         // would work — silently doing nothing is worse than not offering it.
-        view.Initialize(new Core.BevelSettings(), restart: () => { }, restartCore: null);
+        view.Initialize(TestSettings.NoStacks(new Core.BevelSettings()), restart: () => { }, restartCore: null);
         Dispatcher.UIThread.RunJobs();
         Assert.False(view.RepairRestartCoreItem.IsEnabled);
         Assert.True(view.RepairRestartShellItem.IsEnabled);
 
         // Supervised: both repairs available.
-        view.Initialize(new Core.BevelSettings(), restart: () => { }, restartCore: () => { });
+        view.Initialize(TestSettings.NoStacks(new Core.BevelSettings()), restart: () => { }, restartCore: () => { });
         Dispatcher.UIThread.RunJobs();
         Assert.True(view.RepairRestartCoreItem.IsEnabled);
         Assert.True(view.RepairRestartShellItem.IsEnabled);
@@ -131,7 +131,7 @@ public class DisconnectedIndicatorTests
         var (view, _, _) = Build(connected: false);
         var core = 0;
         var all = 0;
-        view.Initialize(new Core.BevelSettings(), restart: () => all++, restartCore: () => core++);
+        view.Initialize(TestSettings.NoStacks(new Core.BevelSettings()), restart: () => all++, restartCore: () => core++);
         Dispatcher.UIThread.RunJobs();
 
         view.RepairRestartCoreItem.RaiseEvent(

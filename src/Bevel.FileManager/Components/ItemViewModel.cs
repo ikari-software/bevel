@@ -14,6 +14,7 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     private bool _isSelected;
     private bool _isEditing;
     private string? _editName;
+    private bool _showFullName;
 
     public ItemViewModel(IVfsNode node)
     {
@@ -26,17 +27,30 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     /// Refresh the underlying node in place (same identity, new metadata) during a differential
     /// reload — keeps the row's object, selection, and virtualization slot, and just re-notifies
     /// the derived display properties. Part of the keyed reconcile that avoids list flicker.
+    /// Raises only what actually changed (bevel-so27): a reload hands EVERY row a fresh node, and
+    /// re-notifying unchanged cells re-measures the whole list for nothing. <see cref="Node"/> is
+    /// always raised — its identity did change. (Size/Modified were already read on the pool by
+    /// <see cref="VfsBatchReader"/>, so comparing them here costs no stat on the UI thread.)
     /// </summary>
     public void Update(IVfsNode node)
     {
         if (ReferenceEquals(_node, node)) return;
+        var old = _node;
         _node = node;
-        OnPropertyChanged(nameof(DisplayName));
-        OnPropertyChanged(nameof(SizeDisplay));
-        OnPropertyChanged(nameof(ModifiedDisplay));
-        OnPropertyChanged(nameof(TypeDescription));
-        OnPropertyChanged(nameof(IconKey));
+        if (old.DisplayName != node.DisplayName || old.Kind != node.Kind) OnPropertyChanged(nameof(DisplayName));
+        if (old.Size != node.Size) OnPropertyChanged(nameof(SizeDisplay));
+        if (old.Modified != node.Modified) OnPropertyChanged(nameof(ModifiedDisplay));
+        if (old.TypeDescription != node.TypeDescription) OnPropertyChanged(nameof(TypeDescription));
+        if (old.IconKey != node.IconKey) OnPropertyChanged(nameof(IconKey));
         OnPropertyChanged(nameof(Node));
+    }
+
+    /// <summary>Icon views: this is the one selected item of a focused view, so its label shows the whole
+    /// name over the rows below instead of two lines + ellipsis (bevel-m9jy). Set by ItemView only.</summary>
+    public bool ShowFullName
+    {
+        get => _showFullName;
+        set { if (_showFullName == value) return; _showFullName = value; OnPropertyChanged(); }
     }
 
     // ── VFS data ──────────────────────────────────────────────────────
@@ -55,15 +69,28 @@ public sealed class ItemViewModel : INotifyPropertyChanged
         get
         {
             var name = _node.DisplayName;
-            if (!HideKnownExtensions || IsFolder) return name;
-            var ext = System.IO.Path.GetExtension(name);
-            // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
-            if (ext.Length <= 1 || ext.Length >= name.Length) return name;
-            return name[..^ext.Length];
+            return name[..VisibleLength(name, _node, HideKnownExtensions)];
         }
     }
+
+    // Compare the same text the view displays without allocating a substring per comparison.
+    internal static ReadOnlySpan<char> SortName(IVfsNode node, bool hideExtensions)
+    {
+        var name = node.DisplayName;
+        return name.AsSpan(0, VisibleLength(name, node, hideExtensions));
+    }
+
+    static int VisibleLength(string name, IVfsNode node, bool hideExtensions)
+    {
+        if (!hideExtensions || IsFolderNode(node)) return name.Length;
+        var ext = System.IO.Path.GetExtension(name.AsSpan());
+        // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
+        return ext.Length <= 1 || ext.Length >= name.Length ? name.Length : name.Length - ext.Length;
+    }
     public VfsNodeKind Kind => _node.Kind;
-    public bool IsFolder => _node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
+    public bool IsFolder => IsFolderNode(_node);
+    internal static bool IsFolderNode(IVfsNode node)
+        => node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
     public long? Size => _node.Size;
     public DateTimeOffset? Modified => _node.Modified;
     public string TypeDescription => _node.TypeDescription;

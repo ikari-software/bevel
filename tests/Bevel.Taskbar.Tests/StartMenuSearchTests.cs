@@ -1,12 +1,9 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Xunit;
 
@@ -77,7 +74,7 @@ public class StartMenuSearchTests
     // ── Classic (Win2000) layout ───────────────────────────────────────
 
     [AvaloniaFact]
-    public async Task Typing_filters_the_classic_programs_cascade_and_opens_it()
+    public async Task Typing_shows_the_sectioned_results_view_in_place_of_the_classic_menu()
     {
         using var h = await Harness.OpenAsync();
 
@@ -89,30 +86,37 @@ public class StartMenuSearchTests
         Assert.Equal("cal", h.Menu.SearchQuery);
         Assert.Equal(["Calculator", "Calendar"], h.Menu.SearchResults.Select(p => p.DisplayName));
 
-        var programs = h.Menu.FindControl<MenuItem>("ProgramsItem")!;
-        Assert.Same(h.Menu.SearchResults, programs.ItemsSource);
-        Assert.True(programs.IsSubMenuOpen);   // the results are on screen without a click
+        // bevel-6sk6: the results view replaces the item column; the cascade is NEVER re-pointed at results.
+        var results = h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!;
+        var menu = h.Menu.FindControl<Menu>("ItemsMenu")!;
+        Assert.True(results.IsVisible);
+        Assert.False(menu.IsVisible);
+        Assert.Same(h.Model.Programs, h.Menu.FindControl<MenuItem>("ProgramsItem")!.ItemsSource);
+
+        // Rows: a "Programs" section header + the two ranked hits.
+        Assert.Equal("Programs", Assert.IsType<Bevel.Core.Search.SearchSectionHeader>(results.Rows[0]).Title);
+        Assert.Equal(["Calculator", "Calendar"], results.Rows.OfType<Bevel.Core.Search.SearchHit>().Select(x => x.Title));
 
         // The search strip shows the live query + match count for the classic layout only.
         Assert.True(h.Menu.FindControl<Control>("ClassicSearchStrip")!.IsVisible);
-        Assert.False(h.Menu.FindControl<Control>("LunaSearchStrip")!.IsVisible);
-        Assert.Equal("cal", h.Menu.FindControl<TextBlock>("ClassicSearchText")!.Text);
-        Assert.Equal("2 matches", h.Menu.FindControl<TextBlock>("ClassicSearchCount")!.Text);
+        Assert.False(h.Menu.FindControl<Control>("Blue2001SearchStrip")!.IsVisible);
+        // bevel-pr4l: the strip markup lives in StartSearchStrip, so its text blocks are reached through it.
+        Assert.Equal("cal", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!.Text);
+        Assert.Equal("2 matches", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBlock>("ClassicSearchCount")!.Text);
     }
 
     [AvaloniaFact]
-    public async Task A_query_with_no_hits_shows_a_disabled_no_matches_row()
+    public async Task A_query_with_no_hits_shows_a_no_matches_placeholder_row()
     {
         using var h = await Harness.OpenAsync();
 
         Type(h.Menu, "zzz");
 
         Assert.Empty(h.Menu.SearchResults);
-        var programs = h.Menu.FindControl<MenuItem>("ProgramsItem")!;
-        var row = Assert.Single(programs.Items.OfType<MenuItem>());
-        Assert.Equal("(No matches)", row.Header);
-        Assert.False(row.IsEnabled);
-        Assert.Equal("no matches", h.Menu.FindControl<TextBlock>("ClassicSearchCount")!.Text);
+        var results = h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!;
+        var row = Assert.Single(results.Rows);
+        Assert.Equal("(No matches)", Assert.IsType<Bevel.Core.Search.SearchSectionHeader>(row).Title);
+        Assert.Equal("no matches", Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBlock>("ClassicSearchCount")!.Text);
     }
 
     [AvaloniaFact]
@@ -132,7 +136,9 @@ public class StartMenuSearchTests
         Press(h.Menu, Key.Back);
         Press(h.Menu, Key.Back);
         Assert.False(h.Menu.IsSearchActive);
-        Assert.Same(h.Model.Programs, programs.ItemsSource);            // back to the whole index
+        Assert.Same(h.Model.Programs, programs.ItemsSource);            // never re-pointed, still the whole index
+        Assert.True(h.Menu.FindControl<Menu>("ItemsMenu")!.IsVisible);
+        Assert.False(h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!.IsVisible);
         Assert.False(h.Menu.FindControl<Control>("ClassicSearchStrip")!.IsVisible);
         Assert.True(h.Menu.IsOpen);                                     // clearing never closes the menu
     }
@@ -168,8 +174,9 @@ public class StartMenuSearchTests
         Assert.True(h.Menu.EnterShouldLaunchTopMatch(PopupRoot(h.Menu)));
 
         // …but with focus arrowed onto the SECOND match, the row's own activation must win, or Enter would
-        // silently launch a different app than the highlighted one.
-        var secondRow = new MenuItem { DataContext = h.Menu.SearchResults[1] };
+        // silently launch a different app than the highlighted one. (Rows carry SearchHit as DataContext.)
+        var hits = h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!.Rows.OfType<Bevel.Core.Search.SearchHit>().ToList();
+        var secondRow = new MenuItem { DataContext = hits[1] };
         Assert.False(h.Menu.EnterShouldLaunchTopMatch(secondRow));
 
         // A row that is NOT part of the result set (a leaf like Run…) is no reason to skip the top hit.
@@ -239,6 +246,39 @@ public class StartMenuSearchTests
         Assert.Equal(["Notepad"], h.Menu.SearchResults.Select(p => p.DisplayName));
     }
 
+    [AvaloniaFact]
+    public async Task Search_input_is_attached_to_both_the_popup_root_and_the_inner_menu()
+    {
+        using var h = await Harness.OpenAsync();
+        var root = PopupRoot(h.Menu);
+        var menu = h.Menu.FindControl<Menu>("ItemsMenu")!;
+
+        // One keystroke routes through BOTH hosts (the Menu sits inside the popup root, so a bubbled text
+        // event reaches the Menu's handler first, then the root's) — the per-event de-dup must apply it
+        // exactly once, or every character would land twice (bevel-pr4l moved the wiring, not the rule).
+        var typed = new TextInputEventArgs { RoutedEvent = InputElement.TextInputEvent, Text = "c", Source = menu };
+        menu.RaiseEvent(typed);
+        root.RaiseEvent(typed);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("c", h.Menu.SearchQuery);
+
+        // Each host on its own also drives the filter: the popup root (where the other tests type)…
+        Type(h.Menu, "a");
+        // …and the inner Menu.
+        menu.RaiseEvent(new TextInputEventArgs { RoutedEvent = InputElement.TextInputEvent, Text = "l", Source = menu });
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("cal", h.Menu.SearchQuery);
+
+        // KeyDown is taken on the tunnel phase on both hosts too — one Back seen through both applies once.
+        var back = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Back, Source = menu };
+        menu.RaiseEvent(back);
+        root.RaiseEvent(back);
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("ca", h.Menu.SearchQuery);
+        Assert.True(back.Handled);
+        Assert.Equal(2, h.Menu.SearchResults.Count);
+    }
+
     // ── Luna two-column layout ─────────────────────────────────────────
 
     [AvaloniaFact]
@@ -246,26 +286,33 @@ public class StartMenuSearchTests
     {
         try
         {
-            Bevel.UI.ThemeService.Apply("luna");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
             using var h = await Harness.OpenAsync();
 
-            var pinned = h.Menu.FindControl<ItemsControl>("LunaPinned")!;
+            var pinned = h.Menu.FindControl<ItemsControl>("Blue2001Pinned")!;
             Assert.Same(h.Model.FrequentPrograms, pinned.ItemsSource);   // curated list before any typing
 
             Type(h.Menu, "cal");
 
-            Assert.Same(h.Menu.SearchResults, pinned.ItemsSource);       // …the ranked results while typing
+            // bevel-6sk6: the results view replaces the pinned column; the pinned list is never re-pointed.
+            var results = h.Menu.FindControl<StartSearchResultsView>("Blue2001ResultsView")!;
+            Assert.True(results.IsVisible);
+            Assert.False(h.Menu.FindControl<ScrollViewer>("Blue2001PinnedScroll")!.IsVisible);
+            Assert.Same(h.Model.FrequentPrograms, pinned.ItemsSource);
+            Assert.Equal(["Calculator", "Calendar"], results.Rows.OfType<Bevel.Core.Search.SearchHit>().Select(x => x.Title));
             Assert.Equal(["Calculator", "Calendar"], h.Menu.SearchResults.Select(p => p.DisplayName));
-            Assert.True(h.Menu.FindControl<Control>("LunaSearchStrip")!.IsVisible);
+            Assert.True(h.Menu.FindControl<Control>("Blue2001SearchStrip")!.IsVisible);
             Assert.False(h.Menu.FindControl<Control>("ClassicSearchStrip")!.IsVisible);
-            Assert.Equal("cal", h.Menu.FindControl<TextBlock>("LunaSearchText")!.Text);
-            Assert.Equal("2 matches", h.Menu.FindControl<TextBlock>("LunaSearchCount")!.Text);
+            Assert.Equal("cal", Strip(h.Menu, "Blue2001SearchStrip").FindControl<TextBox>("Blue2001SearchText")!.Text);
+            Assert.Equal("2 matches", Strip(h.Menu, "Blue2001SearchStrip").FindControl<TextBlock>("Blue2001SearchCount")!.Text);
 
             Press(h.Menu, Key.Escape);
             Assert.Same(h.Model.FrequentPrograms, pinned.ItemsSource);   // …and back to curated on clear
-            Assert.False(h.Menu.FindControl<Control>("LunaSearchStrip")!.IsVisible);
+            Assert.False(results.IsVisible);
+            Assert.True(h.Menu.FindControl<ScrollViewer>("Blue2001PinnedScroll")!.IsVisible);
+            Assert.False(h.Menu.FindControl<Control>("Blue2001SearchStrip")!.IsVisible);
         }
-        finally { Bevel.UI.ThemeService.Apply("win2000"); }
+        finally { Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999); }
     }
 
     [AvaloniaFact]
@@ -273,7 +320,7 @@ public class StartMenuSearchTests
     {
         try
         {
-            Bevel.UI.ThemeService.Apply("luna");
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
             using var h = await Harness.OpenAsync();
             var launched = new List<string>();
             foreach (var p in h.Model.Programs)
@@ -286,12 +333,94 @@ public class StartMenuSearchTests
             Assert.Equal(["Notepad"], launched);
             Assert.False(h.Menu.IsOpen);
         }
-        finally { Bevel.UI.ThemeService.Apply("win2000"); }
+        finally { Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999); }
     }
 
     // ── Plumbing ───────────────────────────────────────────────────────
 
+    // ── Real keyboard routing (bevel-vzku) ─────────────────────────────
+
+    /// <summary>Delivers typed text the way the platform does: to whatever element holds keyboard focus
+    /// right now (inside the popup's own TopLevel), bubbling from there — NOT pre-aimed at the popup root,
+    /// which is what <see cref="Type"/> does and why it can never see a focus loss.</summary>
+    private static void TypeAtFocus(StartMenu menu, string text)
+    {
+        // Headless popups render in the host window's overlay layer, so focus is resolved from the menu's
+        // own TopLevel; a real popup has its own — either way it is "whatever holds focus now".
+        var top = TopLevel.GetTopLevel(PopupRoot(menu)) ?? TopLevel.GetTopLevel(menu)
+            ?? throw new Xunit.Sdk.XunitException("Start menu is not in a TopLevel");
+        var target = top.FocusManager?.GetFocusedElement() as Interactive
+            ?? throw new Xunit.Sdk.XunitException(
+                $"keyboard focus left the Start menu popup — typing '{text}' is lost (query so far: '{menu.SearchQuery}')");
+        target.RaiseEvent(new TextInputEventArgs
+        {
+            RoutedEvent = InputElement.TextInputEvent,
+            Text = text,
+            Source = target,
+        });
+        Dispatcher.UIThread.RunJobs();
+    }
+
+    /// <summary>bevel-vzku: the other tests raise text input straight on the popup root, which never
+    /// exercises FOCUS. On device, keystrokes go to the focused element — the first menu row — and the first
+    /// letter hid that row's whole column, so focus fell out of the popup and every later letter was lost.</summary>
+    [AvaloniaFact]
+    public async Task Every_typed_letter_reaches_the_search_not_just_the_first()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();   // OpenAsync posts the first-row focus at Loaded
+
+        foreach (var c in "cal")
+            TypeAtFocus(h.Menu, c.ToString());
+
+        Assert.Equal("cal", h.Menu.SearchQuery);
+        Assert.Equal(["Calculator", "Calendar"], h.Menu.SearchResults.Select(p => p.DisplayName));
+    }
+
+    /// <summary>bevel-vzku: once a search is running, keyboard focus lives in the search field itself, so
+    /// it can be edited (and clicked back into) like any text box.</summary>
+    [AvaloniaFact]
+    public async Task The_search_field_takes_focus_and_its_edits_drive_the_query()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();
+
+        TypeAtFocus(h.Menu, "n");
+
+        var box = Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!;
+        Assert.True(box.IsFocused);
+        Assert.Equal("n", box.Text);
+        Assert.Equal(1, box.CaretIndex);   // caret after the typed letter, ready for the next
+
+        box.Text = "note";                 // an edit inside the field (paste, IME, mid-text typing)
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("note", h.Menu.SearchQuery);
+        Assert.Equal(["Notepad"], h.Menu.SearchResults.Select(p => p.DisplayName));
+    }
+
+    /// <summary>bevel-vzku: emptying the field ends the search and hands focus back to the menu, rather than
+    /// leaving it on a now-hidden strip.</summary>
+    [AvaloniaFact]
+    public async Task Emptying_the_field_restores_the_menu_and_its_focus()
+    {
+        using var h = await Harness.OpenAsync(inTree: true);
+        Dispatcher.UIThread.RunJobs();
+
+        TypeAtFocus(h.Menu, "c");
+        var box = Strip(h.Menu, "ClassicSearchStrip").FindControl<TextBox>("ClassicSearchText")!;
+        box.Text = "";
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.False(h.Menu.IsSearchActive);
+        var menu = h.Menu.FindControl<Menu>("ItemsMenu")!;
+        Assert.True(menu.IsVisible);
+        Assert.True(menu.IsKeyboardFocusWithin);
+    }
+
     private static Control PopupRoot(StartMenu menu) => menu.FindControl<Panel>("PopupRoot")!;
+
+    /// <summary>bevel-pr4l: the strip is its own component now, so its inner controls are found through it.</summary>
+    private static StartSearchStrip Strip(StartMenu menu, string name) => menu.FindControl<StartSearchStrip>(name)!;
 
     /// <summary>Feeds real text input at the popup root, exactly as the platform would once a menu row holds
     /// focus.</summary>
@@ -304,12 +433,14 @@ public class StartMenuSearchTests
             Text = text,
             Source = root,
         });
+        Dispatcher.UIThread.RunJobs();   // search publishes are posted to the UI thread (bevel-6sk6)
     }
 
     private static void Press(StartMenu menu, Key key)
     {
         var root = PopupRoot(menu);
         root.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, Source = root });
+        Dispatcher.UIThread.RunJobs();
     }
 
     /// <summary>An opened Start menu over a populated program index, hosted in a window so the popup has a
@@ -321,7 +452,10 @@ public class StartMenuSearchTests
         public required Button Button { get; init; }
         public Window? Host { get; init; }
 
-        public static async Task<Harness> OpenAsync()
+        /// <param name="inTree">bevel-vzku: host the StartMenu INSIDE the window, so its popup really opens
+        /// and real focus exists to be lost. The older tests raise events straight on the popup root and
+        /// don't need it.</param>
+        public static async Task<Harness> OpenAsync(bool inTree = false)
         {
             var appEnv = new StubAppEnvironment(
                 new InstalledApp("com.calc", "Calculator", null),
@@ -330,17 +464,19 @@ public class StartMenuSearchTests
                 new InstalledApp("com.code", "Visual Studio Code", null));
             var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
             model.Start();
-            for (var i = 0; i < 100 && model.Programs.Count < 4; i++)
-            {
-                Dispatcher.UIThread.RunJobs();
-                await Task.Delay(10);
-            }
+            model.StartProgramsAsync();
+            Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 4, "4 programs to load");
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(4, model.Programs.Count);
 
-            var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+            var menu = new StartMenu(programs: new StartMenuViewModel(model));
             var button = new Button { Content = "Start" };
-            var host = new Window { SystemDecorations = SystemDecorations.None, Content = button };
+            var host = new Window
+            {
+                SystemDecorations = SystemDecorations.None,
+                Width = 500, Height = 400,
+                Content = inTree ? new StackPanel { Children = { button, menu } } : button,
+            };
             host.Show();
             Dispatcher.UIThread.RunJobs();
             await menu.OpenAsync(button);

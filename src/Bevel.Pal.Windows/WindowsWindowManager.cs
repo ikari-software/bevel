@@ -74,6 +74,15 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     // ── IWindowManager ──────────────────────────────────────────────────
 
+    /// <summary>Null when there is no window source to ask (not on Windows, or disposed) — the empty list
+    /// <see cref="EnumerateAsync"/> returns then is not an answer, and the core must not publish it as an
+    /// authoritative "no windows" snapshot (bevel-wheq). Otherwise the real enumeration.</summary>
+    public async ValueTask<IReadOnlyList<ForeignWindow>?> TrySeedWindowsAsync(CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows() || _disposed) return null;
+        return await EnumerateAsync(ct).ConfigureAwait(false);
+    }
+
     public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || _disposed)
@@ -90,6 +99,53 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         if (!OperatingSystem.IsWindows() || _disposed || !TryParseHwnd(id, out var hwnd))
             return Task.CompletedTask;
         return Task.Run(() => ActivateCore(hwnd), ct);
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-showwindow
+    // SW_RESTORE activates. Use SW_SHOWNOACTIVATE for the rest of a desktop batch, and for
+    // every member when the user has since selected a different application.
+    internal static int DesktopShowCommand(LiveWindowRequest target) =>
+        target.Action == LiveWindowAction.RestoreAndActivate && !target.PreserveFocus
+            ? SW_RESTORE : SW_SHOWNOACTIVATE;
+
+    public Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default)
+    {
+        if (_disposed || !TryParseHwnd(request.Id, out var hwnd))
+            return Task.FromException(new InvalidOperationException("Window not available"));
+        return Task.Run(() =>
+        {
+            if (!OperatingSystem.IsWindows() || _disposed)
+                throw new InvalidOperationException("Window not available");
+            // The core validated the projection. Cross-check the HWND again on the worker
+            // immediately before dispatch, including on the direct PAL path.
+            if (!IsWindow(hwnd) || request.Pid <= 0 || TerminationPid(hwnd) != request.Pid ||
+                IsIconic(hwnd) != request.WasMinimized)
+                throw new InvalidOperationException("Window changed before dispatch");
+            ct.ThrowIfCancellationRequested();
+            switch (request.Action)
+            {
+                case LiveWindowAction.Minimize:
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                    break;
+                case LiveWindowAction.Restore:
+                case LiveWindowAction.RestoreAndActivate:
+                    if (IsIconic(hwnd)) ShowWindow(hwnd, DesktopShowCommand(request));
+                    if (DesktopShowCommand(request) == SW_RESTORE) ForegroundCore(hwnd);
+                    break;
+                case LiveWindowAction.Activate:
+                    ActivateCore(hwnd);
+                    break;
+                case LiveWindowAction.Close:
+                    PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    break;
+                case LiveWindowAction.Reposition when request.Bounds is { Width: > 0, Height: > 0 } bounds &&
+                        request.ExpectedBounds is { } source && FrameGuard.Matches(GetPhysicalBounds(hwnd), source):
+                    SetWindowPos(hwnd, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                        SWP_NOZORDER | SWP_NOACTIVATE);
+                    break;
+                default: throw new InvalidOperationException("Stale window action");
+            }
+        }, ct);
     }
 
     public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default)
@@ -127,13 +183,31 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         return Task.Run(() => { if (IsWindow(hwnd)) PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero); }, ct);
     }
 
-    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default)
+    public Task ZoomAsync(ForeignWindowId id, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows() || _disposed || !TryParseHwnd(id, out var hwnd))
+            return Task.CompletedTask;
+        // The Windows twin of the macOS zoom (bevel-kpkx): maximize (restore first if minimized,
+        // so a minimized window zooms instead of staying in the taskbar).
+        return Task.Run(() =>
+        {
+            if (!IsWindow(hwnd)) return;
+            if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+            ShowWindow(hwnd, SW_MAXIMIZE);
+        }, ct);
+    }
+
+    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null,
+        CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || _disposed || !TryParseHwnd(id, out var hwnd))
             return Task.CompletedTask;
         return Task.Run(() =>
         {
-            if (IsWindow(hwnd))
+            if (!IsWindow(hwnd)) return;
+            // Compare-and-set (bevel-tm1n): same measure the enumeration reports, so a window that
+            // moved since the caller looked is left alone.
+            if (expected is { } e && !FrameGuard.Matches(GetPhysicalBounds(hwnd), e)) return;
                 SetWindowPos(hwnd, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height,
                     SWP_NOZORDER | SWP_NOACTIVATE);
         }, ct);
@@ -155,6 +229,13 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         if (!OperatingSystem.IsWindows() || _disposed || string.IsNullOrEmpty(bundleId))
             return Task.CompletedTask;
         return Task.Run(() => TerminateAppCore(bundleId, force), ct);
+    }
+
+    public Task HideAppAsync(string bundleId, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows() || _disposed || string.IsNullOrEmpty(bundleId))
+            return Task.CompletedTask;
+        return Task.Run(() => HideAppCore(bundleId), ct);
     }
 
     // ── Enumeration + identity (Windows-only) ───────────────────────────
@@ -213,7 +294,11 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             Bounds: bounds,
             IconPng: WindowIconPng(hwnd, exePath),
             IsAppPresence: false,
-            BundleId: bundleId);
+            BundleId: bundleId,
+            // The exe path is the Windows analogue of the bundle path — "Show in Finder" reveals it
+            // (bevel-4nct). Null when identity resolution found no exe; whitespace is as dead as empty.
+            BundlePath: string.IsNullOrWhiteSpace(exePath) ? null : exePath,
+            Pid: (int)TerminationPid(hwnd));
     }
 
     [SupportedOSPlatform("windows")]
@@ -568,6 +653,35 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         }
     }
 
+    /// <summary>bevel-d2j9 review: the window-selection predicate behind <see cref="HideAppCore"/>,
+    /// extracted so tests can drive it without EnumWindows — a top-level window is a hide target iff
+    /// it is a real app window whose resolved identity matches the bundle id (case-insensitive, the
+    /// Windows convention). An empty bundle id matches NOTHING, checked before any Win32 call, so the
+    /// predicate is safe to probe on every OS and a stray call can never minimize the whole desktop.</summary>
+    internal static bool IsHideTarget(IntPtr hwnd, string? bundleId)
+    {
+        if (string.IsNullOrEmpty(bundleId)) return false;
+        if (!OperatingSystem.IsWindows()) return false;
+        if (!IsRealAppWindow(hwnd)) return false;
+        var (id, _, _) = ResolveIdentity(hwnd);
+        return id is not null && id.Equals(bundleId, StringComparison.OrdinalIgnoreCase) && IsWindow(hwnd);
+    }
+
+    /// <summary>Windows analog of macOS "hide app" (bevel-d2j9): no SW_HIDE-all-apps equivalent
+    /// exists, so minimize every top-level window of the app — the closest "no visible windows".</summary>
+    [SupportedOSPlatform("windows")]
+    private static void HideAppCore(string bundleId)
+    {
+        EnumWindowsProc cb = (hwnd, _) =>
+        {
+            if (IsHideTarget(hwnd, bundleId))
+                ShowWindow(hwnd, SW_MINIMIZE);
+            return true;
+        };
+        EnumWindows(cb, IntPtr.Zero);
+        GC.KeepAlive(cb);
+    }
+
     // ── Capture: PrintWindow → 32bpp DIB → PNG (Windows-only) ────────────
 
     [SupportedOSPlatform("windows")]
@@ -908,6 +1022,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const int DWMWA_CLOAKED = 14;
 
     private const int SW_MINIMIZE = 6;
+    private const int SW_MAXIMIZE = 3;
+    private const int SW_SHOWNOACTIVATE = 4;
     private const int SW_RESTORE = 9;
 
     private const uint WM_CLOSE = 0x0010;

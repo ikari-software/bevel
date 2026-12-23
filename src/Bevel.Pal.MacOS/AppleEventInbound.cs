@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Bevel.Pal.MacOS;
@@ -14,12 +11,15 @@ namespace Bevel.Pal.MacOS;
 ///
 /// <para>The direct object is parsed into literal file paths AND object specifiers
 /// (<see cref="AeSpecifier"/>, e.g. <c>folder "x" of home</c>, <c>every file … whose …</c>); the app
-/// converts the specifiers to the command model's ObjectSpecifier and resolves them. Only the CUSTOM
-/// verbs are claimed — <c>open</c>/<c>odoc</c> stays with Avalonia's File activation.</para>
+/// converts the specifiers to the command model's ObjectSpecifier and resolves them. The CUSTOM
+/// verbs are claimed here, and <c>open</c>/<c>odoc</c> too (bevel-whz) — claimed in OUR handler
+/// rather than via Avalonia file activation, because corpus forms like
+/// <c>open folder "Documents" of home</c> are object specifiers only <see cref="ParseSpecifier"/>
+/// can resolve.</para>
 /// </summary>
 public static unsafe partial class AppleEventInbound
 {
-    public enum Verb { Reveal, Delete, Duplicate, Make, Move, SetSelection }
+    public enum Verb { Reveal, Delete, Duplicate, Make, Move, SetSelection, Open, Launch }
 
     /// <summary>A parsed inbound request. For reveal/delete/duplicate: <see cref="Paths"/> (literal
     /// files) + <see cref="Specifiers"/> (descriptive references) are the targets. For make:
@@ -96,6 +96,8 @@ public static unsafe partial class AppleEventInbound
         Register("core", "cnte");   // count
         Register("core", "doex");   // exists
         Register("core", "setd");   // set    (set selection to …)
+        Register("aevt", "odoc");   // open   (bevel-whz: claimed here, not via Avalonia file activation)
+        Register("Bevl", "Lnch");   // launch program "<bundle id>"  (bevel-vs10, custom Bevel suite)
 
         _installed = true;
     }
@@ -123,6 +125,7 @@ public static unsafe partial class AppleEventInbound
             {
                 Verb.Make => BuildMake(evt),
                 Verb.Move => BuildMove(evt),
+                Verb.Launch => BuildLaunch(evt),
                 _ => BuildTargets(verb.Value, evt),
             };
             Trace($"AE {verb}: paths={request.Paths.Count} specs={request.Specifiers.Count} name={request.Name}");
@@ -138,6 +141,8 @@ public static unsafe partial class AppleEventInbound
         _ when cls == FourCC("core") && id == FourCC("clon") => Verb.Duplicate,
         _ when cls == FourCC("core") && id == FourCC("crel") => Verb.Make,
         _ when cls == FourCC("core") && id == FourCC("move") => Verb.Move,
+        _ when cls == FourCC("aevt") && id == FourCC("odoc") => Verb.Open,
+        _ when cls == FourCC("Bevl") && id == FourCC("Lnch") => Verb.Launch,
         _ => null,
     };
 
@@ -235,6 +240,15 @@ public static unsafe partial class AppleEventInbound
         return new AeRequest(Verb.SetSelection, paths, specs, null, null);
     }
 
+    /// <summary>bevel-vs10: `launch program "<bundle id>"` — the direct object is a plain string
+    /// carrying the bundle id (carried as <see cref="AeRequest.Name"/>).</summary>
+    static AeRequest BuildLaunch(IntPtr evt)
+    {
+        var direct = Send_u32(evt, Sel("paramDescriptorForKeyword:"), keyDirectObject);
+        var bundleId = direct == IntPtr.Zero ? null : AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(direct, Sel("stringValue")));
+        return new AeRequest(Verb.Launch, Array.Empty<string>(), Array.Empty<AeSpecifier>(), null, bundleId);
+    }
+
     static AeRequest BuildMake(IntPtr evt)
     {
         var container = ParseInsertionContainer(evt);
@@ -245,7 +259,7 @@ public static unsafe partial class AppleEventInbound
         if (prdt != IntPtr.Zero)
         {
             var pnam = DescFor(prdt, "pnam");
-            if (pnam != IntPtr.Zero) name = NSStr(AppKitInterop.SendIntPtr(pnam, Sel("stringValue")));
+            if (pnam != IntPtr.Zero) name = AppKitInterop.NSStringToString(AppKitInterop.SendIntPtr(pnam, Sel("stringValue")));
         }
         return new AeRequest(Verb.Make, Array.Empty<string>(), Array.Empty<AeSpecifier>(), container, name);
     }
@@ -262,12 +276,5 @@ public static unsafe partial class AppleEventInbound
         if (bytes == IntPtr.Zero || len <= 0) return;
         var s = Marshal.PtrToStringUTF8(bytes, len);
         if (Uri.TryCreate(s, UriKind.Absolute, out var u) && u.IsFile) into.Add(u.LocalPath);
-    }
-
-    static string? NSStr(IntPtr nsString)
-    {
-        if (nsString == IntPtr.Zero) return null;
-        var utf8 = AppKitInterop.SendIntPtr(nsString, Sel("UTF8String"));
-        return utf8 == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(utf8);
     }
 }

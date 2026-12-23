@@ -1,4 +1,3 @@
-using System.Linq;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
@@ -20,11 +19,26 @@ public class StartMenuTests
     }
 
     [AvaloniaFact]
+    public void Both_layouts_show_bevels_version_at_the_bottom()
+    {
+        var menu = new StartMenu();
+        var expected = "Bevel " + BevelVersion.Display;
+
+        Assert.Equal(expected, menu.FindControl<TextBlock>("ClassicVersionText")!.Text);
+        Assert.Equal(expected, menu.FindControl<TextBlock>("Blue2001VersionText")!.Text);
+        Assert.Equal(Dock.Bottom, DockPanel.GetDock(menu.FindControl<TextBlock>("ClassicVersionText")!));
+
+        // Build metadata ("+<git-sha>") never reaches the screen, and the string is never empty.
+        Assert.DoesNotContain("+", BevelVersion.Display);
+        Assert.False(string.IsNullOrWhiteSpace(BevelVersion.Display));
+    }
+
+    [AvaloniaFact]
     public void Formerly_dead_items_are_visible_and_wired_to_real_actions()
     {
         var opened = 0;
         var searched = 0;
-        var menu = new StartMenu(null, openSettings: () => opened++, openSearch: () => searched++);
+        var menu = new StartMenu(openSettings: () => opened++, openSearch: () => searched++);
 
         // Nothing is hidden — the former dead leaves are real now (bevel-x6pv).
         Assert.True(menu.FindControl<MenuItem>("SearchItem")!.IsVisible);
@@ -58,7 +72,7 @@ public class StartMenuTests
         window.Show();
 
         var menu = new StartMenu();
-        var t = menu.OpenAsync(button);
+        _ = menu.OpenAsync(button);
         Dispatcher.UIThread.RunJobs();
         Assert.True(menu.IsOpen);
 
@@ -117,7 +131,7 @@ public class StartMenuTests
     public void Quit_item_requests_graceful_shutdown()
     {
         var requested = false;
-        var menu = new StartMenu(null, null, () => requested = true);
+        var menu = new StartMenu(() => requested = true);
         var quitItem = menu.FindControl<MenuItem>("QuitItem");
 
         Assert.NotNull(quitItem);
@@ -131,7 +145,7 @@ public class StartMenuTests
     public void Restart_item_requests_clean_relaunch()
     {
         var requested = false;
-        var menu = new StartMenu(null, null, restart: () => requested = true);
+        var menu = new StartMenu(restart: () => requested = true);
         var restartItem = menu.FindControl<MenuItem>("RestartItem");
 
         Assert.NotNull(restartItem);
@@ -147,9 +161,10 @@ public class StartMenuTests
         // No app environment → the startup enumeration latches loaded immediately with zero apps.
         using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         model.Start();
+        model.StartProgramsAsync();
         Dispatcher.UIThread.RunJobs();
 
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
         var programsItem = menu.FindControl<MenuItem>("ProgramsItem");
 
         Assert.NotNull(programsItem);
@@ -159,11 +174,11 @@ public class StartMenuTests
     }
 
     [AvaloniaFact]
-    public async Task Bound_programs_shows_loading_then_binds_when_enumeration_completes()
+    public void Bound_programs_shows_loading_then_binds_when_enumeration_completes()
     {
         var appEnv = new StubAppEnvironment(new InstalledApp("com.a", "Alpha", null));
         using var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
-        var menu = new StartMenu(null, null, programs: new StartMenuViewModel(model));
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
         var programsItem = menu.FindControl<MenuItem>("ProgramsItem");
         Assert.NotNull(programsItem);
 
@@ -171,16 +186,41 @@ public class StartMenuTests
         Assert.Equal("(Loading…)", Assert.Single(programsItem!.Items.OfType<MenuItem>()).Header);
 
         model.Start();
-        for (var i = 0; i < 50 && model.Programs.Count < 1; i++)
-        {
-            Dispatcher.UIThread.RunJobs();
-            await Task.Delay(10);
-        }
+        model.StartProgramsAsync();
+        Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 1, "1 programs to load");
         Dispatcher.UIThread.RunJobs();
-
         // Populated → cascade binds the live reconciled collection; the placeholder is gone.
         Assert.Same(model.Programs, programsItem.ItemsSource);
         Assert.Empty(programsItem.Items.OfType<MenuItem>());
+    }
+
+    // bevel-ujx8(3): an All-Programs row that survives a Programs change must keep its Control
+    // instance (no Clear+rebuild dropping scroll/hover state).
+    [AvaloniaFact]
+    public void A_programs_change_keeps_existing_all_programs_rows()
+    {
+        var appEnv = new StubAppEnvironment(new InstalledApp("com.a", "Alpha", null));
+        using var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
+        model.Start();
+        model.StartProgramsAsync();
+        Bevel.TestSupport.Settle.Until(() => model.Programs.Count >= 1, "1 programs to load");
+
+        var menu = new StartMenu(programs: new StartMenuViewModel(model));
+        menu.WireAllProgramsFlyoutForTest();
+        Dispatcher.UIThread.RunJobs();
+        var list = menu.AllProgramsList!;
+        Assert.Single(list.Children);
+        var rowA = list.Children[0];
+
+        appEnv.RaiseInstalledAppsChanged(new[]
+        {
+            new InstalledApp("com.a", "Alpha", null),
+            new InstalledApp("com.b", "Beta", null),
+        });
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(2, list.Children.Count);
+        Assert.Same(rowA, list.Children[0]);   // surviving row kept its Control
     }
 
     [Fact]
@@ -206,5 +246,68 @@ public class StartMenuTests
 
         Assert.Equal("/Applications/Bevel.app/Contents/MacOS/Bevel", startInfo.FileName);
         Assert.Equal(["--pal", "macos"], startInfo.ArgumentList);
+    }
+
+    // ── bevel-4vce: every shell-management item does what its label says ──
+
+    [AvaloniaFact]
+    public void Luna_log_off_calls_session_logout_not_restart()
+    {
+        var kinds = new List<LogoutKind>();
+        var restarts = 0;
+        var menu = new StartMenu(quit: () => { }, restart: () => restarts++,
+            session: k => { kinds.Add(k); return Task.CompletedTask; });
+
+        var logOff = menu.FindControl<Button>("Blue2001LogOffButton")!;
+        Assert.True(logOff.IsEnabled);
+        logOff.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.Equal(new[] { LogoutKind.LogOut }, kinds);
+        Assert.Equal(0, restarts);   // the old bug: Luna "Log Off" restarted Bevel
+    }
+
+    [AvaloniaFact]
+    public void Luna_turn_off_opens_the_shut_down_dialog_not_a_direct_quit()
+    {
+        var quits = 0;
+        var menu = new StartMenu(quit: () => quits++, session: _ => Task.CompletedTask);
+        var opened = 0;
+        menu.ShutDownDialogRequested = () => opened++;
+
+        menu.FindControl<Button>("Blue2001TurnOffButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        Assert.Equal(1, opened);
+        Assert.Equal(0, quits);   // Turn Off must go through the dialog, not quit directly
+    }
+
+    [AvaloniaFact]
+    public void Classic_log_off_and_shut_down_are_wired()
+    {
+        var kinds = new List<LogoutKind>();
+        var menu = new StartMenu(session: k => { kinds.Add(k); return Task.CompletedTask; });
+        var opened = 0;
+        menu.ShutDownDialogRequested = () => opened++;
+
+        menu.FindControl<MenuItem>("LogOffItem")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.Equal(new[] { LogoutKind.LogOut }, kinds);   // was a dead Close()
+
+        menu.FindControl<MenuItem>("ShutDownItem")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.Equal(1, opened);                            // was a dead Close()
+    }
+
+    [AvaloniaFact]
+    public void Without_a_session_log_off_is_disabled_and_os_choices_are_noops()
+    {
+        var restarts = 0;
+        var menu = new StartMenu(restart: () => restarts++);   // no session
+
+        Assert.False(menu.FindControl<MenuItem>("LogOffItem")!.IsEnabled);
+        Assert.False(menu.FindControl<Button>("Blue2001LogOffButton")!.IsEnabled);
+
+        menu.HandleShutDownChoice(ShutDownAction.RestartBevel);   // Bevel entries work without a session
+        Assert.Equal(1, restarts);
+        menu.HandleShutDownChoice(ShutDownAction.ShutDown);       // OS entry: no session → no-op, no throw
+        menu.HandleShutDownChoice(null);
+        Assert.Equal(1, restarts);
     }
 }

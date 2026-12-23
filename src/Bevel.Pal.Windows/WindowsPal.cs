@@ -9,10 +9,6 @@ namespace Bevel.Pal.Windows;
 
 internal static class NotYet
 {
-    public const string Message =
-        "Bevel.Pal.Windows is a bootstrap stub (bevel-ncfp.1). Native Win32 integration lands per unit " +
-        "(U2-U12). Run with --pal=fake for the demo scaffold.";
-
     public static Capabilities Unavailable { get; } = Capabilities.None with
     {
         Notes = new[] { "windows-pal: not implemented (bootstrap stub)" },
@@ -29,6 +25,8 @@ public sealed class WindowsPermissionBroker : IPermissionBroker
     public Task<PermissionState> RequestAsync(ShellPermission permission, CancellationToken ct = default)
         => Task.FromResult(PermissionState.NotApplicable);
 
+    // bevel-sdss: never raised — Windows reports NotApplicable for every permission, so there is
+    // no state to change. Left declared to satisfy the interface.
     public event EventHandler<ShellPermission>? PermissionChanged;
 }
 
@@ -44,5 +42,8 @@ public sealed class WindowsTabProvider : ITabProvider
     public ValueTask<IReadOnlyList<AppTab>> GetTabsAsync(string bundleId, CancellationToken ct = default)
         => ValueTask.FromResult<IReadOnlyList<AppTab>>(Array.Empty<AppTab>());
 
-    public Task ActivateAsync(AppTab tab, CancellationToken ct = default) => Task.CompletedTask;
+    // bevel-bw1v: tab activation is not implemented on Windows — report Failed honestly rather than
+    // implying success.
+    public Task<TabActivationResult> ActivateAsync(AppTab tab, CancellationToken ct = default)
+        => Task.FromResult(TabActivationResult.Failed);
 }

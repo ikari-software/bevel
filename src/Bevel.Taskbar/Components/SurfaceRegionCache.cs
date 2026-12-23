@@ -50,16 +50,20 @@ public static class SurfaceRegions
     /// at startup instead, and the name being derived from instance plus geometry is what makes a
     /// later run RE-ATTACH rather than accumulate.</para>
     ///
+    /// <para>THE BAR is in the name too. Every display's bar composes the same instance list, so without
+    /// it two components would write one region, and the transport allows a single writer.</para>
+    ///
     /// <para>Both ids are sanitized: an instance id is 12 hex characters by construction
     /// (<c>ComponentInstance.NewId</c>) and a primitive key comes from a manifest, but a hand-edited
     /// settings.db or a third-party manifest can carry anything, and these become a FILE NAME. See
     /// <see cref="Sanitize"/> on why that escaping has to be INJECTIVE rather than merely safe.</para>
     /// </summary>
     public static string PathFor(
-        string directory, string instanceId, string primitiveKey, int deviceWidth, int deviceHeight)
+        string directory, string instanceId, string primitiveKey, int deviceWidth, int deviceHeight,
+        int bar = 0)
         => Path.Combine(
             directory,
-            $"surface-{Sanitize(instanceId)}-{Sanitize(primitiveKey)}-{deviceWidth}x{deviceHeight}.sfb");
+            $"surface-b{bar}-{Sanitize(instanceId)}-{Sanitize(primitiveKey)}-{deviceWidth}x{deviceHeight}.sfb");
 
     /// <summary>
     /// One id as a file-name segment, escaped <b>INJECTIVELY</b> — distinct inputs always give

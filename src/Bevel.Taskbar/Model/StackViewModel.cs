@@ -1,12 +1,9 @@
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
-using System.Linq;
 using System.Windows.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
+using Bevel.UI;
 
 namespace Bevel.Taskbar;
 
@@ -24,6 +21,7 @@ public sealed class StackViewModel : ObservableObject, IDisposable
     public const int MaxItems = 16;
 
     private readonly IAppEnvironment? _appEnv;
+    private readonly Action<string>? _openFolder;
     private readonly IconLoader _icons;
     private readonly PreviewLoader _previews;
     private readonly object _watcherGate = new();
@@ -32,11 +30,15 @@ public sealed class StackViewModel : ObservableObject, IDisposable
     private bool _hasNew;
     private bool _disposed;
 
+    /// <param name="openFolder">bevel-hsvx: when the host supplies a Filer opener, "Open folder"
+    /// calls it (supervised Filer at the stack's folder) instead of <paramref name="appEnv"/>'s
+    /// LaunchAsync, which would open the platform default (Finder). Null in tests / no host.</param>
     public StackViewModel(string folderPath, IAppEnvironment? appEnv, IconLoader icons,
-        PreviewLoader? previews = null)
+        PreviewLoader? previews = null, Action<string>? openFolder = null)
     {
         FolderPath = folderPath;
         _appEnv = appEnv;
+        _openFolder = openFolder;
         _icons = icons;
         // No thumbnail provider (Windows PAL today, or a test) still gets the grid — every cell just
         // resolves to a larger type icon instead of a content preview.
@@ -53,6 +55,11 @@ public sealed class StackViewModel : ObservableObject, IDisposable
     }
 
     public string FolderPath { get; }
+
+    /// <summary>True while this stack holds a live folder watcher. The watcher is armed off-thread, so it
+    /// reads false briefly after construction, and false for good once disposed (bevel-2ip7: removed
+    /// stacks must release it).</summary>
+    internal bool IsWatching { get { lock (_watcherGate) return _watcher is not null; } }
     public string Name { get; }
     public ObservableCollection<StackFileViewModel> Items { get; } = new();
 
@@ -124,6 +131,14 @@ public sealed class StackViewModel : ObservableObject, IDisposable
 
     private async Task OpenFolderAsync()
     {
+        // bevel-hsvx: an injected opener routes "Open folder" to a supervised Bevel Filer;
+        // only without one does it fall back to LaunchAsync (Finder via LaunchServices).
+        if (_openFolder is not null)
+        {
+            try { _openFolder(FolderPath); }
+            catch (Exception ex) { TaskbarLog.Swallowed("Stack.OpenFolder", ex); }
+            return;
+        }
         if (_appEnv is not null)
         {
             try { await _appEnv.LaunchAsync(FolderPath); }
@@ -281,15 +296,35 @@ public sealed class StackFileViewModel : ObservableObject
 /// </summary>
 public sealed class StacksViewModel : IDisposable
 {
+    private readonly IAppEnvironment? _appEnv;
+    private readonly Action<string>? _openFolder;
+    private readonly IconLoader _loader;
+    private readonly IThumbnailProvider? _thumbnails;
+
     public StacksViewModel(IEnumerable<string> folders, IAppEnvironment? appEnv, IIconProvider? icons,
-        IThumbnailProvider? thumbnails = null)
+        IThumbnailProvider? thumbnails = null, Action<string>? openFolder = null)
     {
-        var loader = new IconLoader(icons);
-        foreach (var folder in folders)
+        _appEnv = appEnv;
+        _openFolder = openFolder;
+        _loader = new IconLoader(icons);
+        _thumbnails = thumbnails;
+        Reconcile(folders.ToList());
+    }
+
+    /// <summary>Brings <see cref="Stacks"/> in line with <paramref name="folders"/> (bevel-2ip7), keeping
+    /// every stack whose folder is still configured (same instance, flyout and new-item cue intact),
+    /// creating the new ones, disposing the gone ones (releasing their watchers) and following the
+    /// configured order. Never clears. UI thread only; creating a stack does no blocking work there
+    /// (its watcher is armed off-thread). Driven from <c>TaskbarView.ApplyLiveSettings</c>.</summary>
+    public void Reconcile(IReadOnlyList<string> folders) =>
+        ObservableReconciler.Reconcile(
+            Stacks, folders,
+            keyOf: s => s.FolderPath,
+            sourceKeyOf: f => f,
             // One PreviewLoader per stack: its cache is trimmed to that folder's live entries, so
             // stacks never evict each other's cell images.
-            Stacks.Add(new StackViewModel(folder, appEnv, loader, new PreviewLoader(loader, thumbnails)));
-    }
+            create: f => new StackViewModel(f, _appEnv, _loader, new PreviewLoader(_loader, _thumbnails), _openFolder),
+            onRemove: (item, commit) => { item.Dispose(); commit(); });
 
     public ObservableCollection<StackViewModel> Stacks { get; } = new();
 

@@ -12,9 +12,11 @@ namespace Bevel.App.ShellCore;
 /// <para>Outbound resilience: a window action issued while the core link is down (or one whose send
 /// races the drop) is held in a small bounded queue and replayed FIFO on reconnect, so a click
 /// during the gap isn't a dead click — it just applies a beat late. Queries (Enumerate) are NOT
-/// queued: a stale enumeration is worthless, and the reconcile re-runs after reconnect anyway.</para>
+/// queued: a stale enumeration is worthless, and the reconcile re-runs after reconnect anyway.
+/// Zoom and MoveWindowToSpace are the actions that are never queued: a replayed zoom/move could hit
+/// a recycled window id (the wrong window) after reconnect.</para>
 /// </summary>
-public sealed class ShellCoreWindowManager : IWindowManager
+public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSource
 {
     // Small, best-effort replay buffer: keep the last few actions across a blip, drop the oldest past
     // the cap, and never replay an action so old the user has moved on.
@@ -26,6 +28,10 @@ public sealed class ShellCoreWindowManager : IWindowManager
     private readonly Queue<QueuedCommand> _replayQueue = new();
     private int _draining;
 
+    /// <summary>Every window this adapter has raised and not yet closed (bevel-wheq), so a WindowSnapshot can
+    /// close what it omits. Shared bookkeeping with the tray adapter; it never raises events itself.</summary>
+    private readonly ProjectionMirror<ForeignWindow> _known = new(w => w.Id.Value);
+
     private readonly record struct QueuedCommand(CoreCommand Command, DateTime EnqueuedUtc);
 
     public ShellCoreWindowManager(ShellCoreClient core)
@@ -35,50 +41,134 @@ public sealed class ShellCoreWindowManager : IWindowManager
         _core.ConnectionChanged += OnConnectionChanged;
     }
 
-    // Reposition is proxied to the core (which owns the helper's reposition capability), so advertise
-    // it — the WorkAreaMitigator feature-detects on this flag.
-    public Capabilities Capabilities { get; } =
-        new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
+    // bevel-mhvu: the core FORWARDs its window manager's capabilities on the WindowSnapshot; this
+    // proxy reports them verbatim. The literal stays only as the pre-snapshot fallback.
+    private volatile Capabilities? _forwarded;
+    public Capabilities Capabilities => _forwarded ??
+        new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(),
+            SupportsReposition: true, SupportsWorkspaceFilter: OperatingSystem.IsMacOS());
 
-    private void OnCoreEvent(CoreEvent e)
+    /// <summary>Test seam: awaited after the pull's reply arrives and before it is merged — lets a test land a
+    /// close delta deterministically in that window.</summary>
+    internal Func<Task>? BeforePullMergeForTest;
+
+    // internal = test seam: tests feed synthetic CoreEvents without a live server.
+    internal void OnCoreEvent(CoreEvent e)
     {
         switch (e.Kind)
         {
-            case CoreEventKind.WindowSnapshot when e.Windows is not null:
-                // Replay the snapshot as Opened events — ShellModel upserts idempotently by id.
-                foreach (var w in e.Windows)
+            case CoreEventKind.WindowSnapshot:
+                if (e.WindowCapabilities is { } caps) _forwarded = caps;   // bevel-mhvu: forward verbatim
+                if (e.Windows is null) break;
+            {
+                // A snapshot is authoritative (bevel-wheq): close what it omits, open what is new, and update
+                // what was already known. Re-opening every existing window on every snapshot/reconnect flashed
+                // all buttons as new (bevel-adu8) — but a known window's title/minimize/focus may have changed
+                // while the link was down, so it is re-raised as a change (or a foreground claim when focused,
+                // since only Opened/Foreground apply focus in ShellModel). ShellModel drops its foreground claim
+                // on a WindowClosed for the focused id, so a closed foreground window leaves nothing pressed.
+                var diff = _known.ApplySnapshot(e.Windows);
+                foreach (var g in diff.Gone)
+                    WindowClosed?.Invoke(this, g);
+                foreach (var w in diff.Added)
                     WindowOpened?.Invoke(this, w);
+                foreach (var w in diff.Known)
+                    (w.IsFocused ? ForegroundChanged : WindowChanged)?.Invoke(this, w);
                 break;
+            }
+            // Every non-close kind makes ShellModel show a button for the window (it upserts), even for an id it
+            // has never seen — so every one of them is tracked, or a later snapshot could not close it.
             case CoreEventKind.WindowOpened when e.Window is { } wo:
+                _known.Upsert(wo);
                 WindowOpened?.Invoke(this, wo);
                 break;
             case CoreEventKind.WindowClosed when e.Window is { } wc:
+                _known.Remove(wc);
                 WindowClosed?.Invoke(this, wc);
                 break;
             case CoreEventKind.WindowChanged when e.Window is { } wch:
+                _known.Upsert(wch);
                 WindowChanged?.Invoke(this, wch);
                 break;
             case CoreEventKind.WindowForeground when e.Window is { } wf:
+                _known.Upsert(wf);
                 ForegroundChanged?.Invoke(this, wf);
                 break;
             // App-environment events are handled by ShellCoreAppEnvironment (same connection).
         }
     }
 
+    /// <summary>The live window list (ShellModel's reconcile pull). Its result is tracked like a delta so a
+    /// later snapshot can close those windows too, minus any window closed while the pull was in flight — the
+    /// pull is older than that close, and ShellModel reconciles to the returned list (bevel-wheq). Transport
+    /// failures still propagate: the caller treats them as "try again next tick".</summary>
     public async ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-        => (await _core.SendAsync(new CoreCommand(CoreCommandKind.EnumerateWindows), ct).ConfigureAwait(false)).Windows
+    {
+        var start = _known.BeginPull();
+        try
+        {
+            var windows = (await _core.SendAsync(new CoreCommand(CoreCommandKind.EnumerateWindows), ct)
+                .ConfigureAwait(false)).Windows ?? Array.Empty<ForeignWindow>();
+            if (BeforePullMergeForTest is { } gate) await gate().ConfigureAwait(false);
+            return _known.MergePull(start, windows);
+        }
+        finally
+        {
+            _known.EndPull();
+        }
+    }
+
+    /// <summary>The core's own projection, icons omitted (bevel-ougs) — no helper enumeration behind
+    /// it. See <see cref="IProjectedWindowSource"/> for why this is NOT a drop-in for
+    /// <see cref="EnumerateAsync"/>: a reconcile that polled this would only confirm the same delta
+    /// stream it exists to check.</summary>
+    public async ValueTask<IReadOnlyList<ForeignWindow>> EnumerateProjectedAsync(CancellationToken ct = default)
+        => (await _core.SendAsync(new CoreCommand(CoreCommandKind.EnumerateWindowsProjected), ct)
+                .ConfigureAwait(false)).Windows
            ?? Array.Empty<ForeignWindow>();
 
     public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Activate, id, ct);
+    // A drag that has ended or a Show Desktop session that was interrupted is never replayable.
+    public async Task ApplyLiveAsync(LiveWindowRequest request, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var result = await _core.SendLiveAsync(new CoreCommand(CoreCommandKind.ApplyLiveWindow, LiveWindow: request), ct)
+            .ConfigureAwait(false);
+        if (!result.Ok) throw new InvalidOperationException(result.Error);
+    }
+
     public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Minimize, id, ct);
     public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Restore, id, ct);
     public Task RestoreAndActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.RestoreAndActivate, id, ct);
     public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Close, id, ct);
+    public Task ZoomAsync(ForeignWindowId id, CancellationToken ct = default) => Command(CoreCommandKind.Zoom, id, ct);
     public Task TerminateAppAsync(string bundleId, bool force, CancellationToken ct = default) =>
         Send(new CoreCommand(CoreCommandKind.TerminateApp, AppIdOrPath: bundleId, Force: force), ct);
 
-    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) =>
-        Send(new CoreCommand(CoreCommandKind.Reposition, WindowId: id.Value, Bounds: bounds), ct);
+    public Task HideAppAsync(string bundleId, CancellationToken ct = default) =>
+        Send(new CoreCommand(CoreCommandKind.HideApp, AppIdOrPath: bundleId), ct);
+
+    /// <summary>bevel-44vg SPIKE: every Mission Control Space (plus the Space <paramref name="windowId"/>
+    /// lives on, for the menu's disabled row). A QUERY like Enumerate/CaptureWindow — never queued: a
+    /// stale Space list is worthless, and the menu simply omits the submenu when the link is down.</summary>
+    public async ValueTask<SpaceList> ListSpacesAsync(ForeignWindowId? windowId = null, CancellationToken ct = default)
+    {
+        if (!_core.IsConnected) return new SpaceList(Array.Empty<SpaceInfo>());
+        var r = await _core.SendAsync(
+            new CoreCommand(CoreCommandKind.ListSpaces, WindowId: windowId?.Value), ct).ConfigureAwait(false);
+        return new SpaceList(r.Spaces ?? Array.Empty<SpaceInfo>(), r.WindowSpaceId);
+    }
+
+    /// <summary>bevel-44vg SPIKE: move a window onto another Space. Sent like any other action, but
+    /// excluded from the replay queue (see <see cref="IsReplayable"/>): a replayed move could hit a
+    /// recycled window id after reconnect.</summary>
+    public Task MoveWindowToSpaceAsync(ForeignWindowId id, ulong spaceId, int ownerPid = 0, CancellationToken ct = default) =>
+        Send(new CoreCommand(CoreCommandKind.MoveWindowToSpace, WindowId: id.Value, SpaceId: spaceId, OwnerPid: ownerPid), ct);
+
+    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null,
+        CancellationToken ct = default) =>
+        Send(new CoreCommand(CoreCommandKind.Reposition, WindowId: id.Value, Bounds: bounds,
+            ExpectedBounds: expected), ct);
 
     /// <summary>Query (like Enumerate): proxy the capture to the core and return the PNG, or null if the
     /// link is down / core rejects / capture unavailable. Not queued — a stale thumbnail is worthless.</summary>
@@ -141,8 +231,29 @@ public sealed class ShellCoreWindowManager : IWindowManager
         }
     }
 
+    // bevel-kpkx review: Zoom is NOT replayable — a queued zoom replayed after reconnect could hit a
+    // recycled window id (the wrong window entirely). A dropped zoom click is recoverable by the
+    // user; a zoom landing on the wrong window is not. MoveWindowToSpace is excluded for the same
+    // reason (bevel-44vg review): a replayed move could re-parent a recycled window id. Everything
+    // else stays replayable.
+    private static bool IsReplayable(CoreCommandKind kind) =>
+        kind is not (CoreCommandKind.Zoom or CoreCommandKind.MoveWindowToSpace);
+
     private void Enqueue(CoreCommand cmd)
     {
+        if (!IsReplayable(cmd.Kind))
+        {
+            Console.Error.WriteLine($"[shellcore] dropped {cmd.Kind} (not replayable; link down)");
+            return;
+        }
+        // App-level verbs are NEVER replayed (bevel-d2j9 review): a HideApp/TerminateApp held in the
+        // queue would fire up to ReplayTtl late — by which time the user has often relaunched the app,
+        // and hiding/quitting the fresh instance is worse than the dead click. Send once, live, or drop.
+        if (cmd.Kind is CoreCommandKind.HideApp or CoreCommandKind.TerminateApp)
+        {
+            Console.Error.WriteLine($"[shellcore] dropped {cmd.Kind} (app-level verbs are not replayed; link down)");
+            return;
+        }
         lock (_queueLock)
         {
             while (_replayQueue.Count >= MaxQueuedCommands)

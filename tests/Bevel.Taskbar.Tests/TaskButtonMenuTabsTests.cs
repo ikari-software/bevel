@@ -1,11 +1,8 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Bevel.Pal.Abstractions;
 using Bevel.Pal.Fake;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -19,24 +16,12 @@ public class TaskButtonMenuTabsTests
 {
     private const string App = FakeTabProvider.TabApp;
 
-    private sealed class NullWm : IWindowManager
-    {
-        public Capabilities Capabilities { get; } = new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>());
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(System.Threading.CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, System.Threading.CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened;
-        public event EventHandler<ForeignWindow>? WindowClosed;
-        public event EventHandler<ForeignWindow>? WindowChanged;
-        public event EventHandler<ForeignWindow>? ForegroundChanged;
-    }
-
     private static TaskItemViewModel BrowserVm() =>
-        new(new ForeignWindow(new ForeignWindowId("w1"), "Fake Browser", App, false, false, default), new NullWm());
+        new(new ForeignWindow(new ForeignWindowId("w1"), "Fake Browser", App, false, false, default), new TestWindowManager());
+
+    // Same shape but with the machine key set — jump-list actions key on BundleId, not AppId.
+    private static TaskItemViewModel BrowserVmWithBundle() =>
+        new(new ForeignWindow(new ForeignWindowId("w1"), "Fake Browser", App, false, false, default, BundleId: App), new TestWindowManager());
 
     private static IReadOnlyList<TaskButtonMenu.TabMenuRow> MakeTabs(int count) =>
         Enumerable.Range(1, count)
@@ -114,6 +99,67 @@ public class TaskButtonMenuTabsTests
         Assert.Null(items[1].Icon);
     }
 
+    // ── bevel-bw1v: activation outcome reporting ────────────────────────────
+
+    [AvaloniaFact]
+    public void A_not_found_activation_invokes_the_refresh_callback()
+    {
+        var provider = new FakeTabProvider { NextOutcome = TabActivationResult.NotFound };
+        var failed = 0;
+        var menu = TabsMenu(TaskButtonMenu.Build(BrowserVm(), MakeTabs(2), provider,
+            onActivationFailed: () => failed++))!;
+        menu.Items.OfType<MenuItem>().First().Command!.Execute(null);
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Assert.Equal(1, failed);
+    }
+
+    [AvaloniaFact]
+    public void A_successful_activation_does_not_invoke_the_refresh_callback()
+    {
+        var provider = new FakeTabProvider();   // Activated by default
+        var failed = 0;
+        var menu = TabsMenu(TaskButtonMenu.Build(BrowserVm(), MakeTabs(2), provider,
+            onActivationFailed: () => failed++))!;
+        menu.Items.OfType<MenuItem>().First().Command!.Execute(null);
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Assert.Equal(0, failed);
+        Assert.NotNull(provider.LastActivated);
+    }
+
+    // ── bevel-s5x: per-app jump-list actions under the header ───────────────────
+
+    [AvaloniaFact]
+    public void App_actions_appear_under_the_header_and_invoke()
+    {
+        var invoked = 0;
+        Func<string?, IReadOnlyList<TaskButtonMenu.TaskMenuAction>> provider = bundle =>
+            bundle == App
+                ? new[] { new TaskButtonMenu.TaskMenuAction("New _Window", () => invoked++) }
+                : Array.Empty<TaskButtonMenu.TaskMenuAction>();
+
+        var flyout = TaskButtonMenu.Build(BrowserVmWithBundle(), null, null, appActions: provider)!;
+        var items = (flyout.ItemsSource as IEnumerable<object>)!.ToList();
+        // header, separator, action, separator, then the Windows section.
+        var action = Assert.IsType<MenuItem>(items[2]);
+        Assert.Equal("New _Window", action.Header);
+        Assert.True(action.IsEnabled);
+        Assert.IsType<Separator>(items[3]);
+        Assert.Equal("_Windows", (Assert.IsType<MenuItem>(items[4])).Header);
+
+        action.Command!.Execute(null);
+        Assert.Equal(1, invoked);
+    }
+
+    [AvaloniaFact]
+    public void Null_app_actions_leave_the_menu_shape_unchanged()
+    {
+        var flyout = TaskButtonMenu.Build(BrowserVm(), null, null)!;
+        var items = (flyout.ItemsSource as IEnumerable<object>)!.ToList();
+        // header, separator, Windows — no action row, no extra separator.
+        Assert.Equal("_Windows", (Assert.IsType<MenuItem>(items[2])).Header);
+        Assert.DoesNotContain(items, i => i is MenuItem { Header: "New _Window" });
+    }
+
     [AvaloniaFact]
     public void No_tabs_or_no_provider_omits_the_section()
     {
@@ -159,5 +205,150 @@ public class TaskButtonMenuTabsTests
         for (var i = 0; i < cut.Length; i++)
             if (char.IsHighSurrogate(cut[i]))
                 Assert.True(i + 1 < cut.Length && char.IsLowSurrogate(cut[i + 1]), $"lone high surrogate at {i}");
+    }
+
+    private static TaskGroupViewModel GroupVmWithTwoWindows()
+    {
+        var group = new TaskGroupViewModel(App);
+        group.Windows.Add(new TaskItemViewModel(
+            new ForeignWindow(new ForeignWindowId("w1"), "One", App, false, false, default), new TestWindowManager()));
+        group.Windows.Add(new TaskItemViewModel(
+            new ForeignWindow(new ForeignWindowId("w2"), "Two", App, false, false, default), new TestWindowManager()));
+        return group;
+    }
+
+    private static List<MenuItem> TopLevelItems(MenuFlyout? flyout) =>
+        (flyout?.ItemsSource as IEnumerable<object>)!.OfType<MenuItem>().ToList();
+
+    [AvaloniaFact]
+    public void Group_menu_offers_minimize_restore_close_all()
+    {
+        // bevel-apm: the group context menu surfaces the (previously dead) all-window verbs, and each
+        // per-window submenu gains Restore.
+        var flyout = TaskButtonMenu.Build(GroupVmWithTwoWindows(), null, null);
+        var top = TopLevelItems(flyout);
+        var headers = top.Select(m => m.Header as string).ToList();
+
+        Assert.Contains("Minimize _All", headers);
+        Assert.Contains("R_estore All", headers);
+        Assert.Contains("Close A_ll", headers);
+
+        var windows = top.First(m => (m.Header as string) == "_Windows");
+        var per = windows.Items.OfType<MenuItem>().First();
+        var verbs = per.Items.OfType<MenuItem>().Select(m => m.Header as string).ToList();
+        // bevel-kpkx: each per-window submenu also carries the Maximize/Zoom verb.
+        Assert.Equal(new[] { "_Activate", "Mi_nimize", "_Restore", "Ma_ximize", "_Close" }, verbs);
+    }
+
+    [AvaloniaFact]
+    public void Single_window_menu_has_restore_but_no_all_verbs()
+    {
+        // The All-verbs are group-only (2+ windows); a lone window button must not offer them.
+        var top = TopLevelItems(TaskButtonMenu.Build(BrowserVm(), null, null));
+        var headers = top.Select(m => m.Header as string).ToList();
+
+        Assert.DoesNotContain("Minimize _All", headers);
+        Assert.DoesNotContain("R_estore All", headers);
+        Assert.DoesNotContain("Close A_ll", headers);
+
+        var windows = top.First(m => (m.Header as string) == "_Windows");
+        var verbs = windows.Items.OfType<MenuItem>().First().Items.OfType<MenuItem>()
+            .Select(m => m.Header as string).ToList();
+        // bevel-kpkx: each per-window submenu also carries the Maximize/Zoom verb.
+        Assert.Equal(new[] { "_Activate", "Mi_nimize", "_Restore", "Ma_ximize", "_Close" }, verbs);
+    }
+
+    // ── bevel-d2j9: the app-level Hide verb in the button menu ──────────────
+
+    [AvaloniaFact]
+    public void Menu_offers_hide_directly_above_quit_and_it_hides_the_app()
+    {
+        // bevel-d2j9: "_Hide" sits immediately before the separator + Quit at the menu bottom (the
+        // macOS app-menu order), and its command rides HideAppAsync with the bundle id.
+        var wm = new TestWindowManager();
+        var vm = new TaskItemViewModel(
+            new ForeignWindow(new ForeignWindowId("w1"), "Doc", "Safari", false, false, default, BundleId: "com.apple.Safari"), wm);
+
+        var flyout = TaskButtonMenu.Build(vm, null, null)!;
+        var items = (flyout.ItemsSource as IEnumerable<object>)!.ToList();
+        var hideIdx = items.FindIndex(i => i is MenuItem { Header: "_Hide" });
+        Assert.True(hideIdx >= 0, "menu has no _Hide item");
+        Assert.IsType<Separator>(items[hideIdx + 1]);
+        Assert.Equal("_Quit", (Assert.IsType<MenuItem>(items[hideIdx + 2]).Header as string));
+
+        (items[hideIdx] as MenuItem)!.Command!.Execute(null);
+        Assert.Equal(new[] { "com.apple.Safari" }, wm.Hidden);
+    }
+
+    [AvaloniaFact]
+    public void Group_menu_hide_delegates_to_a_member_window()
+    {
+        // The group's HideCommand acts on the whole app via any member's bundle id.
+        var wm = new TestWindowManager();
+        var group = new TaskGroupViewModel(App);
+        group.Windows.Add(new TaskItemViewModel(
+            new ForeignWindow(new ForeignWindowId("w1"), "One", App, false, false, default, BundleId: App), wm));
+        group.Windows.Add(new TaskItemViewModel(
+            new ForeignWindow(new ForeignWindowId("w2"), "Two", App, false, false, default, BundleId: App), wm));
+
+        var flyout = TaskButtonMenu.Build(group, null, null)!;
+        // bevel-d2j9 review: in the group menu too, _Hide sits immediately above Separator+_Quit.
+        var items = (flyout.ItemsSource as IEnumerable<object>)!.ToList();
+        var hideIdx = items.FindIndex(i => i is MenuItem { Header: "_Hide" });
+        Assert.True(hideIdx >= 0, "menu has no _Hide item");
+        Assert.IsType<Separator>(items[hideIdx + 1]);
+        Assert.Equal("_Quit", (Assert.IsType<MenuItem>(items[hideIdx + 2]).Header as string));
+
+        var hide = TopLevelItems(flyout).First(m => (m.Header as string) == "_Hide");
+        hide.Command!.Execute(null);
+
+        Assert.Equal(new[] { App }, wm.Hidden);
+    }
+
+    [AvaloniaFact]
+    public void Hide_item_click_invokes_the_activate_foreign_handback_cancel()
+    {
+        // bevel-nxic (same pattern as StartMenuTests' Quit item): choosing _Hide hands the front to
+        // whatever the OS surfaces next, so the menu cancels the key-focus handback the instant the
+        // item is clicked — before the command even runs.
+        var tapped = false;
+        var flyout = TaskButtonMenu.Build(BrowserVmWithBundle(), null, null, onActivateForeign: () => tapped = true)!;
+        var hide = TopLevelItems(flyout).First(m => (m.Header as string) == "_Hide");
+
+        hide.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+
+        Assert.True(tapped);
+    }
+
+    [AvaloniaFact]
+    public void Hide_item_is_disabled_when_there_is_no_bundle_id()
+    {
+        // bevel-d2j9 review: no bundle id → HideAppAsync has nothing to key on (HideAsync no-ops),
+        // so the row renders disabled rather than offering a dead verb.
+        var flyout = TaskButtonMenu.Build(BrowserVm(), null, null)!;
+        var hide = TopLevelItems(flyout).First(m => (m.Header as string) == "_Hide");
+        Assert.False(hide.IsEnabled);
+
+        var withBundle = TaskButtonMenu.Build(BrowserVmWithBundle(), null, null)!;
+        Assert.True(TopLevelItems(withBundle).First(m => (m.Header as string) == "_Hide").IsEnabled);
+    }
+
+    [AvaloniaFact]
+    public void Rows_without_a_favicon_show_the_session_tint_swatch(/* bevel-l17f */)
+    {
+        var tinted = new AppTab(App, "7", 1, "zsh", SessionId: "SID-9", Tint: "#FF0000");
+        var plain = new AppTab(App, "7", 2, "docs", SessionId: "SID-10", Tint: null);
+        var rows = new List<TaskButtonMenu.TabMenuRow>
+        {
+            new(tinted, null),
+            new(plain, null),
+        };
+        var tabs = TabsMenu(TaskButtonMenu.Build(BrowserVm(), rows, new FakeTabProvider()));
+        var icons = tabs!.Items.OfType<MenuItem>().Select(m => m.Icon).ToList();
+
+        var swatch = Assert.IsType<Border>(icons[0]);
+        Assert.Equal(Avalonia.Media.Color.FromRgb(0xFF, 0, 0),
+            (swatch.Background as Avalonia.Media.SolidColorBrush)?.Color);
+        Assert.Null(icons[1]);   // no favicon, no tint → no icon
     }
 }

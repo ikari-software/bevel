@@ -1,0 +1,22 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ui="using:Bevel.UI"
+             x:Class="Bevel.FileManager.Components.FolderTreeView"
+             Focusable="False">
+    <TreeView x:Name="Tree" BorderThickness="0" Margin="-1,-1,-1,-1">
+        <TreeView.Styles>
+            <!-- Every tree node is a folder (the loader lists folders/volumes/roots only), so the
+                 glyph is part of the node template rather than a per-item control (bevel-o6cc.4). -->
+            <Style Selector="TreeViewItem">
+                <Setter Property="HeaderTemplate">
+                    <DataTemplate>
+                        <StackPanel Orientation="Horizontal" Spacing="4">
+                            <ui:GlyphIcon Glyph="folder" Size="14" VerticalAlignment="Center" />
+                            <TextBlock Text="{Binding}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </DataTemplate>
+                </Setter>
+            </Style>
+        </TreeView.Styles>
+    </TreeView>
+</UserControl>

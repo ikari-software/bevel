@@ -1,9 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
-using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
@@ -166,7 +160,7 @@ public partial class PropertiesDialog : BevelWindow
         Title = $"{node.DisplayName} Properties";
         NameBox.Text = node.DisplayName;
 
-        IconHost.Child = Glyphs.Icon(32, node.IconKey);   // the real per-type semantic glyph
+        IconHost.Child = GlyphIcon.For(node.IconKey, 32);   // the real per-type semantic glyph
 
         TypeText.Text = node.TypeDescription;
         LocationText.Text = DescribeLocation(node.Path);
@@ -211,7 +205,7 @@ public partial class PropertiesDialog : BevelWindow
         NameBox.Text = $"{items.Count} items selected";
         NameBox.IsReadOnly = true;
 
-        IconHost.Child = Glyphs.Icon(32, IconKey.Unknown);   // generic document for a mixed selection
+        IconHost.Child = GlyphIcon.For(IconKey.Unknown, 32);   // generic document for a mixed selection
 
         var allFolders = items.All(i => IsFolderKind(i.Kind));
         var allFiles = items.All(i => i.Kind == VfsNodeKind.File);
@@ -507,10 +501,15 @@ public partial class PropertiesDialog : BevelWindow
 
     private async Task<List<IVfsNode>> CollectChildrenAsync(VfsPath folder, CancellationToken ct)
     {
-        var list = new List<IVfsNode>();
-        await foreach (var node in _vfsRoot.EnumerateAsync(folder, new EnumerateOptions(), ct).ConfigureAwait(false))
-            list.Add(node);
-        return list;
+        // LocalFsProvider.EnumerateAsync is synchronous, so route through Task.Run to
+        // ensure enumeration happens off the UI thread (bevel-2vls).
+        return await Task.Run(async () =>
+        {
+            var list = new List<IVfsNode>();
+            await foreach (var node in _vfsRoot.EnumerateAsync(folder, new EnumerateOptions(), ct).ConfigureAwait(false))
+                list.Add(node);
+            return list;
+        }, ct);
     }
 
     private static bool IsFolderKind(VfsNodeKind kind)

@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
@@ -103,32 +101,205 @@ public class ItemViewSortTests
     }
 
     [AvaloniaFact]
-    public void Async_sort_of_large_list_preserves_every_item()
+    public void Reconcile_moves_a_row_whose_sort_key_changed()
     {
-        // The async path triggers for >= 500 items. It must keep all items (no dropped
-        // late arrivals) and not crash on the ItemsSource swap.
         var view = new ItemView { ViewMode = ViewMode.Details };
         new Window { Content = view, Width = 600, Height = 400 }.Show();
         Dispatcher.UIThread.RunJobs();
-
-        var nodes = Enumerable.Range(0, 600).Select(i => FakeNode.File($"file_{i:D4}.txt")).ToArray();
         view.ResetItems();
-        view.AddItems(nodes);
-        Dispatcher.UIThread.RunJobs();
-
-        var sortAsync = typeof(ItemView).GetMethod("SortAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var task = (Task)sortAsync.Invoke(view, null)!;
-
-        var sw = Stopwatch.StartNew();
-        while (!task.IsCompleted && sw.ElapsedMilliseconds < 5000)
+        view.AddItems(new IVfsNode[]
         {
-            Dispatcher.UIThread.RunJobs();
-            Thread.Sleep(5);
-        }
+            FakeNode.File("a.txt", size: 10),
+            FakeNode.File("b.txt", size: 20),
+            FakeNode.File("c.txt", size: 30),
+        });
+        Dispatcher.UIThread.RunJobs();
+        view.SortBy("size");   // size ascending
         Dispatcher.UIThread.RunJobs();
 
-        Assert.True(task.IsCompletedSuccessfully, "SortAsync did not complete successfully");
-        var src = (System.Collections.IList)view.ItemsControl.ItemsSource!;
-        Assert.Equal(600, src.Count);
+        var list = (System.Collections.IList)view.ItemsControl.ItemsSource!;
+        var b = list.Cast<ItemViewModel>().Single(v => v.DisplayName == "b.txt");
+
+        // b grows past c: the surviving row must move to its new sorted position AND show the new size.
+        view.ReconcileItems(new IVfsNode[]
+        {
+            FakeNode.File("a.txt", size: 10),
+            FakeNode.File("b.txt", size: 40),
+            FakeNode.File("c.txt", size: 30),
+        });
+        Dispatcher.UIThread.RunJobs();
+
+        var names = list.Cast<ItemViewModel>().Select(v => v.DisplayName).ToArray();
+        Assert.Equal(new[] { "a.txt", "c.txt", "b.txt" }, names);
+        Assert.Equal("40 B", b.SizeDisplay);
+        var container = (Control)view.ItemsControl.ContainerFromItem(b)!;
+        Assert.Contains(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(container)
+            .OfType<TextBlock>(), t => t.Text == "40 B");
+    }
+
+    private static readonly TimeSpan SortTimeout = TimeSpan.FromSeconds(10);
+
+    private static ItemViewModel[] Rows(ItemView view) =>
+        ((IEnumerable<ItemViewModel>)view.ItemsControl.ItemsSource!).ToArray();
+
+    [AvaloniaFact]
+    public async Task Async_sort_of_large_list_preserves_every_item()
+    {
+        var view = new ItemView { ViewMode = ViewMode.Details };
+        var window = new Window { Content = view, Width = 600, Height = 400 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            view.ResetItems();
+            view.AddItems(Files());
+            Dispatcher.UIThread.RunJobs();
+
+            var expected = Rows(view).Reverse().ToArray();
+            view.SortBy("size");   // the file sizes run opposite to the names
+            await view.SortCompletion.WaitAsync(SortTimeout);
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(expected, Rows(view));
+        }
+        finally { window.Close(); }
+    }
+
+    // Only the background size comparison can open this gate. Reads by the UI (including
+    // AddItems and ReconcileItems) always proceed, so they can change the listing mid-sort.
+    private sealed class GatedFile(string name, long size) : IVfsNode
+    {
+        private readonly int _uiThread = Environment.CurrentManagedThreadId;
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _resume = new();
+        public int UiSizeReads { get; private set; }
+
+        public long? Size
+        {
+            get
+            {
+                if (Environment.CurrentManagedThreadId == _uiThread)
+                    UiSizeReads++;
+                else if (_entered.TrySetResult() && !_resume.Wait(SortTimeout))
+                    throw new TimeoutException("The test did not release the sort worker.");
+                return size;
+            }
+        }
+
+        public async Task WaitForWorker(Task sort)
+        {
+            await Task.WhenAny(_entered.Task, sort).WaitAsync(SortTimeout);
+            Assert.False(sort.IsCompleted, "Sort finished without comparing the gated file on a worker.");
+        }
+
+        public void Release() => _resume.Set();
+
+        public VfsPath Path { get; } = new("test", name);
+        public string DisplayName => name;
+        public VfsNodeKind Kind => VfsNodeKind.File;
+        public bool MightHaveChildren => false;
+        public DateTimeOffset? Modified => DateTimeOffset.UnixEpoch;
+        public string TypeDescription => "Text Document";
+        public IconKey IconKey => default;
+        public VfsCapabilities Caps => default;
+    }
+
+    private static IVfsNode[] Files() => Enumerable.Range(0, 600)
+        .Select(i => (IVfsNode)FakeNode.File($"file_{i:D4}.txt", size: 2 * (600 - i))).ToArray();
+
+    private static ItemView StartSizeSort(GatedFile gate)
+    {
+        var view = new ItemView();
+        view.ResetItems();
+        view.AddItems([.. Files(), gate]);
+        view.SortBy("size");
+        return view;
+    }
+
+    [AvaloniaTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_background_sort_never_writes_the_previous_folders_rows_into_a_new_listing(bool streaming)
+    {
+        var gate = new GatedFile("old.txt", 1);
+        var view = StartSizeSort(gate);
+        var sort = view.SortCompletion;
+        try
+        {
+            await gate.WaitForWorker(sort);
+            IVfsNode[] next = [FakeNode.File("new_a.txt", 20), FakeNode.File("new_b.txt", 10)];
+            if (streaming)
+            {
+                view.ResetItems();
+                view.AddItems(next);
+            }
+            else view.Items = next;
+        }
+        finally { gate.Release(); }
+
+        await sort.WaitAsync(SortTimeout);
+        Assert.Equal(new[] { "new_b.txt", "new_a.txt" }, Rows(view).Select(r => r.DisplayName));
+    }
+
+    [AvaloniaFact]
+    public async Task A_newer_sort_wins_even_when_the_older_sort_finishes_last()
+    {
+        // This name sorts first descending, but its size falls in the middle.
+        var gate = new GatedFile("old.txt", 307);
+        var view = StartSizeSort(gate);
+        var older = view.SortCompletion;
+        ItemViewModel[] expected;
+        try
+        {
+            await gate.WaitForWorker(older);
+            view.AddItems([FakeNode.File("late.txt", 21)]);
+            expected = Rows(view).OrderByDescending(r => r.DisplayName, StringComparer.OrdinalIgnoreCase).ToArray();
+            view.SetSort("Name", ascending: false);
+            await view.SortCompletion.WaitAsync(SortTimeout);
+            Assert.Equal(expected, Rows(view));
+        }
+        finally { gate.Release(); }
+
+        await older.WaitAsync(SortTimeout);
+        Assert.Equal(expected, Rows(view));
+    }
+
+    [AvaloniaFact]
+    public async Task Rows_that_arrive_or_change_during_a_background_sort_are_merged_in_order()
+    {
+        var first = new GatedFile("first.txt", 1);
+        var view = StartSizeSort(first);
+        var sort = view.SortCompletion;
+        var growing = Rows(view).Single(r => r.DisplayName == "file_0042.txt");
+        var late = new GatedFile("late.txt", 501);
+        IVfsNode[] batch = [late, .. Enumerable.Range(0, 512)
+            .Select(i => FakeNode.File($"new_{i:D4}.txt", size: 2 * i + 1))];
+        var reload = Files().Where(n => n.DisplayName != "file_0007.txt")
+            .Select(n => n.Path == growing.Path ? FakeNode.File(n.DisplayName, 9999) : n)
+            .Concat(batch).Append(FakeNode.File("watcher.txt", 87)).ToArray();
+        try
+        {
+            await first.WaitForWorker(sort);
+            view.AddItems(batch);
+            Assert.Equal(0, late.UiSizeReads);   // no duplicate sort as the batch arrives
+            Assert.Contains(Rows(view), r => r.Node == late);
+            view.ReconcileItems(reload);   // removes first and file_0007, changes the active key of file_0042
+        }
+        finally { first.Release(); }
+
+        var last = FakeNode.File("last.txt", 37);
+        try
+        {
+            await late.WaitForWorker(sort);   // even the catch-up must run off the UI thread
+            view.AddItems([last]);            // a second batch while the first one is being merged
+        }
+        finally { late.Release(); }
+
+        await sort.WaitAsync(SortTimeout);
+        var rows = Rows(view);
+        var expected = reload.Append(last).OrderBy(n => n.Size)
+            .ThenBy(n => n.DisplayName, StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(expected.Select(n => n.Path), rows.Select(r => r.Path));
+        Assert.Same(growing, rows[^1]);
+        Assert.Equal(9999, growing.Size);
     }
 }

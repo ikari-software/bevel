@@ -6,7 +6,6 @@ using Bevel.Core;
 using Bevel.Core.Vfs;
 using Bevel.Desktop;
 using Bevel.FileManager;
-using Bevel.FileManager.FileOperations;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Bevel.App;
@@ -57,12 +56,6 @@ public partial class App : Application
     }
 
     /// <summary>
-    /// Requests a clean shutdown followed by relaunch. Under a launcher this fans out to EVERY process
-    /// (each re-execs the current binary, so the whole shell comes back on the latest build). Standalone,
-    /// Program performs the in-place relaunch after the host stops, so the old helper and shell windows
-    /// cannot overlap the new version.
-    /// </summary>
-    /// <summary>
     /// Targeted repair for a lost core link (bevel-corepulse): ask the launcher to respawn ONLY the
     /// shell-core process. That rebinds <c>core.sock</c>, which is what a peer needs to reconnect — a
     /// core whose socket path was unlinked keeps running and serving nobody, so the taskbar shows no
@@ -84,6 +77,23 @@ public partial class App : Application
         return false;
     }
 
+    /// <summary>
+    /// Start ▸ "Restart to update" (bevel-ym0). Keep the launcher round-trip off the UI thread.
+    /// If arming fails or the launcher disappears, leave the session running.
+    /// </summary>
+    public static void RequestApplyUpdate(string feedUrl)
+    {
+        _ = Task.Run(() => RestartDiag.Log(Supervision.LauncherControl.TryApplyUpdate(feedUrl)
+            ? "RequestApplyUpdate: update armed, shell will restart"
+            : "RequestApplyUpdate: no acknowledgement, leaving the shell running"));
+    }
+
+    /// <summary>
+    /// Requests a clean shutdown followed by relaunch. Under a launcher this fans out to EVERY process
+    /// (each re-execs the current binary, so the whole shell comes back on the latest build). Standalone,
+    /// Program performs the in-place relaunch after the host stops, so the old helper and shell windows
+    /// cannot overlap the new version.
+    /// </summary>
     public static void RequestRestart()
     {
         if (Supervision.LauncherControl.TrySend(Supervision.LauncherControl.Command.RestartAll))
@@ -275,11 +285,24 @@ public partial class App : Application
         try
         {
             await settings.UpdateAsync(s => s.TaskbarLocked = !s.TaskbarLocked);
-            taskbarView.ApplyLiveSettings(settings.Current);
+            taskbarView.ApplyLocalSettings(settings.Current);
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[app] ToggleTaskbarLock failed (swallowed): {ex.Message}");
+        }
+    }
+
+    /// <summary>Fire-and-forget session start, OBSERVED (bevel-j5mr). A start waits for its link's Hello to
+    /// be answered and rethrows that Hello's failure (the link dropped mid-Hello, or the core never answered
+    /// within the bound) where it used to return quietly. Not fatal: the reconnect supervisor re-Hellos on
+    /// the next link by itself. So log it rather than let it surface as an unobserved task exception.</summary>
+    private static async Task StartCoreSessionAsync(ShellCore.ShellCoreClient core)
+    {
+        try { await core.StartSessionAsync().ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            RestartDiag.Log($"StartSessionAsync failed ({ex.GetType().Name}: {ex.Message}); the reconnect re-Hello recovers");
         }
     }
 
@@ -303,10 +326,12 @@ public partial class App : Application
         // the dialog's live-apply through here too, otherwise a local frequent-count change wouldn't
         // re-cap the Start menu until a restart.
         var shellModel = services.GetRequiredService<Taskbar.ShellModel>();
+        win.SetToolbarPrograms(shellModel, services.GetRequiredService<Taskbar.TaskbarViewModel>());
         win.ApplyLive = s =>
         {
-            taskbarView.ApplyLiveSettings(s);
+            taskbarView.ApplyLocalSettings(s);
             shellModel.FrequentCap = s.TaskbarStartMenuFrequentCount;
+            shellModel.FrequentExcludeOpen = s.TaskbarStartMenuFrequentExcludeOpen;   // bevel-xrx6
         };
         win.Show();
         win.Activate();
@@ -333,57 +358,73 @@ public partial class App : Application
     private static void CreateTaskbarSurfaceCore(
         IServiceProvider services, ISettingsService settings, IClassicDesktopStyleApplicationLifetime desktop)
     {
-        // Apply the button-height tier before any TaskbarWindow/HeightForRows geometry is computed
-        // (bevel-m2.10.1) — it's a startup-wide metric read by the window and the work-area band.
-        Taskbar.TaskbarTheme.Configure(settings.Current.TaskbarButtonSize);
-
-        // The view can't resolve PAL services itself (ARCH-03), so hand them over here; the window
-        // manager's reconciliation poll is what feeds the window-button list. The window-button strip
-        // binds to the background ShellModel via TaskbarViewModel (bevel-d2z) — set as DataContext
-        // before Show() so the view picks it up on load. Initialize still hands the Start menu its
-        // app-env + icon provider (and the max button width); the window list no longer flows through it.
-        var taskbarView = new Taskbar.TaskbarView
+        Taskbar.TaskbarView CreateView(Taskbar.TaskbarViewModel presentation)
         {
-            DataContext = services.GetRequiredService<Taskbar.TaskbarViewModel>(),
-        };
-        taskbarView.Initialize(
-            settings.Current,
-            services.GetService<Bevel.Pal.Abstractions.IAppEnvironment>(),
-            services.GetService<Bevel.Pal.Abstractions.IIconProvider>(),
-            // Content previews for the stacks region's grid cells (bevel-9elh). Only macOS has a real
-            // engine today; CompositionRoot binds NullThumbnailProvider elsewhere, which degrades the
-            // grid to type icons rather than to blanks.
-            services.GetService<Bevel.Pal.Abstractions.IThumbnailProvider>(),
-            quit: RequestExit,
-            restart: RequestRestart,
-            // Only offered when a launcher is actually there to respawn the core; otherwise the repair
-            // menu falls back to the whole-shell restart above.
-            restartCore: Supervision.LauncherControl.IsSupervised ? () => RequestRestartCore() : null,
-            openSettings: () => OpenTaskbarSettings(services, taskbarView),
-            toggleLock: () => ToggleTaskbarLock(settings, taskbarView),
-            // Start-menu "places" (My Documents/Pictures/Music/Computer) open a Bevel Filer window
-            // at that folder — in-process in the single-process shell, or as its own --role=filer
-            // process in a split launch (the taskbar process has no filer surface).
-            openFolder: path => OpenFilerAt(services, path),
-            // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
-            openSearch: () => OpenFilerSearch(services),
-            // Start ▸ Show/Hide Desktop (bevel-gdie): spawn/kill the --role=desktop child via the launcher,
-            // and a state probe so the item labels itself "Show" (hidden) vs "Hide" (shown) on each open.
-            toggleDesktop: ToggleDesktop,
-            desktopRunning: Supervision.LauncherControl.QueryDesktopRunning,
-            // Tab enumeration for the task-button menu's Tabs section (bevel-a40b).
-            tabProvider: services.GetService<Bevel.Pal.Abstractions.ITabProvider>(),
-            // A peer's settings.Current can be stale at this exact moment (a cold/stale on-disk cache,
-            // or the core connect still in flight) — handing the service itself lets TaskbarView catch
-            // up on its OWN ISettingsService.Changed the moment the real snapshot lands, instead of
-            // staying frozen at whatever TaskbarRows/etc. Initialize saw here (bevel-kclq regression).
-            settingsService: settings);
-        // Start the background shell model (subscribes to window events + enumerates installed
-        // apps off-thread) BEFORE the window manager's stream/poll, so its initial snapshot is
-        // captured; then start the poll so events flow into the model.
+            var taskbarView = new Taskbar.TaskbarView
+            {
+                DataContext = presentation,
+            };
+            taskbarView.Initialize(
+                settings.Current,
+                services.GetService<Bevel.Pal.Abstractions.IAppEnvironment>(),
+                services.GetService<Bevel.Pal.Abstractions.IIconProvider>(),
+                // Content previews for the stacks' grid cells (bevel-9elh). A platform without an
+                // engine binds NullThumbnailProvider, which degrades the grid to type icons.
+                services.GetService<Bevel.Pal.Abstractions.IThumbnailProvider>(),
+                quit: RequestExit,
+                restart: RequestRestart,
+                // Only offered when a launcher is actually there to respawn the core; otherwise the repair
+                // menu falls back to the whole-shell restart above.
+                restartCore: Supervision.LauncherControl.IsSupervised ? () => RequestRestartCore() : null,
+                openSettings: () => OpenTaskbarSettings(services, taskbarView),
+                toggleLock: () => ToggleTaskbarLock(settings, taskbarView),
+                // Start-menu "places" (My Documents/Pictures/Music/Computer) open a Bevel Filer window
+                // at that folder — in-process in the single-process shell, or as its own --role=filer
+                // process in a split launch (the taskbar process has no filer surface).
+                openFolder: path => OpenFilerAt(services, path),
+                // Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
+                // Filer window — parent folder open, the bundle selected.
+                revealInFiler: path => RevealInFiler(services, path),
+                // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
+                openSearch: () => OpenFilerSearch(services),
+                // Start ▸ Show/Hide Desktop (bevel-gdie): spawn/kill the --role=desktop child via the launcher,
+                // and a state probe so the item labels itself "Show" (hidden) vs "Hide" (shown) on each open.
+                toggleDesktop: ToggleDesktop,
+                desktopRunning: Supervision.LauncherControl.QueryDesktopRunning,
+                // Tab enumeration for the task-button menu's Tabs section (bevel-a40b).
+                tabProvider: services.GetService<Bevel.Pal.Abstractions.ITabProvider>(),
+                // Start-menu Log Off / Shut Down dialog OS entries (bevel-4vce).
+                session: services.GetService<Bevel.Pal.Abstractions.IShellSession>() is { } shellSession
+                    ? (Func<Bevel.Pal.Abstractions.LogoutKind, Task>)(kind => shellSession.LogOutAsync(kind))
+                    : null,
+                // A peer's settings.Current can be stale at this exact moment (a cold/stale on-disk cache,
+                // or the core connect still in flight) — handing the service itself lets TaskbarView catch
+                // up on its OWN ISettingsService.Changed the moment the real snapshot lands, instead of
+                // staying frozen at whatever TaskbarRows/etc. Initialize saw here (bevel-kclq regression).
+                settingsService: settings,
+                // bevel-ij3n: Start-menu update badge — query the core's UpdateCheckService.Latest.
+                queryUpdate: services.GetService<ShellCore.ShellCoreClient>() is { } core
+                    ? async () =>
+                    {
+                        var resp = await core.SendAsync(new ShellCore.CoreCommand(ShellCore.CoreCommandKind.GetUpdateAvailability)).ConfigureAwait(false);
+                        return (resp.UpdateAvailable ?? false, resp.UpdateVersion, resp.UpdateReady ?? false);
+                    }
+                    : null,
+                // bevel-ym0: Start ▸ "Restart to update" applies the downloaded package via the launcher.
+                applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl));
+            return taskbarView;
+        }
+
+        var taskbarView = CreateView(services.GetRequiredService<Taskbar.TaskbarViewModel>());
+        // Start the background shell model's window side (subscribes to window events + starts the
+        // reconcile loop) BEFORE the window manager's stream/poll, so its initial snapshot is
+        // captured; then start the poll so events flow into the model. The installed-apps side
+        // (StartProgramsAsync) is deferred to taskbarWin.Opened below (bevel-qf95).
         var shellModel = services.GetRequiredService<Taskbar.ShellModel>();
         shellModel.FrequentCap = settings.Current.TaskbarStartMenuFrequentCount;
+        shellModel.FrequentExcludeOpen = settings.Current.TaskbarStartMenuFrequentExcludeOpen;   // bevel-xrx6
         settings.Changed += () => shellModel.FrequentCap = settings.Current.TaskbarStartMenuFrequentCount;
+        settings.Changed += () => shellModel.FrequentExcludeOpen = settings.Current.TaskbarStartMenuFrequentExcludeOpen;
         shellModel.Start();
         // Stop the reconcile loop + PAL event subscriptions at exit, before the DI container is
         // torn down — otherwise they keep posting to the dispatcher into the shutdown window
@@ -410,13 +451,18 @@ public partial class App : Application
         if (Supervision.LauncherControl.IsSupervised && connection is not null)
         {
             var autoRepair = new Supervision.LostCoreAutoRepair(
-                connection, RequestRestartCore, log: RestartDiag.Log);
+                connection, () =>
+                {
+                    bool accepted = RequestRestartCore();
+                    Dispatcher.UIThread.Post(() => shellModel.Activity.RepairRequested(accepted));
+                    return accepted;
+                }, log: RestartDiag.Log);
             desktop.Exit += (_, _) => autoRepair.Dispose();
         }
         // Persist the row count when the user drags the bar taller/shorter (bevel-0ml). Guarded like
         // ToggleTaskbarLock — a bare `_ = UpdateAsync(...)` swallowed a SaveAsync fault into an
         // unobserved task exception (ce-review: reliability).
-        taskbarWin.RowsChanged += rows => PersistRows(settings, rows);
+        taskbarWin.UserResized += rows => PersistRows(settings, rows);
         // Session protocol (bevel-4zfs): the core pushes NOTHING on connect. Every adapter (windows /
         // apps / tray / settings) is now constructed and subscribed, so START THE SESSION — the Hello
         // snapshot burst lands on a fully-wired client and can never be eaten by a too-early connect.
@@ -424,35 +470,68 @@ public partial class App : Application
         // connected stub and this is a no-op.) Fire-and-forget: the burst arrives on the transport
         // thread and the adapters marshal onto their own dispatchers.
         if (connection is ShellCore.ShellCoreClient coreSession)
-            _ = coreSession.StartSessionAsync();
+        {
+            void OnActivity(ShellCore.CoreEvent evt)
+            {
+                if (evt.Kind == ShellCore.CoreEventKind.ActivitySnapshot && evt.Operations is { } items)
+                    Dispatcher.UIThread.Post(() => shellModel.Activity.Apply(items));
+            }
+            void OnLink(object? sender, bool connected)
+            {
+                if (!connected) Dispatcher.UIThread.Post(shellModel.Activity.Disconnected);
+            }
+            coreSession.EventReceived += OnActivity;
+            coreSession.ConnectionChanged += OnLink;
+            shellModel.Activity.ShowOperation = async id => coreSession.IsConnected &&
+                (await coreSession.SendLiveAsync(new(ShellCore.CoreCommandKind.ShowOperation, ShowOperation: id))).Ok;
+            desktop.Exit += (_, _) =>
+            {
+                coreSession.EventReceived -= OnActivity;
+                coreSession.ConnectionChanged -= OnLink;
+            };
+            _ = StartCoreSessionAsync(coreSession);
+        }
+        // bevel-qf95: stagger the post-paint work. The installed-app enumeration + icon rendering
+        // (StartProgramsAsync) runs only once the window has opened — posted at Background priority
+        // so it never competes with first paint/layout. No timers or sleeps: the Opened event is the
+        // signal that the first frame is on its way.
+        taskbarWin.Opened += (_, _) =>
+            Dispatcher.UIThread.Post(shellModel.StartProgramsAsync, DispatcherPriority.Background);
+        taskbarWin.SetPlacement(settings.Current.TaskbarEdge, settings.Current.TaskbarAutoHide,
+            settings.Current.TaskbarReplaceExplorer);
         taskbarWin.Show();
         desktop.MainWindow = taskbarWin;
         Supervision.RoleHeartbeatStore.ReportReady(ShellRole.Taskbar, connection?.IsConnected ?? true);
+        // Idempotent fallback kick (ce-review bevel-qf95): if the Opened post above never fired, this
+        // ContextIdle post after ReportReady still starts the app enumeration, so ProgramsLoaded can
+        // never stay unlatched ("(Loading…)" forever). The _programsStarted guard makes the double-kick safe.
+        Dispatcher.UIThread.Post(shellModel.StartProgramsAsync, DispatcherPriority.ContextIdle);
         if (connection is not null)
             connection.ConnectionChanged += (_, c) => Supervision.RoleHeartbeatStore.ReportCore(c);
 
-        // Work-area overlap mitigation (bevel-m2.13): in the default Nudge strategy,
-        // shrink windows whose bottom edge crosses the taskbar band so they sit above it.
-        // The band comes from the taskbar window in the window manager's coordinate space
-        // (top-left global points). Feature-detection, per-window rate-limiting, and
-        // drag-suspension all live inside the engine; the poll is dormant on PALs that
-        // can't reposition. Disposed on app exit so the loop stops cleanly.
+        var displays = new Taskbar.TaskbarDisplays(taskbarWin, settings, display =>
+        {
+            var vm = ActivatorUtilities.CreateInstance<Taskbar.TaskbarViewModel>(services,
+                new Taskbar.StartMenuViewModel(shellModel));
+            try
+            {
+                var extra = new Taskbar.TaskbarWindow(rows: settings.Current.TaskbarRows, secondary: display)
+                    { Content = CreateView(vm) };
+                extra.UserResized += rows => PersistRows(settings, rows);
+                return extra;
+            }
+            catch { vm.Dispose(); throw; }
+        });
+        desktop.Exit += (_, _) => displays.Dispose();
         if (services.GetService<Bevel.Pal.Abstractions.IWindowManager>() is { } mitigationWm)
         {
-            var mitigator = new Taskbar.WorkAreaMitigator(
-                mitigationWm, settings, taskbarWin.GetWorkAreaBand);
+            var mitigator = new Taskbar.WorkAreaMitigator(mitigationWm, settings, displays.Reservations);
             mitigator.Start();
-            // A resolution/arrangement change re-anchors the bar and refreshes the band but
-            // moves no window, so kick an immediate re-nudge instead of waiting on the poll.
-            taskbarWin.WorkAreaChanged += mitigator.RequestMitigation;
+            displays.Changed += mitigator.RequestMitigation;
             desktop.Exit += (_, _) => mitigator.Dispose();
         }
     }
 
-    /// <summary>Filer surface: the initial file-manager window (opened at the user's home) plus
-    /// the Ctrl+N new-window wiring. Built via the shared factory so the SAME object graph the
-    /// modules register drives the running app (VfsRoot with file + computer providers, settings,
-    /// file operations).</summary>
     /// <summary>Opens a Bevel Filer window at <paramref name="path"/>. In the single-process shell the
     /// filer surface lives in THIS process, so open in-process; in a split launch the taskbar has no
     /// filer surface, so spawn the file manager as its own --role=filer process (correct window +
@@ -462,7 +541,52 @@ public partial class App : Application
         if (Role is ShellRole.Filer)
             services.GetRequiredService<FileManagerWindowFactory>().Create(path);
         else
-            Program.SpawnFiler(path.Value);
+            SpawnFilerSupervised(services, path.Value);
+    }
+
+    /// <summary>Spawns a Filer through the SUPERVISED launcher path, off the UI thread (bevel-hsvx).
+    ///
+    /// <para>Why not <see cref="Program.SpawnFiler"/> directly, which is what this used to call: that is
+    /// the unsupervised dev fallback — a bare <c>Process.Start</c>. A Filer spawned that way is not
+    /// respawned if it crashes, not torn down on Quit, and not restarted by RestartAll, so it keeps
+    /// running the OLD binary after an update. It also never claims the pre-warmed <c>--park</c> window,
+    /// so the commonest "open a folder" click paid a full process cold start while the handoff
+    /// bevel-t48y built sat unused — the automation path (<see cref="SpawningShellSurface"/>) was the
+    /// only caller going through the launcher.</para>
+    ///
+    /// <para>Why <see cref="Task.Run"/> is NOT optional here. <c>LauncherControl.TrySendPayload</c> ends
+    /// in <c>.GetAwaiter().GetResult()</c> on a 3s-budgeted round trip; its own internal
+    /// <c>Task.Run</c> only detaches the SynchronizationContext to avoid a deadlock, it does not make the
+    /// call non-blocking for the CALLER. Every caller here is a Start-menu click handler on the UI
+    /// thread, so calling <c>Spawn</c> inline would trade a cold start for a UI freeze of up to three
+    /// seconds whenever the control socket is stale — a worse bug than the one being fixed.</para>
+    ///
+    /// <para>The chain never throws (<c>TrySendPayload</c> and <c>SpawnFiler</c> both swallow and
+    /// degrade), and <see cref="LauncherFilerSpawner"/> falls back to the in-process spawner on a NACK,
+    /// so an open can never silently die; the catch is belt-and-braces against an unobserved task
+    /// exception if that ever stops being true.</para></summary>
+    internal static void SpawnFilerSupervised(IServiceProvider services, string path, bool search = false, string? selectPath = null)
+    {
+        var spawner = services.GetService<IFilerSpawner>() ?? new ProcessFilerSpawner();
+        _ = Task.Run(() =>
+        {
+            try { spawner.Spawn(path, selectPath: selectPath, search: search); }
+            catch (Exception ex) { Console.Error.WriteLine($"[App] filer spawn failed: {ex.Message}"); }
+        });
+    }
+
+    /// <summary>Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
+    /// Filer — the parent folder opens with the bundle selected, i.e. a reveal, not a plain open.
+    /// Goes through the supervised spawn path (a spawn with <c>selectPath</c>, same as the automation
+    /// seam's reveal), off the UI thread like every other filer spawn.</summary>
+    private static void RevealInFiler(IServiceProvider services, string path)
+    {
+        // Only a rooted path can be revealed — a relative or blank one would open a filer at a
+        // meaningless parent. Normalize first so the parent and the selection share one form.
+        if (string.IsNullOrWhiteSpace(path) || !System.IO.Path.IsPathRooted(path)) return;
+        var full = System.IO.Path.GetFullPath(path);
+        var parent = System.IO.Path.GetDirectoryName(full) ?? System.IO.Path.GetPathRoot(full) ?? "/";
+        SpawnFilerSupervised(services, parent, selectPath: full);
     }
 
     /// <summary>Start ▸ Search → "For Files or Folders": open a Bevel Filer at Home already in Find
@@ -474,9 +598,13 @@ public partial class App : Application
         if (Role is ShellRole.Filer)
             services.GetRequiredService<FileManagerWindowFactory>().Create(new VfsPath("file", home)).BeginSearch();
         else
-            Program.SpawnFiler(home, search: true);
+            SpawnFilerSupervised(services, home, search: true);
     }
 
+    /// <summary>Filer surface: the initial file-manager window (opened at the user's home) plus
+    /// the Ctrl+N new-window wiring. Built via the shared factory so the SAME object graph the
+    /// modules register drives the running app (VfsRoot with file + computer providers, settings,
+    /// file operations).</summary>
     private static void CreateFilerSurface(
         IServiceProvider services, IClassicDesktopStyleApplicationLifetime desktop)
     {
@@ -507,7 +635,7 @@ public partial class App : Application
             .FirstOrDefault(a => a.StartsWith("--open-path=", StringComparison.OrdinalIgnoreCase));
         var startPath = !string.IsNullOrEmpty(openArg)
             ? new VfsPath("file", openArg.Substring("--open-path=".Length))
-            : new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+            : VfsPath.Home;
         var fm = factory.Create(startPath, show: !parked);
         if (parked)
             services.GetRequiredService<ParkedFilerWindowHost>().SetWindow(fm);
@@ -537,9 +665,7 @@ public partial class App : Application
         // It instead raises this static event with the directory the new window should
         // open at (its current directory); every window's request is served by the same
         // factory, reusing the shared VfsRoot/SettingsService with fresh per-window
-        // navigation/undo state. (Cross-process Ctrl+N — spawning a new filer PROCESS — is
-        // wired in the supervision phase; in-process spawning stays correct within the filer
-        // process.) New Tab (Ctrl+T) is out of scope.
+        // navigation/undo state.
         FileManagerWindow.NewWindowRequested += path => factory.Create(path);
         // No Filer heartbeat writes (bevel-t48y, supervisor-only liveness): N filer instances would
         // clobber the single ShellRole.Filer slot in RoleHeartbeatStore — the FilerSupervisor reads

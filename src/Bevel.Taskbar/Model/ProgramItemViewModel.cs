@@ -2,6 +2,7 @@ using System.Windows.Input;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Bevel.Pal.Abstractions;
+using Bevel.UI;
 
 namespace Bevel.Taskbar;
 
@@ -26,6 +27,7 @@ public sealed class ProgramItemViewModel : ObservableObject
         DisplayName = app.DisplayName;
         SubLabel = app.Subtitle;
         _appId = app.AppId;
+        WindowAppId = app.WindowAppId;
         _iconPath = app.IconPath;
         _appEnv = appEnv;
         _icons = icons;
@@ -35,8 +37,16 @@ public sealed class ProgramItemViewModel : ObservableObject
     /// <summary>Stable identity for reconciliation — the app's bundle id (e.g. com.apple.Safari),
     /// which survives a rename or a moved bundle, unlike <see cref="DisplayName"/> or the icon path.</summary>
     public string AppId => _appId;
+    internal string? WindowAppId { get; }
+    private string? _catalogKey;
+    internal string CatalogKey => _catalogKey ??= Bevel.Core.TaskbarLaunchKeys.Catalog(AppId);
 
     public string DisplayName { get; }
+
+    /// <summary>bevel-be86: the backing <see cref="InstalledApp.IconPath"/> (the .app bundle path on
+    /// macOS), exposed so a pinned app with no window can resolve its taskbar icon from the
+    /// installed-apps list.</summary>
+    internal string? IconPath => _iconPath;
 
     /// <summary>Optional short category label (e.g. "Developer Tools") shown as a grey second line under
     /// the name in the Luna Start menu's featured column. Null/empty for apps that declare no category.</summary>

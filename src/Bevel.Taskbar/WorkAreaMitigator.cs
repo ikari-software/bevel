@@ -4,9 +4,14 @@ using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
 
+public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge);
+
+
 /// <summary>
-/// Work-area overlap mitigation engine (U12, Nudge strategy). Shrinks windows whose bottom
-/// edge crosses into the taskbar band so they sit above it, via IWindowManager.RepositionAsync.
+/// Work-area overlap mitigation engine (U12, Nudge strategy). Shrinks ZOOMED and TILED windows whose
+/// bottom edge crosses into the taskbar band so they sit above it, via IWindowManager.RepositionAsync.
+/// Any other overlap is the user's business and left alone (<see cref="IsZoomShaped"/>, bevel-u6ue),
+/// and every correction is compare-and-set against the frame it was computed from (bevel-tm1n).
 ///
 /// <para><b>This is a mitigation, not a reservation — by platform necessity.</b> macOS has no public
 /// API to reserve screen work area (no <c>_NET_WM_STRUT</c> equivalent): <c>NSScreen.visibleFrame</c>
@@ -71,7 +76,7 @@ public sealed class WorkAreaMitigator : IDisposable
 
     private readonly IWindowManager _windowManager;
     private readonly ISettingsService _settings;
-    private readonly Func<PalRect?> _taskbarBand;
+    private readonly Func<IReadOnlyList<TaskbarReservation>> _reservations;
     private readonly TimeProvider _time;
     private readonly TimeSpan _rateLimit = TimeSpan.FromSeconds(2);
     // The last correction we attempted per window: the offending frame we saw (Source) and when.
@@ -86,7 +91,6 @@ public sealed class WorkAreaMitigator : IDisposable
     private readonly object _gate = new();
     private CancellationTokenSource? _settleCts;
     private CancellationTokenSource? _pollCts;
-    private Task? _pollTask;
     private bool _started;
     private bool _disposed;
 
@@ -96,13 +100,47 @@ public sealed class WorkAreaMitigator : IDisposable
     /// so display reconfigurations are picked up live.</param>
     /// <param name="timeProvider">Clock for rate-limiting; defaults to the system clock.
     /// Injectable so tests can advance time deterministically.</param>
+    /// <param name="zoomArea">The area a zoom or tile fills on the bar's display
+    /// (<see cref="TaskbarGeometry.ZoomArea"/>); only windows shaped like it are corrected.</param>
     public WorkAreaMitigator(IWindowManager windowManager, ISettingsService settings,
-        Func<PalRect?> taskbarBand, TimeProvider? timeProvider = null)
+        Func<PalRect?> taskbarBand, Func<PalRect?> zoomArea, TimeProvider? timeProvider = null)
+        : this(windowManager, settings, () =>
+            taskbarBand() is { } band && zoomArea() is { } area
+                ? [new TaskbarReservation(band, area, TaskbarEdge.Bottom)] : [], timeProvider) { }
+
+    public WorkAreaMitigator(IWindowManager windowManager, ISettingsService settings,
+        Func<IReadOnlyList<TaskbarReservation>> reservations, TimeProvider? timeProvider = null)
     {
+        _reservations = reservations;
         _windowManager = windowManager;
+        // Read geometry from the core's projection where there IS one (bevel-ougs). This engine runs a
+        // 3s safety poll AND a pass 100ms after every window open/change/focus event AND a verify pass
+        // after every correction; in the split shell each of those was a JSON round-trip to the core
+        // and a fresh CG + AX enumeration in the Swift helper — the process that must also answer the
+        // next Activate. It only ever reads bounds and flags, never icons, and it is driven by the very
+        // deltas that build the projection, so the projection is the right source for it. A PAL that is
+        // itself the window source doesn't implement the interface and we use the ordinary enumerate.
+        _projected = windowManager as IProjectedWindowSource;
         _settings = settings;
-        _taskbarBand = taskbarBand;
         _time = timeProvider ?? TimeProvider.System;
+    }
+
+    private readonly IProjectedWindowSource? _projected;
+
+    /// <summary>Count of window enumerations this engine has issued, split by source. Lets a test
+    /// assert that the mitigator stops driving helper passes without reaching into the transport.</summary>
+    internal int ProjectedEnumerations { get; private set; }
+    internal int DirectEnumerations { get; private set; }
+
+    private async ValueTask<IReadOnlyList<ForeignWindow>> ReadWindowsAsync(CancellationToken ct)
+    {
+        if (_projected is not null)
+        {
+            ProjectedEnumerations++;
+            return await _projected.EnumerateProjectedAsync(ct).ConfigureAwait(false);
+        }
+        DirectEnumerations++;
+        return await _windowManager.EnumerateAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>Subscribes to window activity and starts the safety poll. Idempotent.</summary>
@@ -119,7 +157,7 @@ public sealed class WorkAreaMitigator : IDisposable
             _windowManager.WindowChanged += OnActivity;
             _windowManager.ForegroundChanged += OnActivity;
             _pollCts = new CancellationTokenSource();
-            _pollTask = SafetyPollAsync(_pollCts.Token);
+            _ = SafetyPollAsync(_pollCts.Token);
         }
     }
 
@@ -195,9 +233,11 @@ public sealed class WorkAreaMitigator : IDisposable
     /// </summary>
     internal async Task<int> MitigateOnceAsync(CancellationToken ct = default)
     {
-        if (_taskbarBand() is not { } band) return 0;
+        var bars = _reservations();
+        if (bars.Count == 0) return 0;
+        var areas = bars.Select(r => r.Zoom).ToArray();
 
-        var windows = await _windowManager.EnumerateAsync(ct);
+        var windows = await ReadWindowsAsync(ct);
         var live = new HashSet<string>(windows.Count);
         var repositioned = 0;
 
@@ -206,7 +246,8 @@ public sealed class WorkAreaMitigator : IDisposable
             var id = w.Id.Value;
             live.Add(id);
 
-            if (w.IsMinimized || !Overlaps(w.Bounds, band))
+            var (band, zoomArea, edge) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
+            if (!IsCandidate(w) || !IsZoomShaped(w.Bounds, zoomArea) || !Overlaps(w.Bounds, band))
             {
                 // Clear of the band (or gone from view): whatever we last attempted for this window
                 // took, so it can be corrected again immediately next time it crosses in — a
@@ -218,12 +259,32 @@ public sealed class WorkAreaMitigator : IDisposable
             if (IsRepositionFight(id, w.Bounds)) continue;
 
             // Shrink the window so its bottom edge sits on the band's top edge.
-            var newHeight = band.Y - w.Bounds.Y;
-            if (newHeight < MinUsableHeight) continue; // never squash a window into unusability
+            var corrected = TaskbarPlacement.Exclude(w.Bounds, band, edge);
+            if (corrected.Height < MinUsableHeight || corrected.Width < 1 || corrected == w.Bounds) continue; // never squash a window into unusability
 
-            await _windowManager.RepositionAsync(w.Id, w.Bounds with { Height = newHeight }, ct);
+            // Record the attempt BEFORE the await, and keep going on failure (bevel-v9vr). One
+            // window's reposition must not end the pass: the reposition RPC throws for windows AX
+            // cannot address at all — the core surfaces a helper rejection as Ok=false, which
+            // ShellCoreWindowManager.Send turns into an InvalidOperationException — and an uncaught
+            // throw here skipped every window later in the enumeration. Worse, it latched: the
+            // thrower never reached the line below, so the back-off never applied and the next pass
+            // died at the same window, silently, behind the caller's empty catch.
             _attempts[id] = new Attempt(w.Bounds, _time.GetUtcNow().UtcDateTime);
-            repositioned++;
+            try
+            {
+                // Compare-and-set (bevel-tm1n): the target's x/y/width come from this snapshot, which can be
+                // stale (a pre-warmed Filer is built hidden across the band, then shown centred). Passing
+                // the snapshot's frame makes the move land only if the window is still there.
+                await _windowManager.RepositionAsync(w.Id, corrected, w.Bounds, ct);
+                repositioned++;
+            }
+            catch (OperationCanceledException) { throw; }  // our own cancellation — end the pass
+            catch (Exception ex)
+            {
+                // Per-window and non-fatal. The attempt is already recorded, so an unreachable
+                // window costs one try per rate-limit window rather than one per pass.
+                Console.Error.WriteLine($"[workarea] reposition failed for {id}: {ex.Message}");
+            }
         }
 
         Prune(live);
@@ -236,6 +297,49 @@ public sealed class WorkAreaMitigator : IDisposable
         if (_attempts.Count > live.Count)
             foreach (var stale in _attempts.Keys.Where(k => !live.Contains(k)).ToList())
                 _attempts.TryRemove(stale, out _);
+    }
+
+    /// <summary>
+    /// Whether this window is eligible for nudging at all, independent of geometry (bevel-ex8n).
+    /// Overlap alone is not evidence that a window is in the bar's way:
+    /// <list type="bullet">
+    ///   <item><b>Minimized</b> — off-screen; its last frame is stale.</item>
+    ///   <item><b>Fullscreen</b> — a native-fullscreen window's rect IS the display, so it always
+    ///   "overlaps" the band, yet it lives on its own Space where the bar is not even drawn. There
+    ///   is nothing to mitigate, and shrinking it only mangles the user's window. (Option-zoom /
+    ///   maximize stays on the user Space and is still corrected — that is the feature.)</item>
+    ///   <item><b>On another Space</b> — enumeration uses CGWindowList <c>.optionAll</c>, so windows
+    ///   parked on Spaces no display is showing are listed with their last-known rect. Their overlap
+    ///   is an artefact of where they were, and AX cannot address them anyway.</item>
+    /// </list>
+    /// Both new flags are conservative at the source: unknown never claims fullscreen or other-Space,
+    /// so a missing SkyLight symbol or an AX-less app degrades to exactly today's behaviour.
+    /// </summary>
+    private static bool IsCandidate(ForeignWindow w)
+        => !w.IsMinimized && !w.IsFullscreen && !w.IsOnOtherSpace;
+
+    /// <summary>Slack per edge for <see cref="IsZoomShaped"/>: Sequoia+ tiling can inset tiled windows by
+    /// a margin, and apps round their frames.</summary>
+    internal const int ZoomShapeTolerance = 12;
+
+    /// <summary>
+    /// bevel-u6ue: whether <paramref name="w"/> has the footprint of a zoom or a macOS tile, the only
+    /// windows this engine exists for. The footprint is purely vertical: the top sits just under the
+    /// menu bar (the top of <paramref name="zoomArea"/>), or at the middle of the zoom area for bottom
+    /// halves and quarters, AND the bottom reaches the screen's bottom edge, which is where an
+    /// un-mitigated zoom ends up because macOS doesn't know the taskbar is there. Width and x don't
+    /// matter: apps zoom to content-fitting widths (Finder, Safari, TextEdit), and tiles come in every
+    /// proportion.
+    ///
+    /// Acting on ANY overlap made the engine erratic: it shrank windows the user dragged partly under
+    /// the bar on purpose, and windows still opening (a pre-warmed Filer, built hidden across the band,
+    /// was snapped to 1920 wide). Neither spans the zoom height from one of those tops.
+    /// </summary>
+    internal static bool IsZoomShaped(PalRect w, PalRect zoomArea)
+    {
+        static bool Near(int a, int b) => Math.Abs(a - b) <= ZoomShapeTolerance;
+        var top = Near(w.Y, zoomArea.Y) || Near(w.Y, zoomArea.Y + zoomArea.Height / 2);
+        return top && Near(w.Y + w.Height, zoomArea.Y + zoomArea.Height);
     }
 
     private static bool Overlaps(PalRect w, PalRect band)

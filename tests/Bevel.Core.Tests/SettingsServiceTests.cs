@@ -1,4 +1,3 @@
-using Bevel.Core;
 using Xunit;
 
 namespace Bevel.Core.Tests;
@@ -24,18 +23,36 @@ public sealed class SettingsServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task Concurrent_pin_reorder_rejects_stale_patch_without_losing_new_pins()
+    {
+        using var store = new SettingsService(_dir);
+        await store.LoadAsync();
+        await store.UpdateAsync(s => s.TaskbarPinnedApps = ["com.a", "com.b"]);
+        string before = store.SnapshotJson();
+        var copy = store.Current.Clone();
+        copy.TaskbarPinnedApps = ["com.b", "com.a"];
+        copy.TaskbarAnchorPins = true;
+        var patch = SettingsService.ComputeMergePatch(before,
+            SettingsService.SerializeBlob(copy, new Dictionary<string, ThemeOverrides>()));
+        await store.UpdateAsync(s => s.TaskbarPinnedApps = ["com.a", "com.new", "com.b"]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyPatchJsonAsync(patch));
+        Assert.False(store.Current.TaskbarAnchorPins);
+        Assert.Equal(["com.a", "com.new", "com.b"], store.Current.TaskbarPinnedApps);
+    }
+
+    [Fact]
     public async Task Theme_overrides_round_trip_under_their_theme_key()
     {
         var service = new SettingsService(_dir);
         await service.LoadAsync();
-        await service.UpdateThemeOverridesAsync("win2000", o => o.CrispBevels = true);
+        await service.UpdateThemeOverridesAsync(ThemeIds.Industrial1999, o => o.CrispBevels = true);
 
         var reloaded = new SettingsService(_dir);
         await reloaded.LoadAsync();
 
-        Assert.True(reloaded.ThemeOverridesFor("win2000").CrispBevels);
-        Assert.Null(reloaded.ThemeOverridesFor("luna").CrispBevels); // other themes untouched
-        Assert.Contains("\"theme:win2000\"", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
+        Assert.True(reloaded.ThemeOverridesFor(ThemeIds.Industrial1999).CrispBevels);
+        Assert.Null(reloaded.ThemeOverridesFor(ThemeIds.Blue2001).CrispBevels); // other themes untouched
+        Assert.Contains($"\"theme:{ThemeIds.Industrial1999}\"", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
     }
 
     [Fact]
@@ -43,13 +60,13 @@ public sealed class SettingsServiceTests : IDisposable
     {
         var service = new SettingsService(_dir);
         await service.LoadAsync();
-        await service.UpdateThemeOverridesAsync("win2000", o => o.CrispBevels = true);
-        await service.UpdateThemeOverridesAsync("win2000", o => o.CrispBevels = null);
+        await service.UpdateThemeOverridesAsync(ThemeIds.Industrial1999, o => o.CrispBevels = true);
+        await service.UpdateThemeOverridesAsync(ThemeIds.Industrial1999, o => o.CrispBevels = null);
 
         var reloaded = new SettingsService(_dir);
         await reloaded.LoadAsync();
 
-        Assert.Null(reloaded.ThemeOverridesFor("win2000").CrispBevels);
+        Assert.Null(reloaded.ThemeOverridesFor(ThemeIds.Industrial1999).CrispBevels);
     }
 
     [Fact]
@@ -83,6 +100,26 @@ public sealed class SettingsServiceTests : IDisposable
         await service.SaveAsync();
 
         Assert.Contains("futureKnob", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
+    }
+
+    [Fact]
+    public async Task FilerFolderViews_round_trips_and_is_pruned_when_empty(/* bevel-ze3o */)
+    {
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        Assert.Empty(service.Current.FilerFolderViews);   // default: nothing recorded
+
+        var entries = new[] { "Details|Size|D|/Users/x/Documents", "List|Name|A|/Users/x/Downloads" };
+        await service.UpdateAsync(s => s.FilerFolderViews = entries);
+
+        var s2 = new SettingsService(_dir);
+        await s2.LoadAsync();
+        Assert.Equal(entries, s2.Current.FilerFolderViews);
+        Assert.Contains("\"filerFolderViews\"", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
+
+        // Pruned when emptied again (the blob must not keep a stale empty array).
+        await s2.UpdateAsync(s => s.FilerFolderViews = Array.Empty<string>());
+        Assert.DoesNotContain("filerFolderViews", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
     }
 
     [Fact]
@@ -275,5 +312,280 @@ public sealed class SettingsServiceTests : IDisposable
         await reloaded.LoadAsync();
 
         Assert.Equal(TaskbarReclickMinimize.Never, reloaded.Current.TaskbarReclickMinimize);
+    }
+
+
+    // ── Taskbar preview size (bevel-mzcg) ───────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Taskbar_preview_size_survives_a_save_load_cycle()
+    {
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.UpdateAsync(s => { s.TaskbarPreviewWidth = 320; s.TaskbarPreviewHeight = 200; });
+
+        using var reloaded = new SettingsService(_dir);
+        await reloaded.LoadAsync();
+
+        Assert.Equal(320, reloaded.Current.TaskbarPreviewWidth);
+        Assert.Equal(200, reloaded.Current.TaskbarPreviewHeight);
+    }
+
+    [Theory]
+    [InlineData("""{"taskbarPreviewWidth":320.5,"taskbarPreviewHeight":200}""", 248, 200)]
+    [InlineData("""{"taskbarPreviewWidth":320,"taskbarPreviewHeight":2147483648}""", 320, 168)]
+    public void Invalid_preview_number_defaults_only_that_dimension(string blob, int width, int height)
+    {
+        Assert.True(SettingsService.TryProjectBlob(blob, out var settings, out _));
+        Assert.Equal(width, settings.TaskbarPreviewWidth);
+        Assert.Equal(height, settings.TaskbarPreviewHeight);
+    }
+
+    [Fact]
+    public void Default_taskbar_preview_size_stays_out_of_the_blob()
+        => Assert.DoesNotContain("taskbarPreview",
+            SettingsService.SerializeBlob(new BevelSettings(), new Dictionary<string, ThemeOverrides>()));
+
+    /// <summary>The class of bug behind bevel-mzcg: a <see cref="BevelSettings"/> property that SerializeRaw /
+    /// ApplyRaw never learned about still live-applies, so it looks fine, and silently resets on the next load.
+    /// Every settable property must survive the blob round trip (the path both a reload and a peer's
+    /// snapshot take) with a non-default value. A new setting that needs a validated value gets an entry in
+    /// <see cref="ValidNonDefaults"/>; one that is not persisted at all fails here by name.</summary>
+    [Fact]
+    public void Every_setting_survives_the_blob_round_trip()
+    {
+        var changed = new BevelSettings();
+        foreach (var p in RoundTripProperties())
+            p.SetValue(changed, NonDefault(p, p.GetValue(changed)));
+
+        var back = SettingsService.ProjectBlob(
+            SettingsService.SerializeBlob(changed, new Dictionary<string, ThemeOverrides>())).Settings;
+
+        var lost = RoundTripProperties()
+            .Where(p => !SameValue(p.GetValue(changed), p.GetValue(back)))
+            .Select(p => p.Name)
+            .ToList();
+        Assert.True(lost.Count == 0, "not persisted: " + string.Join(", ", lost));
+    }
+
+    /// <summary>Values the load path validates, so an arbitrary string would be dropped on purpose.</summary>
+    private static readonly Dictionary<string, object> ValidNonDefaults = new()
+    {
+        [nameof(BevelSettings.ThemeId)] = ThemeIds.Pastel,
+        [nameof(BevelSettings.FilerBar)] = "Folders",
+        [nameof(BevelSettings.TaskbarTrayPolicies)] = new[] { "org.example.tray=Priority" },
+        [nameof(BevelSettings.TaskbarLaunchSlots)] = new[] { TaskbarLaunchKeys.Catalog(@"C:\Tools\Profile.lnk") },
+        [nameof(BevelSettings.TaskbarPinnedApps)] = new[] { "com.apple.Safari" },   // a bundle id, never a path
+    };
+
+    // TaskbarComponents / TaskbarComponentsVersion are a migration-gated pair with their own suite
+    // (TaskbarComponentsMigrationTests): the version marker decides whether the list is read at all.
+    private static IEnumerable<System.Reflection.PropertyInfo> RoundTripProperties()
+        => typeof(BevelSettings)
+            .GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+            .Where(p => p.CanRead && p.CanWrite && p.GetIndexParameters().Length == 0)
+            .Where(p => p.Name is not (nameof(BevelSettings.TaskbarComponents) or nameof(BevelSettings.TaskbarComponentsVersion)));
+
+    private static object NonDefault(System.Reflection.PropertyInfo p, object? current)
+    {
+        if (ValidNonDefaults.TryGetValue(p.Name, out var valid)) return valid;
+        return current switch
+        {
+            bool b => !b,
+            int i => i + 1,
+            Enum e => Enum.GetValues(e.GetType()).Cast<object>().First(v => !v.Equals(e)),
+            string[] => new[] { "/tmp/bevel-" + p.Name },
+            string => "x-" + p.Name,
+            _ => throw new InvalidOperationException(
+                $"{p.Name}: no non-default value for {p.PropertyType.Name}; add one to ValidNonDefaults"),
+        };
+    }
+
+    private static bool SameValue(object? a, object? b)
+        => a is string[] x && b is string[] y ? x.SequenceEqual(y) : Equals(a, b);
+
+    // ── Pinned taskbar apps (bevel-be86) ────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task TaskbarPinnedApps_round_trips_and_is_pruned_when_empty(/* bevel-be86 */)
+    {
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        Assert.Empty(service.Current.TaskbarPinnedApps);   // default: nothing pinned
+
+        var pins = new[] { "com.apple.Safari", "com.google.Chrome" };
+        await service.UpdateAsync(s => s.TaskbarPinnedApps = pins);
+
+        var reloaded = new SettingsService(_dir);
+        await reloaded.LoadAsync();
+        Assert.Equal(pins, reloaded.Current.TaskbarPinnedApps);
+        Assert.Contains("\"taskbarPinnedApps\"", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
+
+        // Pruned when emptied again (the blob must not keep a stale empty array).
+        await reloaded.UpdateAsync(s => s.TaskbarPinnedApps = Array.Empty<string>());
+        Assert.DoesNotContain("taskbarPinnedApps", await File.ReadAllTextAsync(Path.Combine(_dir, "settings.json")));
+    }
+
+    [Fact]
+    public void TaskbarPinnedApps_flows_through_the_peer_snapshot_and_patch_paths(/* bevel-be86 */)
+    {
+        // The core owns settings.db; peers only ever see the blob over shell-core IPC and apply
+        // changed-keys patches, so serialize → project / merge-patch IS the pin mechanism there.
+        var blob = SettingsService.SerializeBlob(
+            new BevelSettings { TaskbarPinnedApps = new[] { "com.apple.Safari" } },
+            new Dictionary<string, ThemeOverrides>());
+
+        Assert.Contains("taskbarPinnedApps", blob);
+        Assert.Equal(new[] { "com.apple.Safari" },
+            SettingsService.ProjectBlob(blob).Settings.TaskbarPinnedApps);
+
+        // A merge patch carrying the key projects too (and a JSON-null patch prunes it back to default).
+        var patched = SettingsService.ProjectBlob("""{ "taskbarPinnedApps": ["com.google.Chrome"] }""");
+        Assert.Equal(new[] { "com.google.Chrome" }, patched.Settings.TaskbarPinnedApps);
+        Assert.Empty(SettingsService.ProjectBlob("""{ "taskbarPinnedApps": null }""").Settings.TaskbarPinnedApps);
+    }
+
+    [Fact]
+    public void TaskbarPinnedApps_CopyFrom_deep_copies_the_array(/* bevel-be86 */)
+    {
+        // The Properties dialog reverts via CopyFrom — the clone must not alias the source's list.
+        var src = new BevelSettings { TaskbarPinnedApps = new[] { "com.apple.Safari" } };
+        var copy = src.Clone();
+        Assert.Equal(src.TaskbarPinnedApps, copy.TaskbarPinnedApps);
+
+        copy.TaskbarPinnedApps[0] = "mutated";
+        Assert.Equal("com.apple.Safari", src.TaskbarPinnedApps[0]);
+    }
+
+    // ── bevel-be86 review fixes ────────────────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task String_array_with_a_wrong_typed_element_loads_without_throwing()
+    {
+        // A single wrong-typed element must not throw a JsonException out of LoadAsync (boot crash /
+        // dead receive loop) — the bad element is dropped per-element and the rest survive.
+        Directory.CreateDirectory(_dir);
+        await File.WriteAllTextAsync(Path.Combine(_dir, "settings.json"),
+            """{ "taskbarPinnedApps": [42], "filerFavorites": ["a", 5] }""");
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();   // must not throw
+        Assert.Empty(service.Current.TaskbarPinnedApps);   // 42 dropped
+        Assert.Equal(new[] { "a" }, service.Current.FilerFavorites);   // only the 5 dropped
+    }
+
+    [Fact]
+    public void ProjectBlob_drops_wrong_typed_array_elements_without_throwing()
+    {
+        // The remote-peer projection path (core snapshot → typed model) is the same pipeline.
+        var (settings, _) = SettingsService.ProjectBlob(
+            """{ "taskbarPinnedApps": ["com.ok", 5, true, null] }""");
+        Assert.Equal(new[] { "com.ok" }, settings.TaskbarPinnedApps);
+    }
+
+    [Fact]
+    public void TaskbarPinnedApps_rejects_path_shaped_keys_and_strips_the_app_prefix_at_load()
+    {
+        // Launch-sink invariant (bevel-318a): a pin key is a bundle id, never a path. Path-shaped
+        // entries are dropped at the load boundary; a leading "app:" prefix is stripped when keying.
+        var (settings, _) = SettingsService.ProjectBlob("""
+            { "taskbarPinnedApps": [
+                "/Applications/Evil.app", "~/evil", "C:\\evil", "rel/evil", "evil.app", "..",
+                "app:com.prefixed", "com.valid", "has space", "", "com.apple.Safari" ] }
+            """);
+        Assert.Equal(new[] { "com.prefixed", "com.valid", "com.apple.Safari" }, settings.TaskbarPinnedApps);
+    }
+
+    [Fact]
+    public void TaskbarPinnedApps_is_capped_at_128_entries_and_512_chars_per_key()
+    {
+        var entries = Enumerable.Range(0, 200).Select(i => $"\"com.app{i:D3}\"")
+            .Append("\"" + new string('x', 600) + "\"");   // over-length → dropped
+        var blob = "{ \"taskbarPinnedApps\": [" + string.Join(",", entries) + "] }";
+        var (settings, _) = SettingsService.ProjectBlob(blob);
+        Assert.Equal(TaskbarPins.MaxCount, settings.TaskbarPinnedApps.Length);
+        Assert.Equal("com.app000", settings.TaskbarPinnedApps[0]);
+        Assert.Equal("com.app127", settings.TaskbarPinnedApps[^1]);
+        Assert.All(settings.TaskbarPinnedApps, p => Assert.True(p.Length <= TaskbarPins.MaxIdLength));
+    }
+
+    // ── Attention animation / duration (bevel-qb19) ────────────────────────────────────────────
+
+    [Fact]
+    public void Attention_settings_default_to_pulse_bounded_and_stay_out_of_the_blob()
+    {
+        var blob = SettingsService.SerializeBlob(new BevelSettings(), new Dictionary<string, ThemeOverrides>());
+
+        Assert.DoesNotContain("taskbarAttentionAnimation", blob);
+        Assert.DoesNotContain("taskbarAttentionDuration", blob);
+        var s = SettingsService.ProjectBlob(blob).Settings;
+        Assert.Equal(TaskbarAttentionAnimation.Pulse, s.TaskbarAttentionAnimation);
+        Assert.Equal(TaskbarAttentionDuration.Bounded, s.TaskbarAttentionDuration);
+    }
+
+    [Theory]
+    [InlineData(TaskbarAttentionAnimation.Pulse, TaskbarAttentionDuration.Bounded)]
+    [InlineData(TaskbarAttentionAnimation.Pulse, TaskbarAttentionDuration.UntilActivated)]
+    [InlineData(TaskbarAttentionAnimation.Sweep, TaskbarAttentionDuration.Bounded)]
+    [InlineData(TaskbarAttentionAnimation.Sweep, TaskbarAttentionDuration.UntilActivated)]
+    [InlineData(TaskbarAttentionAnimation.TintOnly, TaskbarAttentionDuration.Bounded)]
+    [InlineData(TaskbarAttentionAnimation.TintOnly, TaskbarAttentionDuration.UntilActivated)]
+    [InlineData(TaskbarAttentionAnimation.Off, TaskbarAttentionDuration.Bounded)]
+    [InlineData(TaskbarAttentionAnimation.Off, TaskbarAttentionDuration.UntilActivated)]
+    public void Attention_settings_round_trip_all_combinations_through_the_peer_blob(
+        TaskbarAttentionAnimation animation, TaskbarAttentionDuration duration)
+    {
+        var blob = SettingsService.SerializeBlob(
+            new BevelSettings { TaskbarAttentionAnimation = animation, TaskbarAttentionDuration = duration },
+            new Dictionary<string, ThemeOverrides>());
+
+        // Non-default values are serialized; default-valued keys are pruned (like every other knob).
+        if (animation != TaskbarAttentionAnimation.Pulse)
+            Assert.Contains("taskbarAttentionAnimation", blob);
+        if (duration != TaskbarAttentionDuration.Bounded)
+            Assert.Contains("taskbarAttentionDuration", blob);
+        var s = SettingsService.ProjectBlob(blob).Settings;
+        Assert.Equal(animation, s.TaskbarAttentionAnimation);
+        Assert.Equal(duration, s.TaskbarAttentionDuration);
+    }
+
+    [Fact]
+    public void Unparseable_attention_values_fall_back_to_pulse_bounded()
+    {
+        var s = SettingsService.ProjectBlob(
+            """{ "taskbarAttentionAnimation": "Disco", "taskbarAttentionDuration": "Forever" }""").Settings;
+
+        Assert.Equal(TaskbarAttentionAnimation.Pulse, s.TaskbarAttentionAnimation);
+        Assert.Equal(TaskbarAttentionDuration.Bounded, s.TaskbarAttentionDuration);
+    }
+
+    [Fact]
+    public void Numeric_out_of_range_attention_values_fall_back_to_pulse_bounded()
+    {
+        // bevel-qb19 review: Enum.TryParse accepts bare numerics, so "99" would stick as an
+        // undefined enum member (SelectedIndex 99 must not happen) — Enum.IsDefined rejects it.
+        var s = SettingsService.ProjectBlob(
+            """{ "taskbarAttentionAnimation": "99", "taskbarAttentionDuration": "7" }""").Settings;
+
+        Assert.Equal(TaskbarAttentionAnimation.Pulse, s.TaskbarAttentionAnimation);
+        Assert.Equal(TaskbarAttentionDuration.Bounded, s.TaskbarAttentionDuration);
+    }
+
+    [Fact]
+    public async Task Attention_settings_survive_a_save_load_cycle()
+    {
+        var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await service.UpdateAsync(s =>
+        {
+            s.TaskbarAttentionAnimation = TaskbarAttentionAnimation.Sweep;
+            s.TaskbarAttentionDuration = TaskbarAttentionDuration.UntilActivated;
+        });
+
+        var reloaded = new SettingsService(_dir);
+        await reloaded.LoadAsync();
+
+        Assert.Equal(TaskbarAttentionAnimation.Sweep, reloaded.Current.TaskbarAttentionAnimation);
+        Assert.Equal(TaskbarAttentionDuration.UntilActivated, reloaded.Current.TaskbarAttentionDuration);
+
     }
 }

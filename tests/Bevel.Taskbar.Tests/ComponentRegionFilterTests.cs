@@ -1,5 +1,9 @@
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
@@ -7,85 +11,137 @@ using Xunit;
 
 namespace Bevel.Taskbar.Tests;
 
-/// <summary>
-/// bevel-aqr7 Task 14 fix round 2, Finding 1: proves <see cref="TaskbarView.ApplyComponentRegion"/>
-/// ITSELF — the real production call site, not a test's own stand-in filter — composes the stacks
-/// region, and ONLY the stacks region, when handed the FULL migrated component list (Start,
-/// WindowStrip, Stack, Tray, Clock, ShowDesktop).
-///
-/// <para><b>Both halves matter, and each has been the live bug at some point.</b> Composing NOTHING
-/// was the state this test asserted up to the stacks switchover, while the bar still rendered stacks
-/// from a hand-built <c>ItemsControl</c>; composing EVERYTHING would hand the host five instance
-/// types it has no manifest for, costing an inert placeholder slot each, beside hand-built XAML that
-/// still renders those same five. The filter is what keeps the migration type by type (spec §1), so
-/// it is asserted from the outside: the real method, a realistic list, and a count of what came
-/// out.</para>
-///
-/// <para>Driven through the <c>InternalsVisibleTo</c> seam <c>Bevel.Taskbar.csproj</c> already grants
-/// this assembly (the one <c>WorkAreaMitigator</c> and <c>RemoteComponentChannel.OnBusMessage</c>
-/// also rely on) rather than by calling <see cref="ComponentBarHost.ApplyAsync"/> directly — a test
-/// that filtered the list itself would pass even with the production filter deleted, which is exactly
-/// how the ghost-placeholder Critical got through undetected the first time.</para>
-/// </summary>
+/// <summary>The two halves of the region through the real production call: native controls keep their
+/// identity, stacks come from the component contract, and list order holds across both.</summary>
 [Collection("TaskbarTheme")]
-public class ComponentRegionFilterTests : IDisposable
+public class ComponentRegionFilterTests
 {
-    // A real folder, so the Stack instance the migration emits resolves to something the component
-    // can enumerate — and NOT the stock ~/Downloads that BevelSettings.DefaultStacks names, because
-    // a unit test must not walk the developer's own home directory.
-    private readonly string _dir = Path.Combine(
-        Path.GetTempPath(), "bevel-regionfilter-" + Guid.NewGuid().ToString("N")[..8]);
-
-    public ComponentRegionFilterTests() => Directory.CreateDirectory(_dir);
-
-    public void Dispose() { try { Directory.Delete(_dir, recursive: true); } catch { } }
-
-    [AvaloniaFact]
-    public async Task ApplyComponentRegion_composes_the_stacks_and_only_the_stacks()
+    [AvaloniaTheory]
+    [InlineData(ThemeIds.Industrial1999)]
+    [InlineData(ThemeIds.Blue2001)]
+    [InlineData(ThemeIds.Flat)]
+    [InlineData(ThemeIds.Pastel)]
+    public async Task Clock_is_native_and_the_stack_is_a_component_across_live_edits(string theme)
     {
-        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
-        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        string previous = Bevel.UI.ThemeService.Current;
+        string folder = Directory.CreateTempSubdirectory("bevel-stack-render").FullName;
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var settings = new BevelSettings { TaskbarStacks = [folder], TaskbarShowDesktopButton = true };
+        TaskbarLayout.Upgrade(settings);
         var view = new TaskbarView { DataContext = vm };
+        var window = new TaskbarWindow { Content = view };
+        try
+        {
+            Bevel.UI.ThemeService.Apply(theme);
+            view.Initialize(settings);
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            var layout = Assert.IsType<TaskbarLayoutHost>(view.LayoutHost);
+            var components = Assert.IsType<ComponentBarHost>(view.ComponentHost);
+            Assert.Equal([TaskbarComponentTypes.Stack, TaskbarComponentTypes.Clock, TaskbarComponentTypes.ShowDesktop],
+                layout.Slots.Select(s => s.TypeId));
+            var mount = Assert.IsType<ContentControl>(layout.Slots[0].Content);
+            Assert.True(await Pump(() => mount.Content is not null), "the component never reached its mount");
+            var slot = Assert.Single(components.Slots);
+            Assert.False(slot.IsInert);
+            Assert.Same(slot.Content, mount.Content);
+            Assert.Same(view.ClockControl, layout.Slots[1].Content);
+            Assert.Single(view.GetVisualDescendants().OfType<ClockWidget>());
 
-        // Initialize with an empty component list; OnLoaded's InitComponentRegion builds the real
-        // host and runs one (empty) ApplyComponentRegion pass, exactly as the live app does.
-        view.Initialize(new BevelSettings());
-        var window = new TaskbarWindow(null, rows: 1) { Content = view };
-        window.Show();
-        Dispatcher.UIThread.RunJobs();
+            settings.TaskbarShowClock = false;
+            view.ApplyLiveSettings(settings);
+            await Pump(() => false, 200);
+            Assert.DoesNotContain(layout.Slots, s => s.TypeId == TaskbarComponentTypes.Clock);
+            Assert.Same(mount, layout.Slots[0].Content);
+            Assert.Same(slot.Content, mount.Content);
 
-        var host = view.ComponentHost;
-        Assert.NotNull(host);
-
-        // The REALISTIC full list a real settings.db produces: Start, WindowStrip, Stack, Tray,
-        // Clock and ShowDesktop.
-        var full = TaskbarComponentsMigration.BuildDefaultList(
-            new BevelSettings { TaskbarStacks = new[] { _dir } });
-        Assert.True(full.Select(i => i.TypeId).Distinct().Count() > 1,
-            "the default migrated list should contain more than one component type");
-        Assert.True(full.Length > 2, "the premise: there is more here than the one type that passes");
-
-        view.ApplyComponentRegion(new BevelSettings { TaskbarComponents = full });
-
-        // ApplyComponentRegion fires ApplyAsync via Task.Run and returns immediately; pump the
-        // dispatcher until the background run's UI-thread hop lands.
-        await PumpUntil(() => host!.Slots.Count > 0, TimeSpan.FromSeconds(10));
-
-        var slot = Assert.Single(host!.Slots);
-        Assert.Equal(TaskbarComponentTypes.Stack, slot.TypeId);
-        Assert.False(slot.IsInert);
-
-        window.Close();
+            settings.TaskbarShowClock = true;
+            TaskbarLayout.SetStacks(settings, []);
+            view.ApplyLiveSettings(settings);
+            Assert.True(await Pump(() => components.Slots.Count == 0));
+            Assert.Same(view.ClockControl, Assert.Single(view.GetVisualDescendants().OfType<ClockWidget>()));
+            Assert.Equal(2, layout.Slots.Count);
+        }
+        finally
+        {
+            window.Close();
+            view.Release();
+            Bevel.UI.ThemeService.Apply(previous);
+            Directory.Delete(folder, true);
+        }
     }
 
-    private static async Task PumpUntil(Func<bool> ready, TimeSpan timeout)
+    [AvaloniaFact]
+    public async Task A_stack_keeps_its_place_between_native_tools_and_its_popup_follows_the_edge()
     {
-        var deadline = DateTime.UtcNow + timeout;
-        while (DateTime.UtcNow < deadline && !ready())
+        string folder = Directory.CreateTempSubdirectory("bevel-stack-order").FullName;
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var settings = new BevelSettings { TaskbarStacks = [folder] };
+        TaskbarLayout.Upgrade(settings);
+        Assert.True(ToolbarEditor.Add(settings, TaskbarComponentTypes.WebLink, "https://example.com/"));
+        Assert.True(ToolbarEditor.Add(settings, TaskbarComponentTypes.Location));
+        var tools = ToolbarEditor.Entries(settings);
+        var stackId = tools.Single(t => t.TypeId == TaskbarComponentTypes.Stack).InstanceId;
+        ToolbarEditor.Move(settings, stackId, 1);
+        var view = new TaskbarView { DataContext = vm };
+        var window = new TaskbarWindow { Content = view };
+        try
+        {
+            view.Initialize(settings);
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            var expected = ToolbarEditor.Entries(settings).Select(t => t.InstanceId).ToArray();
+            Assert.Equal(1, Array.IndexOf(expected, stackId));
+            var mount = Assert.IsType<ContentControl>(view.LayoutHost!.Tools.Children[1]);
+            Assert.True(await Pump(() => mount.Content is not null));
+            Assert.Equal(PlacementMode.Top, Anchor(mount).Placement);
+            var menu = Assert.IsType<MenuFlyout>(mount.ContextFlyout);
+            Assert.Equal("_Browse folders and files", Assert.IsType<MenuItem>(Assert.Single(menu.Items)).Header);
+
+            settings.TaskbarEdge = TaskbarEdge.Left;
+            view.ApplyLiveSettings(settings);
+            Assert.True(await Pump(() => Anchor(mount).Placement == PlacementMode.Right),
+                "the stack still opens for the old edge");
+        }
+        finally
+        {
+            window.Close();
+            view.Release();
+            Directory.Delete(folder, true);
+        }
+    }
+
+    [AvaloniaFact]
+    public void A_bad_renderer_does_not_replace_a_healthy_sibling_or_start_an_unknown_type()
+    {
+        var host = new TaskbarLayoutHost(new ComponentHealth());
+        var clock = new ClockWidget();
+        host.RegisterLocal(TaskbarComponentTypes.Clock, _ => clock);
+        host.RegisterLocal(TaskbarComponentTypes.Stack, _ => throw new IOException("missing"));
+        host.ApplyLocal([
+            new("broken", TaskbarComponentTypes.Stack, new(), true),
+            new("foreign", "other.unknown", new(), true),
+            new("live", TaskbarComponentTypes.Clock, new(), true)
+        ], false);
+        Assert.True(host.Slots[0].IsInert);
+        Assert.Same(clock, host.Slots[1].Content);
+        Assert.Equal(2, host.Slots.Count);
+    }
+
+    private static Flyout Anchor(ContentControl mount) =>
+        mount.GetLogicalDescendants().OfType<Button>().Select(b => b.Flyout).OfType<Flyout>().First();
+
+    private static async Task<bool> Pump(Func<bool> ready, int ms = 10_000)
+    {
+        var until = DateTime.UtcNow.AddMilliseconds(ms);
+        while (!ready() && DateTime.UtcNow < until)
         {
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(10);
         }
         Dispatcher.UIThread.RunJobs();
+        return ready();
     }
 }

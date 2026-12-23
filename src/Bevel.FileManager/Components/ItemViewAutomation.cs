@@ -1,4 +1,3 @@
-using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Automation.Provider;
 using Avalonia.Controls;
@@ -73,6 +72,27 @@ internal sealed class ItemList : ItemsControl
     protected override System.Type StyleKeyOverride => typeof(ItemsControl);
 
     protected override AutomationPeer OnCreateAutomationPeer() => new ItemListAutomationPeer(this);
+
+    /// <summary>The revealed item's whole name draws over the rows below it, so its container paints
+    /// above its siblings (bevel-m9jy). Hooked per item via <see cref="Bevel.UI.InpcBind"/> (AOT-safe,
+    /// no reflection Binding — bevel-gww.9), so a recycled container picks up the right value for
+    /// its new item and detaches cleanly when recycled. Recycled containers stay attached in the
+    /// virtualizing panel, so the previous item's handle is disposed before re-attaching — otherwise
+    /// each recycle would stack another handler onto the view-model.</summary>
+    // Last InpcBind handle per container; the container itself is the weak key, so entries die with it.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Control, IDisposable> s_handles = new();
+
+    protected override void PrepareContainerForItemOverride(Control container, object? item, int index)
+    {
+        base.PrepareContainerForItemOverride(container, item, index);
+        if (container.DataContext is ItemViewModel vm)
+        {
+            if (s_handles.TryGetValue(container, out var previous))
+                previous.Dispose();   // recycled container: drop the old item's subscription first
+            s_handles.AddOrUpdate(container, Bevel.UI.InpcBind.Attach(container, vm, nameof(ItemViewModel.ShowFullName),
+                () => container.ZIndex = vm.ShowFullName ? 1 : 0));
+        }
+    }
 }
 
 internal sealed class ItemListAutomationPeer : ItemsControlAutomationPeer

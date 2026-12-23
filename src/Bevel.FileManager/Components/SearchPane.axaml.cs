@@ -1,4 +1,3 @@
-using System;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
@@ -18,6 +17,14 @@ public partial class SearchPane : UserControl
     public SearchPane()
     {
         InitializeComponent();
+    }
+
+    /// <summary>False when hosted in the Filer Bar, whose own title bar already says "Search" and
+    /// owns the close button (bevel-o6cc); true for a standalone pane.</summary>
+    public bool ShowHeader
+    {
+        get => TitleBar.IsVisible;
+        set => TitleBar.IsVisible = value;
     }
 
     /// <summary>The current text in the name-query box.</summary>

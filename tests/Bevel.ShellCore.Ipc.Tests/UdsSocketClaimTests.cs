@@ -1,6 +1,5 @@
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using Bevel.ShellCore.Ipc;
 using Xunit;
 
 namespace Bevel.ShellCore.Ipc.Tests;

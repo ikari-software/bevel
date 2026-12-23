@@ -1,0 +1,52 @@
+<ResourceDictionary xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:classic="using:Classic.Avalonia.Theme"
+                    xmlns:common="clr-namespace:Classic.CommonControls;assembly=Classic.CommonControls.Avalonia">
+    <!--
+      XP Luna Blue token OVERRIDES over the Industrial1999 base. The plain palette and metric keys
+      (Bevel.Color.*, Bevel.Brush.*, Bevel.Metric.*) are GENERATED from theme.json into
+      Blue2001Tokens.g.axaml by tools/ThemeGen and merged below; CI fails if that file drifts
+      (bevel-ayhn). Edit theme.json for those. This file holds only what theme.json cannot express:
+      the vendored SystemColors / SystemParameters keys and the ControlBrushKey remap. Every other
+      Bevel token falls through to the base Tokens.axaml, since ThemeService adds the Luna Styles set
+      AFTER it so these win.
+    -->
+    <ResourceDictionary.MergedDictionaries>
+        <ResourceInclude Source="avares://Bevel.Themes.Blue2001/Blue2001Tokens.g.axaml" />
+    </ResourceDictionary.MergedDictionaries>
+
+    <!-- HighlightText (in theme.json) is white on every Luna variant, so Blue2001VariantService
+         deliberately does NOT re-hue it (a re-hued one would wash out on the blue); anything
+         token-driven on the selection colour (the taskbar unread pill, bevel-ijln) resolves under Luna. -->
+
+    <!-- Window caption: the Classic AutoAttachTitleBar (internal, can't re-template from here) builds
+         its title-bar brush from these SystemColors; override them to the Luna blues so framed windows
+         (Onboarding/file manager/dialogs) get a Luna caption. NOTE: ColorSchemeService merges the active
+         scheme into Application.Resources, which can outrank a Styles-set token — if the caption still
+         shows the scheme colour, ThemeService must push these into Application.Resources after the scheme. -->
+    <Color x:Key="{x:Static common:SystemColors.ActiveCaptionColorKey}">#0A51DF</Color>
+    <Color x:Key="{x:Static common:SystemColors.GradientActiveCaptionColorKey}">#3F88EC</Color>
+    <Color x:Key="{x:Static common:SystemColors.ActiveCaptionTextColorKey}">#FFFFFF</Color>
+    <Color x:Key="{x:Static common:SystemColors.InactiveCaptionColorKey}">#7BA0C8</Color>
+    <Color x:Key="{x:Static common:SystemColors.GradientInactiveCaptionColorKey}">#C6D6EF</Color>
+    <Color x:Key="{x:Static common:SystemColors.InactiveCaptionTextColorKey}">#E8EEF7</Color>
+    <!-- Taller Luna caption (25px vs the Classic 18px). This key IS a DynamicResource on the internal
+         AutoAttachTitleBar, so overriding it here retitles the caption height without a re-template. -->
+    <x:Double x:Key="{x:Static common:SystemParameters.WindowCaptionHeightKey}">25</x:Double>
+    <!-- Smooth (antialiased) text — XP renders type with ClearType, not the Win2000 crisp aliased look.
+         FontUtils.FontAliasing reads this: false → SubpixelAntialias, true → Alias. -->
+    <x:Boolean x:Key="{x:Static common:SystemParameters.FontAliasingKey}">False</x:Boolean>
+
+    <!-- The vendored ClassicWindow paints its backdrop and the frame/caption GAPS with ControlBrushKey
+         (Classic grey #D4D0C8). Left un-remapped under Luna it showed as an off-palette grey wedge in
+         the rounded-caption top corners and a 1px grey seam around the caption. Remap to the beige face
+         so those gaps blend into the window body instead. -->
+    <SolidColorBrush x:Key="{x:Static common:SystemColors.ControlBrushKey}" Color="{StaticResource Bevel.Color.ButtonFace}" />
+
+    <!-- Metrics (XP Luna column, §3) are generated from theme.json. Notes on the less obvious ones:
+         WindowContentBorder 3,0,3,3: the caption is the rounded TOP of the frame; the frame proper is a
+         3px blue border on the sides and bottom (Luna's outer Bd bevel is 0 in Blue2001Theme.axaml).
+         CaptionMargin 0: the Luna caption stays full-bleed, its rounded corners ARE the window's (a967ec8),
+         overriding the base's 4,4,4,0 sizing-frame margin. CaptionPadding 11,0,3,0: left inset from the
+         Luna plate at its true 1.32x scale (14 plate px, about 10.6 logical px). -->
+</ResourceDictionary>

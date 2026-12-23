@@ -57,6 +57,8 @@ public sealed class SurfaceHost
     // from. The slot alone already lived in _slots; this keeps the whole decision in one record so a
     // re-push after a resize or a scale change cannot send a slot with a stale path beside it.
     private readonly Dictionary<(string Instance, string Key), SurfaceAssignment> _assignments = new();
+    private static int _bars;
+    private readonly int _bar = Interlocked.Increment(ref _bars);
     private int _revision;
     private double _scale = 1.0;
 
@@ -188,7 +190,7 @@ public sealed class SurfaceHost
         return new SurfaceAssignment(
             instanceId, primitiveKey, slot,
             SurfaceRegions.PathFor(
-                RegionDirectory, instanceId, primitiveKey, deviceSize.Width, deviceSize.Height),
+                RegionDirectory, instanceId, primitiveKey, deviceSize.Width, deviceSize.Height, _bar),
             bytes, (uint)deviceSize.Width, (uint)deviceSize.Height,
             (uint)Interlocked.Increment(ref _assignmentRevision));
     }

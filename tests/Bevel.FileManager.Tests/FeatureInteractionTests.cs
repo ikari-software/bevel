@@ -1,19 +1,13 @@
-using System;
 using System.Collections;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Reflection;
-using System.Threading;
-using System.Threading.Tasks;
+using Avalonia;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.Controls;
-using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
-using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Bevel.FileManager.Components;
 using Bevel.FileManager.FileOperations;
 using Xunit;
@@ -65,21 +59,15 @@ public sealed class FeatureInteractionTests : IDisposable
         win.SetController(controller);
         win.SetSearchService(new SearchService(vfs));
         controller.NavigateTo(new VfsPath("file", dir));
-        Pump();
+        // NavigateTo starts the listing through an async void handler; it reads on the pool and
+        // lands in batches (bevel-so27), so wait for the rows rather than a fixed pump count.
+        DispatcherPump.PumpUntil(() => Rows(win).Length > 0);
         return (win, controller, vfs);
     }
 
-    private static void Pump(int cycles = 10)
-    {
-        for (var i = 0; i < cycles; i++) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(5); }
-    }
-
-    private static void WaitUntil(Func<bool> cond, int ms = 3000)
-    {
-        var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < ms && !cond()) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(10); }
-        Dispatcher.UIThread.RunJobs();
-    }
+    // Search results and refreshes arrive asynchronously; DispatcherPump fails the test on its deadline
+    // instead of letting it assert against a half-populated list.
+    private static void WaitUntil(Func<bool> cond) => DispatcherPump.PumpUntil(cond);
 
     private static string[] Rows(FileManagerWindow win)
     {
@@ -108,45 +96,89 @@ public sealed class FeatureInteractionTests : IDisposable
     public void Toggling_the_search_pane_shows_hides_and_close_restores_the_listing()
     {
         var (win, _, _) = BuildWindow(_dir);
-        var pane = (Control)Field(win, "SearchPane")!;
+        var bar = (Control)Field(win, "FilerPane")!;
 
-        Assert.False(pane.IsVisible);
+        // bevel-o6cc child 4: Search is a Filer Bar now — the same SearchPane, hosted by FilerPane;
+        // the bar's visibility is what the toggle controls.
+        Assert.False(bar.IsVisible);
         Call(win, "ToggleSearchPane");
-        Assert.True(pane.IsVisible);
+        Assert.True(bar.IsVisible);
+        Assert.Equal("Search", ((FilerBar)bar).Title);
 
         Call(win, "OnSearchRequested", null, "apple");
         WaitUntil(() => Rows(win).Contains("apple.txt") && !Rows(win).Contains("banana.txt"));
 
         Call(win, "ToggleSearchPane");                            // close -> controller.Refresh reloads the folder
-        Assert.False(pane.IsVisible);
+        Assert.False(bar.IsVisible);
         WaitUntil(() => Rows(win).Contains("banana.txt"));
         Assert.Contains("banana.txt", Rows(win));                 // full directory listing is back
     }
 
-    // ── History ───────────────────────────────────────────────────────────
     [AvaloniaFact]
-    public void History_flyout_lists_visited_folders_current_is_bold_and_clicking_jumps()
+    public void BeginSearch_opens_the_search_bar_with_the_shared_pane()
     {
-        // Avalonia Headless on Windows: Dispatcher.PushFrame throws PlatformNotSupportedException
-        // (same class as WorkAreaMitigatorTests settle-timer skips). Passes on macOS/Linux.
-        if (OperatingSystem.IsWindows()) return;
+        var (win, _, _) = BuildWindow(_dir);
+        var pane = (SearchPane)Field(win, "SearchPane")!;
+        var bar = (FilerBar)Field(win, "FilerPane")!;
 
-        var (win, controller, _) = BuildWindow(_dir);
-        controller.NavigateTo(new VfsPath("file", _sub));         // history now includes _dir then _sub
-        Pump();
+        Assert.False(pane.ShowHeader);           // the FilerBar title is the header; no duplicate
+        win.BeginSearch();
+        Dispatcher.UIThread.RunJobs();
 
-        var flyout = (MenuFlyout)Call(win, "BuildHistoryFlyout")!;
-        var items = flyout.Items.Cast<MenuItem>().ToList();
+        Assert.True(bar.IsVisible);
+        Assert.Same(pane, bar.Content);
+        Assert.Equal("Search", bar.Title);
+    }
 
-        Assert.True(items.Count >= 2);
-        Assert.Equal(FontWeight.Bold, items[^1].FontWeight);      // current directory (sub) is bold
-        Assert.All(items.Take(items.Count - 1), i => Assert.Equal(FontWeight.Normal, i.FontWeight));
+    [AvaloniaFact]
+    public async Task Watcher_reload_does_not_replace_search_results()
+    {
+        var (win, _, _) = BuildWindow(_dir);
+        Call(win, "OnSearchRequested", null, "apple");
+        WaitUntil(() => Rows(win).Contains("deep-apple.txt"));
+        Assert.DoesNotContain("banana.txt", Rows(win));
 
-        var dirLabel = new VfsPath("file", _dir).FileName;
-        var dirItem = items.Single(i => (string)i.Header! == dirLabel);
-        dirItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        // A watcher debounce fires while the search results are on screen (search started via the
+        // SearchRequested event, not by toggling the pane — IsVisible alone doesn't cover this).
+        var reload = (Task)Call(win, "DebouncedReloadAsync", CancellationToken.None)!;
+        await reload;
 
-        Assert.Equal(_dir, controller.CurrentDirectory.Value);    // jumped back to _dir
+        Assert.Contains("apple.txt", Rows(win));
+        Assert.DoesNotContain("banana.txt", Rows(win));   // folder listing must not paint over results
+    }
+
+    [AvaloniaFact]
+    public async Task Left_pane_width_persists_and_restores()
+    {
+        var cfg = Path.Combine(Path.GetTempPath(), $"bevel-cfg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(cfg);
+        try
+        {
+            using var settings = new SettingsService(cfg);
+            await settings.LoadAsync();
+            var (win, _, _) = BuildWindow(_dir);
+            win.SetSettingsService(settings);
+            win.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            var splitter = (Control)Field(win, "LeftSplitter")!;
+            var startWidth = (int)Field(win, "_leftPaneWidth")!;
+            var grab = splitter.TranslatePoint(new Point(2, 20), win)!.Value;
+            win.MouseDown(grab, MouseButton.Left);
+            win.MouseMove(new Point(grab.X + 40, grab.Y));
+            win.MouseUp(new Point(grab.X + 40, grab.Y), MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+
+            var expected = startWidth + 40;
+            Assert.Equal(expected, (int)Field(win, "_leftPaneWidth")!);
+            DispatcherPump.PumpUntil(() => settings.Current.FilerLeftPaneWidth == expected);   // write completes
+            await settings.SaveAsync();
+
+            var restored = new FileManagerWindow();
+            restored.SetSettingsService(settings);
+            Assert.Equal(expected, (int)Field(restored, "_leftPaneWidth")!);
+        }
+        finally { Directory.Delete(cfg, recursive: true); }
     }
 
     // ── New Window ─────────────────────────────────────────────────────────
@@ -179,8 +211,7 @@ public sealed class FeatureInteractionTests : IDisposable
 
         var dialog = new FolderPickerDialog(vfs, new VfsPath("file", _dir), "Move Items");
         var root = (TreeViewItem)dialog.Tree.Items.Single()!;
-        dialog.OnTreeNodeExpanded(root, new RoutedEventArgs());
-        WaitUntil(() => root.Items.OfType<TreeViewItem>().Any(t => (t.Header as string) == "sub"));
+        DispatcherPump.PumpUntil(dialog.ExpandTreeNodeAsync(root));
 
         var subNode = root.Items.OfType<TreeViewItem>().Single(t => (t.Header as string) == "sub");
         dialog.SelectNode(subNode);

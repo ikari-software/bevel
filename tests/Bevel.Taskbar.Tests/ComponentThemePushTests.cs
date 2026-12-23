@@ -141,6 +141,7 @@ public class ComponentThemePushTests
 
         host.AttachThemeListener();
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         var revisionAfterFirstPush = host.Surfaces.Revision;
 
         await host.DisposeAsync();
@@ -148,6 +149,7 @@ public class ComponentThemePushTests
         // The static Glyphs.ThemeCacheInvalidated event must no longer reach this host — a leaked
         // subscription would root it for the process and keep pushing to channels already disposed.
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
 
         Assert.Equal(revisionAfterFirstPush, host.Surfaces.Revision);
     }
@@ -177,15 +179,18 @@ public class ComponentThemePushTests
         host.AttachThemeListener();
         host.AttachThemeListener();   // idempotent: a second attach must not double-subscribe
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         var afterFirst = host.Surfaces.Revision;
 
         host.DetachThemeListener();
         host.DetachThemeListener();   // idempotent: a second detach must not throw or double-remove
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         Assert.Equal(afterFirst, host.Surfaces.Revision);   // detached: no bump
 
         host.AttachThemeListener();
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         Assert.True(host.Surfaces.Revision > afterFirst);   // reattached: bumps again, no dispose needed
     }
 
@@ -211,6 +216,7 @@ public class ComponentThemePushTests
         Assert.NotNull(host);
 
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         var afterAttach = host!.Surfaces.Revision;
         Assert.True(afterAttach > 0);
 
@@ -220,6 +226,7 @@ public class ComponentThemePushTests
         Dispatcher.UIThread.RunJobs();
 
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         Assert.Equal(afterAttach, host.Surfaces.Revision);   // detached: no bump while unloaded
         Assert.Same(host, view.ComponentHost);               // the SAME host instance survives detach
 
@@ -230,6 +237,7 @@ public class ComponentThemePushTests
 
         Assert.Same(host, view.ComponentHost);
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         Assert.True(host.Surfaces.Revision > afterAttach);
     }
 
@@ -250,6 +258,7 @@ public class ComponentThemePushTests
         var host = view.ComponentHost;
         Assert.NotNull(host);
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         var beforeClose = host!.Surfaces.Revision;
 
         window.Close();
@@ -260,6 +269,7 @@ public class ComponentThemePushTests
         // The listener must be detached too: a further theme invalidation must not reach the
         // disposed host's OnThemeChanged.
         Glyphs.InvalidateThemeCache();
+        Dispatcher.UIThread.RunJobs();   // the raise is posted, not inline
         Assert.Equal(beforeClose, host.Surfaces.Revision);
     }
 

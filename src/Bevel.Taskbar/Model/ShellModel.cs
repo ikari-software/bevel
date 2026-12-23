@@ -1,9 +1,10 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using System.IO;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.UI;
 
 namespace Bevel.Taskbar;
 
@@ -20,6 +21,14 @@ namespace Bevel.Taskbar;
 /// </summary>
 public sealed class ShellModel : IDisposable
 {
+    private TrayFeed? _trayFeed;
+    internal TrayFeed? SharedTray(ISystemTrayHost? host)
+    {
+        if (host == null) return null;
+        if (_trayFeed == null || _trayFeed.IsDisposed) _trayFeed = new TrayFeed(host);
+        return _trayFeed;
+    }
+
     private readonly IWindowManager? _windows;
     private readonly IAppEnvironment? _appEnv;
     private readonly IconLoader _icons;
@@ -42,6 +51,9 @@ public sealed class ShellModel : IDisposable
 
     /// <summary>Open foreign windows, one entry per taskbar button. UI-thread-owned.</summary>
     public ObservableCollection<TaskItemViewModel> Windows { get; } = new();
+    public DesktopToggle Desktop { get; }
+    public ActivityCenter Activity { get; }
+    internal bool CanArrange => _windows?.Capabilities.SupportsReposition == true;
 
     /// <summary>Installed applications for the Start menu's Programs cascade. UI-thread-owned.</summary>
     public ObservableCollection<ProgramItemViewModel> Programs { get; } = new();
@@ -60,6 +72,36 @@ public sealed class ShellModel : IDisposable
         set { var v = Math.Max(1, value); if (v == _frequentCap) return; _frequentCap = v; RecomputeFrequent(); }
     }
 
+    /// <summary>bevel-xrx6: when true, apps with an open window are excluded from the frequent column
+    /// (they're already on the taskbar), and the column backfills from the remaining ranking up to the
+    /// cap. Pushed from settings (taskbarStartMenuFrequentExcludeOpen, default true).</summary>
+    public bool FrequentExcludeOpen
+    {
+        get => _frequentExcludeOpen;
+        set { if (value == _frequentExcludeOpen) return; _frequentExcludeOpen = value; RecomputeFrequent(); }
+    }
+    private bool _frequentExcludeOpen = true;
+
+    /// <summary>Cached set of open windows' app keys (bundle id when known, else app name) — compared by
+    /// SetEquals on every window add/remove so a title-only change never triggers a recompute
+    /// (bevel-xrx6).</summary>
+    private HashSet<string>? _openAppKeys;
+
+    private void RecomputeOpenAppKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var w in Windows)
+        {
+            if (w.BundleId is { } b) keys.Add(b);
+            if (w.AppId is { } a) keys.Add(a);
+        }
+        if (_openAppKeys is null || !_openAppKeys.SetEquals(keys))
+        {
+            _openAppKeys = keys;
+            RecomputeFrequent();
+        }
+    }
+
     /// <summary>
     /// False until the first installed-apps enumeration finishes (success, failure, or no app
     /// environment), then latched true. Lets the Start menu tell "still loading" (empty + not yet
@@ -75,13 +117,41 @@ public sealed class ShellModel : IDisposable
         IShellConnectionStatus? connection = null, ProgramUsageStore? usage = null,
         IAppBadgeSource? badges = null)
     {
+        Desktop = new DesktopToggle(Windows);
+        Activity = new ActivityCenter(Windows);
         _windows = windows;
         _appEnv = appEnv;
         _icons = new IconLoader(icons);
         _connection = connection;
         _usage = usage ?? new ProgramUsageStore();
         _badges = badges;
-        Programs.CollectionChanged += (_, _) => RecomputeFrequent();
+        Programs.CollectionChanged += (_, _) =>
+        {
+            _catalog = null;
+            if (_programsBatchDepth == 0) RecomputeFrequent();
+        };
+    }
+
+    // bevel-ujx8(2): while a Programs batch (one Reconcile) is running, each CollectionChanged event
+    // must NOT trigger a full RecomputeFrequent — one at scope exit is enough.
+    private int _programsBatchDepth;
+
+    private IDisposable BeginProgramsBatch()
+    {
+        _programsBatchDepth++;
+        return new ProgramsBatchScope(this);
+    }
+
+    private sealed class ProgramsBatchScope : IDisposable
+    {
+        private ShellModel? _m;
+        public ProgramsBatchScope(ShellModel m) => _m = m;
+        public void Dispose()
+        {
+            var m = _m; _m = null;
+            if (m is null) return;
+            if (--m._programsBatchDepth == 0) m.RecomputeFrequent();
+        }
     }
 
     /// <summary>The shared off-thread icon loader, for view-models that render their own icons.</summary>
@@ -100,6 +170,29 @@ public sealed class ShellModel : IDisposable
         }
     }
 
+    /// <summary>Repositions the arrangeable windows — not minimized, fullscreen, on another Space, or
+    /// app-presence — into the rects <paramref name="layout"/> produces for <paramref name="area"/>
+    /// (bevel-apm Cascade/Tile). Repositioning runs off the UI thread via Task.Run; per-window failures
+    /// are swallowed so one stuck window doesn't abort the rest (same discipline as MinimizeAllAsync).</summary>
+    public async System.Threading.Tasks.Task ArrangeAsync(
+        Func<PalRect, int, IReadOnlyList<PalRect>> layout, PalRect area)
+    {
+        if (_windows is null) return;
+        var targets = Windows
+            .Where(w => !w.IsMinimized && !w.IsFullscreen && !w.IsOnOtherSpace && !w.IsAppPresence)
+            .ToList();
+        if (targets.Count == 0) return;
+        var rects = layout(area, targets.Count);
+        await System.Threading.Tasks.Task.Run(async () =>
+        {
+            for (var i = 0; i < targets.Count && i < rects.Count; i++)
+            {
+                try { await _windows.RepositionAsync(targets[i].Id, rects[i]); }
+                catch { /* best-effort */ }
+            }
+        });
+    }
+
     /// <summary>PNG thumbnail of a window for hover previews (bevel-cust); null if unavailable. The
     /// token lets the caller bound a hung capture with a timeout (review: reliability).</summary>
     public System.Threading.Tasks.Task<byte[]?> CaptureWindowAsync(
@@ -107,15 +200,33 @@ public sealed class ShellModel : IDisposable
         => _windows?.CaptureWindowAsync(id, maxWidth, maxHeight, ct)
            ?? System.Threading.Tasks.Task.FromResult<byte[]?>(null);
 
+    /// <summary>Every Mission Control Space on every display (bevel-44vg SPIKE, dev-flagged menu):
+    /// empty when the PAL has no such verb or the helper is down — the caller then omits the
+    /// "Move to Space" submenu entirely rather than showing a dead one. <paramref name="windowId"/>
+    /// names the window whose current Space comes back as <see cref="SpaceList.WindowSpaceId"/>.</summary>
+    public async System.Threading.Tasks.ValueTask<SpaceList> ListSpacesAsync(
+        ForeignWindowId? windowId = null, System.Threading.CancellationToken ct = default)
+        => _windows is null
+            ? new SpaceList(Array.Empty<SpaceInfo>())
+            : await _windows.ListSpacesAsync(windowId, ct).ConfigureAwait(false);
+
     /// <summary>
-    /// Subscribes to PAL window events and kicks the off-thread enumeration of installed apps.
-    /// Idempotent. Call before starting the window manager's stream/poll so the initial snapshot
-    /// is captured; existing windows are also seeded directly in case the stream races.
+    /// Subscribes to PAL window events and starts the reconcile loop — everything the taskbar
+    /// STRIP needs. Idempotent. Call before starting the window manager's stream/poll so the initial
+    /// snapshot is captured; existing windows are also seeded directly in case the stream races.
+    /// The installed-apps EVENT subscription also lives here (event-only, free) so a broadcast between
+    /// Start() and the deferred kick can't be missed; only the enumeration itself is deliberately NOT
+    /// kicked here — see <see cref="StartProgramsAsync"/> (bevel-qf95).
     /// </summary>
     public void Start()
     {
         if (_started || _disposed) return;
         _started = true;
+
+        // Live installed-apps: subscribed in Start() (not in StartProgramsAsync) so the gap between
+        // Start() and the Opened/ContextIdle-posted kick cannot miss a broadcast (ce-review bevel-qf95).
+        if (_appEnv is not null)
+            _appEnv.InstalledAppsChanged += OnInstalledAppsChanged;
 
         if (_windows is not null)
         {
@@ -132,28 +243,54 @@ public sealed class ShellModel : IDisposable
             if (_connection is not null)
                 _connection.ConnectionChanged += OnConnectionChanged;
         }
+    }
 
-        // Live installed-apps: the app environment re-publishes the full set when an app is added or
-        // removed (macOS folder watchers, or the core re-broadcasting its snapshot). Reconcile Programs
-        // on each so the Start menu isn't a one-shot startup list. The connect-time snapshot also arrives
-        // here, so this is a second path that populates the initial list once the core link is up.
-        if (_appEnv is not null)
-            _appEnv.InstalledAppsChanged += OnInstalledAppsChanged;
+    /// <summary>
+    /// Kicks the off-thread enumeration of installed apps (the Start menu's Programs population and
+    /// its icon rendering). Split from <see cref="Start"/> so the taskbar can run it AFTER the first
+    /// paint (bevel-qf95): the strip's window events and reconcile loop start immediately, the app
+    /// enumeration does not compete with first paint. Live app changes are already subscribed in
+    /// <see cref="Start"/>; the connect-time snapshot also lands on that handler, so this only needs to
+    /// run the enumeration. Idempotent.
+    /// </summary>
+    public void StartProgramsAsync()
+    {
+        if (_programsStarted || _disposed) return;
+        _programsStarted = true;
 
         _ = LoadProgramsAsync();
     }
 
-    private void OnInstalledAppsChanged(object? _, IReadOnlyList<InstalledApp> apps) => Post(() =>
+    // Check-then-set in StartProgramsAsync is atomic in practice because the guard has UI-thread
+    // affinity by contract: every kick (the Opened post, the ContextIdle fallback post in App, tests)
+    // runs on the UI thread, so no two kicks can interleave between the check and the set.
+    private bool _programsStarted;
+
+    /// <summary>UI thread. Diffs <see cref="Programs"/> in place against <paramref name="apps"/>, keyed by
+    /// app id: a re-enumeration (app installed/removed) keeps every surviving item's view-model — and so its
+    /// menu container, loaded icon and the menu's scroll position — instead of a Clear() that rebuilds them
+    /// all. Batched, so CreateProgram's per-app MarkSeen writes collapse to one file write and the per-item
+    /// CollectionChanged events recompute FrequentPrograms once, not per app.</summary>
+    private void ReconcilePrograms(IReadOnlyList<InstalledApp> apps)
     {
-        if (_disposed) return;
-        // Batch so CreateProgram's per-app MarkSeen writes collapse to one file write, not one per app.
         using (_usage.BeginBatch())
+        using (BeginProgramsBatch())
             ObservableReconciler.Reconcile(
                 Programs, apps,
                 keyOf: vm => vm.AppId,
                 sourceKeyOf: a => a.AppId,
                 create: CreateProgram);
+    }
+
+    private void OnInstalledAppsChanged(object? _, IReadOnlyList<InstalledApp> apps) => Post(() =>
+    {
+        if (_disposed) return;
+        ReconcilePrograms(apps);
         MarkProgramsLoaded();
+        // bevel-be86 review: retry pinned icon loads on EVERY installed-apps change, not only the
+        // one-shot ProgramsLoaded latch — an app installed (or first enumerated) after startup must
+        // still get its pinned button's icon.
+        RetryPinnedIcons();
     });
 
     // ── Windows ─────────────────────────────────────────────────────────
@@ -167,6 +304,14 @@ public sealed class ShellModel : IDisposable
     /// </summary>
     private async Task ReconcileLoopAsync(CancellationToken ct)
     {
+        // Backoff until the FIRST successful enumerate (bevel-pa3j). The steady-state 2s cadence is
+        // right for a backstop, but it was also the cost of a near-miss at boot: this loop starts
+        // before the core's Swift helper has finished connecting, so the first tick usually throws,
+        // and the strip then stayed empty for a full 2s even if the helper came up 20ms later. Once
+        // we have ANY successful enumerate the loop is purely a safety net again, so it drops to the
+        // flat interval rather than keeping a fast poll alive for the rest of the session.
+        var settled = false;
+        var backoff = FirstReconcileBackoff;
         while (!ct.IsCancellationRequested)
         {
             try
@@ -183,7 +328,7 @@ public sealed class ShellModel : IDisposable
                         ? new Dictionary<string, string>()
                         : TaskBadges.Index(await _badges.GetBadgesAsync(ct).ConfigureAwait(false));
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     TaskbarLog.Swallowed("BadgePoll", ex);
@@ -195,15 +340,27 @@ public sealed class ShellModel : IDisposable
                     Reconcile(live);
                     ApplyBadges(badgeIndex);
                 });
+                settled = true;   // the window source answered — back to the steady backstop cadence
             }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex) { TaskbarLog.Swallowed("ReconcileLoop", ex); } // helper not up yet — retry next tick
+            // Only OUR shutdown ends the loop (bevel-bg5o). Every IPC command carries its own 5 s deadline
+            // (ShellCoreClient.SendAsync), and a slow ListWindows surfaces as an OperationCanceledException
+            // that is NOT ct. Treating that as shutdown killed this backstop for the rest of the session:
+            // from then on nothing pruned the strip, and any window whose Close the event stream missed
+            // stayed as a ghost button until restart. A timeout is "unavailable" — retry next tick.
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
+            catch (Exception ex) { TaskbarLog.Swallowed("ReconcileLoop", ex); } // helper not up / timed out — retry next tick
 
             // Interruptible wait: OnConnectionChanged cancels this to force an immediate re-enumerate
             // on reconnect. A linked source keeps real shutdown (ct) distinct from a poke.
             using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
             Volatile.Write(ref _reconcileWait, wait);
-            try { await Task.Delay(ReconcileInterval, wait.Token).ConfigureAwait(false); }
+            var delay = settled ? ReconcileInterval : backoff;
+            if (!settled)
+            {
+                var doubled = backoff + backoff;
+                backoff = doubled < ReconcileInterval ? doubled : ReconcileInterval;
+            }
+            try { await Task.Delay(delay, wait.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (OperationCanceledException) { /* poked by a reconnect — reconcile now */ }
             finally { Volatile.Write(ref _reconcileWait, null); }
@@ -214,7 +371,7 @@ public sealed class ShellModel : IDisposable
     /// anything that changed during the outage immediately. Fires off a transport thread.</summary>
     private void OnConnectionChanged(object? sender, bool connected)
     {
-        if (!connected) return;
+        if (!connected) { Post(Desktop.Invalidate); return; }
         var wait = Volatile.Read(ref _reconcileWait);
         if (wait is null) return;
         try { wait.Cancel(); } catch (ObjectDisposedException) { /* loop advanced past this wait */ }
@@ -261,8 +418,13 @@ public sealed class ShellModel : IDisposable
             sourceKeyOf: w => w.Id.Value,
             create: CreateItem,
             update: (vm, w) => { if (EarnsButton(w)) ApplyUpdate(vm, w); },
-            onRemove: BeginExit);
+            onRemove: (vm, commit) =>
+            {
+                vm.StopAttention();   // bevel-qb19 review: a vanished window's attention dies with its button (the event path does this in Remove)
+                BeginExit(vm, () => { commit(); RecomputeOpenAppKeys(); });   // bevel-xrx6
+            });
 
+        RecomputeOpenAppKeys();   // bevel-xrx6: the reconciled set may have changed
         var liveIds = new HashSet<string>(live.Select(w => w.Id.Value));
         ApplyFocusFromSnapshot(live, liveIds);
     }
@@ -287,15 +449,13 @@ public sealed class ShellModel : IDisposable
             return;
         }
 
-        if (_focusedWindowId is not null && liveIds.Contains(_focusedWindowId))
-            ApplyExclusiveFocus(_focusedWindowId);
-        else if (_focusedWindowId is not null)
-            ApplyExclusiveFocus(null);
+        if (_focusedWindowId is not null)
+            ApplyExclusiveFocus(liveIds.Contains(_focusedWindowId) ? _focusedWindowId : null);
     }
 
     private void OnWindowOpened(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowOpened {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowOpened {Meta(w)}");
         Upsert(w);
         if (w.IsFocused)
             ApplyExclusiveFocus(w.Id.Value);
@@ -304,18 +464,23 @@ public sealed class ShellModel : IDisposable
     /// <summary>Title/minimize/frame updates only — focus is not applied here.</summary>
     private void OnWindowChanged(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowChanged {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowChanged {Meta(w)}");
         Upsert(w);
     });
 
     private void OnForegroundChanged(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=ForegroundChanged {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=ForegroundChanged {Meta(w)}");
         Upsert(w);
         if (w.IsFocused)
             ApplyExclusiveFocus(w.Id.Value);
     });
     private static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>First retry delay while the window source has never answered (bevel-pa3j); doubles
+    /// up to <see cref="ReconcileInterval"/>, then stops mattering once a tick succeeds. Internal so
+    /// the backoff test asserts against the real value instead of a copy of it.</summary>
+    internal static readonly TimeSpan FirstReconcileBackoff = TimeSpan.FromMilliseconds(150);
 
     /// <summary>UI thread. Exactly one taskbar button may appear pressed at a time. Also the
     /// optimistic-click entry point for <see cref="TaskItemViewModel"/> (bevel-c04q / bevel-yslj).</summary>
@@ -324,7 +489,7 @@ public sealed class ShellModel : IDisposable
     /// <summary>UI thread. Exactly one taskbar button may appear pressed at a time.</summary>
     private void ApplyExclusiveFocus(string? focusedId)
     {
-        if (_focusedWindowId != focusedId)
+        if (TaskbarLog.IsEnabled && _focusedWindowId != focusedId)
         {
             var title = Find(focusedId ?? "")?.Title ?? "(none)";
             TaskbarLog.Debug($"FOCUS -> id={focusedId ?? "(null)"} title='{title}'");
@@ -337,7 +502,7 @@ public sealed class ShellModel : IDisposable
 
     private void OnWindowClosed(object? sender, ForeignWindow w) => Post(() =>
     {
-        TaskbarLog.Debug($"event=WindowClosed {Meta(w)}");
+        if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"event=WindowClosed {Meta(w)}");
         if (_focusedWindowId == w.Id.Value)
             ApplyExclusiveFocus(null);
         Remove(w.Id.Value);
@@ -354,9 +519,10 @@ public sealed class ShellModel : IDisposable
             ApplyUpdate(vm, w);
         else if (_windows is not null)
         {
-            TaskbarLog.Debug($"ADD button (Upsert) {Meta(w)} -> count {Windows.Count + 1}");
+            if (TaskbarLog.IsEnabled) TaskbarLog.Debug($"ADD button (Upsert) {Meta(w)} -> count {Windows.Count + 1}");
             Windows.Add(CreateItem(w));
         }
+        RecomputeOpenAppKeys();   // bevel-xrx6: open-app set may have changed → frequent column
     }
 
     /// <summary>Single-window remove for the instant event path — hands the button to the same
@@ -366,7 +532,8 @@ public sealed class ShellModel : IDisposable
         if (Find(id) is { } vm)
         {
             TaskbarLog.Debug($"REMOVE button (event) id={id} title='{vm.Title}' -> exit-anim");
-            BeginExit(vm, () => Windows.Remove(vm));
+            vm.StopAttention();   // bevel-qb19: a closed window's attention request dies with its button
+            BeginExit(vm, () => { Windows.Remove(vm); RecomputeOpenAppKeys(); });   // bevel-xrx6
         }
     }
 
@@ -384,9 +551,12 @@ public sealed class ShellModel : IDisposable
 
     /// <summary>Builds a button for a newly-seen window. It enters at Width/Opacity 0 (the VM
     /// defaults); the view's next layout pass pushes the target width and Opacity 1 so the
-    /// template's transition grows it in (XP-style). Icon is decoded off-thread.</summary>
+    /// template's transition grows it in (XP-style). Icon is decoded off-thread. App-presence entries
+    /// grow in like any button: the ones running at boot now ride the FIRST snapshot with the real
+    /// windows (the helper seeds them in ListWindows, bevel-p7ia), so only a genuine later arrival animates.</summary>
     private TaskItemViewModel CreateItem(ForeignWindow w)
     {
+        LearnBundlePath(w);   // bevel-be86: feeds the pinned-app icon/path lookup
         var vm = new TaskItemViewModel(w, _windows!, claimFocus: ClaimFocus);
         LoadWindowIcon(vm, w.IconPng); // decode off-thread, assign on UI thread
         // Seed the unread pill from the last poll (bevel-ijln) so a button born on the instant event
@@ -398,6 +568,110 @@ public sealed class ShellModel : IDisposable
     /// <summary>Last badge snapshot, UI-thread-owned: applied to the strip each poll and used to seed
     /// buttons created between polls. Empty when no source is wired (bevel-ijln).</summary>
     private IReadOnlyDictionary<string, string> _badgeIndex = new Dictionary<string, string>();
+
+    // ── Pinned apps (bevel-be86) ────────────────────────────────────────
+    //
+    // A pinned app with no window gets a synthetic button built here (the projector asks via
+    // <see cref="CreatePinnedItem"/>). It renders like an app-presence entry but launches on click.
+
+    /// <summary>Bundle path learned from any window/presence entry that carried one — a pinned app
+    /// that is not running has no window to learn from, so this map (fed by the apps that DO run)
+    /// is where its icon path comes from.</summary>
+    private readonly Dictionary<string, string> _bundlePathById = new(StringComparer.Ordinal);
+
+    /// <summary>Pinned-button VMs created so far, keyed by bundle id — reused across re-plans so the
+    /// button keeps its identity (and its loaded icon) instead of rebuilding.</summary>
+    private readonly Dictionary<string, TaskItemViewModel> _pinnedByBundle = new(StringComparer.Ordinal);
+
+    /// <summary>Records a window's bundle id → bundle path pairing so a pinned (currently windowless)
+    /// app can still resolve its icon + "Show in Finder" path. UI thread.</summary>
+    private void LearnBundlePath(ForeignWindow w)
+    {
+        if (w.BundleId is { Length: > 0 } b && !string.IsNullOrWhiteSpace(w.BundlePath))
+            _bundlePathById[b] = w.BundlePath!;
+    }
+
+    /// <summary>Resolves an icon path for a pinned bundle id: the learned bundle path when known, else the
+    /// installed-apps entry whose id EXACTLY equals the pin key (on macOS InstalledApp.AppId is the bundle
+    /// PATH, which the learned map covers). No display-name fallback (bevel-be86 review): matching by
+    /// friendly name let a crafted pin render another app's icon + label while launching something else —
+    /// pins resolve by exact bundle-id / bundle-path match only.</summary>
+    private string? PinnedIconPath(string bundleId)
+    {
+        if (TaskbarLaunchKeys.IsCatalog(bundleId)) return ResolveCatalog(bundleId)?.IconPath;
+        if (_bundlePathById.TryGetValue(bundleId, out var learned)) return learned;
+        var app = Programs.FirstOrDefault(p =>
+            string.Equals(p.AppId, bundleId, StringComparison.Ordinal));
+        return app?.IconPath;
+    }
+
+    /// <summary>bevel-be86: builds (or returns the cached) taskbar button for a PINNED app that has no
+    /// window and no running-windowless presence entry. The VM is app-presence-shaped (id
+    /// <c>app:&lt;bundle&gt;</c>, dim + label) but carries a launch hook, so a click LAUNCHES the app
+    /// rather than activating it. Icon loads off-thread when a path resolves.</summary>
+    public TaskItemViewModel CreatePinnedItem(string bundleId)
+    {
+        if (_pinnedByBundle.TryGetValue(bundleId, out var existing)) return existing;
+        var name = LauncherTitle(bundleId);
+        var w = new ForeignWindow(
+            Id: new ForeignWindowId(TaskbarPins.AppIdPrefix + bundleId),
+            Title: name,
+            AppId: name,
+            IsMinimized: false,
+            IsFocused: false,
+            Bounds: default,
+            IconPng: null,
+            IsAppPresence: true,
+            BundleId: bundleId,
+            BundlePath: _bundlePathById.TryGetValue(bundleId, out var p) ? p : null);
+        var vm = new TaskItemViewModel(w, _windows!, claimFocus: ClaimFocus, launchApp: LaunchPinnedAppAsync);
+        _pinnedByBundle[bundleId] = vm;
+        LoadPinnedIcon(vm, bundleId);
+        return vm;
+    }
+
+    /// <summary>Launches a pinned app by bundle id (bevel-be86). NSWorkspace resolves the bundle id to
+    /// the .app and activates an already-running instance, so this one verb covers both cold launch
+    /// and "already running" clicks. The key is validated AGAIN here, immediately before the sink
+    /// (bevel-be86 review / bevel-318a invariant): a path-shaped value must never reach
+    /// IAppEnvironment.LaunchAsync — LSOpen/ShellExecute would open any rooted path or arbitrary
+    /// string. Best-effort like every PAL fire-and-forget here, but a refusal/failure is logged
+    /// visibly (not swallowed silently).</summary>
+    internal async Task LaunchPinnedAppAsync(string bundleId)
+    {
+        if (_appEnv is null) return;
+        if (TaskbarLaunchKeys.IsCatalog(bundleId))
+        {
+            // The persisted token cannot be passed to a launcher. Only this live catalog supplies the ID.
+            if (ResolveCatalog(bundleId) is { } target) await _appEnv.LaunchAsync(target.AppId);
+            return;
+        }
+        var key = TaskbarPins.NormalizeKey(bundleId);
+        if (!TaskbarPins.IsValidBundleId(key))
+        {
+            TaskbarLog.Warn($"PinnedApp.Launch REFUSED non-bundle-id key '{bundleId}' (launch sink takes bundle ids only)");
+            return;
+        }
+        // A legacy macOS key must never be treated as an executable name by ShellExecute.
+        if (OperatingSystem.IsWindows() && ResolveCatalog(TaskbarLaunchKeys.Catalog(key!)) == null) return;
+        try { await _appEnv.LaunchAsync(key!); }
+        catch (Exception ex) { TaskbarLog.Warn($"PinnedApp.Launch failed for '{key}': {ex.GetType().Name}: {ex.Message}"); }
+    }
+
+    /// <summary>Loads a pinned button's app icon off-thread and assigns the bitmap on the UI thread.
+    /// No path (app not installed / not yet learned) → the button stays label-only; retried whenever the
+    /// installed-apps list changes (see <see cref="RetryPinnedIcons"/>).</summary>
+    private void LoadPinnedIcon(TaskItemViewModel vm, string bundleId)
+    {
+        var path = PinnedIconPath(bundleId);
+        if (path is null) return;
+        _ = Task.Run(async () =>
+        {
+            var bmp = await _icons.LoadAsync(path, 64).ConfigureAwait(false);
+            if (bmp is null) return;
+            Dispatcher.UIThread.Post(() => { if (!_disposed) vm.IconSource = bmp; });
+        });
+    }
 
     /// <summary>UI thread. Pushes a fresh badge snapshot onto every button (clearing apps that stopped
     /// badging) and remembers it for buttons created before the next poll.</summary>
@@ -412,8 +686,12 @@ public sealed class ShellModel : IDisposable
     /// while its button was animating out, cancel the pending exit and keep the VM/container.</summary>
     private void ApplyUpdate(TaskItemViewModel vm, ForeignWindow w)
     {
+        LearnBundlePath(w);   // bevel-be86: a window that appears can teach a pinned sibling its path
         vm.Revive();
+        var priorOwner = vm.Pid;
         vm.Update(w);
+        if (priorOwner != vm.Pid) Activity.RefreshTargets();
+        Desktop.Refresh();
         // Retry a still-missing icon. A window first enumerated before its app icon was ready arrives
         // with IconPng == null, so CreateItem's LoadWindowIcon no-op'd and the button was created blank —
         // and nothing re-attempted it, leaving it icon-less for life (the intermittent "lost" icon).
@@ -463,7 +741,7 @@ public sealed class ShellModel : IDisposable
     {
         if (png is not { Length: > 0 }) return;
 
-        var key = Fnv1a64(png);
+        var key = Bevel.Core.ContentHash.Fnv1a64(png);
         if (_windowIconCache.TryGetValue(key, out var cached))
         {
             Dispatcher.UIThread.Post(() => vm.IconSource = cached); // already decoded — no thread hop needed
@@ -485,15 +763,6 @@ public sealed class ShellModel : IDisposable
             }
             catch (Exception ex) { TaskbarLog.Swallowed("LoadWindowIcon", ex); } // invalid PNG — icon-less
         });
-    }
-
-    /// <summary>FNV-1a 64-bit over the PNG bytes — a cheap, stable content key for the icon cache.</summary>
-    internal static long Fnv1a64(byte[] data)
-    {
-        const ulong offset = 14695981039346656037UL, prime = 1099511628211UL;
-        ulong h = offset;
-        foreach (var b in data) { h ^= b; h *= prime; }
-        return unchecked((long)h);
     }
 
     // ── Programs ────────────────────────────────────────────────────────
@@ -533,15 +802,25 @@ public sealed class ShellModel : IDisposable
         var newly = Programs.Where(IsNewly)
             .OrderByDescending(p => _usage.FirstSeen(p.AppId))
             .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase);
+        // bevel-xrx6: exclude-open filters the FREQUENT sequence (not the newly-added pins) BEFORE the
+        // cap, so closing a window backfills the next-ranked app automatically. Match on the program's
+        // AppId OR DisplayName: on macOS InstalledApp.AppId is the bundle PATH while a window carries the
+        // bundle id + localized name, so the name comparison is what actually matches there.
+        var open = _openAppKeys ?? new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var frequent = Programs.Where(p => !IsNewly(p))
+            .Where(p => !_frequentExcludeOpen || !(open.Contains(p.AppId) || open.Contains(p.DisplayName)))
             .OrderByDescending(p => _usage.LaunchCount(p.AppId))
             .ThenBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase);
 
         var ranked = newly.Concat(frequent).Take(Math.Max(1, _frequentCap)).ToList();
 
-        FrequentPrograms.Clear();
-        foreach (var p in ranked)
-            FrequentPrograms.Add(p);
+        // Diff in place (bevel-ujx8): survivors keep their view-model — and therefore their menu
+        // container and loaded icon — instead of a Clear() that rebuilds the whole column.
+        ObservableReconciler.Reconcile(
+            FrequentPrograms, ranked,
+            keyOf: vm => vm.AppId,
+            sourceKeyOf: vm => vm.AppId,
+            create: vm => vm);
     }
 
     private async Task LoadProgramsAsync()
@@ -565,16 +844,7 @@ public sealed class ShellModel : IDisposable
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         if (_disposed) return;
-                        // Diff in place, keyed by bundle id: a re-enumeration (app installed/removed) keeps
-                        // every surviving item's view-model — and therefore its menu container, its loaded
-                        // icon and the menu's scroll position — instead of a Clear() that rebuilds them all.
-                        // Batch the per-app MarkSeen writes into one file write for the whole populate.
-                        using (_usage.BeginBatch())
-                            ObservableReconciler.Reconcile(
-                                Programs, apps,
-                                keyOf: vm => vm.AppId,
-                                sourceKeyOf: a => a.AppId,
-                                create: CreateProgram);
+                        ReconcilePrograms(apps);
                     });
                     break;
                 }
@@ -583,8 +853,16 @@ public sealed class ShellModel : IDisposable
             await Task.Delay(TimeSpan.FromMilliseconds(750)).ConfigureAwait(false);
         }
         // Latch loaded whether enumeration populated or gave up empty — the menu must stop showing
-        // "(Loading…)" once the startup enumeration has run its course.
-        await Dispatcher.UIThread.InvokeAsync(MarkProgramsLoaded);
+        // "(Loading…)" once the startup enumeration has run its course. The dispatcher may already be
+        // shut down at teardown (this task is fire-and-forget), so don't let that fault escape as an
+        // unobserved task exception (ce-review bevel-qf95).
+        if (_disposed) return;
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(MarkProgramsLoaded);
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { } // dispatcher shut down mid-flight
     }
 
     private void MarkProgramsLoaded()
@@ -592,6 +870,68 @@ public sealed class ShellModel : IDisposable
         if (_disposed || ProgramsLoaded) return;
         ProgramsLoaded = true;
         ProgramsLoadedChanged?.Invoke();
+        // bevel-be86: pins applied at startup may have found no icon path because the installed-apps
+        // list had not landed yet — retry their icon loads now that it has.
+        RetryPinnedIcons();
+    }
+
+    /// <summary>bevel-be86: re-attempts icon loads for every pinned button that still has no icon.
+    /// Called on the one-shot ProgramsLoaded latch AND on every InstalledAppsChanged (an app installed
+    /// after startup heals its pin's icon). Safe to call repeatedly — a loaded icon is skipped, and
+    /// IconLoader no longer caches null results, so a retry is never a permanent no-op.</summary>
+    private void RetryPinnedIcons()
+    {
+        if (_disposed) return;
+        foreach (var vm in _pinnedByBundle.Values)
+        {
+            if (vm.BundleId is not { } b) continue;
+            if (TaskbarLaunchKeys.IsCatalog(b))
+            {
+                vm.RefreshLauncher(LauncherTitle(b));
+                if (ResolveCatalog(b) == null) vm.IconSource = null;
+            }
+            if (vm.IconSource is null) LoadPinnedIcon(vm, b);
+        }
+        CatalogChanged?.Invoke();
+    }
+
+    internal event Action? CatalogChanged;
+    private Dictionary<string, ProgramItemViewModel>? _catalog;
+    private readonly Dictionary<string, string?> _owners = new(StringComparer.OrdinalIgnoreCase);
+    private void EnsureCatalog()
+    {
+        if (_catalog != null) return;
+        _catalog = new(StringComparer.Ordinal);
+        _owners.Clear();
+        foreach (var program in Programs)
+        {
+            _catalog.TryAdd(program.CatalogKey, program);
+            string owner = program.WindowAppId ?? program.AppId;
+            if (!_owners.TryAdd(owner, program.CatalogKey) && _owners[owner] != program.CatalogKey)
+                _owners[owner] = null;
+        }
+    }
+
+    internal ProgramItemViewModel? ResolveCatalog(string key)
+    {
+        EnsureCatalog();
+        return _catalog!.GetValueOrDefault(key);
+    }
+
+    internal string LauncherTitle(string key) => TaskbarLaunchKeys.IsCatalog(key)
+        ? ResolveCatalog(key)?.DisplayName ?? (ProgramsLoaded ? "App unavailable" : "Loading app…")
+        : TaskbarGrouping.DisplayName(key);
+
+    internal string? ResolvePin(TaskItemViewModel window)
+    {
+        if (window.IsLauncher) return window.BundleId;
+        if (TaskbarPins.IsValidBundleId(window.BundleId)) return window.BundleId;
+        // A shortcut's executable is evidence of ownership, never a launch command. Two profiles
+        // backed by one executable are ambiguous. Keep both launchers independent in that case.
+        var id = window.BundleId ?? window.BundlePath;
+        if (string.IsNullOrEmpty(id)) return null;
+        EnsureCatalog();
+        return _owners.GetValueOrDefault(id);
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────
@@ -606,6 +946,8 @@ public sealed class ShellModel : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        Desktop.Invalidate();
+        Activity.Dispose();
 
         _cts?.Cancel();
         _cts?.Dispose();

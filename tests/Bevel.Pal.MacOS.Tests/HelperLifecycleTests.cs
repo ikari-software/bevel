@@ -1,5 +1,4 @@
 using Bevel.Ipc;
-using Bevel.Pal.MacOS;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -28,7 +27,7 @@ public class HelperLifecycleTests
         public HelperClient? Client => null;
         public bool IsAlive => _alive;
 
-        public Task LaunchAndConnectAsync(CancellationToken ct, IReadOnlySet<string>? capabilities = null)
+        public Task LaunchAndConnectAsync(CancellationToken ct)
         {
             Interlocked.Increment(ref LaunchCount);
             if (FailLaunch)
@@ -42,72 +41,42 @@ public class HelperLifecycleTests
         public void Dispose() { }
     }
 
-    /// <summary>
-    /// Manual IClock: every Delay parks on a completion source until the test calls
-    /// <see cref="Tick"/>. <see cref="NextDelayArrived"/> signals once per Delay call, so a
-    /// test can await "the loop is parked again" instead of sleeping. Requested delays are
-    /// recorded so backoff schedules are assertable.
-    /// </summary>
-    private sealed class ManualClock : IClock
-    {
-        private readonly object _gate = new();
-        private readonly List<TaskCompletionSource> _waiters = new();
-        private readonly SemaphoreSlim _arrivals = new(0);
-        private readonly List<TimeSpan> _requested = new();
-
-        public IReadOnlyList<TimeSpan> Requested { get { lock (_gate) return _requested.ToList(); } }
-
-        public int PendingCount
-        {
-            get { lock (_gate) return _waiters.Count(w => !w.Task.IsCompleted); }
-        }
-
-        public Task Delay(TimeSpan delay, CancellationToken ct)
-        {
-            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            ct.Register(() => tcs.TrySetCanceled(ct));
-            lock (_gate)
-            {
-                _requested.Add(delay);
-                _waiters.Add(tcs);
-            }
-            _arrivals.Release();
-            return tcs.Task;
-        }
-
-        /// <summary>
-        /// Awaits the next Delay call parking (one signal per Delay call). The 5s bound is a
-        /// failure backstop so a broken loop fails the test instead of hanging it — it never
-        /// gates a passing run's behavior.
-        /// </summary>
-        public async Task NextDelayArrived()
-        {
-            if (!await _arrivals.WaitAsync(TimeSpan.FromSeconds(5)))
-                throw new TimeoutException("The monitor loop never parked on the clock.");
-        }
-
-        /// <summary>Releases the oldest still-pending waiter — exactly one loop iteration proceeds.</summary>
-        public void Tick()
-        {
-            TaskCompletionSource tcs;
-            lock (_gate)
-            {
-                var idx = _waiters.FindIndex(w => !w.Task.IsCompleted);
-                if (idx < 0) throw new InvalidOperationException("No pending delay to release.");
-                tcs = _waiters[idx];
-                _waiters.RemoveAt(idx);
-            }
-            tcs.TrySetResult();
-        }
-    }
-
-    private static (HelperLifecycle Lifecycle, FakeHost Host, ManualClock Clock) Build(bool failLaunch = false)
+    private static (HelperLifecycle Lifecycle, FakeHost Host, ManualClock Clock) Build(
+        bool failLaunch = false, IReadOnlySet<string>? capabilities = null)
     {
         var host = new FakeHost { FailLaunch = failLaunch };
         var clock = new ManualClock();
         var lifecycle = new HelperLifecycle(
-            NullLogger<HelperLifecycle>.Instance, host, clock, pollInterval: TimeSpan.FromSeconds(1));
+            NullLogger<HelperLifecycle>.Instance, host, clock, pollInterval: TimeSpan.FromSeconds(1),
+            capabilities);
         return (lifecycle, host, clock);
+    }
+
+    // ── capability-scoped auth (bevel-l3o) ───────────────────────────────────
+
+    [Fact]
+    public void AuthFor_returns_only_the_requested_capability_header()
+    {
+        var (h, _, _) = Build(capabilities: new HashSet<string> { "supervision", "window", "tray" });
+        using var _ = h;
+
+        var md = h.AuthFor("window");
+
+        var value = md.GetValue(HelperClient.TokenHeader);
+        Assert.NotNull(value);
+        Assert.StartsWith("window:", value);
+        // The MAC is keyed by the nonce and bound to the capability: another capability's header differs.
+        Assert.NotEqual(HelperClient.BuildAuthMetadata("test-nonce", "tray").GetValue(HelperClient.TokenHeader), value);
+    }
+
+    [Fact]
+    public void AuthFor_refuses_a_capability_that_was_not_granted()
+    {
+        var (h, _, _) = Build(capabilities: new HashSet<string> { "supervision" });
+        using var _ = h;
+
+        Assert.Throws<InvalidOperationException>(() => h.AuthFor("input"));
+        Assert.Throws<InvalidOperationException>(() => h.AuthFor("window"));
     }
 
     // ── relaunch policy ─────────────────────────────────────────────────────

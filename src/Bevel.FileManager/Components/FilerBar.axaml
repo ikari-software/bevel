@@ -8,8 +8,8 @@
         <!-- Title bar: "Folders" label + close button -->
         <Border Grid.Row="0"
                 Height="22"
-                Background="{DynamicResource SystemGradientBrush}"
-                BorderBrush="{DynamicResource SystemControlDarkBrush}"
+                Background="{DynamicResource Bevel.Brush.Highlight}"
+                BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}"
                 BorderThickness="0,0,0,1">
             <DockPanel Margin="4,0">
                 <Button x:Name="CloseButton"
@@ -21,7 +21,7 @@
                         VerticalAlignment="Center"
                         HorizontalAlignment="Right">
                     <Path Width="8" Height="8"
-                          Stroke="{DynamicResource SystemControlTextBrush}"
+                          Stroke="{DynamicResource Bevel.Brush.HighlightText}"
                           StrokeThickness="1"
                           Data="M0,0 L8,8 M8,0 L0,8" />
                 </Button>
@@ -29,16 +29,17 @@
                            Text="Folders"
                            FontSize="11"
                            FontWeight="SemiBold"
+                           Foreground="{DynamicResource Bevel.Brush.HighlightText}"
                            VerticalAlignment="Center" />
             </DockPanel>
         </Border>
 
         <!-- Content area: sunken 3D border + tree -->
         <Border Grid.Row="1"
-                BorderBrush="{DynamicResource SystemControlDarkBrush}"
+                BorderBrush="{DynamicResource Bevel.Brush.ButtonShadow}"
                 BorderThickness="1,0,1,1"
                 Padding="1"
-                Background="{DynamicResource SystemWindowColor}">
+                Background="{DynamicResource Bevel.Brush.Window}">
             <ContentControl x:Name="ContentHost" />
         </Border>
     </Grid>

@@ -1,4 +1,3 @@
-using Bevel.ComponentBus;
 using Xunit;
 
 namespace Bevel.ComponentBus.Tests;

@@ -1,4 +1,3 @@
-using System;
 using System.Runtime.InteropServices;
 
 namespace Bevel.Pal.MacOS;
@@ -17,6 +16,8 @@ internal static class Frameworks
 
     public const string AppKit = Sys + "AppKit.framework/AppKit";
     public const string ApplicationServices = Sys + "ApplicationServices.framework/ApplicationServices";
+    public const string AudioToolbox = Sys + "AudioToolbox.framework/AudioToolbox";
+    public const string CoreAudio = Sys + "CoreAudio.framework/CoreAudio";
     public const string CoreFoundation = Sys + "CoreFoundation.framework/CoreFoundation";
     public const string CoreGraphics = Sys + "CoreGraphics.framework/CoreGraphics";
     public const string CoreServices = Sys + "CoreServices.framework/CoreServices";
@@ -26,6 +27,9 @@ internal static class Frameworks
 
     public const string LibSystem = "/usr/lib/libSystem.dylib";
     public const string ObjC = "/usr/lib/libobjc.dylib";
+    /// <summary>libdispatch — the main-queue async used to post suspended-AE replies back to the UI
+    /// thread (bevel-odf). Lives under /usr/lib/system/ as part of libSystem.</summary>
+    public const string LibDispatch = "/usr/lib/system/libdispatch.dylib";
 
     // ── Loading ───────────────────────────────────────────────────────────
     // dlopen lives here, private, as the SOLE way to load a framework in this assembly. It used to be

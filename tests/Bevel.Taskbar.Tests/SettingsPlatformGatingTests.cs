@@ -1,8 +1,9 @@
 using Avalonia.Headless.XUnit;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
-using Bevel.Taskbar;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -20,14 +21,7 @@ namespace Bevel.Taskbar.Tests;
 [Collection("TaskbarTheme")]
 public class SettingsPlatformGatingTests
 {
-    private sealed class Broker(PermissionState state) : IPermissionBroker
-    {
-        public ValueTask<PermissionState> GetStateAsync(ShellPermission p, CancellationToken ct = default)
-            => ValueTask.FromResult(state);
-        public Task<PermissionState> RequestAsync(ShellPermission p, CancellationToken ct = default)
-            => Task.FromResult(state);
-        public event EventHandler<ShellPermission>? PermissionChanged;
-    }
+
 
     private sealed class Dock(bool available) : IDockController
     {
@@ -36,24 +30,21 @@ public class SettingsPlatformGatingTests
         public Task SetAutoHideAsync(bool enabled, CancellationToken ct = default) => Task.CompletedTask;
     }
 
-    private sealed class Tray(TrayCapability mode) : ISystemTrayHost
-    {
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: mode, Notes: Array.Empty<string>());
-        public ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<TrayItem>>(Array.Empty<TrayItem>());
-        public Task SetNativeTrayHiddenAsync(bool hidden, CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<TrayItem>? ItemAdded;
-        public event EventHandler<TrayItem>? ItemRemoved;
-        public event EventHandler<TrayItem>? ItemUpdated;
-    }
+
 
     private static SettingsService ScratchSettings()
         => new(Directory.CreateDirectory(Path.Combine(
                Path.GetTempPath(), "bevel-tests", Guid.NewGuid().ToString("n"))).FullName);
 
     private static OnboardingWindow Build(PermissionState perms, bool dockAvailable, TrayCapability trayMode)
-        => new(ScratchSettings(), new Broker(perms), null, new Dock(dockAvailable), new Tray(trayMode));
+    {
+        var platform = new TestPlatform
+        {
+            Capabilities = new(Available: true, TrayMode: trayMode, Notes: [],
+                SupportsWorkspaceFilter: dockAvailable)
+        };
+        return new(ScratchSettings(), new TestPermissionBroker(perms), null, new Dock(dockAvailable), platform, platform);
+    }
 
     /// The permission probe is async and fire-and-forget, so settle the dispatcher before asserting.
     private static async Task Settle()
@@ -72,9 +63,11 @@ public class SettingsPlatformGatingTests
         var w = Build(PermissionState.NotApplicable, dockAvailable: false, TrayCapability.Authoritative);
         await Settle();
 
-        Assert.False(w.AccessibilitySection.IsVisible);
-        Assert.False(w.ScreenRecordingSection.IsVisible);
+        Assert.False(w.PermRowAccessibility.IsVisible);
+        Assert.False(w.PermRowScreenRecording.IsVisible);
         Assert.False(w.WorkAreaSection.IsVisible);   // no Dock to have a strategy about
+        Assert.False(w.TrayTab.IsVisible);
+        Assert.False(w.OtherSpacesCheck.IsVisible);
         Assert.False(w.TraySection.IsVisible);       // nothing to consolidate when the tray is ours
     }
 
@@ -84,10 +77,25 @@ public class SettingsPlatformGatingTests
         var w = Build(PermissionState.Granted, dockAvailable: true, TrayCapability.Mirrored);
         await Settle();
 
-        Assert.True(w.AccessibilitySection.IsVisible);
-        Assert.True(w.ScreenRecordingSection.IsVisible);
+        Assert.True(w.PermRowAccessibility.IsVisible);
+        Assert.True(w.PermRowScreenRecording.IsVisible);
         Assert.True(w.WorkAreaSection.IsVisible);
         Assert.True(w.TraySection.IsVisible);
+        Assert.True(w.TrayTab.IsVisible);
+        Assert.True(w.OtherSpacesCheck.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public void Workspace_filter_follows_the_window_provider_independently_of_the_tray()
+    {
+        var tray = new TestPlatform { Capabilities = new(true, TrayCapability.Authoritative, []) };
+        var windows = new TestWindowManager
+        {
+            Capabilities = new(true, TrayCapability.Authoritative, [], SupportsWorkspaceFilter: true)
+        };
+        var w = new OnboardingWindow(ScratchSettings(), tray: tray, windows: windows);
+        Assert.True(w.OtherSpacesCheck.IsVisible);
+        Assert.False(w.TrayTab.IsVisible);
     }
 
     [AvaloniaFact]
@@ -98,7 +106,22 @@ public class SettingsPlatformGatingTests
         var w = Build(PermissionState.Denied, dockAvailable: true, TrayCapability.Mirrored);
         await Settle();
 
-        Assert.True(w.AccessibilitySection.IsVisible);
-        Assert.True(w.ScreenRecordingSection.IsVisible);
+        Assert.True(w.PermRowAccessibility.IsVisible);
+        Assert.True(w.PermRowScreenRecording.IsVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task Permission_rows_cover_every_ShellPermission_on_macOS()
+    {
+        // bevel-ct7: a new ShellPermission enum value must not ship without a row — enumerate the enum
+        // and require a PermissionRow for each.
+        var w = Build(PermissionState.Granted, dockAvailable: true, TrayCapability.Mirrored);
+        await Settle();
+
+        // Logical (not visual) tree: the window is never shown in a headless test, so visual
+        // descendants are not materialized — the logical tree is built at InitializeComponent.
+        var rows = w.GetLogicalDescendants().OfType<PermissionRow>().ToDictionary(r => r.Permission);
+        foreach (ShellPermission p in Enum.GetValues<ShellPermission>())
+            Assert.True(rows.ContainsKey(p), $"no PermissionRow for ShellPermission.{p}");
     }
 }

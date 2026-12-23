@@ -1,6 +1,3 @@
-using System.Collections.Generic;
-using System.Linq;
-
 namespace Bevel.Taskbar;
 
 /// <summary>
@@ -35,7 +32,7 @@ public static class TaskbarGrouping
     /// never form or join a group — closing windows still pass through individually so they finish
     /// their exit animation.
     /// </summary>
-    public static IReadOnlyList<TaskbarPlanEntry> Plan(IReadOnlyList<TaskItemViewModel> windows, bool grouping)
+    public static IReadOnlyList<TaskbarPlanEntry> Plan(IReadOnlyList<TaskItemViewModel> windows, bool grouping, int capacity = 0)
     {
         var result = new List<TaskbarPlanEntry>(windows.Count);
 
@@ -44,30 +41,46 @@ public static class TaskbarGrouping
         // is still in the set for one frame) never shows a duplicate, and grouping-mode is irrelevant.
         var appsWithWindow = new HashSet<string>();
         foreach (var w in windows)
-            if (!w.IsClosing && !w.IsAppPresence && w.AppId is { Length: > 0 } id)
+            if (!w.IsClosing && !w.IsAppPresence && w.GroupKey is { Length: > 0 } id)
                 appsWithWindow.Add(id);
 
         bool Suppressed(TaskItemViewModel w) =>
-            w.IsAppPresence && w.AppId is { Length: > 0 } a && appsWithWindow.Contains(a);
+            w.IsAppPresence && w.GroupKey is { Length: > 0 } a && appsWithWindow.Contains(a);
 
         // Which apps have ≥2 live (non-closing, real) windows — the group candidates. Presence entries
         // are synthetic singletons and never participate in grouping.
         var groups = grouping
-            ? windows.Where(w => !w.IsClosing && !w.IsAppPresence && !string.IsNullOrEmpty(w.AppId))
-                     .GroupBy(w => w.AppId!)
+            ? windows.Where(w => !w.IsClosing && !w.IsAppPresence && !string.IsNullOrEmpty(w.GroupKey))
+                     .GroupBy(w => w.GroupKey!)
                      .Where(g => g.Count() >= 2)
                      .ToDictionary(g => g.Key, g => (IReadOnlyList<TaskItemViewModel>)g.ToList())
             : new Dictionary<string, IReadOnlyList<TaskItemViewModel>>();
+
+        if (grouping && capacity > 0)
+        {
+            // Use the same input every time, independent of how many groups the last pass emitted.
+            // Largest savings first. Stable ordering breaks ties by first appearance on the strip.
+            var excess = windows.Count(w => !w.IsClosing && !Suppressed(w)) - capacity;
+            var fold = new HashSet<string>();
+            foreach (var group in groups.OrderByDescending(g => g.Value.Count))
+            {
+                if (excess <= 0) break;
+                fold.Add(group.Key);
+                excess -= group.Value.Count - 1;
+            }
+            foreach (var key in groups.Keys.ToArray())
+                if (!fold.Contains(key)) groups.Remove(key);
+        }
 
         var emitted = new HashSet<string>();
         foreach (var w in windows)
         {
             if (Suppressed(w))
                 continue;
-            if (!w.IsClosing && !w.IsAppPresence && w.AppId is { Length: > 0 } appId && groups.TryGetValue(appId, out var members))
+            if (!w.IsClosing && !w.IsAppPresence && w.GroupKey is { Length: > 0 } appId && groups.TryGetValue(appId, out var members))
             {
                 if (emitted.Add(appId))
-                    result.Add(new TaskbarPlanEntry("g:" + appId, appId, members));
+                    result.Add(new TaskbarPlanEntry("g:" + appId, w.AppId ?? appId, members));
                 // subsequent windows of this app are already folded into the group
             }
             else

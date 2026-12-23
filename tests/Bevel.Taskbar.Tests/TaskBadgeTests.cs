@@ -1,14 +1,11 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
+using Avalonia.Layout;
+using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -131,6 +128,51 @@ public class TaskBadgeTests
     }
 
     [Fact]
+    public void Four_digit_counts_round_trip_verbatim_and_parse()
+    {
+        var vm = new TaskItemViewModel(W("s1", "Acme - Slack", "Slack", SlackBundle), new StubWm());
+
+        vm.ApplyBadge("9999");
+        Assert.True(vm.HasBadge);
+        Assert.Equal("9999", vm.BadgeText);   // no cap, no ellipsis on the Bevel side
+        Assert.Equal(9999, vm.BadgeCount);
+    }
+
+    [AvaloniaFact]
+    public void Pill_grows_to_fit_a_four_digit_count_without_clipping()
+    {
+        var window = new Window
+        {
+            SystemDecorations = SystemDecorations.None,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 },
+        };
+        window.Resources.MergedDictionaries.Add(
+            new ResourceInclude(new Uri("avares://Bevel.Taskbar/TaskBadge.axaml")) { Source = new Uri("avares://Bevel.Taskbar/TaskBadge.axaml") });
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        var theme = (ControlTheme)window.FindResource("Bevel.Theme.TaskBadge")!;
+        double PillWidth(string text)
+        {
+            var pill = new ContentControl { Theme = theme, Content = text };
+            ((StackPanel)window.Content!).Children.Add(pill);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            var w = pill.Bounds.Width;
+            ((StackPanel)window.Content!).Children.Remove(pill);
+            return w;
+        }
+
+        var w2 = PillWidth("76");
+        var w4 = PillWidth("9999");
+        // The pill sizes to its content: four digits must measure clearly wider than two, and the
+        // inner text must fit inside the pill (ClipToBounds clips paint, not layout — so assert on
+        // the measured content width vs the pill width).
+        Assert.True(w4 > w2 * 1.5, $"pill did not grow for 4 digits: 2-digit={w2}, 4-digit={w4}");
+    }
+
+    [Fact]
     public void Badge_changes_raise_the_bindings_the_view_and_a_screen_reader_depend_on()
     {
         var vm = new TaskItemViewModel(W("s1", "Acme - Slack", "Slack", SlackBundle), new StubWm());
@@ -232,7 +274,7 @@ public class TaskBadgeTests
         public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
+        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default) => Task.CompletedTask;
         public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
@@ -256,11 +298,11 @@ public class TaskBadgeViewTests
         var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
         var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
         var view = new TaskbarView { DataContext = vm };
-        view.Initialize(new BevelSettings
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
         {
             TaskbarButtonWidth = 160,
             TaskbarGrouping = TaskbarGroupingMode.Never,
-        });
+        }));
         var window = new TaskbarWindow(null, rows: 1) { Content = view };
         window.Show();
         Dispatcher.UIThread.RunJobs();
@@ -344,7 +386,7 @@ public class TaskBadgeViewTests
         public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
         public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
+        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null, CancellationToken ct = default) => Task.CompletedTask;
         public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
         public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }

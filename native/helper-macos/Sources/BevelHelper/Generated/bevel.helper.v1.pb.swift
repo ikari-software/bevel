@@ -300,48 +300,111 @@ public nonisolated struct Bevel_Helper_V1_WindowRef: Sendable {
 }
 
 /// Complete descriptor of a window suitable for taskbar-style display.
-public nonisolated struct Bevel_Helper_V1_TaskbarWindow: Sendable {
+public nonisolated struct Bevel_Helper_V1_TaskbarWindow: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var windowID: String = String()
+  public var windowID: String {
+    get {_storage._windowID}
+    set {_uniqueStorage()._windowID = newValue}
+  }
 
-  public var title: String = String()
+  public var title: String {
+    get {_storage._title}
+    set {_uniqueStorage()._title = newValue}
+  }
 
-  public var appName: String = String()
+  public var appName: String {
+    get {_storage._appName}
+    set {_uniqueStorage()._appName = newValue}
+  }
 
-  public var appBundleID: String = String()
+  public var appBundleID: String {
+    get {_storage._appBundleID}
+    set {_uniqueStorage()._appBundleID = newValue}
+  }
 
-  public var pid: Int32 = 0
+  public var pid: Int32 {
+    get {_storage._pid}
+    set {_uniqueStorage()._pid = newValue}
+  }
 
-  public var isMinimized: Bool = false
+  public var isMinimized: Bool {
+    get {_storage._isMinimized}
+    set {_uniqueStorage()._isMinimized = newValue}
+  }
 
-  public var isFocused: Bool = false
+  public var isFocused: Bool {
+    get {_storage._isFocused}
+    set {_uniqueStorage()._isFocused = newValue}
+  }
 
   public var frame: Bevel_Helper_V1_PixelRect {
-    get {_frame ?? Bevel_Helper_V1_PixelRect()}
-    set {_frame = newValue}
+    get {_storage._frame ?? Bevel_Helper_V1_PixelRect()}
+    set {_uniqueStorage()._frame = newValue}
   }
   /// Returns true if `frame` has been explicitly set.
-  public var hasFrame: Bool {self._frame != nil}
+  public var hasFrame: Bool {_storage._frame != nil}
   /// Clears the value of `frame`. Subsequent reads from it will return its default value.
-  public mutating func clearFrame() {self._frame = nil}
+  public mutating func clearFrame() {_uniqueStorage()._frame = nil}
 
   /// App icon as PNG bytes (from the owning app's bundle id), or empty if unavailable.
-  public var appIconPng: Data = Data()
+  public var appIconPng: Data {
+    get {_storage._appIconPng}
+    set {_uniqueStorage()._appIconPng = newValue}
+  }
 
   /// True for a synthetic "app-presence" entry: a regular app that is RUNNING but owns no window
   /// (bevel-ww71). Its window_id is "app:<bundle_id>", frame is empty, and the taskbar renders it as a
   /// dim icon-only button whose click reopens the app. Suppressed when a real window for the same bundle
   /// exists, so the merge transition is duplicate-free.
-  public var isAppPresence: Bool = false
+  public var isAppPresence: Bool {
+    get {_storage._isAppPresence}
+    set {_uniqueStorage()._isAppPresence = newValue}
+  }
+
+  /// True when the window is in native (green-button) fullscreen, i.e. it occupies a dedicated
+  /// fullscreen Space. NOT the same as zoomed/maximized, which stays on the user's Space. Consumers
+  /// acting on geometry need the difference: a fullscreen window's frame IS the display, so it
+  /// overlaps any shell chrome without being in its way (bevel-ex8n). False when undetermined.
+  public var isFullscreen: Bool {
+    get {_storage._isFullscreen}
+    set {_uniqueStorage()._isFullscreen = newValue}
+  }
+
+  /// True when the window's Space is known and no display is showing it. Such windows are still
+  /// listed (the CG query uses .optionAll so minimized windows survive) and their frame is the last
+  /// one they had on screen. False when undetermined — never guessed from absence of evidence.
+  public var isOnOtherSpace: Bool {
+    get {_storage._isOnOtherSpace}
+    set {_uniqueStorage()._isOnOtherSpace = newValue}
+  }
+
+  /// Owning app's bundle path on disk ("/Applications/Safari.app"), from NSRunningApplication
+  /// bundleURL (executableURL as fallback for unbundled processes). Empty when unknown. Feeds the
+  /// taskbar's "Show in Finder" verb, which reveals this path in a file-manager window (bevel-4nct).
+  public var appBundlePath: String {
+    get {_storage._appBundlePath}
+    set {_uniqueStorage()._appBundlePath = newValue}
+  }
+
+  /// Unix-ms timestamp of the last attention-raising event for this window: the window NEWLY
+  /// APPEARED or its TITLE CHANGED while its owning app was NOT the foreground app (bevel-qb19).
+  /// The Dock's AX tree exposes no requestUserAttention state (spike, 2026-11), so the fact of
+  /// appearance/title-change while backgrounded is the observable signal. 0 = none. Sticky: a
+  /// window that raised attention keeps the timestamp until a newer event replaces it, and the
+  /// timestamp is cleared when the app becomes foreground. Never inferred from title CONTENT.
+  public var attentionAt: UInt64 {
+    get {_storage._attentionAt}
+    set {_uniqueStorage()._attentionAt = newValue}
+  }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
-  fileprivate var _frame: Bevel_Helper_V1_PixelRect? = nil
+  fileprivate var _storage = _StorageClass.defaultInstance
 }
 
 public nonisolated struct Bevel_Helper_V1_PixelRect: Sendable {
@@ -451,6 +514,11 @@ public nonisolated struct Bevel_Helper_V1_ListWindowsRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// Whether to skip app icons in the response (PNG bytes).
+  /// Set to true for lightweight enumeration where only identity fields are needed,
+  /// avoiding ~1KB/window IPC overhead on every poll. Defaults to false (include icons).
+  public var skipIcons: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -508,6 +576,16 @@ public nonisolated struct Bevel_Helper_V1_CloseReply: Sendable {
   public init() {}
 }
 
+public nonisolated struct Bevel_Helper_V1_ZoomReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Bevel_Helper_V1_ChangesRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -546,6 +624,32 @@ public nonisolated struct Bevel_Helper_V1_TerminateAppReply: Sendable {
   public init() {}
 }
 
+/// Hide an app by bundle id (bevel-d2j9).
+public nonisolated struct Bevel_Helper_V1_HideAppRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var bundleID: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Bevel_Helper_V1_HideAppReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// false when no running app matches the bundle id
+  public var ok: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 /// Reposition target: window + absolute device-pixel rect (AppKit bottom-left origin).
 public nonisolated struct Bevel_Helper_V1_RepositionRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -563,11 +667,24 @@ public nonisolated struct Bevel_Helper_V1_RepositionRequest: Sendable {
   /// Clears the value of `target`. Subsequent reads from it will return its default value.
   public mutating func clearTarget() {self._target = nil}
 
+  /// Compare-and-set (bevel-tm1n): when set, the helper applies `target` only if the window's live
+  /// frame still matches this (FrameGuard tolerance), else answers FAILED_PRECONDITION and moves nothing.
+  /// Callers that computed `target` from a snapshot send the snapshot's frame here.
+  public var expected: Bevel_Helper_V1_PixelRect {
+    get {_expected ?? Bevel_Helper_V1_PixelRect()}
+    set {_expected = newValue}
+  }
+  /// Returns true if `expected` has been explicitly set.
+  public var hasExpected: Bool {self._expected != nil}
+  /// Clears the value of `expected`. Subsequent reads from it will return its default value.
+  public mutating func clearExpected() {self._expected = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _target: Bevel_Helper_V1_PixelRect? = nil
+  fileprivate var _expected: Bevel_Helper_V1_PixelRect? = nil
 }
 
 public nonisolated struct Bevel_Helper_V1_RepositionReply: Sendable {
@@ -602,6 +719,95 @@ public nonisolated struct Bevel_Helper_V1_CaptureWindowReply: Sendable {
   // methods supported on all messages.
 
   public var png: Data = Data()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One Mission Control Space (bevel-44vg). `id` is the CGS Space id (id64); `type` is CGSSpaceType
+/// (0 = user "Desktop", 2 = system/dashboard, 4 = native fullscreen). `name` is a best-effort
+/// label ("Desktop 2" synthesized when WindowServer carries none) — empty only when even that fails.
+public nonisolated struct Bevel_Helper_V1_SpaceInfo: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var id: UInt64 = 0
+
+  public var type: Int32 = 0
+
+  public var name: String = String()
+
+  /// CGDisplay UUID of the display this Space lives on; empty when unknown.
+  public var displayUuid: String = String()
+
+  /// True when that display is CURRENTLY showing this Space (per-display, multi-monitor).
+  public var isCurrent: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Bevel_Helper_V1_ListSpacesRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// Window the caller is asking about (bevel-44vg review): when set, the reply's
+  /// window_space_id names the Space that window currently lives on, so the caller can
+  /// disable that row in its "Move to Space" menu. Empty = no window context.
+  public var windowID: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Bevel_Helper_V1_ListSpacesReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var spaces: [Bevel_Helper_V1_SpaceInfo] = []
+
+  /// The Space the requested window currently lives on (first of SkyLight.spaceIDs(ofWindow:)),
+  /// 0 when unknown or no window was requested (bevel-44vg review).
+  public var windowSpaceID: UInt64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Bevel_Helper_V1_MoveWindowToSpaceRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var windowID: String = String()
+
+  public var spaceID: UInt64 = 0
+
+  /// Owner pid the caller saw when it enumerated the window (bevel-44vg review): the VM
+  /// verifies the resolved window's kCGWindowOwnerPID against it before moving, so a recycled
+  /// window id cannot be moved. 0 = unknown, check skipped.
+  public var ownerPid: Int32 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Bevel_Helper_V1_MoveWindowToSpaceReply: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// False when the private symbol is missing or the WindowServer call refused — the window
+  /// was NOT moved then.
+  public var ok: Bool = false
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1012,78 +1218,160 @@ nonisolated extension Bevel_Helper_V1_WindowRef: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Bevel_Helper_V1_TaskbarWindow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskbarWindow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0\u{1}title\0\u{3}app_name\0\u{3}app_bundle_id\0\u{1}pid\0\u{3}is_minimized\0\u{3}is_focused\0\u{1}frame\0\u{3}app_icon_png\0\u{3}is_app_presence\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0\u{1}title\0\u{3}app_name\0\u{3}app_bundle_id\0\u{1}pid\0\u{3}is_minimized\0\u{3}is_focused\0\u{1}frame\0\u{3}app_icon_png\0\u{3}is_app_presence\0\u{3}is_fullscreen\0\u{3}is_on_other_space\0\u{3}app_bundle_path\0\u{3}attention_at\0")
+
+  fileprivate class _StorageClass {
+    var _windowID: String = String()
+    var _title: String = String()
+    var _appName: String = String()
+    var _appBundleID: String = String()
+    var _pid: Int32 = 0
+    var _isMinimized: Bool = false
+    var _isFocused: Bool = false
+    var _frame: Bevel_Helper_V1_PixelRect? = nil
+    var _appIconPng: Data = Data()
+    var _isAppPresence: Bool = false
+    var _isFullscreen: Bool = false
+    var _isOnOtherSpace: Bool = false
+    var _appBundlePath: String = String()
+    var _attentionAt: UInt64 = 0
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _windowID = source._windowID
+      _title = source._title
+      _appName = source._appName
+      _appBundleID = source._appBundleID
+      _pid = source._pid
+      _isMinimized = source._isMinimized
+      _isFocused = source._isFocused
+      _frame = source._frame
+      _appIconPng = source._appIconPng
+      _isAppPresence = source._isAppPresence
+      _isFullscreen = source._isFullscreen
+      _isOnOtherSpace = source._isOnOtherSpace
+      _appBundlePath = source._appBundlePath
+      _attentionAt = source._attentionAt
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.windowID) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.title) }()
-      case 3: try { try decoder.decodeSingularStringField(value: &self.appName) }()
-      case 4: try { try decoder.decodeSingularStringField(value: &self.appBundleID) }()
-      case 5: try { try decoder.decodeSingularInt32Field(value: &self.pid) }()
-      case 6: try { try decoder.decodeSingularBoolField(value: &self.isMinimized) }()
-      case 7: try { try decoder.decodeSingularBoolField(value: &self.isFocused) }()
-      case 8: try { try decoder.decodeSingularMessageField(value: &self._frame) }()
-      case 9: try { try decoder.decodeSingularBytesField(value: &self.appIconPng) }()
-      case 10: try { try decoder.decodeSingularBoolField(value: &self.isAppPresence) }()
-      default: break
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._windowID) }()
+        case 2: try { try decoder.decodeSingularStringField(value: &_storage._title) }()
+        case 3: try { try decoder.decodeSingularStringField(value: &_storage._appName) }()
+        case 4: try { try decoder.decodeSingularStringField(value: &_storage._appBundleID) }()
+        case 5: try { try decoder.decodeSingularInt32Field(value: &_storage._pid) }()
+        case 6: try { try decoder.decodeSingularBoolField(value: &_storage._isMinimized) }()
+        case 7: try { try decoder.decodeSingularBoolField(value: &_storage._isFocused) }()
+        case 8: try { try decoder.decodeSingularMessageField(value: &_storage._frame) }()
+        case 9: try { try decoder.decodeSingularBytesField(value: &_storage._appIconPng) }()
+        case 10: try { try decoder.decodeSingularBoolField(value: &_storage._isAppPresence) }()
+        case 11: try { try decoder.decodeSingularBoolField(value: &_storage._isFullscreen) }()
+        case 12: try { try decoder.decodeSingularBoolField(value: &_storage._isOnOtherSpace) }()
+        case 13: try { try decoder.decodeSingularStringField(value: &_storage._appBundlePath) }()
+        case 14: try { try decoder.decodeSingularUInt64Field(value: &_storage._attentionAt) }()
+        default: break
+        }
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    // The use of inline closures is to circumvent an issue where the compiler
-    // allocates stack space for every if/case branch local when no optimizations
-    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
-    // https://github.com/apple/swift-protobuf/issues/1182
-    if !self.windowID.isEmpty {
-      try visitor.visitSingularStringField(value: self.windowID, fieldNumber: 1)
-    }
-    if !self.title.isEmpty {
-      try visitor.visitSingularStringField(value: self.title, fieldNumber: 2)
-    }
-    if !self.appName.isEmpty {
-      try visitor.visitSingularStringField(value: self.appName, fieldNumber: 3)
-    }
-    if !self.appBundleID.isEmpty {
-      try visitor.visitSingularStringField(value: self.appBundleID, fieldNumber: 4)
-    }
-    if self.pid != 0 {
-      try visitor.visitSingularInt32Field(value: self.pid, fieldNumber: 5)
-    }
-    if self.isMinimized != false {
-      try visitor.visitSingularBoolField(value: self.isMinimized, fieldNumber: 6)
-    }
-    if self.isFocused != false {
-      try visitor.visitSingularBoolField(value: self.isFocused, fieldNumber: 7)
-    }
-    try { if let v = self._frame {
-      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
-    } }()
-    if !self.appIconPng.isEmpty {
-      try visitor.visitSingularBytesField(value: self.appIconPng, fieldNumber: 9)
-    }
-    if self.isAppPresence != false {
-      try visitor.visitSingularBoolField(value: self.isAppPresence, fieldNumber: 10)
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._windowID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._windowID, fieldNumber: 1)
+      }
+      if !_storage._title.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._title, fieldNumber: 2)
+      }
+      if !_storage._appName.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._appName, fieldNumber: 3)
+      }
+      if !_storage._appBundleID.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._appBundleID, fieldNumber: 4)
+      }
+      if _storage._pid != 0 {
+        try visitor.visitSingularInt32Field(value: _storage._pid, fieldNumber: 5)
+      }
+      if _storage._isMinimized != false {
+        try visitor.visitSingularBoolField(value: _storage._isMinimized, fieldNumber: 6)
+      }
+      if _storage._isFocused != false {
+        try visitor.visitSingularBoolField(value: _storage._isFocused, fieldNumber: 7)
+      }
+      try { if let v = _storage._frame {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+      } }()
+      if !_storage._appIconPng.isEmpty {
+        try visitor.visitSingularBytesField(value: _storage._appIconPng, fieldNumber: 9)
+      }
+      if _storage._isAppPresence != false {
+        try visitor.visitSingularBoolField(value: _storage._isAppPresence, fieldNumber: 10)
+      }
+      if _storage._isFullscreen != false {
+        try visitor.visitSingularBoolField(value: _storage._isFullscreen, fieldNumber: 11)
+      }
+      if _storage._isOnOtherSpace != false {
+        try visitor.visitSingularBoolField(value: _storage._isOnOtherSpace, fieldNumber: 12)
+      }
+      if !_storage._appBundlePath.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._appBundlePath, fieldNumber: 13)
+      }
+      if _storage._attentionAt != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._attentionAt, fieldNumber: 14)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Bevel_Helper_V1_TaskbarWindow, rhs: Bevel_Helper_V1_TaskbarWindow) -> Bool {
-    if lhs.windowID != rhs.windowID {return false}
-    if lhs.title != rhs.title {return false}
-    if lhs.appName != rhs.appName {return false}
-    if lhs.appBundleID != rhs.appBundleID {return false}
-    if lhs.pid != rhs.pid {return false}
-    if lhs.isMinimized != rhs.isMinimized {return false}
-    if lhs.isFocused != rhs.isFocused {return false}
-    if lhs._frame != rhs._frame {return false}
-    if lhs.appIconPng != rhs.appIconPng {return false}
-    if lhs.isAppPresence != rhs.isAppPresence {return false}
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._windowID != rhs_storage._windowID {return false}
+        if _storage._title != rhs_storage._title {return false}
+        if _storage._appName != rhs_storage._appName {return false}
+        if _storage._appBundleID != rhs_storage._appBundleID {return false}
+        if _storage._pid != rhs_storage._pid {return false}
+        if _storage._isMinimized != rhs_storage._isMinimized {return false}
+        if _storage._isFocused != rhs_storage._isFocused {return false}
+        if _storage._frame != rhs_storage._frame {return false}
+        if _storage._appIconPng != rhs_storage._appIconPng {return false}
+        if _storage._isAppPresence != rhs_storage._isAppPresence {return false}
+        if _storage._isFullscreen != rhs_storage._isFullscreen {return false}
+        if _storage._isOnOtherSpace != rhs_storage._isOnOtherSpace {return false}
+        if _storage._appBundlePath != rhs_storage._appBundlePath {return false}
+        if _storage._attentionAt != rhs_storage._attentionAt {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1179,18 +1467,29 @@ nonisolated extension Bevel_Helper_V1_WindowChange.Kind: SwiftProtobuf._ProtoNam
 
 nonisolated extension Bevel_Helper_V1_ListWindowsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListWindowsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}skip_icons\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    // Load everything into unknown fields
-    while try decoder.nextFieldNumber() != nil {}
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.skipIcons) }()
+      default: break
+      }
+    }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.skipIcons != false {
+      try visitor.visitSingularBoolField(value: self.skipIcons, fieldNumber: 1)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Bevel_Helper_V1_ListWindowsRequest, rhs: Bevel_Helper_V1_ListWindowsRequest) -> Bool {
+    if lhs.skipIcons != rhs.skipIcons {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1302,6 +1601,25 @@ nonisolated extension Bevel_Helper_V1_CloseReply: SwiftProtobuf.Message, SwiftPr
   }
 }
 
+nonisolated extension Bevel_Helper_V1_ZoomReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ZoomReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_ZoomReply, rhs: Bevel_Helper_V1_ZoomReply) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Bevel_Helper_V1_ChangesRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ChangesRequest"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
@@ -1386,9 +1704,69 @@ nonisolated extension Bevel_Helper_V1_TerminateAppReply: SwiftProtobuf.Message, 
   }
 }
 
+nonisolated extension Bevel_Helper_V1_HideAppRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HideAppRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}bundle_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.bundleID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.bundleID.isEmpty {
+      try visitor.visitSingularStringField(value: self.bundleID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_HideAppRequest, rhs: Bevel_Helper_V1_HideAppRequest) -> Bool {
+    if lhs.bundleID != rhs.bundleID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_HideAppReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".HideAppReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ok\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.ok) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.ok != false {
+      try visitor.visitSingularBoolField(value: self.ok, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_HideAppReply, rhs: Bevel_Helper_V1_HideAppReply) -> Bool {
+    if lhs.ok != rhs.ok {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Bevel_Helper_V1_RepositionRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RepositionRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0\u{1}target\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0\u{1}target\0\u{1}expected\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1398,6 +1776,7 @@ nonisolated extension Bevel_Helper_V1_RepositionRequest: SwiftProtobuf.Message, 
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.windowID) }()
       case 2: try { try decoder.decodeSingularMessageField(value: &self._target) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._expected) }()
       default: break
       }
     }
@@ -1414,12 +1793,16 @@ nonisolated extension Bevel_Helper_V1_RepositionRequest: SwiftProtobuf.Message, 
     try { if let v = self._target {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 2)
     } }()
+    try { if let v = self._expected {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Bevel_Helper_V1_RepositionRequest, rhs: Bevel_Helper_V1_RepositionRequest) -> Bool {
     if lhs.windowID != rhs.windowID {return false}
     if lhs._target != rhs._target {return false}
+    if lhs._expected != rhs._expected {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -1509,6 +1892,191 @@ nonisolated extension Bevel_Helper_V1_CaptureWindowReply: SwiftProtobuf.Message,
 
   public static func ==(lhs: Bevel_Helper_V1_CaptureWindowReply, rhs: Bevel_Helper_V1_CaptureWindowReply) -> Bool {
     if lhs.png != rhs.png {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_SpaceInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SpaceInfo"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}type\0\u{1}name\0\u{3}display_uuid\0\u{3}is_current\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularInt32Field(value: &self.type) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.displayUuid) }()
+      case 5: try { try decoder.decodeSingularBoolField(value: &self.isCurrent) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.id != 0 {
+      try visitor.visitSingularUInt64Field(value: self.id, fieldNumber: 1)
+    }
+    if self.type != 0 {
+      try visitor.visitSingularInt32Field(value: self.type, fieldNumber: 2)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 3)
+    }
+    if !self.displayUuid.isEmpty {
+      try visitor.visitSingularStringField(value: self.displayUuid, fieldNumber: 4)
+    }
+    if self.isCurrent != false {
+      try visitor.visitSingularBoolField(value: self.isCurrent, fieldNumber: 5)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_SpaceInfo, rhs: Bevel_Helper_V1_SpaceInfo) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.type != rhs.type {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.displayUuid != rhs.displayUuid {return false}
+    if lhs.isCurrent != rhs.isCurrent {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_ListSpacesRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListSpacesRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.windowID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.windowID.isEmpty {
+      try visitor.visitSingularStringField(value: self.windowID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_ListSpacesRequest, rhs: Bevel_Helper_V1_ListSpacesRequest) -> Bool {
+    if lhs.windowID != rhs.windowID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_ListSpacesReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListSpacesReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}spaces\0\u{3}window_space_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.spaces) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.windowSpaceID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.spaces.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.spaces, fieldNumber: 1)
+    }
+    if self.windowSpaceID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.windowSpaceID, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_ListSpacesReply, rhs: Bevel_Helper_V1_ListSpacesReply) -> Bool {
+    if lhs.spaces != rhs.spaces {return false}
+    if lhs.windowSpaceID != rhs.windowSpaceID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_MoveWindowToSpaceRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".MoveWindowToSpaceRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}window_id\0\u{3}space_id\0\u{3}owner_pid\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.windowID) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.spaceID) }()
+      case 3: try { try decoder.decodeSingularInt32Field(value: &self.ownerPid) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.windowID.isEmpty {
+      try visitor.visitSingularStringField(value: self.windowID, fieldNumber: 1)
+    }
+    if self.spaceID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.spaceID, fieldNumber: 2)
+    }
+    if self.ownerPid != 0 {
+      try visitor.visitSingularInt32Field(value: self.ownerPid, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_MoveWindowToSpaceRequest, rhs: Bevel_Helper_V1_MoveWindowToSpaceRequest) -> Bool {
+    if lhs.windowID != rhs.windowID {return false}
+    if lhs.spaceID != rhs.spaceID {return false}
+    if lhs.ownerPid != rhs.ownerPid {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Bevel_Helper_V1_MoveWindowToSpaceReply: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".MoveWindowToSpaceReply"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ok\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.ok) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.ok != false {
+      try visitor.visitSingularBoolField(value: self.ok, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Bevel_Helper_V1_MoveWindowToSpaceReply, rhs: Bevel_Helper_V1_MoveWindowToSpaceReply) -> Bool {
+    if lhs.ok != rhs.ok {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

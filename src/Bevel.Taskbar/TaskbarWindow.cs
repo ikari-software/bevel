@@ -4,19 +4,17 @@ using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
-using Avalonia.Platform;
 using Avalonia.VisualTree;
-using Classic.Avalonia.Theme;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
 using Bevel.UI;
 using Bevel.UI.Native;
+using Classic.Avalonia.Theme;
 
 namespace Bevel.Taskbar;
 
 /// <summary>
-/// The taskbar window: a borderless, auto-hiding panel at the bottom of the primary
-/// display. Per 02-macos-platform.md §3.1/3.2: macOS window level
+/// A borderless taskbar on one screen. Only the primary owns host integration. Per 02-macos-platform.md §3.1/3.2: macOS window level
 /// kCGMainMenuWindowLevel-1 with canJoinAllSpaces | stationary | ignoresCycle |
 /// fullScreenAuxiliary collection behavior.
 /// </summary>
@@ -34,18 +32,8 @@ public sealed class TaskbarWindow : BevelWindow
     internal Bevel.Taskbar.Components.BarGeometry Geometry => _geometry;
 
     /// <summary>
-    /// Records one component instance's height contribution, keyed by instance so a tier change
-    /// can later SHRINK the bar (a monotonic max could not — the stale-value failure bevel-kclq
-    /// records), and re-derives <see cref="Geometry"/> accordingly.
-    ///
-    /// This does NOT yet change the rendered bar: <see cref="ReapplyMetrics"/> still sizes
-    /// <c>MinHeight</c>/<c>MaxHeight</c> from the <c>TaskbarTheme</c> facade, not from
-    /// <see cref="Geometry"/>.<c>Height</c>, so today this call updates internal state with no
-    /// observable effect on window size. That is intentional for this task — migrating
-    /// <c>ReapplyMetrics</c> (and <c>SetRows</c>, <c>OnScreensChanged</c>,
-    /// <c>PositionAtPrimaryDisplayBottom</c>) off the facade is follow-on work, deliberately
-    /// deferred because the facade has ~98 call sites across 11 files, including five test files
-    /// that drive size tiers through it — see <c>TaskbarTheme</c>'s own doc comment.
+    /// Store the latest height per component. Reapplying the resolved geometry lets the
+    /// bar shrink when its tallest contributor switches to a smaller tier.
     /// </summary>
     internal void ContributeHeight(string instanceId, int heightDip)
     {
@@ -56,6 +44,14 @@ public sealed class TaskbarWindow : BevelWindow
     /// <summary>Raised after the row count changes (drag-resize) so the view can re-flow
     /// buttons and the composition root can persist the new count.</summary>
     public event Action<int>? RowsChanged;
+    public event Action<int>? UserResized;
+    internal void ResizeFromGrip(PixelPoint pointer)
+    {
+        if (Display is not { } target) return;
+        int initial = Rows;
+        SetRows(Placement(target).RowsAt(pointer, Edge, target.Scale, FirstRowDip, RowStepDip));
+        if (Rows != initial) UserResized?.Invoke(Rows);
+    }
 
     /// <summary>Raised after a display reconfiguration (resolution/arrangement change) has
     /// re-anchored the bar and refreshed the work-area band, so the host can kick an immediate
@@ -64,11 +60,14 @@ public sealed class TaskbarWindow : BevelWindow
     public event Action? WorkAreaChanged;
 
     public TaskbarWindow(IDockController? dockController = null, int rows = 1,
-        IDesktopEnvironment? desktop = null)
+        IDesktopEnvironment? desktop = null, TaskbarDisplay? secondary = null)
     {
-        _dockController = dockController;
+        _secondary = secondary;
+        _dockController = secondary == null ? dockController : null;
         _desktop = desktop;
         _rows = Math.Max(1, rows);
+        _geometry = new Components.BarGeometry(_rows);
+        _geometry.SetContribution("tasks", TaskbarTheme.ButtonHeight);
         Title = "Bevel Taskbar";
         WindowState = WindowState.Normal;
         SystemDecorations = SystemDecorations.None;
@@ -78,7 +77,7 @@ public sealed class TaskbarWindow : BevelWindow
         // (Bevel.Metric.WindowContentBorder — a blue border on the sides+bottom below the caption) must NOT
         // wrap it. Zero it in the window's own resource scope so the ClassicWindow template resolves 0 here
         // while framed dialogs still get their frame.
-        Resources["Bevel.Metric.WindowContentBorder"] = new Avalonia.Thickness(0);
+        Resources[Bevel.UI.ThemeTokens.MetricWindowContentBorder] = new Avalonia.Thickness(0);
 
         // Let the background-opacity setting actually show through (bevel-cust.appearance): a transparent
         // window means RootGrid's translucent background composites over the desktop instead of an opaque
@@ -116,31 +115,37 @@ public sealed class TaskbarWindow : BevelWindow
         // The ClassicWindow theme sets MinHeight=50; without overriding it the taskbar
         // window is clamped to 50px (leaving a gray gap above the content). Lock the window
         // to exactly the taskbar height for the current row count.
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
 
-        // Position at the bottom of the primary display.
-        PositionAtPrimaryDisplayBottom();
+        // Apply the initial frame before the native window opens.
+        PositionOnDisplay();
     }
 
-    /// <summary>Largest row count that keeps the bar within ~40% of the display height.</summary>
+    internal void ConfigureButtons(TaskbarButtonSize size)
+    {
+        int height = Components.BarGeometry.ButtonHeightFor(size);
+        if (_geometry.Contributions.GetValueOrDefault("tasks") == height) return;
+        ContributeHeight("tasks", height);
+    }
+
+    private int FirstRowDip => IsVertical ? Math.Max(88, _geometry.ButtonHeight + 58) : _geometry.TaskbarHeight;
+    private int RowStepDip => IsVertical ? 40 : _geometry.RowHeight;
+
+    /// <summary>Keep the bar within 40% of the usable extent perpendicular to its edge.</summary>
     public int MaxRows
     {
         get
         {
-            var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
-            if (primary is null) return 4;
-            var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-            var heightPts = primary.Bounds.Height / scale;
-            var cap = (int)((heightPts * 0.4 - TaskbarTheme.TaskbarHeight) / TaskbarTheme.RowHeight) + 1;
-            return Math.Clamp(cap, 1, 8);
+            if (Display is not { } target) return 4;
+            var area = Placement(target).Zoom;
+            double extent = IsVertical ? area.Width : area.Height;
+            if (OperatingSystem.IsWindows()) extent /= Math.Max(1, target.Scale);
+            return Math.Clamp(1 + (int)Math.Floor((extent * 0.4 - FirstRowDip) / RowStepDip), 1, 8);
         }
     }
 
     /// <summary>
     /// Sets the taskbar to <paramref name="rows"/> button rows (clamped to [1, <see cref="MaxRows"/>]),
-    /// growing the bottom-anchored window upward, refreshing the work-area band, and raising
+    /// growing inwards from the selected edge, refreshing the work-area band, and raising
     /// <see cref="RowsChanged"/>. No-op if the count is unchanged.
     /// </summary>
     public void SetRows(int rows)
@@ -153,27 +158,57 @@ public sealed class TaskbarWindow : BevelWindow
         var rebuilt = new Bevel.Taskbar.Components.BarGeometry(_rows);
         foreach (var (id, hgt) in _geometry.Contributions) rebuilt.SetContribution(id, hgt);
         _geometry = rebuilt;
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
-        PositionAtPrimaryDisplayBottom(); // re-anchors the bottom edge and sets Height
-        RecomputeWorkAreaBand();
-        RowsChanged?.Invoke(_rows);
+        ReapplyMetrics();   // re-lock the height, re-anchor the bottom edge, refresh the band, raise RowsChanged
     }
 
-    /// <summary>Re-applies the window height/anchor + work-area band after a per-button METRIC change
-    /// that isn't a row-count change — i.e. the button-size tier changed live (bevel-cust). Mirrors
-    /// <see cref="SetRows"/>'s resize steps (height now derives from the new <see cref="TaskbarTheme.ButtonHeight"/>)
-    /// and re-raises <see cref="RowsChanged"/> so the view re-runs its row layout at the new height.</summary>
+    /// <summary>Re-applies the window height/anchor + work-area band — after a row-count change (the tail
+    /// of <see cref="SetRows"/>) or a per-button METRIC change, i.e. the button-size tier changed live
+    /// (bevel-cust; height derives from this window’s geometry) — and re-raises
+    /// <see cref="RowsChanged"/> so the view re-runs its row layout at the new height.</summary>
     public void ReapplyMetrics()
     {
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
-        PositionAtPrimaryDisplayBottom();
+        PositionOnDisplay();
         RecomputeWorkAreaBand();
         RowsChanged?.Invoke(_rows);
+        WorkAreaChanged?.Invoke();
     }
+
+    private readonly TaskbarDisplay? _secondary;
+    private bool _replaceExplorer, _opened;
+    private bool KeepNativeTray => OperatingSystem.IsWindows() && !_replaceExplorer;
+    public bool IsSecondary => _secondary != null;
+    internal TaskbarDisplay? Display => _secondary ??
+        ((Screens?.Primary ?? Screens?.All.FirstOrDefault()) is { } primary ? TaskbarDisplay.FromScreen(primary) : null);
+    internal TaskbarEdge Edge { get; private set; }
+    internal bool IsVertical => TaskbarPlacement.Vertical(Edge);
+    internal bool AutoHide { get; private set; }
+    private bool _hidden;
+    internal bool IsConcealed => _hidden;
+    internal int ThicknessDip => FirstRowDip + (_rows - 1) * RowStepDip;
+
+    public void SetPlacement(TaskbarEdge edge, bool autoHide, bool replaceExplorer = false)
+    {
+        bool changeClaim = OperatingSystem.IsWindows() && _replaceExplorer != replaceExplorer;
+        if (Edge == edge && AutoHide == autoHide && !changeClaim) return;
+        _replaceExplorer = replaceExplorer;
+        if (_opened && changeClaim) ClaimDockAndReanchor();
+        Edge = edge;
+        AutoHide = autoHide;
+        SetConcealed(false);
+        if (_rows > MaxRows) SetRows(_rows);
+        else ReapplyMetrics();
+    }
+
+    internal void SetConcealed(bool hide)
+    {
+        if (_hidden == hide || (hide && !AutoHide)) return;
+        _hidden = hide;
+        if (Content is TaskbarView view) view.ShowRevealStrip(hide);
+        PositionOnDisplay();
+    }
+
+    private TaskbarPlacement Placement(TaskbarDisplay target) =>
+        TaskbarPlacement.Compute(target, Edge, ThicknessDip, AutoHide, OperatingSystem.IsWindows(), KeepNativeTray);
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
@@ -184,15 +219,15 @@ public sealed class TaskbarWindow : BevelWindow
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        _opened = true;
         StripWindowChrome();
         ApplyTaskbarBehaviors();
         // Screens are valid now (the ctor may have run with an empty list). Park on the
         // true bottom BEFORE claiming the native bar so we have a first-paint position.
-        PositionAtPrimaryDisplayBottom();
+        PositionOnDisplay();
 
-        // Claim the bottom edge: auto-hide the Dock / hide Shell_TrayWnd. Re-anchor AFTER
-        // that returns — hiding the native bar expands rcWork, and Windows will have
-        // clamped us into the old inset if we don't move again (bevel-h0sr).
+        // A primary bar alone claims the Dock. Explorer keeps its own notification area and
+        // working-area inset unless the user explicitly opts into replacement.
         ClaimDockAndReanchor();
 
         // Publish the taskbar band for WorkAreaMitigator (bevel-m2.13). Screen geometry is
@@ -205,15 +240,35 @@ public sealed class TaskbarWindow : BevelWindow
         // the bottom edge but neither Avalonia nor the OS re-anchors our borderless bar, and no
         // window emits a move event — so re-anchor the bar, refresh the band, and re-nudge here.
         // On Windows, Screens.Changed often misses work-area-only updates; also listen to the
-        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr).
+        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr). Work-area-only updates are delivered to
+        // Screens.Changed by the Win32Properties hook installed above (bevel-897a).
         if (Screens is not null)
             Screens.Changed += OnScreensChanged;
         if (_desktop is not null)
             _desktop.MonitorsChanged += OnMonitorsChanged;
+
+        // The zoom area also follows the screen's WORKING area, which moves with the menu bar's
+        // auto-hide or a Dock appearing without any of the events above. A cheap UI-thread re-check
+        // keeps it honest and re-nudges only when something really changed (bevel-u6ue).
+        _workAreaTimer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+        _workAreaTimer.Tick += (_, _) =>
+        {
+            if (!RefreshWorkArea()) return;
+            PositionOnDisplay();
+            WorkAreaChanged?.Invoke();
+        };
+        _workAreaTimer.Start();
     }
+
+    private Avalonia.Threading.DispatcherTimer? _workAreaTimer;
+    private IDisposable? _screenRefreshHook;
 
     protected override void OnClosed(EventArgs e)
     {
+        _screenRefreshHook?.Dispose();
+        _opened = false;
+        _screenRefreshHook = null;
+        _workAreaTimer?.Stop();
         if (Screens is not null)
             Screens.Changed -= OnScreensChanged;
         if (_desktop is not null)
@@ -221,7 +276,7 @@ public sealed class TaskbarWindow : BevelWindow
         // Restore the native Dock / Shell_TrayWnd. Must run here, not only on host Dispose:
         // a graceful shutdown closes the window first (bevel-injy). Fire-and-forget — the
         // macOS path already hops off the UI thread internally.
-        _ = _dockController?.SetAutoHideAsync(false);
+        if (!KeepNativeTray) _ = _dockController?.SetAutoHideAsync(false);
         base.OnClosed(e);
     }
 
@@ -232,13 +287,14 @@ public sealed class TaskbarWindow : BevelWindow
         try
         {
             if (_dockController is not null)
-                await _dockController.SetAutoHideAsync(true);
+                await _dockController.SetAutoHideAsync(!KeepNativeTray);
         }
         catch { /* claim is best-effort; still re-anchor */ }
 
         void Reanchor()
         {
-            PositionAtPrimaryDisplayBottom();
+            if (!_opened) return;
+            PositionOnDisplay();
             ApplyTaskbarBehaviors();
             RecomputeWorkAreaBand();
             WorkAreaChanged?.Invoke();
@@ -252,19 +308,19 @@ public sealed class TaskbarWindow : BevelWindow
     /// work-area band, and signals the host to re-nudge windows onto the new work area.</summary>
     private void OnScreensChanged(object? sender, EventArgs e)
     {
-        // A shorter display may no longer fit the current row count; keep the bar within bounds.
-        var previousRows = _rows;
-        _rows = Math.Clamp(_rows, 1, MaxRows);
-        var h = TaskbarTheme.HeightForRows(_rows);
-        MinHeight = h;
-        MaxHeight = h;
+        // Log the work area on every re-enumeration: this is the value Avalonia clamps popups to, and
+        // the whole bevel-897a class is a stale one (pre-claim rcWork) surviving with no event.
+        var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
+        TaskbarLog.Debug($"OnScreensChanged bounds={primary?.Bounds} workArea={primary?.WorkingArea} rows={_rows}");
 
-        PositionAtPrimaryDisplayBottom(); // re-anchor bottom edge + span the new full width
+        // A shorter display may no longer fit the current row count; keep the bar within bounds.
+        SetRows(_rows);
+
+        PositionOnDisplay(); // re-anchor after a change in resolution or usable extent
         RecomputeWorkAreaBand();          // refresh the band the mitigator reads
         // If the display forced fewer rows, the view's content height (RootGrid.Height, set only via
         // ApplyRowLayout on RowsChanged) and the persisted count would otherwise stay stale.
-        if (_rows != previousRows)
-            RowsChanged?.Invoke(_rows);
+
         WorkAreaChanged?.Invoke();         // kick an immediate re-nudge (no window moved on its own)
     }
 
@@ -273,38 +329,64 @@ public sealed class TaskbarWindow : BevelWindow
 
     private readonly object _bandLock = new();
     private PalRect? _workAreaBand;
+    private PalRect? _zoomArea, _available;
+    public PalRect? AvailableArea()
+    {
+        lock (_bandLock) return _available;
+    }
+
+    public TaskbarReservation? Reservation()
+    {
+        lock (_bandLock)
+            return _workAreaBand is { } band && _zoomArea is { } zoom
+                ? new TaskbarReservation(band, zoom, Edge) : null;
+    }
 
     /// <summary>
-    /// The taskbar's occupied band in the window manager's coordinate space — top-left-origin
-    /// global POINTS, matching the CGWindowList/AX bounds that <see cref="IWindowManager"/>
-    /// reports. It is the bottom <see cref="TaskbarTheme.TaskbarHeight"/> strip of the primary
-    /// display. Null until the window has opened and screen geometry is known.
-    ///
-    /// Thread-safe: the value is computed on the UI thread (screen access is UI-thread-only)
-    /// and cached, so the WorkAreaMitigator's background loop can read it without touching
-    /// Avalonia off-thread. Passed to the mitigator as a delegate (<c>GetWorkAreaBand</c>).
+    /// The band in the host window manager’s coordinate system. Auto-hidden bars reserve no band.
+    /// The UI thread caches this value for the background work-area mitigator.
     /// </summary>
     public PalRect? GetWorkAreaBand()
     {
         lock (_bandLock) return _workAreaBand;
     }
 
+    /// <summary>The area a zoom or tile fills on the bar's display (<see cref="TaskbarGeometry.ZoomArea"/>),
+    /// refreshed with the band. The mitigator corrects only windows shaped like it (bevel-u6ue).</summary>
+    public PalRect? GetZoomArea()
+    {
+        lock (_bandLock) return _zoomArea;
+    }
+
+    /// <summary>Re-reads the band and zoom area from the screen and reports whether either changed.
+    /// Called on a timer as well as on the display events: a work-area-only change (menu bar auto-hide,
+    /// a Dock appearing) raises none of those events, which left the zoom area stale (bevel-u6ue).
+    /// <b>UI thread</b>: reads <c>Screens</c>.</summary>
+    internal bool RefreshWorkArea()
+    {
+        PalRect? band0, zoom0;
+        lock (_bandLock) { band0 = _workAreaBand; zoom0 = _zoomArea; }
+        RecomputeWorkAreaBand();
+        lock (_bandLock) return band0 != _workAreaBand || zoom0 != _zoomArea;
+    }
+
+    /// <summary>Test seam: makes the cached zoom area disagree with the screen.</summary>
+    internal void StaleWorkAreaForTest()
+    {
+        lock (_bandLock) _zoomArea = new PalRect(-1, -1, 1, 1);
+    }
+
     private void RecomputeWorkAreaBand()
     {
-        PalRect? band = null;
-        var primary = Screens?.Primary ?? Screens?.All?.FirstOrDefault();
-        if (primary is not null)
+        ScreenRefresh.Invalidate(Screens);
+        if (Display is not { } target) return;
+        var layout = Placement(target);
+        lock (_bandLock)
         {
-            // Screen.Bounds is device pixels. IWindowManager bounds are physical pixels on Windows
-            // and points on macOS — TaskbarGeometry.WorkAreaBand converts so Overlaps() compares
-            // like with like (PR #1 #2: a DIP band vs GetWindowRect at 200% scaling nudged windows
-            // to a mid-screen boundary).
-            var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-            var barH = TaskbarTheme.HeightForRows(_rows);
-            band = TaskbarGeometry.WorkAreaBand(
-                primary.Bounds, scale, barH, windowManagerUsesPhysicalPixels: OperatingSystem.IsWindows());
+            _workAreaBand = AutoHide ? null : layout.Band;
+            _zoomArea = layout.Zoom;
+            _available = layout.Available;
         }
-        lock (_bandLock) _workAreaBand = band;
     }
 
     /// <summary>
@@ -359,14 +441,15 @@ public sealed class TaskbarWindow : BevelWindow
         if (handle == IntPtr.Zero) return;
 
         // kCGMainMenuWindowLevel = 24; taskbar sits just below the menu bar.
-        TaskbarNative.SetWindowLevel(handle, TaskbarNative.CGMainMenuWindowLevel - 1);
+        MacObjC.SetWindowLevel(handle, TaskbarNative.CGMainMenuWindowLevel - 1);
         TaskbarNative.SetCanBecomeKeyWindow(handle, false);
         TaskbarNative.SetAcceptsMouseMovedEvents(handle, true);
-        TaskbarNative.SetCollectionBehavior(handle,
-            TaskbarNative.NSWindowCollectionBehaviorCanJoinAllSpaces |
-            TaskbarNative.NSWindowCollectionBehaviorStationary |
-            TaskbarNative.NSWindowCollectionBehaviorIgnoresCycle |
-            TaskbarNative.NSWindowCollectionBehaviorFullScreenAuxiliary);
+        PopupHoverEnabler.Install();   // the bar's popups are separate NSWindows and need the same opt-in
+        MacObjC.SetCollectionBehavior(handle,
+            MacObjC.NSWindowCollectionBehaviorCanJoinAllSpaces |
+            MacObjC.NSWindowCollectionBehaviorStationary |
+            MacObjC.NSWindowCollectionBehaviorIgnoresCycle |
+            MacObjC.NSWindowCollectionBehaviorFullScreenAuxiliary);
     }
 
     /// <summary>Toggles the taskbar's always-on-top level live (bevel-cust.behavior). On → just below
@@ -382,7 +465,7 @@ public sealed class TaskbarWindow : BevelWindow
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
         if (handle == IntPtr.Zero) return;
-        TaskbarNative.SetWindowLevel(handle, onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0);
+        MacObjC.SetWindowLevel(handle, onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0);
     }
 
     // ── Menu-scoped key focus (bevel-vk4n) ───────────────────────────────
@@ -400,6 +483,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// only while a menu/popover it owns is open. Drives the native <c>canBecomeKeyWindow</c> flip. Exposed
     /// (managed state, independent of the native NSWindow) so headless tests can assert the scope without a
     /// real window.</summary>
+    private IntPtr _priorHwnd;
     public bool IsKeyFocusAllowed { get; private set; }
 
     /// <summary>True when a real native NSWindow backs this toplevel (i.e. not the headless test surface),
@@ -417,6 +501,11 @@ public sealed class TaskbarWindow : BevelWindow
     {
         if (IsKeyFocusAllowed == allowed) return;
         IsKeyFocusAllowed = allowed;
+        if (OperatingSystem.IsWindows())
+        {
+            WindowsTaskbarNative.SetKeyFocus(this, allowed, ref _priorHwnd);
+            return;
+        }
 
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
@@ -449,7 +538,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// action was to activate a foreign window/app, re-raising the prior app would stomp that
     /// just-activated window below it (the regression this fixes). Callers invoke this the moment they
     /// drive a foreign activation/quit from an open taskbar menu. No-op when nothing was captured.</summary>
-    public void CancelKeyFocusHandback() => _priorAppPid = 0;
+    public void CancelKeyFocusHandback() { _priorAppPid = 0; _priorHwnd = IntPtr.Zero; }
 
     /// <summary>Decides whether the pending key-focus handback should actually run (bevel-hx63).
     ///
@@ -478,30 +567,38 @@ public sealed class TaskbarWindow : BevelWindow
     }
 
     /// <summary>
-    /// Positions the window at the bottom of the primary display, full-width,
-    /// with the themed taskbar height (30 logical px).
+    /// Apply the edge, display scale and current thickness together, including the reveal strip.
     /// </summary>
-    private void PositionAtPrimaryDisplayBottom()
+    private void PositionOnDisplay()
     {
-        // Use the primary screen from the platform abstraction.
-        // On first open, the screen list is available via Screens.
-        var screens = Screens;
-        var primary = screens?.Primary ?? screens?.All?.FirstOrDefault();
-        if (primary is null) return;
-
-        var bounds = primary.Bounds;
-        var scale = primary.Scaling <= 0 ? 1.0 : primary.Scaling;
-        var taskbarHeight = TaskbarTheme.HeightForRows(_rows);
-
-        // Bounds/Position are device pixels; Width/Height are DIP. Mixing them parks the bar
-        // at the wrong Y on any scale ≠ 1 (bevel-h0sr).
-        Position = TaskbarGeometry.BottomLeft(bounds, scale, taskbarHeight);
-        Width = TaskbarGeometry.WidthDip(bounds, scale);
-        Height = taskbarHeight;
-
-        var heightPx = (int)Math.Round(taskbarHeight * scale);
-        var widthPx = bounds.Width;
-        WindowsTaskbarNative.PlaceAt(this, Position, widthPx, heightPx);
+        if (Display is not { } target) return;
+        var placement = Placement(target);
+        var frame = placement.Frame;
+        if (_hidden)
+        {
+            // Shrink in place, keeping a 3-DIP strip inside the owning screen. Sliding a full
+            // window off-screen would cover an adjacent display or trigger OS clamping.
+            int peek = Math.Max(1, (int)Math.Ceiling(3 * target.Scale));
+            frame = Edge switch
+            {
+                TaskbarEdge.Top => new(frame.X, frame.Y, frame.Width, peek),
+                TaskbarEdge.Bottom => new(frame.X, frame.Bottom - peek, frame.Width, peek),
+                TaskbarEdge.Left => new(frame.X, frame.Y, peek, frame.Height),
+                _ => new(frame.Right - peek, frame.Y, peek, frame.Height)
+            };
+        }
+        var scale = target.Scale > 0 ? target.Scale : 1;
+        double width = frame.Width / scale, height = frame.Height / scale;
+        if (!IsVertical) height = _hidden ? 3 : ThicknessDip;
+        else width = _hidden ? 3 : ThicknessDip;
+        MinHeight = MinWidth = 0;
+        MaxHeight = MaxWidth = double.PositiveInfinity;
+        Width = width;
+        Height = height;
+        if (!IsVertical) MinHeight = MaxHeight = height;
+        else MinWidth = MaxWidth = width;
+        Position = frame.Position;
+        WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height);
     }
 
     private IntPtr TryGetNativeHandle()
@@ -512,7 +609,7 @@ public sealed class TaskbarWindow : BevelWindow
         // implement it), returned Zero, and left the taskbar at window level 0 — behind
         // ordinary windows and their drop shadows.
         var handle = ((TopLevel)this).TryGetPlatformHandle();
-        return handle is null ? IntPtr.Zero : TaskbarNative.ResolveWindow(handle.Handle);
+        return handle is null ? IntPtr.Zero : MacObjC.ResolveWindow(handle.Handle);
     }
 }
 
@@ -562,26 +659,15 @@ public static class TaskbarTheme
 }
 
 /// <summary>
-/// Minimal P/Invoke helpers for taskbar-specific AppKit calls on macOS.
-/// Mirrors Bevel.Desktop.NativeMac; U4/U5 centralize these into a shared
-/// AppKitInterop.cs once both are stable.
+/// Minimal P/Invoke helpers for taskbar-specific AppKit calls on macOS. The window-level calls the
+/// desktop window shares (resolve, level, collection behaviour) live in <see cref="MacObjC"/>.
 /// </summary>
 internal static class TaskbarNative
 {
     public const int CGMainMenuWindowLevel = 24; // kCGMainMenuWindowLevel
 
-    // NSWindowCollectionBehavior flags
-    public const int NSWindowCollectionBehaviorCanJoinAllSpaces = 1 << 0;
-    public const int NSWindowCollectionBehaviorStationary = 1 << 4;
-    public const int NSWindowCollectionBehaviorIgnoresCycle = 1 << 5;
-    public const int NSWindowCollectionBehaviorFullScreenAuxiliary = 1 << 17;
-
-
-    private static readonly IntPtr sel_setLevel;
     private static readonly IntPtr sel_setCanBecomeKeyWindow;
-    private static readonly IntPtr sel_setCollectionBehavior;
     private static readonly IntPtr sel_setAcceptsMouseMovedEvents;
-    private static readonly IntPtr sel_window;
     private static readonly IntPtr sel_respondsToSelector;
 
     [DllImport(MacObjC.ObjC, EntryPoint = "objc_msgSend")]
@@ -589,33 +675,14 @@ internal static class TaskbarNative
 
     static TaskbarNative()
     {
-        sel_setLevel = MacObjC.Sel("setLevel:");
+        // libobjc exists only on macOS; any P/Invoke here would make the TYPE INITIALIZER throw on
+        // Windows/Linux and take down every caller (TypeInitializationException). All ObjC state
+        // stays IntPtr.Zero off macOS and every use site already guards with IsMacOS().
+        if (!OperatingSystem.IsMacOS()) return;
         sel_setCanBecomeKeyWindow = MacObjC.Sel("setCanBecomeKeyWindow:");
-        sel_setCollectionBehavior = MacObjC.Sel("setCollectionBehavior:");
         sel_setAcceptsMouseMovedEvents = MacObjC.Sel("setAcceptsMouseMovedEvents:");
-        sel_window = MacObjC.Sel("window");
         sel_respondsToSelector = MacObjC.Sel("respondsToSelector:");
     }
-
-    /// <summary>
-    /// Resolves the NSWindow for a native handle. Avalonia hands back the content NSView on
-    /// macOS, but setLevel:/setCollectionBehavior: are NSWindow methods. If the object already
-    /// responds to setLevel: it is the window; otherwise fetch <c>[nsView window]</c>. Checking
-    /// respondsToSelector: first avoids "unrecognized selector" crashes across Avalonia versions
-    /// that might hand back the window directly.
-    /// </summary>
-    public static IntPtr ResolveWindow(IntPtr handle)
-    {
-        if (handle == IntPtr.Zero) return IntPtr.Zero;
-        if (MacObjC.SendByte_IntPtr(handle, sel_respondsToSelector, sel_setLevel) != 0)
-            return handle; // already an NSWindow
-        if (MacObjC.SendByte_IntPtr(handle, sel_respondsToSelector, sel_window) != 0)
-            return MacObjC.SendIntPtr(handle, sel_window); // NSView → its NSWindow
-        return IntPtr.Zero;
-    }
-
-    public static void SetWindowLevel(IntPtr nsWindow, int level)
-        => MacObjC.SendVoid_Int(nsWindow, sel_setLevel, level);
 
     public static void SetCanBecomeKeyWindow(IntPtr nsWindow, bool canBecomeKey)
     {
@@ -638,15 +705,15 @@ internal static class TaskbarNative
     [DllImport(MacObjC.ObjC, EntryPoint = "objc_msgSend")]
     private static extern void objc_msgSend_void_nuint(IntPtr receiver, IntPtr selector, nuint arg);
 
-    private static readonly IntPtr cls_NSWorkspace = objc_getClass("NSWorkspace");
-    private static readonly IntPtr cls_NSRunningApplication = objc_getClass("NSRunningApplication");
-    private static readonly IntPtr sel_sharedWorkspace = MacObjC.Sel("sharedWorkspace");
-    private static readonly IntPtr sel_frontmostApplication = MacObjC.Sel("frontmostApplication");
-    private static readonly IntPtr sel_processIdentifier = MacObjC.Sel("processIdentifier");
-    private static readonly IntPtr sel_runningAppWithPid = MacObjC.Sel("runningApplicationWithProcessIdentifier:");
-    private static readonly IntPtr sel_activateWithOptions = MacObjC.Sel("activateWithOptions:");
-    private static readonly IntPtr sel_makeKeyAndOrderFront = MacObjC.Sel("makeKeyAndOrderFront:");
-    private static readonly IntPtr sel_keyCode = MacObjC.Sel("keyCode");
+    private static readonly IntPtr cls_NSWorkspace = OperatingSystem.IsMacOS() ? objc_getClass("NSWorkspace") : IntPtr.Zero;
+    private static readonly IntPtr cls_NSRunningApplication = OperatingSystem.IsMacOS() ? objc_getClass("NSRunningApplication") : IntPtr.Zero;
+    private static readonly IntPtr sel_sharedWorkspace = OperatingSystem.IsMacOS() ? MacObjC.Sel("sharedWorkspace") : IntPtr.Zero;
+    private static readonly IntPtr sel_frontmostApplication = OperatingSystem.IsMacOS() ? MacObjC.Sel("frontmostApplication") : IntPtr.Zero;
+    private static readonly IntPtr sel_processIdentifier = (OperatingSystem.IsMacOS() ? MacObjC.Sel("processIdentifier") : IntPtr.Zero);
+    private static readonly IntPtr sel_runningAppWithPid = (OperatingSystem.IsMacOS() ? MacObjC.Sel("runningApplicationWithProcessIdentifier:") : IntPtr.Zero);
+    private static readonly IntPtr sel_activateWithOptions = (OperatingSystem.IsMacOS() ? MacObjC.Sel("activateWithOptions:") : IntPtr.Zero);
+    private static readonly IntPtr sel_makeKeyAndOrderFront = (OperatingSystem.IsMacOS() ? MacObjC.Sel("makeKeyAndOrderFront:") : IntPtr.Zero);
+    private static readonly IntPtr sel_keyCode = (OperatingSystem.IsMacOS() ? MacObjC.Sel("keyCode") : IntPtr.Zero);
 
     // NSApplicationActivateIgnoringOtherApps — bring the target app fully forward on restore.
     private const nuint NSApplicationActivateIgnoringOtherApps = 1 << 1;
@@ -691,10 +758,10 @@ internal static class TaskbarNative
     [DllImport(MacObjC.ObjC, EntryPoint = "objc_msgSend")]
     private static extern void objc_msgSend_void_ptr(IntPtr receiver, IntPtr selector, IntPtr arg);
 
-    private static readonly IntPtr cls_NSEvent = objc_getClass("NSEvent");
-    private static readonly IntPtr sel_modifierFlags = MacObjC.Sel("modifierFlags");
-    private static readonly IntPtr sel_addGlobalMonitor = MacObjC.Sel("addGlobalMonitorForEventsMatchingMask:handler:");
-    private static readonly IntPtr sel_removeMonitor = MacObjC.Sel("removeMonitor:");
+    private static readonly IntPtr cls_NSEvent = OperatingSystem.IsMacOS() ? objc_getClass("NSEvent") : IntPtr.Zero;
+    private static readonly IntPtr sel_modifierFlags = (OperatingSystem.IsMacOS() ? MacObjC.Sel("modifierFlags") : IntPtr.Zero);
+    private static readonly IntPtr sel_addGlobalMonitor = (OperatingSystem.IsMacOS() ? MacObjC.Sel("addGlobalMonitorForEventsMatchingMask:handler:") : IntPtr.Zero);
+    private static readonly IntPtr sel_removeMonitor = (OperatingSystem.IsMacOS() ? MacObjC.Sel("removeMonitor:") : IntPtr.Zero);
 
     private static readonly nuint NSEventModifierFlagOption = (nuint)(1UL << 19);
     private static readonly nuint NSEventMaskLeftMouseDown = (nuint)(1UL << 1);
@@ -704,6 +771,34 @@ internal static class TaskbarNative
     /// <summary>True iff Option/Alt is held right now (queried from macOS, focus-independent).</summary>
     public static bool OptionKeyDown()
         => cls_NSEvent != IntPtr.Zero && (objc_msgSend_nuint(cls_NSEvent, sel_modifierFlags) & NSEventModifierFlagOption) != 0;
+
+    private static readonly IntPtr sel_accessibilityDisplayShouldReduceMotion = (OperatingSystem.IsMacOS() ? MacObjC.Sel("accessibilityDisplayShouldReduceMotion") : IntPtr.Zero);
+
+    /// <summary>True iff macOS Reduce Motion (com.apple.universalaccess reduceMotion) is on, via
+    /// <c>[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion</c> (bevel-qb19: forces
+    /// the taskbar attention animation to tint-only). Fails CLOSED (bevel-qb19 review): any failed
+    /// lookup on macOS reports reduce-motion ON — animating when the flag is unknown is the
+    /// accessibility harm, a spurious tint-only is only cosmetic. Non-macOS has no such OS setting
+    /// and reports false (no lookup was attempted — that is not a failure).</summary>
+    public static bool ReduceMotionOn()
+    {
+        if (!OperatingSystem.IsMacOS()) return false;
+        var classFound = cls_NSWorkspace != IntPtr.Zero;
+        var ws = classFound ? MacObjC.SendIntPtr(cls_NSWorkspace, sel_sharedWorkspace) : IntPtr.Zero;
+        var probe = ws != IntPtr.Zero ? MacObjC.SendByte(ws, sel_accessibilityDisplayShouldReduceMotion) : (byte)0;
+        return EvaluateReduceMotion(isMacOS: true, nsWorkspaceClassFound: classFound,
+            workspaceInstanceFound: ws != IntPtr.Zero, probeResult: probe);
+    }
+
+    /// <summary>Pure core of <see cref="ReduceMotionOn"/> — fail CLOSED: on macOS, any failed lookup
+    /// (class or shared-workspace instance) means "assume reduce motion ON". Internal so tests drive
+    /// every failure combination without touching ObjC.</summary>
+    internal static bool EvaluateReduceMotion(bool isMacOS, bool nsWorkspaceClassFound, bool workspaceInstanceFound, byte probeResult)
+    {
+        if (!isMacOS) return false;   // no such OS setting off macOS — not a lookup failure
+        if (!nsWorkspaceClassFound || !workspaceInstanceFound) return true;   // fail CLOSED
+        return probeResult != 0;
+    }
 
     // ── Global mouse-down monitor for click-outside dismiss (bevel-ww71) ──────
     // addGlobalMonitorForEventsMatchingMask: fires ONLY for events delivered to OTHER apps — exactly
@@ -851,6 +946,4 @@ internal static class TaskbarNative
         if (st.Desc.IsAllocated) st.Desc.Free();
     }
 
-    public static void SetCollectionBehavior(IntPtr nsWindow, int behavior)
-        => MacObjC.SendVoid_Int(nsWindow, sel_setCollectionBehavior, behavior);
 }

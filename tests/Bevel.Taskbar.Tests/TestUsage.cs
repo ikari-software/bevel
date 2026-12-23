@@ -1,5 +1,3 @@
-using Bevel.Taskbar;
-
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>

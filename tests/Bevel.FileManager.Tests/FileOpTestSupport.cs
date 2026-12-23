@@ -98,6 +98,7 @@ public sealed class DecoratingVfsProvider : IVfsProvider
 
     private readonly object _gate = new();
     private readonly List<VfsPath> _resolved = new();
+    private readonly List<VfsPath> _enumerated = new();
 
     public IReadOnlyList<VfsPath> ResolvedPaths
     {
@@ -117,8 +118,16 @@ public sealed class DecoratingVfsProvider : IVfsProvider
         return await _inner.ResolveAsync(path, ct);
     }
 
+    public int EnumerationCountFor(VfsPath path)
+    {
+        lock (_gate) return _enumerated.Count(p => p == path);
+    }
+
     public IAsyncEnumerable<IVfsNode> EnumerateAsync(VfsPath folder, EnumerateOptions options, CancellationToken ct)
-        => _inner.EnumerateAsync(folder, options, ct);
+    {
+        lock (_gate) _enumerated.Add(folder);
+        return _inner.EnumerateAsync(folder, options, ct);
+    }
 
     public ValueTask<Stream> OpenReadAsync(VfsPath file, CancellationToken ct)
         => _inner.OpenReadAsync(file, ct);
@@ -135,5 +144,6 @@ public sealed class DecoratingVfsProvider : IVfsProvider
     // volume key / native path / fast-move behavior instead of the interface defaults.
     public string GetVolumeKey(VfsPath path) => _inner.GetVolumeKey(path);
     public string? ResolveEffectivePath(VfsPath path) => _inner.ResolveEffectivePath(path);
+    public VfsPath? ResolveNavigationTarget(VfsPath path) => _inner.ResolveNavigationTarget(path);
     public bool CanFastMoveWithin(VfsPath source, VfsPath destination) => _inner.CanFastMoveWithin(source, destination);
 }

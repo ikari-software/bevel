@@ -44,18 +44,22 @@ public sealed class FakeWindowManager : IWindowManager
     // One atomic op in the real PAL (bevel-nxic); in-memory it's a no-op like Restore+Activate.
     public Task RestoreAndActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
     public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
+    // bevel-kpkx: no native zoom in the in-memory desktop — a no-op like Minimize/Restore/Close.
+    public Task ZoomAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
 
     /// <summary>Applies the move/resize to the in-memory desktop and announces it, the way a real
     /// window server would: the caller can read the new frame back from
     /// <see cref="EnumerateAsync"/> and sees the same WindowChanged it would get on-device. An
     /// unknown id is ignored (the window closed) rather than throwing.</summary>
-    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default)
+    public Task RepositionAsync(ForeignWindowId id, PalRect bounds, PalRect? expected = null,
+        CancellationToken ct = default)
     {
         ForeignWindow? moved = null;
         lock (_windows)
         {
             var i = _windows.FindIndex(w => w.Id == id);
-            if (i >= 0) _windows[i] = moved = _windows[i] with { Bounds = bounds };
+            if (i >= 0 && (expected is not { } e || FrameGuard.Matches(_windows[i].Bounds, e)))
+                _windows[i] = moved = _windows[i] with { Bounds = bounds };
         }
         if (moved is not null) WindowChanged?.Invoke(this, moved);
         return Task.CompletedTask;
@@ -109,15 +113,18 @@ public sealed class FakeTabProvider : ITabProvider
 
     public AppTab? LastActivated { get; private set; }
 
+    /// <summary>bevel-bw1v: the outcome the next ActivateAsync reports (tests flip it to NotFound).</summary>
+    public TabActivationResult NextOutcome { get; set; } = TabActivationResult.Activated;
+
     public bool SupportsApp(string? bundleId) => bundleId == TabApp;
 
     public ValueTask<IReadOnlyList<AppTab>> GetTabsAsync(string bundleId, CancellationToken ct = default)
         => ValueTask.FromResult(SupportsApp(bundleId) ? Tabs : Array.Empty<AppTab>());
 
-    public Task ActivateAsync(AppTab tab, CancellationToken ct = default)
+    public Task<TabActivationResult> ActivateAsync(AppTab tab, CancellationToken ct = default)
     {
         LastActivated = tab;
-        return Task.CompletedTask;
+        return Task.FromResult(NextOutcome);
     }
 }
 
@@ -249,8 +256,18 @@ public sealed class FakePermissionBroker : IPermissionBroker
 {
     // The fake environment grants everything so zero-permission code paths and
     // granted code paths both exercise cleanly.
+    private readonly Dictionary<ShellPermission, PermissionState> _states = new();
+
     public ValueTask<PermissionState> GetStateAsync(ShellPermission permission, CancellationToken ct = default)
-        => ValueTask.FromResult(PermissionState.Granted);
+        => ValueTask.FromResult(_states.TryGetValue(permission, out var state) ? state : PermissionState.Granted);
+
+    /// <summary>bevel-sdss: flips a permission state and raises <see cref="PermissionChanged"/>,
+    /// so consumers of the live-update contract are testable through the fake.</summary>
+    public void SetState(ShellPermission permission, PermissionState state)
+    {
+        _states[permission] = state;
+        PermissionChanged?.Invoke(this, permission);
+    }
 
     public Task<PermissionState> RequestAsync(ShellPermission permission, CancellationToken ct = default)
         => Task.FromResult(PermissionState.Granted);

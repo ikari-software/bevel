@@ -1,8 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-using System.Threading.Tasks;
 using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Controls;
@@ -17,6 +12,7 @@ using Bevel.Core;
 using Bevel.Core.Components;
 using Bevel.Pal.Abstractions;
 using Bevel.Taskbar.Components;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -35,6 +31,97 @@ namespace Bevel.Taskbar.Tests;
 [Collection("TaskbarTheme")]
 public class TaskbarAccessibilityTests
 {
+    [Fact]
+    public void Shortcuts_reject_conflicts_reserved_keys_and_corrupt_preferences()
+    {
+        var map = new TaskbarShortcuts();
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.F6, KeyModifiers.Shift));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.F4, KeyModifiers.Alt));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.R, KeyModifiers.Meta));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.D1, KeyModifiers.None));
+        Assert.NotNull(map.TryAssign(BarAction.Find, Key.C, KeyModifiers.Control));
+        Assert.Empty(map.Save());
+        Assert.Null(map.TryAssign(BarAction.Find, Key.F9, KeyModifiers.None));
+        Assert.Null(map.TryAssign(BarAction.Windows, Key.F, KeyModifiers.Control));
+        var restored = new TaskbarShortcuts(map.Save());
+        Assert.Equal(BarAction.Find, restored.Match(Key.F9, KeyModifiers.None));
+        Assert.Equal(BarAction.Windows, restored.Match(Key.F, KeyModifiers.Control));
+        Assert.Empty(new TaskbarShortcuts(["Windows=F6=Shift"]).Save());
+        Assert.Empty(new TaskbarShortcuts(["Find=F9=None", "Run=Space=None"]).Save());
+    }
+
+    [AvaloniaFact]
+    public void Custom_entry_and_tab_traversal_skip_hidden_Start_and_release_the_bar()
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var view = new TaskbarView { DataContext = vm };
+        var settings = TestSettings.NoStacks(new BevelSettings
+        {
+            TaskbarShowStart = false, TaskbarShortcuts = ["Windows=F9=None"]
+        });
+        view.Initialize(settings);
+        var host = new TaskbarWindow { Content = view };
+        model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("31"), "Notes", "app", false, false,
+            default), new NoopWindowManager()));
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            var task = view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>().Single();
+            void Press(Control target, Key key) =>
+                target.RaiseEvent(new KeyEventArgs { Key = key, RoutedEvent = InputElement.KeyDownEvent });
+            Press(view, Key.F6);
+            Assert.False(host.IsKeyFocusAllowed);
+            Press(view, Key.F9);
+            Assert.True(task.IsFocused);
+            Press(task, Key.Tab);
+            Assert.True(view.FindControl<StackPanel>("TrayArea")!.IsKeyboardFocusWithin);
+            Press(view, Key.Tab);
+            Assert.True(task.IsFocused);
+            Press(task, Key.Escape);
+            Assert.False(host.IsKeyFocusAllowed);
+        }
+        finally { host.Close(); }
+    }
+    [AvaloniaFact]
+    public void Keyboard_scope_reaches_last_window_and_clock_and_exits_without_reactivating_a_button()
+    {
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        using var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var manager = new NoopWindowManager();
+        var view = new TaskbarView { DataContext = vm };
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        for (int i = 0; i < 20; i++)
+            model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("w" + i), "Window " + i,
+                "App", false, false, default), manager) { Width = 140, Opacity = 1 });
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(window.IsKeyFocusAllowed);
+            view.BeginKeyboard();
+            Assert.True(window.IsKeyFocusAllowed);
+            var buttons = view.WindowButtonAreaControl.GetVisualDescendants().OfType<TaskButton>().ToArray();
+            Assert.Equal(20, buttons.Length);
+            Assert.True(buttons[0].IsFocused);
+            void Press(Control target, Key key) =>
+                target.RaiseEvent(new KeyEventArgs { Key = key, RoutedEvent = InputElement.KeyDownEvent });
+            Press(buttons[0], Key.End);
+            Assert.True(buttons[19].IsFocused);
+            Press(buttons[19], Key.Home);
+            Assert.True(buttons[0].IsFocused);
+            Press(buttons[0], Key.Escape);
+            Assert.False(window.IsKeyFocusAllowed);
+            view.BeginKeyboard(true);
+            Assert.True(window.IsKeyFocusAllowed);
+            Assert.True(view.FindControl<StackPanel>("TrayArea")!.IsKeyboardFocusWithin);
+            view.EndKeyboard();
+            Assert.False(window.IsKeyFocusAllowed);
+        }
+        finally { window.Close(); }
+    }
+
     // ── (a) Key controls are focusable and named ─────────────────────────
 
     [AvaloniaFact]
@@ -56,11 +143,11 @@ public class TaskbarAccessibilityTests
         // exactly when there is no visible label to borrow.
         Assert.Equal(BevelSettings.DefaultStartLabel, AutomationProperties.GetName(start));
 
-        view.ApplyLiveSettings(new BevelSettings { TaskbarStartLabel = "Go!" });
+        view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarStartLabel = "Go!" }));
         Dispatcher.UIThread.RunJobs();
         Assert.Equal("Go!", AutomationProperties.GetName(start));
 
-        view.ApplyLiveSettings(new BevelSettings { TaskbarStartLabel = "" });
+        view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings { TaskbarStartLabel = "" }));
         Dispatcher.UIThread.RunJobs();
         Assert.Equal("Start menu", AutomationProperties.GetName(start));
     }
@@ -406,21 +493,62 @@ public class TaskbarAccessibilityTests
         public event EventHandler<TrayItem>? ItemUpdated { add { } remove { } }
     }
 
-    /// <summary>No-op window manager so a TaskItemViewModel's commands have a target.</summary>
-    private sealed class NoopWindowManager : IWindowManager
+    // ── bevel-psro: type-ahead on the task-button strip ────────────────
+
+    private static ToggleButton? FindToggle(Control c)
+        => c as ToggleButton ?? c.GetVisualDescendants().OfType<ToggleButton>().FirstOrDefault();
+
+    [AvaloniaFact]
+    public void Typing_on_the_strip_in_menu_scope_focuses_the_matching_task_button()
     {
-        public Capabilities Capabilities { get; } =
-            new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(), SupportsReposition: true);
-        public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
-            => ValueTask.FromResult<IReadOnlyList<ForeignWindow>>(Array.Empty<ForeignWindow>());
-        public Task ActivateAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task MinimizeAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RestoreAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task CloseAsync(ForeignWindowId id, CancellationToken ct = default) => Task.CompletedTask;
-        public Task RepositionAsync(ForeignWindowId id, PalRect bounds, CancellationToken ct = default) => Task.CompletedTask;
-        public event EventHandler<ForeignWindow>? WindowOpened { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowClosed { add { } remove { } }
-        public event EventHandler<ForeignWindow>? WindowChanged { add { } remove { } }
-        public event EventHandler<ForeignWindow>? ForegroundChanged { add { } remove { } }
+        using var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
+        var wm = new NoopWindowManager();
+        var view = new TaskbarView { DataContext = vm };
+        view.Initialize(TestSettings.NoStacks(new BevelSettings
+        {
+            TaskbarButtonWidth = 150,
+            TaskbarGrouping = TaskbarGroupingMode.Never,
+        }));
+        var window = new TaskbarWindow(null, rows: 1) { Content = view };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        foreach (var (id, title, app) in new[] { ("a", "Alpha", "com.a"), ("b", "Beta", "com.b"), ("c", "Calendar", "com.c") })
+            model.Windows.Add(new TaskItemViewModel(
+                new ForeignWindow(new ForeignWindowId(id), title, app, false, false, default), wm)
+            { Width = 150, Opacity = 1 });
+        Dispatcher.UIThread.RunJobs();
+
+        List<ToggleButton> Buttons() => view.WindowButtonAreaControl.GetRealizedContainers()
+            .Select(FindToggle).OfType<ToggleButton>().ToList();
+        void Type(string text) => view.RaiseEvent(new TextInputEventArgs
+        {
+            RoutedEvent = InputElement.TextInputEvent,
+            Text = text,
+            Source = view,
+        });
+
+        // At idle (no menu-scoped key focus) typing on the strip does nothing.
+        Type("c");
+        Dispatcher.UIThread.RunJobs();
+        Assert.DoesNotContain(Buttons(), b => b.IsFocused);
+
+        // In menu scope with no Start menu open, typing jumps focus to the match after the current button.
+        view.EnterMenuScope();
+        var beta = Buttons().Single(b => (b.DataContext as TaskItemViewModel)?.Title == "Beta");
+        beta.Focus();
+        Dispatcher.UIThread.RunJobs();
+        Assert.True(beta.IsFocused);
+
+        Type("c");
+        Dispatcher.UIThread.RunJobs();
+        var focused = Buttons().Single(b => b.IsFocused);
+        Assert.Equal("Calendar", (focused.DataContext as TaskItemViewModel)?.Title);
+        window.Close();
+    }
+
+    private sealed class NoopWindowManager : TestWindowManager
+    {
+        public NoopWindowManager() => Capabilities = RepositionCapable;
     }
 }

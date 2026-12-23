@@ -1,0 +1,37 @@
+Bevel Desktop @VERSION@ — Windows x64
+================================================================
+
+Bevel is a themable desktop shell (taskbar, Start menu, file manager) in the
+Windows 2000/XP visual language, built for modern Windows.
+
+INSTALLED COPY
+  The Start menu has "Bevel Desktop". The desktop copy launches the shell.
+  Updates are checked in the background; choose "Restart to update" in the
+  Start menu when an update is ready.
+
+PORTABLE COPY
+  Bevel.App.exe                 start the shell (launcher role)
+  Bevel.App.exe --pal=fake      safe UI-only demo (no OS integration)
+  Bevel.App.exe --role=filer --open-path "%USERPROFILE%\Documents"
+
+  Self-contained: no .NET runtime install is required. The executable unpacks
+  its native libraries to %TEMP% on first run.
+
+SET AS YOUR SHELL
+  Bevel writes only the per-user HKCU Winlogon\Shell value, never explorer.exe
+  back. If a session ends up without a desktop, run the Start-menu
+  "Restore Windows Explorer shell" shortcut, or:
+
+      Bevel.App.exe --restore-shell
+
+  Both work from Ctrl+Alt+Del > Task Manager > Run new task. See
+  RESTORE-SHELL.md.
+
+UNINSTALL
+  Use Settings or Apps & features. If you used the portable zip, exit the
+  shell, turn off "Run at login"/"make Bevel my shell" first, then delete the
+  folder.
+
+bevelctl.exe is the automation CLI (bevelctl query version, open, ...).
+
+This tech-preview binary is not code-signed yet, so SmartScreen may warn.

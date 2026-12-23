@@ -92,6 +92,24 @@ public class LocalFsProviderTests : IDisposable
     }
 
     [Fact]
+    public async Task App_bundle_carries_a_native_icon_ref()
+    {
+        // A macOS .app is a DIRECTORY; its real icon is the bundle's identity, so the node points
+        // themes at the native image instead of the generic folder glyph (bevel-ioxx).
+        var bundle = Path.Combine(_testDir, "Safari.app");
+        Directory.CreateDirectory(bundle);
+        File.WriteAllText(Path.Combine(_testDir, "plain.txt"), "x");
+
+        var items = new List<IVfsNode>();
+        await foreach (var node in _provider.EnumerateAsync(new VfsPath("file", _testDir), new EnumerateOptions(), CancellationToken.None))
+            items.Add(node);
+
+        var app = items.Single(i => i.DisplayName == "Safari.app");
+        Assert.Equal(bundle, app.IconKey.NativeRef);
+        Assert.Null(items.Single(i => i.DisplayName == "plain.txt").IconKey.NativeRef);
+    }
+
+    [Fact]
     public async Task EnumerateAsync_size_is_null_for_directories()
     {
         Directory.CreateDirectory(Path.Combine(_testDir, "mydir"));

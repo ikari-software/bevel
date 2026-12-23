@@ -1,12 +1,14 @@
-using Avalonia;
-using Bevel.App.Supervision;
-using Bevel.ShellCore.Ipc;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using Avalonia;
+using Bevel.App.Supervision;
+using Bevel.ShellCore.Ipc;
+using Bevel.UI;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Velopack;
 
 namespace Bevel.App;
 
@@ -23,6 +25,15 @@ internal static class Program
         App.Role = role;
         RestartDiag.Log($"boot: role={role} pal={pal}");
 
+        // bevel-vy3i: `--version` prints the stamped assembly version and exits. Packaging gates use
+        // it to prove the artifact matches the tag; it must run before the Velopack hook so a query
+        // never applies a pending update.
+        if (args.Contains("--version"))
+        {
+            Console.WriteLine(Supervision.BuildStamp.VersionString());
+            Environment.Exit(0);
+        }
+
         // bevel-aqr7 Task 1: a reachable NetMQ round-trip shipped IN the app (not just a test
         // project) so an AOT publish can't trim it away — the actual gate for whether NetMQ
         // survives NativeAOT with no JIT. Before any windowing/DI setup, same as the other verbs.
@@ -31,6 +42,53 @@ internal static class Program
             var ok = Bevel.ComponentBus.BusSelfTest.RoundTrip();
             Console.WriteLine(ok ? "bus-selftest: ok" : "bus-selftest: FAILED");
             Environment.Exit(ok ? 0 : 1);
+        }
+
+        // bevel-q3l (ENG-040): `Bevel --uninstall [--dry-run] [--keep-settings]`. Handled here, before
+        // role dispatch, because it must work when the shell is DEAD — no DI, no PAL, no bevelctl verb.
+        // This is pre-UI Main, so the blocking wait is fine (the UI thread does not exist yet).
+        if (args.Contains("--uninstall"))
+        {
+            var env = Uninstall.UninstallEnvironment.Production(keepSettings: args.Contains("--keep-settings"));
+            var plan = Uninstall.UninstallPlan.Build(env);
+            Uninstall.Uninstaller.RunAsync(plan, dryRun: args.Contains("--dry-run")).GetAwaiter().GetResult();
+            Environment.Exit(0);
+        }
+
+        // bevel-9oyd (spec REQ-W3): `Bevel.App.exe --restore-shell` — the Windows escape hatch.
+        // Registry-only: no DI, PAL, Avalonia, IPC or settings, so it works from Task Manager's Run
+        // box when the shell is broken. Deletes HKCU Winlogon\Shell (never writes explorer.exe back
+        // — that pins the fallback) and the HKCU Run value. WindowsShellSession guards every call on
+        // OperatingSystem.IsWindows.
+        if (args.Contains("--restore-shell"))
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                Console.Error.WriteLine("--restore-shell is Windows-only.");
+                Environment.Exit(2);
+            }
+
+            var session = new Bevel.Pal.Windows.WindowsShellSession();
+            session.UnregisterAsync().GetAwaiter().GetResult();
+            session.SetRunAtLoginAsync(false).GetAwaiter().GetResult();
+            Console.WriteLine(
+                "Bevel shell registration cleared (HKCU Winlogon\\Shell + Run). " +
+                "Run explorer.exe to restore the desktop now, or log off.");
+            Environment.Exit(0);
+        }
+
+        // Every role needs its Velopack locator. Only a whole-shell launch may auto-apply a
+        // pending package. Opening a Filer or respawning a peer must never swap files mid-session.
+        try { VelopackApp.Build().SetAutoApplyOnStartup(role == ShellRole.Launcher).Run(); }
+        catch { /* an update failure must never block launch */ }
+
+        // bevel-4b2v: Velopack shortcuts cannot pass arguments, so the installed app creates the
+        // Start-menu 'Restore Windows Explorer shell' entry (Bevel.App.exe --restore-shell) itself.
+        // Launcher only, idempotent, and a no-op outside a Velopack install.
+        if (role == ShellRole.Launcher && OperatingSystem.IsWindows())
+        {
+            try { Bevel.Pal.Windows.WindowsRestoreShortcut.Ensure(); }
+            catch { /* a shortcut failure must never block the shell */ }
         }
 
         // Last-ditch crash forensics. An unhandled exception in a peer process abandons the managed stack
@@ -42,12 +100,24 @@ internal static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             RestartDiag.Log($"FATAL unhandled ({role}): {e.ExceptionObject}");
+            // bevel-tak: also drop a durable per-crash file (survives reboot, unlike the temp log above).
+            Bevel.Core.Diagnostics.CrashLog.Write(Bevel.Core.Diagnostics.CrashLog.DefaultDir, role.ToString(),
+                Environment.ProcessId, Supervision.BuildStamp.VersionString(), e.ExceptionObject as Exception, "unhandled exception");
             // Filers skip heartbeat writes entirely (bevel-t48y, supervisor-only liveness): N
             // instances would clobber the single ShellRole.Filer slot — the supervisor's close-vs-
             // crash policy reads the EXIT CODE, so a crashed filer is still fully diagnosed via
             // RestartDiag (pid-stamped above) + its per-child stderr file.
             if (role != ShellRole.Launcher && role != ShellRole.Filer)
                 RoleHeartbeatStore.ReportFailed(role, e.ExceptionObject?.ToString() ?? "unhandled");
+        };
+
+        // bevel-tak: an unobserved task exception is a crash-in-waiting — log it durably, then mark it
+        // observed so the finalizer does not escalate it to an unhandled one (double-counting).
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            Bevel.Core.Diagnostics.CrashLog.Write(Bevel.Core.Diagnostics.CrashLog.DefaultDir, role.ToString(),
+                Environment.ProcessId, Supervision.BuildStamp.VersionString(), e.Exception, "unobserved task exception");
+            e.SetObserved();
         };
 
         if (role != ShellRole.Launcher && role != ShellRole.Filer)
@@ -155,20 +225,25 @@ internal static class Program
         // BEVEL_DEBUG_WINDOWS=1 mirror (Kiro/Nessie focus hunt): persist the helper's window
         // diagnostics in the diag log — its stderr is the only AX-level witness we have.
         Bevel.Pal.MacOS.HelperDiagnostics.DebugLine += line => RestartDiag.Log($"helper: {line}");
-        // Start hosted services — for Core that's HelperLifecycle, which brings up the Swift helper the
-        // window manager talks to. Non-blocking; the helper degrades gracefully if it can't start.
+        var services = host.Services;
+        // The helper inherits the core process environment. Install privacy preferences before
+        // its first launch, including a replacement helper started by the crash supervisor.
+        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
+        settings.LoadAsync().GetAwaiter().GetResult();
+        if (OperatingSystem.IsMacOS())
+        {
+            var exclusions = Bevel.Core.TrayPolicy.Exclusions(settings.Current.TaskbarTrayExclusions);
+            if (exclusions.Length > 0)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_DENY", string.Join(",",
+                    new[] { Environment.GetEnvironmentVariable("BEVEL_TRAY_DENY") }.Concat(exclusions)));
+            if (!settings.Current.TaskbarTrayLiveCapture)
+                Environment.SetEnvironmentVariable("BEVEL_TRAY_CAPTURE", "0");
+        }
         host.Start();
 
-        var services = host.Services;
         var windows = services.GetRequiredService<Bevel.Pal.Abstractions.IWindowManager>();
         var apps = services.GetRequiredService<Bevel.Pal.Abstractions.IAppEnvironment>();
         var tray = services.GetRequiredService<Bevel.Pal.Abstractions.ISystemTrayHost>();
-
-        // The core is the sole opener of settings.db (core-owns-settings, bevel-6nve): load it here so the
-        // server can hand every UI process a settings snapshot on connect and apply their write patches as
-        // the single writer. Blocking is safe — this is the headless core's main thread, no dispatcher.
-        var settings = services.GetRequiredService<Bevel.Core.ISettingsService>();
-        settings.LoadAsync().GetAwaiter().GetResult();
 
         // Warm the window + tray streams BEFORE the server enumerates (same ordering as all-in-one):
         // the polls subscribe to the helper and prime the first enumerate.
@@ -178,10 +253,32 @@ internal static class Program
             _ = macTray.StartPollAsync();
 
         var (socketPath, nonce) = ShellCore.ShellCoreEndpoint.ForServer();
-        var server = new ShellCore.ShellCoreServer(windows, apps, tray, settings, socketPath, nonce);
+        var updateCheck = services.GetServices<Microsoft.Extensions.Hosting.IHostedService>()
+            .OfType<Updates.UpdateCheckService>().FirstOrDefault();
+        var server = new ShellCore.ShellCoreServer(windows, apps, tray, settings, socketPath, nonce,
+            updateLatest: updateCheck is null ? null : () => updateCheck.Latest);
+
+        // Signal handling is armed BEFORE the (helper-dependent, up to ~7.5 s) seed in StartAsync (bevel-wheq
+        // review): a SIGTERM/SIGINT during the seed cancels it and still reaches the ordered teardown below,
+        // instead of the default action killing the process mid-seed (which orphans the helper). Cancel the
+        // default action so .NET does NOT terminate the process before that teardown runs.
+        using var stop = new ManualResetEventSlim(false);
+        using var shutdown = new CancellationTokenSource();
+        void RequestStop()
+        {
+            try { shutdown.Cancel(); } catch (ObjectDisposedException) { /* already tearing down */ }
+            stop.Set();
+        }
+        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; RequestStop(); });
+        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; RequestStop(); });
+        using var winStop = Supervision.WindowsShutdownSignal.Register(RequestStop); // Windows graceful-stop (bevel-ncfp.2)
         try
         {
-            server.StartAsync().GetAwaiter().GetResult();
+            server.StartAsync(shutdown.Token).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (shutdown.IsCancellationRequested)
+        {
+            // Shut down while seeding: skip ReportReady and go straight to the ordered teardown.
         }
         catch (UdsSocketBusyException ex)
         {
@@ -199,15 +296,11 @@ internal static class Program
             Environment.ExitCode = 3;
             return;
         }
-        RoleHeartbeatStore.ReportReady(ShellRole.Core, coreConnected: true);
+        if (!shutdown.IsCancellationRequested)
+            RoleHeartbeatStore.ReportReady(ShellRole.Core, coreConnected: true);
 
-        // Park until SIGTERM/SIGINT. The supervisor (bevel-gww.4) signals this to swap the core to a
-        // newer binary; a bare shell sends it on quit. Cancel the default action so .NET does NOT
-        // terminate the process before the ordered teardown below runs (else the helper orphans).
-        using var stop = new ManualResetEventSlim(false);
-        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; stop.Set(); });
-        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; stop.Set(); });
-        using var winStop = Supervision.WindowsShutdownSignal.Register(stop.Set); // Windows graceful-stop (bevel-ncfp.2)
+        // Park until SIGTERM/SIGINT (handlers armed above). The supervisor (bevel-gww.4) signals this to swap
+        // the core to a newer binary; a bare shell sends it on quit.
         stop.Wait();
 
         // Ordered teardown: stop serving + drop PAL subscriptions first, then stop the helper. Both
@@ -245,13 +338,16 @@ internal static class Program
         var coreToken = Convert.ToHexString(coreNonce);
         var (controlSocket, controlNonce) = LauncherControl.CreateServerEndpoint();
 
+        // bevel-hprc: the stamp this launcher started with — RestartAll compares it against the
+        // on-disk bundle to decide "stale launcher → whole-shell relaunch" vs "restart children".
+        var startStamp = BuildStamp.Current();
         var childEnv = new Dictionary<string, string>
         {
             ["BEVEL_CORE_SOCKET"] = coreSocket,
             ["BEVEL_CORE_TOKEN"] = coreToken,
             [LauncherControl.SocketEnv] = controlSocket,
             [LauncherControl.TokenEnv] = Convert.ToHexString(controlNonce),
-            [BuildStamp.EnvVar] = BuildStamp.Current(),
+            [BuildStamp.EnvVar] = startStamp,
         };
 
         // The launcher is ALSO a spawn parent (bevel-t48y: Filer windows it opens via SpawnFiler inherit
@@ -283,11 +379,6 @@ internal static class Program
             .Select(r => (IRoleProcess)new RoleProcess(r, CreateRoleStartInfo(r, args, childEnv)))
             .ToArray();
 
-        // A leftover quit marker / heartbeat from a previous session must not suppress crash-respawn
-        // or look like a live child this boot.
-        QuitRequest.Clear();
-        RoleHeartbeatStore.ClearAll();
-
         // The stop latch exists BEFORE the supervisor so the skew hook can close over it: a
         // VersionSkew verdict means the RUNNING launcher predates the on-disk bundle (children
         // always respawn from the current bundle, so only the launcher side can be stale). One
@@ -298,15 +389,16 @@ internal static class Program
         RoleProcessSupervisor supervisor = null!;
         supervisor = new RoleProcessSupervisor(
             processes,
-            pollInterval: TimeSpan.FromSeconds(1),
+            pollInterval: ShellHealthMonitor.SupervisorTick,   // the tick the ready timeout counts in
             coreReadyProbe: ct => CoreSocketProbe.WaitUntilServingAsync(coreSocket, coreNonce, TimeSpan.FromSeconds(5), ct),
-            log: msg => Console.Error.WriteLine($"[launcher] {msg}"),
+            log: LauncherLog,
             onLauncherStale: () =>
             {
                 launcherStale = true;
                 supervisor.RequestStop();   // halt child respawns: the whole shell is about to quit
                 stop.Set();                 // wake the main thread for the ordered teardown below
             },
+            launcherIsStale: () => BuildStamp.Current() != startStamp,
             // bevel-hprv: process-alive is not "serving". A core that lost core.sock stays up in ps
             // while every peer shows the disconnected indicator. And (bevel-wio0) a socket that
             // EXISTS — even one that accepts connections — is not proof it is OUR core: the probe is
@@ -315,9 +407,39 @@ internal static class Program
             coreHealthyProbe: ct => CoreSocketProbe.IsServingAsync(coreSocket, coreNonce, ct),
             quitRequested: QuitRequest.Exists,
             health: new ShellHealthMonitor(BuildStamp.Current),
-            onAlert: ShellHealthAlert.Show);
+            // bevel-f4g5: a Hold dialog now offers a way forward — Restart takes the same whole-shell
+            // relaunch path as onLauncherStale, Quit just stops the launcher (ordered teardown below).
+            onAlert: v => ShellHealthAlert.Show(v, choice =>
+            {
+                if (choice == HealthAlertChoice.Restart)
+                {
+                    launcherStale = true;
+                    supervisor.RequestStop();
+                }
+                stop.Set();
+            }));
 
-        supervisor.StartAsync().GetAwaiter().GetResult();
+        // bevel-web5: reclaim a nearly-full shared icon pool at launcher boot — the one moment no
+        // reader can be mapped (instance lock held above, no children spawned yet). A pool ≥80% full
+        // is deleted here; the writer recreates it empty on first use.
+        MmfBgraPool.DeleteIfNearlyFull(
+            CompositionRoot.IconPoolPath, CompositionRoot.IconPoolSlotCapacity, CompositionRoot.IconPoolMaxBgraBytes, threshold: 0.8);
+
+        // Stand down BEFORE anything is spawned or cleared (bevel-9790). The lock above and a live socket
+        // are independent detectors — an orphaned core can still serve core.sock (2026-10-12). The gate
+        // probes BOTH sockets, and only on "nobody home" clears the previous session's quit marker /
+        // heartbeats (they must not suppress crash-respawn or look like a live child) and starts the
+        // children, in that order. Everything above only builds objects and sets this process's env.
+        if (IncumbentProbe.Gate(controlSocket, coreSocket,
+                IncumbentProbe.RecoverScriptPath(AppContext.BaseDirectory),
+                log: LauncherLog,
+                alert: ShellHealthAlert.ShowNativeThenKill,
+                clearQuitMarker: () => { QuitRequest.Clear(); RoleHeartbeatStore.ClearAll(); },
+                spawnChildren: () => supervisor.StartAsync().GetAwaiter().GetResult()) is { } standDownExit)
+        {
+            Environment.ExitCode = standDownExit;
+            return;
+        }
 
         // Filer supervision (bevel-t48y): a SIBLING of the role supervisor — the user opens N Filer
         // windows, so these children are keyed by instance, not by role. Close-vs-crash policy
@@ -328,18 +450,76 @@ internal static class Program
         var filerSupervisor = new FilerSupervisor(args, childEnv, log: msg => RestartDiag.Log(msg));
         filerSupervisor.Start();
 
+        // The whole-shell stop: latch BOTH supervisors closed before waking the main thread for the
+        // ordered teardown below, so neither can respawn a child that exits during it (bevel-ply).
+        void StopShell()
+        {
+            supervisor.RequestStop();
+            filerSupervisor.RequestStop();
+            stop.Set();
+        }
+
+        const int RestartAckFlushMs = 50;
+
         // Control server: the taskbar's quit/restart buttons arrive here and fan out to the whole shell.
-        var control = new UdsMessageServer(controlSocket, controlNonce, async (_, payload, ct) =>
+        var control = new UdsMessageServer(controlSocket, controlNonce, async (_clientId, payload, ct) =>
         {
             if (payload.Length >= 1)
             {
                 switch ((LauncherControl.Command)payload.Span[0])
                 {
                     case LauncherControl.Command.RestartAll:
-                        RestartDiag.Log("launcher: received RestartAll → supervisor.RestartAllAsync");
-                        await supervisor.RestartAllAsync(ct).ConfigureAwait(false);
-                        await filerSupervisor.RestartAllAsync(ct).ConfigureAwait(false);
-                        RestartDiag.Log("launcher: RestartAllAsync completed (children respawned in-place)");
+                        // bevel-fy9z: NEVER run the restart inside the control request. The REQUESTER is
+                        // itself a supervised child this restart tears down, so an ack sent after killing
+                        // can never be delivered (the sender then times out and shuts itself down,
+                        // racing the respawn); and any throw inside this handler would, on the installed
+                        // build, kill the launcher after every child was already killed — nothing comes
+                        // back and, with only stderr logging, nothing is recorded. Reply first, restart
+                        // on a background task, swallow EVERYTHING: the launcher must survive RestartAll.
+                        RestartDiag.Log("launcher: received RestartAll → ack + scheduling restart");
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                // Give the ack frame time to flush to the sender before it is killed.
+                                await Task.Delay(RestartAckFlushMs, CancellationToken.None).ConfigureAwait(false);
+                                var relaunching = await supervisor.RestartAllAsync(CancellationToken.None).ConfigureAwait(false);
+                                if (relaunching)
+                                    // bevel-hprc: stale launcher — the whole-shell relaunch hook fired; skip the
+                                    // filer restart too, the relaunch teardown owns all child teardown.
+                                    RestartDiag.Log("launcher: RestartAll escalated to whole-shell relaunch");
+                                else
+                                {
+                                    await filerSupervisor.RestartAllAsync(CancellationToken.None).ConfigureAwait(false);
+                                    RestartDiag.Log("launcher: RestartAllAsync completed (children respawned in-place)");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                // Restart is best-effort; the crash-monitor backstop respawns anything left
+                                // down. The launcher itself must NEVER exit from a restart request.
+                                RestartDiag.Log($"launcher: RestartAllAsync failed ({ex.GetType().Name}: {ex.Message}); launcher stays up, monitor will respawn");
+                            }
+                        });
+                        break;
+                    case LauncherControl.Command.ApplyUpdate:
+                        var feedUrl = LauncherControl.DecodeApplyUpdate(payload.Span);
+                        if (string.IsNullOrEmpty(feedUrl))
+                        {
+                            RestartDiag.Log("launcher: ApplyUpdate payload undecodable — NACK");
+                            return new byte[] { 0 };
+                        }
+                        if (!Updates.VelopackUpdateApplier.TryApply(feedUrl, args, RestartDiag.Log))
+                        {
+                            RestartDiag.Log("launcher: update not armed — NACK, shell stays up");
+                            return new byte[] { 0 };
+                        }
+                        // Reply before teardown kills the requesting taskbar.
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(RestartAckFlushMs, CancellationToken.None).ConfigureAwait(false);
+                            StopShell();
+                        });
                         break;
                     case LauncherControl.Command.RestartCore:
                         await supervisor.RestartCoreAsync(ct).ConfigureAwait(false); break;
@@ -347,9 +527,7 @@ internal static class Program
                         // Latch BEFORE waking the waiter — without RequestStop the monitor can
                         // respawn a child that exits during teardown, and Quit looks like Restart
                         // (bevel-0md2 / the bevel-ply race on the quit path only).
-                        supervisor.RequestStop();
-                        filerSupervisor.RequestStop();
-                        stop.Set();
+                        StopShell();
                         break;
                     // Desktop Show/Hide toggle (bevel-gdie): spawn/kill the --role=desktop child on demand.
                     // The factory re-uses CreateRoleStartInfo so the runtime desktop inherits the EXACT same
@@ -387,7 +565,43 @@ internal static class Program
             }
             return new byte[] { 1 }; // ack
         });
-        control.Start();
+        try
+        {
+            control.Start();
+        }
+        catch (UdsSocketBusyException ex)
+        {
+            // Another launcher is LIVE on our control socket. Standing down is already the INTENT —
+            // the exception's own message says "standing down instead of hijacking" (bevel-wio0) —
+            // but nothing caught it on this path, so standing down was implemented as SIGABRT. That
+            // is the crash this catch exists for: pid 51828, 2026-10-12 12:41:27, and twice more
+            // minutes earlier.
+            //
+            // The teardown below is the half that actually matters. By the time we get here
+            // supervisor.StartAsync has ALREADY spawned core and taskbar, so aborting re-parented
+            // them to launchd still holding core.sock and settings.db — which is exactly what makes
+            // the NEXT launch collide the same way. One crash compounded into a stuck shell with a
+            // hidden Dock and no owner. Kill our own children before leaving, in the same order as
+            // the normal teardown.
+            //
+            // Note this is reachable even though the single-instance lock was acquired moments ago:
+            // the lock (a file lease) and the socket probe (an authenticated handshake) are
+            // INDEPENDENT detectors and can disagree — the incumbent launcher can be gone while its
+            // socket is still served. The early IncumbentProbe (bevel-9790, right after
+            // CreateServerEndpoint) now catches this before anything is spawned; this catch remains
+            // as belt-and-braces for the race where the incumbent binds between that probe and here.
+            var msg = $"another launcher is already serving {ex.SocketPath}; this launch is standing down";
+            Console.Error.WriteLine($"[launcher] {msg}");
+            RestartDiag.Log($"launcher: {msg}");
+            Task.Run(async () =>
+            {
+                await supervisor.DisposeAsync().ConfigureAwait(false);
+                await filerSupervisor.DisposeAsync().ConfigureAwait(false);
+                await control.DisposeAsync().ConfigureAwait(false);  // never bound → owner-only unlink keeps the incumbent's socket
+            }).GetAwaiter().GetResult();
+            Environment.ExitCode = IncumbentProbe.StandDownExitCode;
+            return;
+        }
 
         // Parked pre-warm (bevel-t48y): ONE hidden --park filer so the user's first "open folder"
         // is a Show dial — a frame — instead of a process cold start. Spawned AFTER core+taskbar
@@ -400,9 +614,9 @@ internal static class Program
         // .NET terminates the launcher before it can reap its children, orphaning the whole shell.
         // RequestStop() latches the supervisor closed SYNCHRONOUSLY here so it can't respawn a child that
         // exited on its own SIGTERM before the async teardown runs (bevel-ply).
-        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); });
-        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); });
-        using var winStop = Supervision.WindowsShutdownSignal.Register(() => { supervisor.RequestStop(); filerSupervisor.RequestStop(); stop.Set(); }); // bevel-ncfp.2
+        using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx => { ctx.Cancel = true; StopShell(); });
+        using var sigint = PosixSignalRegistration.Create(PosixSignal.SIGINT, ctx => { ctx.Cancel = true; StopShell(); });
+        using var winStop = Supervision.WindowsShutdownSignal.Register(StopShell); // bevel-ncfp.2
         stop.Wait();
 
         // Ordered teardown off the thread pool (no lingering sync context — bevel-fu5): kill every child
@@ -430,12 +644,13 @@ internal static class Program
     /// incumbent's pid. A lock that cannot be created AT ALL (unwritable config dir, exotic filesystem)
     /// also returns null but flags <paramref name="unavailable"/>: the shell then boots unguarded with a
     /// logged warning rather than refusing to start over a permissions quirk.</summary>
-    private static ShellInstanceLock? TryTakeInstanceLock(out int incumbentPid, out bool unavailable)
+    internal static ShellInstanceLock? TryTakeInstanceLock(out int incumbentPid, out bool unavailable,
+        string? path = null, TimeSpan? wait = null)
     {
         unavailable = false;
         try
         {
-            return ShellInstanceLock.TryAcquire(ShellInstanceLock.DefaultPath, ShellInstanceLock.DefaultWait, out incumbentPid);
+            return ShellInstanceLock.TryAcquire(path ?? ShellInstanceLock.DefaultPath, wait ?? ShellInstanceLock.DefaultWait, out incumbentPid);
         }
         catch (Exception ex) when (ex is not IOException)
         {
@@ -468,9 +683,7 @@ internal static class Program
             childArgs.AddRange(extraChildArgs);
 
         var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-        startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-            ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-            : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+        UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
         foreach (var (key, value) in env)
             startInfo.Environment[key] = value;
@@ -523,9 +736,7 @@ internal static class Program
 
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, args);
-            startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-                ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-                : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 startInfo = CreateDetachedMacOSStartInfo(startInfo);
@@ -537,14 +748,30 @@ internal static class Program
         catch (Exception ex)
         {
             RestartDiag.Log($"Relaunch FAILED: {ex}");
-            Console.Error.WriteLine($"Bevel restart failed: {ex.Message} (see {Path.Combine(Path.GetTempPath(), "bevel-restart.log")})");
+            Console.Error.WriteLine($"Bevel restart failed: {ex.Message} (see {RestartDiag.LogPath})");
         }
+    }
+
+    /// <summary>A child runs from the entry assembly's directory (a dotnet-hosted DLL) or else from the
+    /// executable's; the working directory is left as is when neither yields one.</summary>
+    private static void UseInstallDirectory(ProcessStartInfo startInfo, string? processPath, string? entryAssemblyPath)
+        => startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
+            ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
+            : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+
+    /// <summary>Launcher supervision steps go to BOTH stderr AND the durable restart trace (bevel-fy9z):
+    /// on an installed build stderr goes nowhere, which is exactly how a launcher dying inside
+    /// RestartAllAsync left no trace.</summary>
+    private static void LauncherLog(string msg)
+    {
+        Console.Error.WriteLine($"[launcher] {msg}");
+        RestartDiag.Log(msg);
     }
 
     /// <summary>Builds a filer child's argv from the parent's own: the parent's args minus the
     /// filer-scoped switches, plus <c>--role=filer</c> and the open target (and find mode / reveal-select
-    /// when given). ONE argv builder shared by the in-process fallback (<see cref="SpawnFiler"/>) and —
-    /// bevel-t48y — the launcher's supervised spawn, so both paths construct identical children.</summary>
+    /// when given). Used by the unsupervised spawn (<see cref="SpawnFiler"/>); the launcher's supervised
+    /// spawn composes its children through <see cref="CreateRoleStartInfo"/> instead (bevel-t48y).</summary>
     internal static IReadOnlyList<string> BuildFilerArgs(
         IEnumerable<string> parentArgs, string filePath, bool search = false, string? selectPath = null)
     {
@@ -582,9 +809,7 @@ internal static class Program
         {
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-            startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
-                ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
-                : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
+            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
 
             // DIRECT start — never the /bin/sh + nohup detach (bevel-t48y): a detached child loses
             // the spawning app's TCC identity (Accessibility grants stop applying to its windows)
@@ -653,7 +878,7 @@ internal static class Program
             command.Append(' ');
             command.Append(QuoteShellArgument(arg));
         }
-        var logPath = Path.Combine(Path.GetTempPath(), "bevel-restart.log");
+        var logPath = RestartDiag.LogPath;
         command.Append($" >>{QuoteShellArgument(logPath)} 2>&1 &");   // quote: TMPDIR may contain spaces/metachars (ce-review)
 
         return new ProcessStartInfo

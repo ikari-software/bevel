@@ -1,7 +1,7 @@
-using System.Threading.Tasks;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Bevel.Core.Vfs;
 using Bevel.Pal.Abstractions;
 
@@ -32,6 +32,12 @@ public sealed class ContextMenuActions
     public Action? Delete { get; init; }
     public Action? Rename { get; init; }
     public Action? Properties { get; init; }
+    /// <summary>bevel-j905: "Empty Trash…" — folder-background menu, offered only while InTrash().</summary>
+    public Action? EmptyTrash { get; init; }
+    /// <summary>bevel-j905: "Restore…" — item menu, offered only for trash:// items.</summary>
+    public Action? Restore { get; init; }
+    /// <summary>bevel-j905: true while the current folder is inside the Trash.</summary>
+    public Func<bool>? InTrash { get; init; }
     public Action? Undo { get; init; }
     public Action? Refresh { get; init; }
     public Func<bool>? CanPaste { get; init; }
@@ -67,39 +73,13 @@ public static class ContextMenuBuilder
         defaultItem.IsEnabled = actions.Open is not null;
         menu.Items.Add(defaultItem);
 
-        // 2) Open With submenu (FM-080 / bevel-wxt) — the handler list is enumerated lazily the first
-        //    time the submenu opens, so the LaunchServices query never delays showing the context menu.
+        // bevel-j905: trash items get "Restore…" right after the default verb.
+        if (node.Path.Scheme == "trash" && actions.Restore is not null)
+            menu.Items.Add(MakeItem("_Restore…", actions.Restore));
+
+        // 2) Open With submenu (FM-080 / bevel-wxt) — handler list enumerated lazily on first open.
         var openWith = new MenuItem { Header = "Open _With…" };
-        if (!isFolder && actions.GetOpenWithHandlers is not null && actions.OpenWithApp is not null)
-        {
-            openWith.Items.Add(new MenuItem { Header = "(loading…)", IsEnabled = false }); // keeps the submenu arrow
-            var populated = false;
-            openWith.SubmenuOpened += async (_, _) =>
-            {
-                if (populated) return;
-                populated = true;
-
-                IReadOnlyList<OpenWithHandler> handlers;
-                try { handlers = await actions.GetOpenWithHandlers(); }
-                catch { handlers = System.Array.Empty<OpenWithHandler>(); }
-
-                openWith.Items.Clear();
-                if (handlers.Count == 0)
-                {
-                    openWith.Items.Add(new MenuItem { Header = "(no applications)", IsEnabled = false });
-                    return;
-                }
-                foreach (var handler in handlers)
-                {
-                    var item = new MenuItem { Header = handler.IsDefault ? $"{handler.AppName} (default)" : handler.AppName };
-                    if (handler.IsDefault) item.FontWeight = BoldWeight;
-                    var captured = handler;
-                    item.Click += (_, _) => actions.OpenWithApp(captured);
-                    openWith.Items.Add(item);
-                }
-            };
-        }
-        else openWith.IsEnabled = false;
+        PopulateOpenWith(openWith, isFolder, actions, repopulateEachOpen: false);
         menu.Items.Add(openWith);
 
         // Reveal in the system file browser (Finder) — reveals + selects the item (bevel-wxt).
@@ -153,7 +133,57 @@ public static class ContextMenuBuilder
         return menu;
     }
 
+    /// <summary>Fill an "Open With" submenu from the handler source in <paramref name="actions"/> — shared by
+    /// the item context menu and the menu-bar File menu (bevel-onyp item 4). <paramref name="repopulateEachOpen"/>
+    /// is for long-lived menus (the File menu outlives the selection, so it must re-query each open); the
+    /// context menu is built per selection and populates once. Disabled when there is nothing to query.</summary>
+    public static void PopulateOpenWith(MenuItem openWith, bool isFolder, ContextMenuActions actions, bool repopulateEachOpen)
+    {
+        if (!isFolder && actions.GetOpenWithHandlers is not null && actions.OpenWithApp is not null)
+        {
+            openWith.Items.Add(new MenuItem { Header = "(loading…)", IsEnabled = false }); // keeps the submenu arrow
+            var populated = false;
+            var generation = 0;
+            openWith.SubmenuOpened += async (_, _) =>
+            {
+                if (populated && !repopulateEachOpen) return;
+                populated = true;
+
+                // The File menu outlives the selection (bevel-onyp item 4): a slow LaunchServices
+                // query for the previous selection must not repopulate the menu for the new one.
+                var request = ++generation;
+                IReadOnlyList<OpenWithHandler> handlers;
+                try { handlers = await actions.GetOpenWithHandlers(); }
+                catch { handlers = Array.Empty<OpenWithHandler>(); }
+
+                void Apply()
+                {
+                    if (request != generation) return;
+                    openWith.Items.Clear();
+                    if (handlers.Count == 0)
+                    {
+                        openWith.Items.Add(new MenuItem { Header = "(no applications)", IsEnabled = false });
+                        return;
+                    }
+                    foreach (var handler in handlers)
+                    {
+                        var item = new MenuItem { Header = handler.IsDefault ? $"{handler.AppName} (default)" : handler.AppName };
+                        if (handler.IsDefault) item.FontWeight = BoldWeight;
+                        var captured = handler;
+                        item.Click += (_, _) => actions.OpenWithApp(captured);
+                        openWith.Items.Add(item);
+                    }
+                }
+
+                if (Dispatcher.UIThread.CheckAccess()) Apply();
+                else Dispatcher.UIThread.Post(Apply);
+            };
+        }
+        else openWith.IsEnabled = false;
+    }
+
     // ── FM-081: Folder background context menu ─────────────────────────
+
     //
     // Order: View → Arrange Icons → Refresh → --- → Paste /
     //        Paste Shortcut / Undo → --- → New → --- → Properties
@@ -161,6 +191,13 @@ public static class ContextMenuBuilder
     public static ContextMenu BuildFolderBackgroundMenu(ContextMenuActions actions)
     {
         var menu = new ContextMenu();
+
+        // bevel-j905: inside the Trash the background menu leads with Empty Trash.
+        if (actions.InTrash?.Invoke() == true && actions.EmptyTrash is not null)
+        {
+            menu.Items.Add(MakeItem("_Empty Trash…", actions.EmptyTrash));
+            menu.Items.Add(new Separator());
+        }
 
         // 1) View submenu
         var view = new MenuItem { Header = "_View" };
@@ -170,6 +207,7 @@ public static class ContextMenuBuilder
             ("S_mall Icons", "small-icons"),
             ("_List", "list"),
             ("_Details", "details"),
+            ("Th_umbnails", "thumbnails"),
         })
         {
             var item = new MenuItem { Header = label };

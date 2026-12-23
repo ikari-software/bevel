@@ -44,9 +44,17 @@ service WindowService {
   // Close a window.
   rpc Close(WindowRef) returns (CloseReply);
 
+  // Zoom a window (bevel-kpkx): the macOS green-button zoom — press the window's
+  // AXZoomButton, which toggles the window between its user state and the zoomed state.
+  rpc Zoom(WindowRef) returns (ZoomReply);
+
   // Quit (or force-quit) a whole app by bundle id (bevel-ww71): terminate() / forceTerminate().
   // The app-level action every taskbar button offers, including windowless-running ones.
   rpc TerminateApp(TerminateAppRequest) returns (TerminateAppReply);
+
+  // Hide a whole app by bundle id (bevel-d2j9): NSRunningApplication.hide() — the Cmd-H
+  // equivalent. The app keeps running with no visible windows; unlike terminate it never prompts.
+  rpc HideApp(HideAppRequest) returns (HideAppReply);
 
   // Reposition/resize a window to an absolute target rect (device pixels, AppKit origin).
   rpc Reposition(RepositionRequest) returns (RepositionReply);
@@ -54,6 +62,16 @@ service WindowService {
   // Capture a PNG thumbnail of a window's current pixels (ScreenCaptureKit), scaled to fit
   // max_width x max_height (0 = full size). Empty png if the window can't be captured.
   rpc CaptureWindow(CaptureWindowRequest) returns (CaptureWindowReply);
+
+  // List every Mission Control Space on every display (bevel-44vg SPIKE): id, type, best-effort
+  // label, owning display, and whether that display is currently showing it. Private SkyLight
+  // only (CGSCopyManagedDisplaySpaces); empty when the symbols are unavailable.
+  rpc ListSpaces(ListSpacesRequest) returns (ListSpacesReply);
+
+  // Move a window onto another Space (bevel-44vg SPIKE): CGSMoveWindowsToManagedSpace — private
+  // SkyLight only, no public API and no entitlement. ok=false when the symbol is missing or the
+  // WindowServer call failed; the window is left untouched then.
+  rpc MoveWindowToSpace(MoveWindowToSpaceRequest) returns (MoveWindowToSpaceReply);
 
   // Subscribe to window events: opens with a full Snapshot, then streams
   // Deltas as AXObserver callbacks fire (backstopped by a reconciliation poll).
@@ -186,6 +204,26 @@ message TaskbarWindow {
   // dim icon-only button whose click reopens the app. Suppressed when a real window for the same bundle
   // exists, so the merge transition is duplicate-free.
   bool is_app_presence = 10;
+  // True when the window is in native (green-button) fullscreen, i.e. it occupies a dedicated
+  // fullscreen Space. NOT the same as zoomed/maximized, which stays on the user's Space. Consumers
+  // acting on geometry need the difference: a fullscreen window's frame IS the display, so it
+  // overlaps any shell chrome without being in its way (bevel-ex8n). False when undetermined.
+  bool is_fullscreen = 11;
+  // True when the window's Space is known and no display is showing it. Such windows are still
+  // listed (the CG query uses .optionAll so minimized windows survive) and their frame is the last
+  // one they had on screen. False when undetermined — never guessed from absence of evidence.
+  bool is_on_other_space = 12;
+  // Owning app's bundle path on disk ("/Applications/Safari.app"), from NSRunningApplication
+  // bundleURL (executableURL as fallback for unbundled processes). Empty when unknown. Feeds the
+  // taskbar's "Show in Finder" verb, which reveals this path in a file-manager window (bevel-4nct).
+  string app_bundle_path = 13;
+  // Unix-ms timestamp of the last attention-raising event for this window: the window NEWLY
+  // APPEARED or its TITLE CHANGED while its owning app was NOT the foreground app (bevel-qb19).
+  // The Dock's AX tree exposes no requestUserAttention state (spike, 2026-11), so the fact of
+  // appearance/title-change while backgrounded is the observable signal. 0 = none. Sticky: a
+  // window that raised attention keeps the timestamp until a newer event replaces it, and the
+  // timestamp is cleared when the app becomes foreground. Never inferred from title CONTENT.
+  uint64 attention_at = 14;
 }
 
 message PixelRect {
@@ -215,7 +253,12 @@ message WindowChange {
 
 // ── Request / Reply wrappers ─────────────────────────────────────────────────
 
-message ListWindowsRequest {}
+message ListWindowsRequest {
+  // Whether to skip app icons in the response (PNG bytes).
+  // Set to true for lightweight enumeration where only identity fields are needed,
+  // avoiding ~1KB/window IPC overhead on every poll. Defaults to false (include icons).
+  bool skip_icons = 1;
+}
 
 message ListWindowsReply {
   repeated TaskbarWindow windows = 1;
@@ -229,6 +272,8 @@ message RestoreReply {}
 
 message CloseReply {}
 
+message ZoomReply {}
+
 message ChangesRequest {}
 
 // Quit/force-quit an app by bundle id (bevel-ww71).
@@ -241,10 +286,23 @@ message TerminateAppReply {
   bool ok = 1;
 }
 
+// Hide an app by bundle id (bevel-d2j9).
+message HideAppRequest {
+  string bundle_id = 1;
+}
+
+message HideAppReply {
+  bool ok = 1;   // false when no running app matches the bundle id
+}
+
 // Reposition target: window + absolute device-pixel rect (AppKit bottom-left origin).
 message RepositionRequest {
   string window_id = 1;
   PixelRect target = 2;
+  // Compare-and-set (bevel-tm1n): when set, the helper applies `target` only if the window's live
+  // frame still matches this (FrameGuard tolerance), else answers FAILED_PRECONDITION and moves nothing.
+  // Callers that computed `target` from a snapshot send the snapshot's frame here.
+  PixelRect expected = 3;
 }
 
 message RepositionReply {}
@@ -257,4 +315,46 @@ message CaptureWindowRequest {
 
 message CaptureWindowReply {
   bytes png = 1;
+}
+
+// One Mission Control Space (bevel-44vg). `id` is the CGS Space id (id64); `type` is CGSSpaceType
+// (0 = user "Desktop", 2 = system/dashboard, 4 = native fullscreen). `name` is a best-effort
+// label ("Desktop 2" synthesized when WindowServer carries none) — empty only when even that fails.
+message SpaceInfo {
+  uint64 id = 1;
+  int32 type = 2;
+  string name = 3;
+  // CGDisplay UUID of the display this Space lives on; empty when unknown.
+  string display_uuid = 4;
+  // True when that display is CURRENTLY showing this Space (per-display, multi-monitor).
+  bool is_current = 5;
+}
+
+message ListSpacesRequest {
+  // Window the caller is asking about (bevel-44vg review): when set, the reply's
+  // window_space_id names the Space that window currently lives on, so the caller can
+  // disable that row in its "Move to Space" menu. Empty = no window context.
+  string window_id = 1;
+}
+
+message ListSpacesReply {
+  repeated SpaceInfo spaces = 1;
+  // The Space the requested window currently lives on (first of SkyLight.spaceIDs(ofWindow:)),
+  // 0 when unknown or no window was requested (bevel-44vg review).
+  uint64 window_space_id = 2;
+}
+
+message MoveWindowToSpaceRequest {
+  string window_id = 1;
+  uint64 space_id = 2;
+  // Owner pid the caller saw when it enumerated the window (bevel-44vg review): the VM
+  // verifies the resolved window's kCGWindowOwnerPID against it before moving, so a recycled
+  // window id cannot be moved. 0 = unknown, check skipped.
+  int32 owner_pid = 3;
+}
+
+message MoveWindowToSpaceReply {
+  // False when the private symbol is missing or the WindowServer call refused — the window
+  // was NOT moved then.
+  bool ok = 1;
 }

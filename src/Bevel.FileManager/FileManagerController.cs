@@ -35,16 +35,16 @@ public sealed class FileManagerController : IDisposable
     public bool CanGoBack => _nav.CanGoBack;
     public bool CanGoForward => _nav.CanGoForward;
 
-    /// <summary>Back-history paths, most-recent-first — for a History dropdown's "back" section.</summary>
+    /// <summary>Back-history paths, most-recent-first.</summary>
     public IReadOnlyList<VfsPath> BackHistory => _nav.Back;
 
-    /// <summary>Forward-history paths, nearest-next-first — for a History dropdown's "forward" section.</summary>
+    /// <summary>Forward-history paths, nearest-next-first.</summary>
     public IReadOnlyList<VfsPath> ForwardHistory => _nav.Forward;
 
     /// <summary>
-    /// The full navigation history as labeled, indexed entries (oldest first) — pass an entry's
-    /// <see cref="HistoryEntry.Index"/> to <see cref="JumpToHistory"/> to build a History dropdown
-    /// menu (Toolbar History button / Back-chevron flyout, Go menu).
+    /// The full navigation history as labeled, indexed entries (oldest first). The address bar's
+    /// recent-locations chevron lists their paths (bevel-c11a); an entry's
+    /// <see cref="HistoryEntry.Index"/> is what <see cref="JumpToHistory"/> takes.
     /// </summary>
     public IReadOnlyList<HistoryEntry> HistoryMenu
         => _nav.Entries.Select((p, i) => new HistoryEntry(i, p, HistoryEntry.LabelFor(p))).ToArray();
@@ -168,6 +168,18 @@ public sealed class FileManagerController : IDisposable
     public Task<FileOpResult> DeleteAsync(IReadOnlyList<VfsPath> paths, bool toTrash, CancellationToken ct = default)
         => RunAsync(new DeleteRequest { Timestamp = DateTimeOffset.UtcNow, Paths = paths, ToTrash = toTrash }, ct);
 
+    /// <summary>bevel-j905: permanently delete EVERY item in the Trash (hidden entries included) through
+    /// the normal delete pipeline — so it runs with progress + cancel like any other op. toTrash: false
+    /// because the items are already in the Trash. Returns the op result; reachable by an agent too.</summary>
+    public async Task<FileOpResult> EmptyTrashAsync(CancellationToken ct = default)
+    {
+        var paths = new List<VfsPath>();
+        await foreach (var node in _vfs.EnumerateAsync(VfsPath.Root("trash"),
+            new EnumerateOptions { IncludeHidden = true }, ct))
+            paths.Add(node.Path);
+        return await DeleteAsync(paths, toTrash: false, ct);
+    }
+
     public Task<FileOpResult> RenameAsync(VfsPath path, string newName, CancellationToken ct = default)
         => RunAsync(new RenameRequest { Timestamp = DateTimeOffset.UtcNow, Path = path, NewName = newName }, ct);
 
@@ -209,19 +221,34 @@ public sealed class FileManagerController : IDisposable
 
         // CreateFolderAsync is idempotent (Directory.CreateDirectory), so choose a free name
         // ourselves rather than silently reusing an existing folder.
-        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            await foreach (var child in _vfs.EnumerateAsync(dir, new EnumerateOptions(), ct))
-                existing.Add(child.DisplayName);
-        }
-        catch { /* best-effort — fall back to the base name */ }
+        var existing = await ExistingNamesAsync(dir, ct);
 
         var name = baseName;
         for (var n = 2; existing.Contains(name); n++)
             name = $"{baseName} ({n})";
 
         return await mutator.CreateFolderAsync(dir, name, ct);
+    }
+
+    /// <summary>The display names already in <paramref name="dir"/>, for picking a free "New …" name.
+    /// LocalFsProvider.EnumerateAsync is synchronous, so the walk runs via Task.Run, off the UI thread
+    /// (bevel-2vls). Best-effort: any failure yields an empty set and the caller keeps the base name.</summary>
+    private async Task<HashSet<string>> ExistingNamesAsync(VfsPath dir, CancellationToken ct)
+    {
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                await foreach (var child in _vfs.EnumerateAsync(dir, new EnumerateOptions(), ct).ConfigureAwait(false))
+                    names.Add(child.DisplayName);
+                return names;
+            }, ct);
+        }
+        catch
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
     }
 
     /// <summary>
@@ -237,13 +264,7 @@ public sealed class FileManagerController : IDisposable
         var mutator = await _vfs.GetProvider(dir).GetMutatorAsync(dir, ct);
         if (mutator is null) return null;
 
-        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        try
-        {
-            await foreach (var child in _vfs.EnumerateAsync(dir, new EnumerateOptions(), ct))
-                existing.Add(child.DisplayName);
-        }
-        catch { /* best-effort — fall back to the base name */ }
+        var existing = await ExistingNamesAsync(dir, ct);
 
         var fileName = baseName + extension;
         for (var n = 2; existing.Contains(fileName); n++)

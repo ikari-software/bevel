@@ -101,11 +101,10 @@ public sealed class SystemKnownFolders : IKnownFolders
 
     private static VfsPath File(string p) => new("file", p);
 
-    public VfsPath Home => File(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+    public VfsPath Home => VfsPath.Home;
     public VfsPath Desktop => File(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
     public VfsPath StartupDisk => File(OperatingSystem.IsWindows()
         ? Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\"
         : "/");
-    public VfsPath Trash => File(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".Trash"));
+    public VfsPath Trash => File(TrashProvider.DefaultTrashDirectory());
 }

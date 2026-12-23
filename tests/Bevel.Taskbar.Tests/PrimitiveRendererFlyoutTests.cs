@@ -137,6 +137,7 @@ public class PrimitiveRendererFlyoutTests
         Assert.Equal(2, strip.Children.Count);
 
         var anchor = Assert.IsType<Button>(strip.Children[0]);
+        new Window { Content = strip }.Show();   // a GlyphIcon builds only while attached
         Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(anchor.Content).Child);
         Assert.NotNull(anchor.Flyout);
 

@@ -34,8 +34,11 @@ public readonly record struct VfsPath
     /// <summary>The root of a scheme (empty value).</summary>
     public static VfsPath Root(string scheme) => new(scheme, "");
 
+    /// <summary>The user's home folder (<c>file:</c> scheme).</summary>
+    public static VfsPath Home => new("file", Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
     /// <summary>True when this path is the root of its scheme.</summary>
-    public bool IsRoot => Value.Length == 0;
+    public bool IsRoot => Value.Length == 0 || Value == "/";
 
     /// <summary>
     /// Appends a single child segment. Leading/trailing separators on <paramref name="child"/>
@@ -51,7 +54,7 @@ public readonly record struct VfsPath
             return parent;
 
         return parent.IsRoot
-            ? new VfsPath(parent.Scheme, segment)
+            ? new VfsPath(parent.Scheme, parent.Value == "/" ? "/" + segment : segment)
             : new VfsPath(parent.Scheme, parent.Value + "/" + segment);
     }
 
@@ -140,6 +143,9 @@ public readonly record struct VfsPath
         if (normalized.Length > 1)
             normalized = normalized.TrimEnd('/');
 
+        // Leading separators are NOT collapsed: "//server/share" is a Windows UNC path, and
+        // collapsing it would silently turn it into a local "/server/share". Combine never
+        // produces a doubled separator on its own (it special-cases the "/" root).
         return normalized;
     }
 }

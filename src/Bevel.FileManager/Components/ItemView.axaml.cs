@@ -1,22 +1,17 @@
-using System;
-using System.Collections.Generic;
-using System.Collections.ObjectModel;
 using System.Diagnostics;
-using System.Linq;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
-using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Threading;
+using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
-using Bevel.FileManager.FileOperations;
+using Bevel.Pal.Abstractions;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -95,21 +90,63 @@ public partial class ItemView : UserControl
         RaiseSelection();
     }
 
-    private readonly ObservableCollection<ItemViewModel> _viewModels = new();
+    private readonly SortedItemList _viewModels = new();
+    // List-view column width follows the names (bevel-3fgd); fed every DisplayName that enters the list.
+    private readonly NameColumnSizer _nameSizer = new();
     private readonly HashSet<ItemViewModel> _selected = new();
     private readonly List<ItemViewModel> _selectedOrder = new();
     private ItemViewModel? _anchor;
-    private int _lastClickIdx = -1;
+    private ItemViewModel? _cursor;   // bevel-onyp item 6: the cursor is the ROW, not an index — streamed
+    // inserts above it can't shift what the next key targets. Index computed on demand via Idx(_cursor).
 
     private readonly Stopwatch _typeClock = Stopwatch.StartNew();
     private const int TypeResetMs = 700;
     private readonly Bevel.Core.Input.TypeToFind _typeToFind;
+
+    // Real icons and content previews (bevel-ioxx). The icon pipeline is per window;
+    // the preview cache is per LISTING (ResetItems builds a fresh one) so a folder's
+    // decoded thumbnails die with the folder instead of accumulating for the process.
+    private IconLoader? _iconLoader;
+    private IThumbnailProvider? _thumbnailProvider;
+    private PreviewLoader? _previewLoader;
+
+    /// <summary>Give the rows an icon pipeline and a thumbnail backend (bevel-ioxx). Pass null for
+    /// either to keep vector glyphs; only Thumbnails view ever asks for a content preview.</summary>
+    public void SetImageLoaders(IconLoader? icons, IThumbnailProvider? thumbnails)
+    {
+        _iconLoader = icons;
+        _thumbnailProvider = thumbnails;
+        _previewLoader = null;
+    }
+
+    /// <summary>Thumbnails view decodes at 2× its 96 DIP cell so previews stay crisp on Retina.</summary>
+    const int PreviewPixelSize = 192;
+
+    /// <summary>The native path behind a row, when it is a local file (the only thing the PAL can load).</summary>
+    static string? LocalPathOf(ItemViewModel vm) => vm.Path.Scheme == "file" ? vm.Path.Value : null;
+
+    /// <summary>A row's icon: a real bitmap where the file owns one, else the theme's glyph. Only the
+    /// Thumbnails template asks for a preview.</summary>
+    ItemImage Image(ItemViewModel vm, int size, bool preview = false) => new(_iconLoader, _previewLoader)
+    {
+        Key = vm.IconKey,
+        Size = size,
+        LocalPath = LocalPathOf(vm),
+        Stamp = vm.Modified?.UtcTicks ?? 0,
+        WantPreview = preview,
+    };
 
     private Point _marqueeOrigin;
     private bool _marqueeDragging;
 
     private Point _dragStart;
     private bool _dragArmed;
+    /// <summary>The selection's IStorageItems, resolved from the PRESS so the OS file list is ready
+    /// before the drag threshold is crossed (bevel-u2x6).</summary>
+    private System.Threading.Tasks.Task<IStorageItem[]>? _dragStorageTask;
+    /// <summary>The selection being dragged out of THIS view, for the life of the drag session; null
+    /// otherwise. Each Filer window is its own process, so this identifies a within-window drag only.</summary>
+    private List<VfsPath>? _ownDragPaths;
 
     private TextBox? _renameBox;
     private readonly FuncDataTemplate<ItemViewModel> _detailsTpl;
@@ -144,15 +181,20 @@ public partial class ItemView : UserControl
         // Focus-visible cue: a low-vision keyboard user needs to see WHERE focus is even before they
         // move the selection. Show a subtle dotted rectangle whenever the list holds focus with nothing
         // selected; it disappears the moment a selection exists (the navy highlight then shows focus).
+        ItemsScroller.ScrollChanged += OnItemsScrollChanged;
         GotFocus += (_, _) => UpdateFocusCue();
         LostFocus += (_, _) => UpdateFocusCue();
         _typeToFind = new(() => _typeClock.ElapsedMilliseconds, TypeResetMs);
+        // Without AllowDrop the OS never routes drag events here — DragOver/Drop handlers below
+        // would be dead code and every drop would silently do nothing (bevel-u2x6).
+        DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DragOverEvent, OnDragOver);
         AddHandler(DragDrop.DropEvent, OnDrop);
         AddHandler(ContextRequestedEvent, OnContextRequested);
 
         // Details columns: bind the header's Size/Type/Date widths to the shared properties
         // and let the header grips resize them. Rows bind the same way (BuildDetailsTemplate).
+        BuildTemplates();
         _detailsTpl = BuildDetailsTemplate();
         HeaderGrid.ColumnDefinitions[1].Bind(ColumnDefinition.WidthProperty, this.GetObservable(SizeColWidthProperty));
         HeaderGrid.ColumnDefinitions[2].Bind(ColumnDefinition.WidthProperty, this.GetObservable(TypeColWidthProperty));
@@ -188,6 +230,8 @@ public partial class ItemView : UserControl
             ApplyViewMode((ViewMode)change.NewValue!);
         else if (change.Property == ItemsProperty)
             RebuildItems();
+        else if (change.Property == IsKeyboardFocusWithinProperty)
+            UpdateFullNameReveal();
     }
 
     // ── View modes ────────────────────────────────────────────────────
@@ -200,20 +244,23 @@ public partial class ItemView : UserControl
         switch (mode)
         {
             case ViewMode.Details:
-                // Vertical list; columns may exceed the width, so allow horizontal scroll.
-                SetScroll(horizontal: ScrollBarVisibility.Auto, vertical: ScrollBarVisibility.Auto);
+                // Vertical list at the pane's width. No horizontal scroll: the column header sits outside
+                // the scroller and never scrolls, so a scrollable row could only drift out of line with
+                // it, and an unconstrained width let a long name widen every row instead of trimming in
+                // the star (Name) column (bevel-3fgd).
+                SetScroll(horizontal: ScrollBarVisibility.Disabled, vertical: ScrollBarVisibility.Auto);
                 ItemsPresenter.ItemsPanel = new FuncTemplate<Panel>(() =>
                     new VirtualizingStackPanel { Orientation = Orientation.Vertical });
                 ItemsPresenter.ItemTemplate = _detailsTpl;
                 break;
             case ViewMode.LargeIcons:
                 GridScroll();
-                ItemsPresenter.ItemsPanel = Wrap(80, 60, Orientation.Horizontal);
+                ItemsPresenter.ItemsPanel = Wrap(CellSize(mode), Orientation.Horizontal);
                 ItemsPresenter.ItemTemplate = LargeIconTpl;
                 break;
             case ViewMode.SmallIcons:
                 GridScroll();
-                ItemsPresenter.ItemsPanel = Wrap(180, 20, Orientation.Horizontal);
+                ItemsPresenter.ItemsPanel = Wrap(CellSize(mode), Orientation.Horizontal);
                 ItemsPresenter.ItemTemplate = SmallIconTpl;
                 break;
             case ViewMode.List:
@@ -221,16 +268,46 @@ public partial class ItemView : UserControl
                 // Height is constrained (no vertical scroll) so it wraps into columns and the
                 // overflow scrolls horizontally — the classic Filer "List" view.
                 SetScroll(horizontal: ScrollBarVisibility.Auto, vertical: ScrollBarVisibility.Disabled);
-                ItemsPresenter.ItemsPanel = Wrap(180, 18, Orientation.Vertical);
+                // Column width comes from the names, not the table (CellSize gives the row height).
+                ItemsPresenter.ItemsPanel = Wrap(new Size(ListColumnWidth(), CellSize(mode).Height), Orientation.Vertical);
                 ItemsPresenter.ItemTemplate = ListTpl;
                 break;
             case ViewMode.Thumbnails:
                 GridScroll();
-                ItemsPresenter.ItemsPanel = Wrap(120, 120, Orientation.Horizontal);
+                ItemsPresenter.ItemsPanel = Wrap(CellSize(mode), Orientation.Horizontal);
                 ItemsPresenter.ItemTemplate = ThumbTpl;
                 break;
         }
+        _pinnedToReadingStart = true;
+        UpdateFullNameReveal();
     }
+
+    /// <summary>RTL List view (bevel-2ncr): the panel mirrors columns inside its extent, so the reading
+    /// start (index 0) is at the far RIGHT, but a ScrollViewer opens at offset 0, the far left. Keep the
+    /// reading start in view while the extent grows (folder open, streaming batches) until the user
+    /// scrolls away from it: only an offset that was at the old maximum (or a list that fitted) is
+    /// re-pinned, so a position the user chose is left alone. Nothing to do under LTR.</summary>
+    void OnItemsScrollChanged(object? _, ScrollChangedEventArgs e)
+    {
+        if (ViewMode != ViewMode.List || FlowDirection != Avalonia.Media.FlowDirection.RightToLeft) return;
+        var sv = ItemsScroller;
+        double max = Math.Max(0, sv.Extent.Width - sv.Viewport.Width);
+        if (e.ExtentDelta.X != 0 || e.ViewportDelta.X != 0)
+        {
+            // The list grew or the pane was resized: keep the reading start in view if we were there.
+            if (_pinnedToReadingStart && sv.Offset.X != max) sv.Offset = new Vector(max, sv.Offset.Y);
+        }
+        else if (e.OffsetDelta.X != 0)
+        {
+            // Only the offset moved: the user scrolled (or a key scrolled the selection into view).
+            _pinnedToReadingStart = sv.Offset.X >= max - 1;
+        }
+    }
+
+    /// <summary>RTL List only: the view is showing its reading start (the far right), so growth and
+    /// resizes keep it there. Set on a reset or view switch; cleared when the user scrolls away
+    /// (review #2: the old handler ignored viewport-only resizes).</summary>
+    bool _pinnedToReadingStart = true;
 
     // Horizontal-flow icon grids wrap to the viewport WIDTH, so horizontal scroll must be off
     // (otherwise the panel is measured at infinite width and never wraps); overflow scrolls down.
@@ -242,117 +319,191 @@ public partial class ItemView : UserControl
         ItemsScroller.VerticalScrollBarVisibility = vertical;
     }
 
-    private static FuncTemplate<Panel> Wrap(double w, double h, Orientation flow)
-        => new(() => new VirtualizingWrapPanel { ItemWidth = w, ItemHeight = h, Orientation = flow });
+    private static FuncTemplate<Panel> Wrap(Size cell, Orientation flow)
+        => new(() => new VirtualizingWrapPanel { ItemWidth = cell.Width, ItemHeight = cell.Height, Orientation = flow });
+
+    /// <summary>The List column width the current names need (100 to 360 px).</summary>
+    double ListColumnWidth() => _nameSizer.Width(MeasureName);
+
+    /// <summary>The drawn width of a name in the item label's font (FontSize 11, see NameCell).</summary>
+    double MeasureName(string name)
+    {
+        using var layout = new Avalonia.Media.TextFormatting.TextLayout(
+            name, new Typeface(FontFamily, FontStyle, FontWeight), 11, null);
+        return layout.WidthIncludingTrailingWhitespace;
+    }
+
+    /// <summary>After names entered the list: in List view, widen the columns to fit them. Between
+    /// resets the width only grows, so columns do not jitter while a folder streams in;
+    /// <paramref name="reset"/> starts again from the current names.</summary>
+    void FitListColumns(bool reset)
+    {
+        if (ViewMode != ViewMode.List || ItemsPresenter.ItemsPanelRoot is not VirtualizingWrapPanel p) return;
+        double w = ListColumnWidth();
+        p.ItemWidth = reset ? w : Math.Max(p.ItemWidth, w);
+    }
+
+    /// <summary>The cell of each view mode: the ONLY place cell sizes are written (List's column width
+    /// is the exception: it follows the names, see <see cref="ListColumnWidth"/>). The wrap panels are
+    /// built from it and the Details row height comes from it; navigation and scroll-into-view read
+    /// the panel's <see cref="WrapLayout"/>, never these numbers directly. Details is one row per item
+    /// across the pane, so its width is NaN.</summary>
+    internal static Size CellSize(ViewMode mode) => mode switch
+    {
+        ViewMode.LargeIcons => new Size(80, 72),     // 4 margin + 32 icon + 2 spacing + 30 (two text lines) + 4 margin
+        ViewMode.SmallIcons => new Size(180, 20),
+        ViewMode.List => new Size(180, 18),
+        ViewMode.Thumbnails => new Size(120, 142),   // 2 margin + 106 frame (1 + 4 + 96 + 4 + 1) + 2 + 30 caption + 2 margin
+        _ => new Size(double.NaN, 22),   // Details
+    };
 
     // ── Templates ─────────────────────────────────────────────────────
 
-
-    static TextBlock Label(string text, int maxW = 0) => new()
-    {
-        Text = text, FontSize = 11,
-        MaxWidth = maxW > 0 ? maxW : double.MaxValue,
-        TextTrimming = TextTrimming.CharacterEllipsis,
-    };
-
-    // Win2000 selection: the filename label gets a Highlight-colored bar with HighlightText
-    // text; the icon is left un-highlighted, exactly like classic Filer. Colors come from
-    // the theme tokens (bevel-38y) so classic color schemes recolor selection too; the literal
-    // fallbacks are the Windows Standard values, used only when no theme is loaded (bare unit
-    // tests). Bound to the row's IsSelected so it tracks selection without rebuilding the row.
-    static IBrush ThemeBrush(string key, string fallbackHex)
-        => Avalonia.Application.Current?.TryGetResource(key, null, out var v) == true && v is IBrush b
-            ? b
-            : new SolidColorBrush(Color.Parse(fallbackHex));
-    static readonly IBrush SelectionFill = ThemeBrush(Bevel.UI.ThemeTokens.BrushHighlight, "#0A246A");
-    static readonly IBrush SelectionText = ThemeBrush(Bevel.UI.ThemeTokens.BrushHighlightText, "#FFFFFF");
-    static readonly IBrush NormalText = ThemeBrush(Bevel.UI.ThemeTokens.BrushWindowText, "#000000");
-    static readonly Avalonia.Data.Converters.FuncValueConverter<bool, IBrush?> SelBgConv =
-        new(sel => sel ? SelectionFill : Brushes.Transparent);
-    static readonly Avalonia.Data.Converters.FuncValueConverter<bool, IBrush> SelFgConv =
-        new(sel => sel ? SelectionText : NormalText);
-
+    // Win2000 selection: the filename label gets a Highlight-coloured bar with HighlightText text; the
+    // icon is left un-highlighted, exactly like classic Filer. The colours are NOT brush objects resolved
+    // here: the name cell carries the "namecell" class (plus "selected", bound to IsSelected) and the
+    // styles in ItemView.axaml paint it with DynamicResource tokens, so a live theme or colour-scheme
+    // switch recolours every realized row in place (bevel-5rel). No per-row event subscriptions.
     /// <summary>The filename label wrapped in a selection-highlight border (navy bar + white text
-    /// when selected, plus a dotted focus outline). Used by every view mode's template.</summary>
-    static Control NameCell(string text, TextWrapping wrap = TextWrapping.NoWrap, double maxW = 0,
+    /// when selected, plus a dotted focus outline). Used by every view mode's template. The
+    /// selection/reveal state is hooked with <see cref="Bevel.UI.InpcBind"/> (AOT-safe, no
+    /// reflection Binding — bevel-gww.9), not a DataContext binding.</summary>
+    static Control NameCell(ItemViewModel vm, string text, TextWrapping wrap = TextWrapping.NoWrap, double maxW = 0,
         TextAlignment align = TextAlignment.Left)
     {
-        var label = new TextBlock
+        var label = new NameLabel
         {
             Text = text, FontSize = 11,
             TextWrapping = wrap, TextAlignment = align,
             MaxWidth = maxW > 0 ? maxW : double.MaxValue,
-            TextTrimming = wrap == TextWrapping.NoWrap ? TextTrimming.CharacterEllipsis : TextTrimming.None,
+            // Every cut-off name ends in an ellipsis. Wrapped names (icon views) stop at two lines of a
+            // fixed 15 px, so the cell height in CellSize does not depend on the font's own metrics
+            // (bevel-m9jy); NameLabel adds the ellipsis Avalonia skips when the cut falls between words.
+            TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        label.Bind(TextBlock.ForegroundProperty, new Avalonia.Data.Binding(nameof(ItemViewModel.IsSelected)) { Converter = SelFgConv });
+        // Live rename / hide-extensions: the label tracks DisplayName (bevel-onyp item 5), via the same
+        // AOT-safe InpcBind as the selection highlight.
+        Bevel.UI.InpcBind.Attach(label, vm, nameof(ItemViewModel.DisplayName), () => label.Text = vm.DisplayName);
+        if (wrap != TextWrapping.NoWrap)
+        {
+            label.LineHeight = 15;
+            // Two lines, or the whole name while this is the revealed item (MaxLines 0 = no limit).
+            Bevel.UI.InpcBind.Attach(label, vm, nameof(ItemViewModel.ShowFullName),
+                () => label.MaxLines = vm.ShowFullName ? 0 : 2);
+        }
 
         var highlight = new Border { Child = label, Padding = new(2, 0) };
-        highlight.Bind(Border.BackgroundProperty, new Avalonia.Data.Binding(nameof(ItemViewModel.IsSelected)) { Converter = SelBgConv });
+        highlight.Classes.Add("namecell");
+        Bevel.UI.InpcBind.Attach(highlight, vm, nameof(ItemViewModel.IsSelected),
+            () => highlight.Classes.Set("selected", vm.IsSelected));
         return highlight;
+    }
+
+    /// <summary>Icon docked left, name filling the rest of the row (bevel-3fgd). A horizontal StackPanel
+    /// measured the name at unlimited width, so it never trimmed and drew over the next column; the
+    /// DockPanel gives it the cell's remaining width to trim to. The highlight hugs the text (Left), so
+    /// the selection bar is only as wide as the visible name.</summary>
+    static Control IconAndName(Control icon, Control nameCell, Thickness margin = default)
+    {
+        icon.Margin = new Thickness(0, 0, 4, 0);
+        DockPanel.SetDock(icon, Dock.Left);
+        nameCell.HorizontalAlignment = HorizontalAlignment.Left;
+        var row = new DockPanel { LastChildFill = true, Margin = margin };
+        row.Children.Add(icon);
+        row.Children.Add(nameCell);
+        return row;
     }
 
     /// <summary>Wrap a row template's visual root in an <see cref="ItemRow"/> so the row exposes a
     /// ListItem automation role, an accessible name (bound to DisplayName), and a SelectionItem pattern
     /// (IsSelected) to screen readers. Decorator is layout-transparent, so the template's visuals,
     /// marquee/Hit rect-testing, and rename are unaffected (bevel-6zs6).</summary>
-    static Control Row(Control content)
+    static Control Row(ItemViewModel vm, Control content)
     {
         var row = new ItemRow { Child = content };
-        // DataContext is the ItemViewModel (inherited from the container), so this tracks live
-        // DisplayName changes (rename / hide-extensions) without rebuilding the row.
-        row.Bind(AutomationProperties.NameProperty, new Avalonia.Data.Binding(nameof(ItemViewModel.DisplayName)));
+        // Tracks live DisplayName changes (rename / hide-extensions) without rebuilding the row
+        // — via InpcBind (AOT-safe), not a reflection Binding (bevel-gww.9).
+        Bevel.UI.InpcBind.Attach(row, vm, nameof(ItemViewModel.DisplayName),
+            () => AutomationProperties.SetName(row, vm.DisplayName));
         return row;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> LargeIconTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
-        s.Children.Add(Glyphs.Icon(32, vm.IconKey));
-        s.Children.Add(NameCell(vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
-        return Row(s);
-    });
+    // Built by BuildTemplates() from the constructor: they capture this view's pipelines.
+    FuncDataTemplate<ItemViewModel> LargeIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> SmallIconTpl = null!;
+    FuncDataTemplate<ItemViewModel> ListTpl = null!;
+    FuncDataTemplate<ItemViewModel> ThumbTpl = null!;
 
-    static readonly FuncDataTemplate<ItemViewModel> SmallIconTpl = new((vm, _) =>
+    /// <summary>The four grid/list row templates. Instance (not static) since bevel-ioxx: each row's
+    /// icon is an <see cref="ItemImage"/> fed by this view's icon and preview pipelines, and only the
+    /// Thumbnails template asks for a content preview.</summary>
+    void BuildTemplates()
     {
-        if (vm is null) return new TextBlock { Text = "" };
-        var s = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new(2, 0) };
-        s.Children.Add(Glyphs.Icon(16, vm.IconKey));
-        s.Children.Add(NameCell(vm.DisplayName));
-        return Row(s);
-    });
+        LargeIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(4) };
+            s.Children.Add(Image(vm, 32));
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 72, TextAlignment.Center));
+            return Row(vm, s);
+        });
 
-    static readonly FuncDataTemplate<ItemViewModel> ListTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        var s = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, Margin = new(0, 1) };
-        s.Children.Add(Glyphs.Icon(16, vm.IconKey));
-        s.Children.Add(NameCell(vm.DisplayName));
-        return Row(s);
-    });
+        SmallIconTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(2, 0)));
+        });
+
+        ListTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            return Row(vm, IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName), new Thickness(0, 1)));
+        });
+
+        ThumbTpl = new((vm, _) =>
+        {
+            if (vm is null) return new TextBlock { Text = "" };
+            // The frame holds only the picture; the caption sits under it, outside the box (Explorer's
+            // thumbnail view). The line is the light ButtonFace grey: WindowFrame (black) and ButtonShadow
+            // (#808080 in the classic scheme) both drew every tile as a hard box on the white window.
+            var frame = new Border { BorderThickness = new(1), Padding = new(4), Child = Image(vm, 96, preview: true) };
+            frame[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+            frame[!Border.BorderBrushProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushButtonFace);
+            var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2, Margin = new(2) };
+            s.Children.Add(frame);
+            s.Children.Add(NameCell(vm, vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
+            return Row(vm, s);
+        });
+    }
 
     // Instance (not static) so each row's Size/Type/Date columns bind to the shared column
     // widths — a header resize then flows to every row live. Name column stays star-sized.
     private FuncDataTemplate<ItemViewModel> BuildDetailsTemplate() => new((vm, _) =>
     {
         if (vm is null) return new TextBlock { Text = "" };
-        // No horizontal gridlines — classic Filer details view has plain white rows.
-        var row = new Border { Padding = new(2, 1) };
-        var g = new Grid { Height = 20 };
+        // Keep rows on the active window surface; classic details view does not add horizontal gridlines.
+        var row = new Border { Padding = new(2, 1) };   // 1 + 1 vertical padding around the grid
+        row[!Border.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+        var g = new Grid { Height = CellSize(ViewMode.Details).Height - 2 };
         g.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
         g.ColumnDefinitions.Add(BoundCol(SizeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(TypeColWidthProperty));
         g.ColumnDefinitions.Add(BoundCol(DateColWidthProperty));
-        var name = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-        name.Children.Add(Glyphs.Icon(16, vm.IconKey));
-        name.Children.Add(NameCell(vm.DisplayName));
-        g.Children.Add(name);
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
-        g.Children.Add(new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) });
+        g.Children.Add(IconAndName(Image(vm, 16), NameCell(vm, vm.DisplayName)));
+        // Live cell text (bevel-onyp item 5): a surviving row's metadata changes on reconcile, so the
+        // cells bind to the view-model instead of copying text once at build time.
+        var sizeText = new TextBlock { [Grid.ColumnProperty] = 1, Text = vm.SizeDisplay, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch, TextAlignment = TextAlignment.Right, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(sizeText, vm, nameof(ItemViewModel.SizeDisplay), () => sizeText.Text = vm.SizeDisplay);
+        g.Children.Add(sizeText);
+        var typeText = new TextBlock { [Grid.ColumnProperty] = 2, Text = vm.TypeDescription, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(typeText, vm, nameof(ItemViewModel.TypeDescription), () => typeText.Text = vm.TypeDescription);
+        g.Children.Add(typeText);
+        var dateText = new TextBlock { [Grid.ColumnProperty] = 3, Text = vm.ModifiedDisplay, VerticalAlignment = VerticalAlignment.Center, FontSize = 11, Margin = new(4, 0) };
+        Bevel.UI.InpcBind.Attach(dateText, vm, nameof(ItemViewModel.ModifiedDisplay), () => dateText.Text = vm.ModifiedDisplay);
+        g.Children.Add(dateText);
         row.Child = g;
-        return Row(row);
+        return Row(vm, row);
     });
 
     /// <summary>A details-view column whose width tracks a shared ItemView property (live).</summary>
@@ -363,50 +514,62 @@ public partial class ItemView : UserControl
         return c;
     }
 
-    static readonly FuncDataTemplate<ItemViewModel> ThumbTpl = new((vm, _) =>
-    {
-        if (vm is null) return new TextBlock { Text = "" };
-        var b = new Border { BorderBrush = new SolidColorBrush(0xFFACA899), BorderThickness = new(1), Padding = new(4), Margin = new(2), Background = Brushes.White };
-        var s = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Spacing = 2 };
-        s.Children.Add(Glyphs.Icon(96, vm.IconKey));
-        s.Children.Add(NameCell(vm.DisplayName, TextWrapping.Wrap, 106, TextAlignment.Center));
-        b.Child = s;
-        return Row(b);
-    });
-
     // ── Rebuild ───────────────────────────────────────────────────────
+
+    void ResetSelectionState()
+    {
+        _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+    }
 
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
     public void ResetItems()
     {
+        _sortChanges = null;   // abandon any background sort of the previous listing
+        _pinnedToReadingStart = true;
+        _nameSizer.Reset();
+        FitListColumns(reset: true);
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _anchor = null; _lastClickIdx = -1;
+        ResetSelectionState();
+        // A new listing: drop the previous folder's decoded previews (bevel-ioxx).
+        _previewLoader = _thumbnailProvider is null && _iconLoader is null
+            ? null
+            : new PreviewLoader(_iconLoader ?? new IconLoader(null), _thumbnailProvider, PreviewPixelSize);
         ItemsPresenter.ItemsSource = _viewModels;
     }
 
-    /// <summary>Append streamed items, each inserted at its sorted position. Keeps the bound collection
-    /// continuously sorted with one incremental Insert per item, so streaming enumeration never
-    /// detaches/rebuilds the whole ItemsSource — the old per-batch SortItems() made opening a folder
-    /// O(n²) (a full teardown + re-add of the growing list on every 32-item chunk). A deliberate
-    /// re-sort (header click) still goes through SortAsync/ApplyOrder.</summary>
+    /// <summary>One Reset per streamed batch. Normally merge in sorted order. During a header sort
+    /// the displayed rows still have the previous order, so only the worker can merge by the new key.</summary>
     public void AddItems(IReadOnlyList<IVfsNode> nodes)
     {
-        foreach (var n in nodes) InsertSorted(new ItemViewModel(n));
+        if (nodes.Count == 0) return;
+        var batch = new List<ItemViewModel>(nodes.Count);
+        foreach (var n in nodes)
+        {
+            var vm = new ItemViewModel(n);
+            _nameSizer.Add(vm.DisplayName);
+            batch.Add(vm);
+        }
+        if (_sortChanges is null)
+        {
+            batch.Sort(Compare);
+            _viewModels.MergeSorted(batch, Compare);
+        }
+        else
+            AddDuringSort(batch);
+        FitListColumns(reset: false);
     }
 
-    /// <summary>Binary-search the current sorted position for <paramref name="vm"/> and Insert it there
-    /// (equal keys land after existing ones). One collection event, no teardown.</summary>
-    void InsertSorted(ItemViewModel vm)
+    // Keep new rows available for selection and for a superseding sort's snapshot. Leave the
+    // existing rows in place until the worker publishes the whole order in one Reset.
+    void AddDuringSort(List<ItemViewModel> batch)
     {
-        int lo = 0, hi = _viewModels.Count;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >> 1;
-            if (CompareItems(_viewModels[mid], vm, _sortCol, _sortAsc) <= 0) lo = mid + 1;
-            else hi = mid;
-        }
-        _viewModels.Insert(lo, vm);
+        var changes = _sortChanges!;
+        changes.EnsureCapacity(changes.Count + batch.Count);
+        foreach (var vm in batch) changes[vm] = vm.Node;
+        _viewModels.AppendDuringSort(batch);
     }
+
+    int Compare(ItemViewModel a, ItemViewModel b) => CompareItems(a, b, _sortCol, _sortAsc);
 
     public bool HasItems => _viewModels.Count > 0;
 
@@ -415,7 +578,8 @@ public partial class ItemView : UserControl
     /// style keyed diff. Surviving rows keep their object identity (and selection); only genuinely
     /// added or removed entries mutate the collection, and metadata is refreshed in place. When the
     /// path set is unchanged (the common watcher/refresh case) nothing rebinds, so the view does
-    /// not flicker. New rows are inserted in sorted position, so no full re-sort/teardown is needed.
+    /// not flicker. New rows go straight to their sorted position unless a worker is already
+    /// reordering the list, in which case it merges them before publishing the final order.
     /// </summary>
     public void ReconcileItems(IReadOnlyList<IVfsNode> nodes)
     {
@@ -423,46 +587,119 @@ public partial class ItemView : UserControl
         foreach (var vm in _viewModels) existing[vm.Path] = vm;
 
         var incoming = new HashSet<VfsPath>(nodes.Count);
+        var refreshed = new HashSet<ItemViewModel>();
+        List<ItemViewModel>? additions = null;
         foreach (var n in nodes)
         {
             incoming.Add(n.Path);
             if (existing.TryGetValue(n.Path, out var vm))
-                vm.Update(n);                       // same row, fresh metadata
+            {
+                var before = vm.Node;
+                vm.Update(n);                       // same row, fresh metadata (a rename lands here)
+                if (!ReferenceEquals(before, n)) refreshed.Add(vm);  // realized images follow the new stamp/key (bevel-xqmf)
+                // Skip the linear index lookup on unchanged keys (bevel-igb5). Only a settled list
+                // has the order needed for a neighbour check and binary insert.
+                if (!SameSortKey(before, n))
+                {
+                    if (_sortChanges is null) RepositionIfNeeded(vm);
+                    else _sortChanges[vm] = n;
+                }
+            }
             else
-                InsertSorted(new ItemViewModel(n)); // new row placed in order, no teardown
+            {
+                vm = new ItemViewModel(n);
+                if (_sortChanges is null) _viewModels.InsertSorted(vm, Compare);
+                else (additions ??= new()).Add(vm);
+            }
+            _nameSizer.Add(vm.DisplayName);
         }
+        if (additions is not null) AddDuringSort(additions);
+        FitListColumns(reset: false);
+        RefreshRealizedImages(refreshed);
 
         // Drop rows whose paths disappeared (in place — a Remove doesn't tear down the list).
         for (var i = _viewModels.Count - 1; i >= 0; i--)
         {
             var vm = _viewModels[i];
             if (incoming.Contains(vm.Path)) continue;
+            _sortChanges?[vm] = null;
             _viewModels.RemoveAt(i);
             _selected.Remove(vm);
             _selectedOrder.Remove(vm);
         }
-        // Inserts and removals both preserve sorted order, so no full re-sort is needed.
+    }
+
+    void RepositionIfNeeded(ItemViewModel vm)
+    {
+        int idx = _viewModels.IndexOf(vm);
+        if ((idx > 0 && Compare(_viewModels[idx - 1], vm) > 0)
+            || (idx < _viewModels.Count - 1 && Compare(vm, _viewModels[idx + 1]) > 0))
+        {
+            _viewModels.RemoveAt(idx);
+            _viewModels.InsertSorted(vm, Compare);
+        }
+    }
+
+    /// <summary>A realized row's ItemImage captures its path/stamp/key at template construction, so a
+    /// reconciled metadata change used to leave the old thumbnail or icon on screen indefinitely.
+    /// Only the handful of realized rows are touched — never the 100k backing list.</summary>
+    private void RefreshRealizedImages(HashSet<ItemViewModel> vms)
+    {
+        if (vms.Count == 0) return;
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+        {
+            if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm || !vms.Contains(vm)) continue;
+            foreach (var image in ctl.GetVisualDescendants().OfType<ItemImage>())
+                image.SetInputs(LocalPathOf(vm), vm.Modified?.UtcTicks ?? 0, vm.IconKey);
+        }
     }
 
     void RebuildItems()
     {
+        _sortChanges = null;
         _viewModels.Clear();
-        _selected.Clear(); _selectedOrder.Clear(); _anchor = null; _lastClickIdx = -1;
+        ResetSelectionState();
+        _nameSizer.Reset();
+        _pinnedToReadingStart = true;
         if (Items != null)
-            foreach (var n in Items) _viewModels.Add(new ItemViewModel(n));
+            foreach (var n in Items)
+            {
+                var vm = new ItemViewModel(n);
+                _nameSizer.Add(vm.DisplayName);
+                _viewModels.InsertSorted(vm, Compare);
+            }
+        FitListColumns(reset: true);
         SortItems();
         ItemsPresenter.ItemsSource = _viewModels;
     }
 
     // ── Sorting ──────────────────────────────────────────────────────
 
+    /// <summary>Current sort state as enum-name strings, for persistence (bevel-ze3o).</summary>
+    public (string Column, bool Ascending) SortState => (_sortCol.ToString(), _sortAsc);
+
+    /// <summary>Raised when the user changes the sort (header click or Arrange Icons ▸ Sort By) so the
+    /// window can persist the per-folder state (bevel-ze3o). Not raised by <see cref="SetSort"/> when the
+    /// state is unchanged.</summary>
+    public event Action? SortChanged;
+
+    /// <summary>Set the sort explicitly — never toggles, and a no-op (no re-sort, no event) when the state
+    /// is already the requested one, so restoring a persisted per-folder state can't flip direction
+    /// (bevel-ze3o).</summary>
+    public void SetSort(string column, bool ascending)
+    {
+        if (!Enum.TryParse<SortColumn>(column, out var col)) col = SortColumn.Name;
+        if (_sortCol == col && _sortAsc == ascending) return;
+        _sortCol = col;
+        _sortAsc = ascending;
+        ApplySortChange();
+    }
+
     void OnHeaderClick(object? sender, PointerPressedEventArgs e)
     {
         if (sender is not TextBlock tb || tb.Tag is not string ts
             || !Enum.TryParse<SortColumn>(ts, out var col)) return;
-        _sortAsc = _sortCol == col ? !_sortAsc : true;
-        _sortCol = col;
-        _ = SortAsync(); RefreshSortIndicators();
+        ToggleSort(col);
         e.Handled = true;
     }
 
@@ -478,46 +715,83 @@ public partial class ItemView : UserControl
             "date" => SortColumn.Modified,
             _ => SortColumn.Name,
         };
+        ToggleSort(col);
+    }
+
+    /// <summary>Sort by <paramref name="col"/>, flipping the direction when it is already the sort column
+    /// (a fresh column starts ascending) — the Details header and Arrange Icons behaviour.</summary>
+    void ToggleSort(SortColumn col)
+    {
         _sortAsc = _sortCol == col ? !_sortAsc : true;
         _sortCol = col;
-        _ = SortAsync();
-        RefreshSortIndicators();
+        ApplySortChange();
     }
 
-    /// <summary>Sort on a background thread for large lists, synchronously for small.</summary>
+    internal Task SortCompletion { get; private set; } = Task.CompletedTask;
+
+    void ApplySortChange()
+    {
+        SortCompletion = SortAsync();
+        RefreshSortIndicators();
+        SortChanged?.Invoke();
+    }
+
+    // Only the UI writes this dictionary. Its identity also identifies the current pass. A new
+    // sort or listing replaces it, so a superseded worker can never publish over the new rows.
+    // The last update to a row wins, with null standing for removal (bevel-igb5, bevel-wu5e).
+    Dictionary<ItemViewModel, IVfsNode?>? _sortChanges;
+
+    // The worker carries the row for identity only. All comparisons use its immutable node snapshot.
+    readonly record struct SortRow(ItemViewModel Row, IVfsNode Node);
+
     async Task SortAsync()
     {
-        var count = _viewModels.Count;
-        if (count < 500) { SortItems(); return; }
+        _sortChanges = null;
+        if (_viewModels.Count < 500) { SortItems(); return; }
 
-        // Compute the order off-thread from a snapshot. Items can stream in (AddItems)
-        // during the await; we must NOT drop them — append any late arrivals so nothing
-        // is lost (bevel-rn9). SortAsync and AddItems both run on the UI thread, so no
-        // items are added between resuming here and the rebuild below.
-        var snapshot = _viewModels.ToArray();
-        var col = _sortCol; var asc = _sortAsc;
-        var sorted = await Task.Run(() => OrderItems(snapshot, col, asc));
+        var col = _sortCol;
+        var asc = _sortAsc;
+        var hideExtensions = ItemViewModel.HideKnownExtensions;
+        int CompareRows(SortRow a, SortRow b) => CompareNodes(a.Node, b.Node, col, asc, hideExtensions);
 
-        var inSorted = new HashSet<ItemViewModel>(sorted);
-        var latecomers = _viewModels.Where(v => !inSorted.Contains(v)).ToList();
+        var sorted = new List<SortRow>(_viewModels.Count);
+        foreach (var vm in _viewModels) sorted.Add(new(vm, vm.Node));
+        var pending = _sortChanges = new();
+        try
+        {
+            await Task.Run(() => sorted.Sort(CompareRows));
+            while (pending == _sortChanges && pending.Count != 0)
+            {
+                // Hand off the entire batch. Any change during the merge goes into a fresh
+                // dictionary for the next pass, even if it updates the very same row again.
+                var batch = pending;
+                pending = _sortChanges = new();
+                sorted = await Task.Run(() => MergeChanges(sorted, batch, CompareRows));
+            }
+            if (pending != _sortChanges) return;
+        }
+        finally
+        {
+            if (pending == _sortChanges) _sortChanges = null;
+        }
 
-        ApplyOrder(sorted.Concat(latecomers));
+        // No await between the final check and the single Reset on the UI thread.
+        _viewModels.ReplaceAll(sorted.ConvertAll(static entry => entry.Row));
     }
 
-    void SortItems() => ApplyOrder(OrderItems(_viewModels, _sortCol, _sortAsc));
-
-    /// <summary>
-    /// Rebuilds the bound collection in the given order. ItemsSource is detached first to
-    /// avoid the virtualization teardown crash, then re-attached.
-    /// </summary>
-    void ApplyOrder(IEnumerable<ItemViewModel> order)
+    static List<SortRow> MergeChanges(List<SortRow> sorted,
+        Dictionary<ItemViewModel, IVfsNode?> changes, Comparison<SortRow> compare)
     {
-        var ordered = order.ToList();
-        ItemsPresenter.ItemsSource = null;
-        _viewModels.Clear();
-        foreach (var v in ordered) _viewModels.Add(v);
-        ItemsPresenter.ItemsSource = _viewModels;
+        sorted.RemoveAll(entry => changes.ContainsKey(entry.Row));
+        var changed = new List<SortRow>(changes.Count);
+        foreach (var (row, node) in changes)
+            if (node is not null) changed.Add(new(row, node));
+        if (changed.Count == 0) return sorted;
+        changed.Sort(compare);
+        return SortedItemList.Merge(sorted, changed, compare);
     }
+
+    void SortItems() => _viewModels.ReplaceAll(OrderItems(_viewModels, _sortCol, _sortAsc));
 
     internal static List<ItemViewModel> OrderItems(IEnumerable<ItemViewModel> items, SortColumn col, bool asc)
     {
@@ -531,19 +805,34 @@ public partial class ItemView : UserControl
     /// group the chosen column decides, with a name tiebreak so the order stays deterministic
     /// (List.Sort/binary-insert aren't otherwise stable).</summary>
     internal static int CompareItems(ItemViewModel a, ItemViewModel b, SortColumn col, bool asc)
+        => CompareNodes(a.Node, b.Node, col, asc, ItemViewModel.HideKnownExtensions);
+
+    static int CompareNodes(IVfsNode a, IVfsNode b, SortColumn col, bool asc, bool hideExtensions)
     {
-        if (a.IsFolder != b.IsFolder) return a.IsFolder ? -1 : 1;   // folders first, always
+        var aFolder = ItemViewModel.IsFolderNode(a);
+        if (aFolder != ItemViewModel.IsFolderNode(b)) return aFolder ? -1 : 1;   // folders first, always
         int c = col switch
         {
             SortColumn.Size     => Nullable.Compare(a.Size, b.Size),
             SortColumn.Type     => string.Compare(a.TypeDescription, b.TypeDescription, StringComparison.OrdinalIgnoreCase),
             SortColumn.Modified => Nullable.Compare(a.Modified, b.Modified),
-            _                   => string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase),
+            _                   => 0,
         };
-        if (c == 0 && col != SortColumn.Name)
-            c = string.Compare(a.DisplayName, b.DisplayName, StringComparison.OrdinalIgnoreCase);
+        if (c == 0)
+            c = ItemViewModel.SortName(a, hideExtensions).CompareTo(
+                ItemViewModel.SortName(b, hideExtensions), StringComparison.OrdinalIgnoreCase);
         return asc ? c : -c;
     }
+
+    /// <summary>True when two nodes order identically under every column: everything
+    /// <see cref="CompareNodes"/> reads is equal.</summary>
+    static bool SameSortKey(IVfsNode a, IVfsNode b)
+        => ReferenceEquals(a, b)
+        || (ItemViewModel.IsFolderNode(a) == ItemViewModel.IsFolderNode(b)
+            && a.Size == b.Size
+            && a.Modified == b.Modified
+            && string.Equals(a.TypeDescription, b.TypeDescription, StringComparison.Ordinal)
+            && string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal));
 
     void RefreshSortIndicators()
     {
@@ -563,7 +852,7 @@ public partial class ItemView : UserControl
 
     // ── Selection ────────────────────────────────────────────────────
 
-    ItemViewModel? Hit(Point pt)
+    ItemViewModel? Hit(Point pt, bool revealedFirst = true)
     {
         // pt is in ItemsPresenter coordinates (all callers use GetPosition(ItemsPresenter)).
         // Match it against realized container RECTS rather than visual hit-testing: templates
@@ -573,6 +862,14 @@ public partial class ItemView : UserControl
         // No _viewModels.Contains(vm) guard: a realized container's DataContext is always a current
         // ItemViewModel once ItemsSource is set, and the Contains was an O(n) scan INSIDE this O(n)
         // container loop — O(n²) per click in a large folder (ce-review: performance).
+        // A revealed name draws over the cells below it, so a click on that text belongs to its item,
+        // not to the one underneath (bevel-m9jy).
+        if (revealedFirst && _revealed is not null && ItemsPresenter.ContainerFromItem(_revealed) is { } rc
+            && rc.FindDescendantOfType<NameLabel>()?.Parent is Control nameCell
+            && nameCell.TranslatePoint(default, ItemsPresenter) is { } np
+            && new Rect(np, nameCell.Bounds.Size).Contains(pt))
+            return _revealed;
+
         foreach (var c in ItemsPresenter.GetRealizedContainers())
         {
             if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm)
@@ -586,6 +883,7 @@ public partial class ItemView : UserControl
     void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
     int Idx(ItemViewModel? vm) => vm is null ? -1 : _viewModels.IndexOf(vm);
+    int CursorIdx() => Idx(_cursor) is { } i && i >= 0 ? i : 0;
 
     void RangeTo(ItemViewModel vm)
     {
@@ -597,26 +895,84 @@ public partial class ItemView : UserControl
         RaiseSelection();
     }
 
-    void Marquee(Rect r)
+    /// <summary>Rows this marquee gesture has selected, so releasing the band over them again can
+    /// deselect them WITHOUT disturbing a selection that existed before the gesture started (a
+    /// ctrl/shift marquee adds to what was already there — the press handler only clears for a plain
+    /// one). An already-selected row is never entered here, so sweeping across it leaves it alone.</summary>
+    private readonly HashSet<ItemViewModel> _marqueeHits = new();
+
+    /// <summary>
+    /// Applies the band to the realized rows, flipping only the ones whose membership CHANGED
+    /// (bevel-oovi).
+    ///
+    /// <para>This used to run once, on release, so a sweep showed no highlight at all until you let go
+    /// — you could not see what you were about to select. Windows 2000 and Finder both highlight live,
+    /// and "feel" is half the fidelity bar here.</para>
+    ///
+    /// <para>Diffing rather than clear-and-re-add matters for more than speed: ClearSel + AddSel on
+    /// every pointer move would rewrite <c>IsSelected</c> on every row in view many times a second,
+    /// and each write is an observable property change driving template state. It also deselected a
+    /// pre-existing selection, which is why an additive marquee now behaves.</para>
+    ///
+    /// <para><b>Not throttled, deliberately.</b> One pass measured 0.15 ms — and that figure is the
+    /// whole pointer-move dispatch, so the pass itself is less — against a 16.7 ms frame, because it
+    /// walks the REALIZED containers only: 22 rows in a 2,000-entry folder. A per-frame throttle would
+    /// add a timer and a coalescing rule to save nothing. <c>MarqueeSelectionTests</c> pins the budget
+    /// so an implementation that became O(folder) fails instead of merely feeling bad.</para>
+    /// </summary>
+    void ApplyMarquee(Rect r)
     {
-        ClearSel();
         foreach (var c in ItemsPresenter.GetRealizedContainers())
         {
             if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm) continue;
             var pos = ctl.TranslatePoint(default, ItemsPresenter) ?? default;
-            if (r.Intersects(new(pos.X, pos.Y, ctl.Bounds.Width, ctl.Bounds.Height))) AddSel(vm);
+            var hit = r.Intersects(new(pos.X, pos.Y, ctl.Bounds.Width, ctl.Bounds.Height));
+            if (hit)
+            {
+                if (!vm.IsSelected) { AddSel(vm); _marqueeHits.Add(vm); }
+            }
+            else if (_marqueeHits.Remove(vm))
+            {
+                RemSel(vm);
+            }
         }
+    }
+
+    /// <summary>Final pass for the release: the band's last position, then the one SelectionChanged
+    /// for the whole gesture. The live passes deliberately stay silent — the info pane re-reads the
+    /// whole selection on that event, which is not something to do per mouse move.</summary>
+    void Marquee(Rect r)
+    {
+        ApplyMarquee(r);
         if (_selected.Count > 0) SelectedItem = _selectedOrder[^1];
         RaiseSelection();
     }
 
     void AddSel(ItemViewModel vm) { vm.IsSelected = true; _selected.Add(vm); _selectedOrder.Add(vm); }
     void RemSel(ItemViewModel vm) { vm.IsSelected = false; _selected.Remove(vm); _selectedOrder.Remove(vm); }
-    void ClearSel() { foreach (var s in _selected) s.IsSelected = false; _selected.Clear(); _selectedOrder.Clear(); }
+    void ClearSel() { foreach (var s in _selected) s.IsSelected = false; _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); }
 
     /// <summary>Raised whenever the selection set changes (drives the info pane).</summary>
     public event Action? SelectionChanged;
-    void RaiseSelection() { UpdateFocusCue(); SelectionChanged?.Invoke(); }
+    void RaiseSelection() { UpdateFocusCue(); UpdateFullNameReveal(); SelectionChanged?.Invoke(); }
+
+    /// <summary>The item whose label currently shows its whole name (bevel-m9jy).</summary>
+    ItemViewModel? _revealed;
+
+    /// <summary>Explorer behaviour: in Large Icons and Thumbnails the ONE selected item of a focused view
+    /// shows its whole name, drawn over the rows below (its container's ZIndex is bound to the flag in
+    /// <see cref="ItemList"/>); every other name stops at two lines and an ellipsis.</summary>
+    void UpdateFullNameReveal()
+    {
+        var target = IsKeyboardFocusWithin && _selected.Count == 1 && _selectedOrder.Count == 1
+                     && ViewMode is ViewMode.LargeIcons or ViewMode.Thumbnails
+            ? _selectedOrder[0]
+            : null;
+        if (ReferenceEquals(target, _revealed)) return;
+        if (_revealed is not null) _revealed.ShowFullName = false;
+        _revealed = target;
+        if (target is not null) target.ShowFullName = true;
+    }
 
     /// <summary>The dotted focus rectangle is visible only while the list is focused, holds items, and
     /// has an empty selection — otherwise the selection highlight itself communicates focus.</summary>
@@ -653,14 +1009,21 @@ public partial class ItemView : UserControl
         {
             if (!ctrl && !shift) { ClearSel(); RaiseSelection(); }
             _marqueeOrigin = pt; _marqueeDragging = true; MarqueeRect.IsVisible = false;
+            _marqueeHits.Clear();   // this gesture owns nothing yet
             e.Handled = true; return;
         }
         if (shift) RangeTo(vm);
         else if (ctrl) Toggle(vm);
         else if (!vm.IsSelected) SelectOne(vm);
-        _lastClickIdx = Idx(vm);
+        _cursor = vm;
         _dragArmed = !ctrl;                 // a plain/shift press on an item can begin a drag
         _dragStart = e.GetPosition(this);
+        // START resolving the selection's IStorageItems NOW, not at drag time (bevel-u2x6). DoDragDrop
+        // has to run synchronously inside the move handler — awaiting a resolve first loses the OS drag
+        // gesture — so the work has to be in flight before the pointer passes the threshold. Selection is
+        // already final at this point: SelectOne/RangeTo/Toggle all ran above.
+        _dragStorageTask = ResolveStorageItemsAsync(TopLevel.GetTopLevel(this)?.StorageProvider,
+            _selectedOrder.Select(v => (v.Path.Value, v.IsFolder)).ToList());
         e.Handled = true;
     }
 
@@ -684,7 +1047,14 @@ public partial class ItemView : UserControl
         if (!_marqueeDragging) return;
         var pt = e.GetPosition(ItemsPresenter);
         var r = new Rect(Math.Min(_marqueeOrigin.X, pt.X), Math.Min(_marqueeOrigin.Y, pt.Y), Math.Abs(pt.X - _marqueeOrigin.X), Math.Abs(pt.Y - _marqueeOrigin.Y));
-        if (r.Width > 4 || r.Height > 4) { Canvas.SetLeft(MarqueeRect, r.X); Canvas.SetTop(MarqueeRect, r.Y); MarqueeRect.Width = r.Width; MarqueeRect.Height = r.Height; MarqueeRect.IsVisible = true; }
+        if (r.Width > 4 || r.Height > 4)
+        {
+            Canvas.SetLeft(MarqueeRect, r.X); Canvas.SetTop(MarqueeRect, r.Y);
+            MarqueeRect.Width = r.Width; MarqueeRect.Height = r.Height; MarqueeRect.IsVisible = true;
+            // Highlight as the band moves, not on release (bevel-oovi). Same 4px gate as the band
+            // itself, so a click's jitter never selects anything.
+            ApplyMarquee(r);
+        }
     }
 
     void OnBgPointerReleased(object? _, PointerReleasedEventArgs e)
@@ -700,43 +1070,151 @@ public partial class ItemView : UserControl
         e.Handled = true;
     }
 
-    /// <summary>Begin a drag of the current selection. The payload is our internal
-    /// FileDropPayload, which the drop side (and other Bevel windows) already understand.</summary>
+    /// <summary>Resolves selected paths to <see cref="IStorageItem"/>s for the OS drag payload.
+    ///
+    /// <para>Folders need <c>TryGetFolderFromPathAsync</c> and files <c>TryGetFileFromPathAsync</c> —
+    /// asking for a file at a directory path yields null, which is how a mixed selection would silently
+    /// drag only half of itself. Nulls are dropped rather than failing the whole drag.</para></summary>
+    internal static async System.Threading.Tasks.Task<IStorageItem[]> ResolveStorageItemsAsync(
+        IStorageProvider? provider, IReadOnlyList<(string Path, bool IsFolder)> items)
+    {
+        if (provider is null || items.Count == 0) return System.Array.Empty<IStorageItem>();
+
+        var resolved = new List<IStorageItem>(items.Count);
+        foreach (var (path, isFolder) in items)
+        {
+            var uri = FileUri.FromPath(path);
+            IStorageItem? item = isFolder
+                ? await provider.TryGetFolderFromPathAsync(uri).ConfigureAwait(true)
+                : await provider.TryGetFileFromPathAsync(uri).ConfigureAwait(true);
+            if (item is not null) resolved.Add(item);
+        }
+        return resolved.ToArray();
+    }
+
+    /// <summary>The effects a drag out of the Filer offers. Copy only: offering Move or Link hangs the
+    /// native drag session on macOS (bevel-u2x6). The consequence is handled on the drop side — see
+    /// <see cref="DragOverEffect"/>.</summary>
+    internal const DragDropEffects DragSourceEffects = DragDropEffects.Copy;
+
+    /// <summary>The OS payload for a drag of <paramref name="items"/>: one <see cref="DataFormat.File"/>
+    /// item each (a <c>public.file-url</c> pasteboard item on macOS) and nothing else. Any further item —
+    /// text, an application format — hangs the native drag session on macOS (bevel-u2x6).</summary>
+    internal static DataTransfer BuildDragTransfer(IReadOnlyList<IStorageItem> items)
+    {
+        var transfer = new DataTransfer();
+        foreach (var item in items)
+        {
+            var fileItem = new DataTransferItem();
+            fileItem.SetFile(item);
+            transfer.Add(fileItem);
+        }
+        return transfer;
+    }
+
+    /// <summary>Begin a drag of the current selection (bevel-u2x6).
+    ///
+    /// <para>The storage resolve is kicked off at pointer-press so it is ready when the drag threshold
+    /// trips; awaiting it here would yield inside the pointer gesture and lose the drag. If it has not
+    /// finished, failed, or resolved nothing (a Trash or Computer item has no file behind its path),
+    /// no drag starts: a drag carrying no data is refused by every target and only looks broken.</para></summary>
     async System.Threading.Tasks.Task StartDragAsync(PointerEventArgs e)
     {
         var paths = _selectedOrder.Select(v => v.Path).ToList();
         if (paths.Count == 0) return;
-        var data = new DataObject();
-        data.Set(FileDropPayload.DataFormat, new FileDropPayload { Paths = paths });
+        if (_dragStorageTask is not { IsCompletedSuccessfully: true, Result.Length: > 0 } ready) return;
+
+        // While the session runs, a drop landing back on this view is our own drag: OnDrop then uses
+        // these paths (which keep their VFS scheme) and treats a plain drop as a move.
+        _ownDragPaths = paths;
         try
         {
-            await DragDrop.DoDragDrop(e, data, DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link);
+            await DragDrop.DoDragDropAsync(e, BuildDragTransfer(ready.Result), DragSourceEffects);
         }
-        catch { /* drag cancelled or platform refused — nothing to clean up */ }
+        catch (Exception ex)
+        {
+            // The platform drag session failed to start or tore down badly. Nothing to recover, but it
+            // must not vanish: this is the only trace of a drag that "does nothing".
+            System.Diagnostics.Trace.TraceWarning($"ItemView: drag session failed: {ex}");
+        }
+        finally { _ownDragPaths = null; }
     }
 
     // ── DnD ──────────────────────────────────────────────────────────
 
+    /// <summary>What a drop does (bevel-u2x6 review).
+    ///
+    /// <list type="bullet">
+    /// <item>Ctrl or Alt/Option held: copy. (Ctrl+Shift is the classic "create shortcut"; there is no
+    /// link operation yet, so it copies — never moves.)</item>
+    /// <item>A drag that started in this view: move, the classic within-window default.</item>
+    /// <item>A drag from anywhere else (Finder, Mail, another Filer window): copy, unless Shift or Cmd
+    /// asks for a move AND the source allows one. A plain drop must never remove a file from the
+    /// app it came from.</item>
+    /// </list></summary>
+    internal static DropOperation DecideDropOperation(KeyModifiers modifiers, bool ownDrag, DragDropEffects allowed)
+    {
+        if (modifiers.HasFlag(KeyModifiers.Control) || modifiers.HasFlag(KeyModifiers.Alt))
+            return DropOperation.Copy;
+        if (ownDrag) return DropOperation.Move;
+        bool wantsMove = modifiers.HasFlag(KeyModifiers.Shift) || modifiers.HasFlag(KeyModifiers.Meta);
+        return wantsMove && allowed.HasFlag(DragDropEffects.Move) ? DropOperation.Move : DropOperation.Copy;
+    }
+
+    /// <summary>The effect to show for <paramref name="operation"/>, so the cursor badge matches what
+    /// the drop will do. One known exception: our own drag can only offer Copy (see
+    /// <see cref="DragSourceEffects"/>), and answering Move to a Copy-only source refuses the drop, so
+    /// a within-window move shows the copy badge.</summary>
+    internal static DragDropEffects DragOverEffect(bool hasFiles, DropOperation operation, DragDropEffects allowed)
+    {
+        if (!hasFiles) return DragDropEffects.None;
+        return operation == DropOperation.Move && allowed.HasFlag(DragDropEffects.Move)
+            ? DragDropEffects.Move
+            : DragDropEffects.Copy;
+    }
+
     void OnDragOver(object? _, DragEventArgs e)
     {
-        e.DragEffects = e.Data.Contains(DataFormats.Files) || e.Data.Contains(FileDropPayload.DataFormat)
-            ? DragDropEffects.Copy | DragDropEffects.Move | DragDropEffects.Link : DragDropEffects.None;
+        bool own = _ownDragPaths is not null;
+        var operation = DecideDropOperation(e.KeyModifiers, own, e.DragEffects);
+        e.DragEffects = DragOverEffect(own || e.DataTransfer.Contains(DataFormat.File), operation, e.DragEffects);
         e.Handled = true;
+    }
+
+    /// <summary>The folder a drop at <paramref name="pt"/> (ItemsPresenter coordinates) lands in, or null
+    /// for the current directory.</summary>
+    /// <remarks>Drops ignore the revealed full name (review #3): it is an overlay of the selected item,
+    /// which is often the thing being dragged, so the drop belongs to the cell underneath. A click on it
+    /// still selects the revealed item (Hit's default).</remarks>
+    internal ItemViewModel? DropTargetAt(Point pt)
+        => Hit(pt, revealedFirst: false) is { IsFolder: true } over ? over : null;
+
+    /// <summary>The paths in a drop from outside this view: the OS file list
+    /// (<see cref="DataFormat.File"/>), or null when the payload carries no files. Text is never read
+    /// as paths — dropping a selected sentence must not start a file operation.</summary>
+    internal static List<VfsPath>? ResolveDropPaths(IDataTransfer? transfer)
+    {
+        var files = transfer?.TryGetFiles();
+        if (files is null) return null;
+
+        var paths = new List<VfsPath>(files.Length);
+        foreach (var file in files)
+            // Only real local files: a provider-backed item (content://, a relative URI) has no
+            // path the file operations could act on.
+            if (file.Path is { IsAbsoluteUri: true, IsFile: true } uri)
+                paths.Add(new VfsPath("file", uri.LocalPath));
+        return paths.Count > 0 ? paths : null;
     }
 
     void OnDrop(object? _, DragEventArgs e)
     {
-        List<VfsPath>? paths = null;
-        if (e.Data.Contains(FileDropPayload.DataFormat))
-            paths = (e.Data.Get(FileDropPayload.DataFormat) as FileDropPayload)?.Paths.ToList();
-        else if (e.Data.Contains(DataFormats.Files))
-            paths = e.Data.GetFiles()?.Select(f => new VfsPath("file", f.Path.LocalPath)).ToList();
-        // Dropping onto a folder targets that folder; onto empty space, the current directory.
-        var over = Hit(e.GetPosition(ItemsPresenter));
-        var target = over is { IsFolder: true } ? over.Path : (VfsPath?)null;
-        if (paths is { Count: > 0 })
-            DropRequested?.Invoke(this, new(paths, e.KeyModifiers.HasFlag(KeyModifiers.Control), e.KeyModifiers.HasFlag(KeyModifiers.Shift), target));
         e.Handled = true;
+        var own = _ownDragPaths;
+        var paths = own ?? ResolveDropPaths(e.DataTransfer);
+        if (paths is not { Count: > 0 }) return;
+        var target = DropTargetAt(e.GetPosition(ItemsPresenter))?.Path;
+        var operation = DecideDropOperation(e.KeyModifiers, own is not null, e.DragEffects);
+        DropRequested?.Invoke(this, new(paths, operation, target));
     }
 
     // ── Context menu ─────────────────────────────────────────────────
@@ -785,9 +1263,9 @@ public partial class ItemView : UserControl
             case Key.End:
                 MoveTo(_viewModels.Count - 1, e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageDown:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) + PageStep(), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() + CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.PageUp:
-                MoveTo((_lastClickIdx < 0 ? 0 : _lastClickIdx) - PageStep(), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
+                MoveTo(CursorIdx() - CurrentLayout().PageSize(ItemsScroller.Viewport), e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
             case Key.Escape:
                 ClearSel(); RaiseSelection(); e.Handled = true; break;
             default:
@@ -805,72 +1283,120 @@ public partial class ItemView : UserControl
         var text = e.Text;
         if (string.IsNullOrEmpty(text)) return;
         if (text.Length == 1 && char.IsControl(text[0])) return;   // ignore Esc/Enter/Tab and friends
-        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, _lastClickIdx);
-        if (idx >= 0) { MoveTo(idx, shift: false); e.Handled = true; }
+        int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, Idx(_cursor));
+        if (idx >= 0) { MoveTo(idx, shift: false, smooth: true); e.Handled = true; }   // type-ahead glides (bevel-rzz)
     }
 
     void Navigate(Key key, bool shift)
     {
         if (_viewModels.Count == 0) return;
-        int cols = ColsPerRow();
-        int cur = _lastClickIdx < 0 ? 0 : _lastClickIdx;
-        // Arrow keys are VISUAL: under RTL the layout is mirrored (index 0 sits at the visual
-        // right — VirtualizingWrapPanel), so the Right arrow moves toward reading-start, i.e.
-        // a LOWER index (bevel-3cd), exactly like classic Filer on RTL Windows.
-        int ahead = FlowDirection == Avalonia.Media.FlowDirection.RightToLeft ? -1 : 1;
-        int next = key switch
+        int cur = CursorIdx();
+        // Arrow keys are VISUAL (bevel-0esz): WrapLayout.Move maps the arrow onto the view's flow, so in
+        // List (items flow down, then wrap into columns) Right/Left cross columns and Up/Down move one
+        // item, while in the icon views Up/Down cross rows. Under RTL the layout is mirrored (index 0
+        // sits at the visual right), so Right moves toward reading-start, i.e. a LOWER index (bevel-3cd),
+        // exactly like classic Filer on RTL Windows.
+        bool rtl = FlowDirection == Avalonia.Media.FlowDirection.RightToLeft;
+        var (dx, dy) = key switch
         {
-            Key.Down  => cur + cols,   // one row down (a single row in Details/List)
-            Key.Up    => cur - cols,
-            Key.Right => cur + ahead,
-            Key.Left  => cur - ahead,
-            _         => cur,
+            Key.Right => (1, 0),
+            Key.Left  => (-1, 0),
+            Key.Down  => (0, 1),
+            Key.Up    => (0, -1),
+            _         => (0, 0),
         };
-        MoveTo(next, shift);
+        if (dx == 0 && dy == 0) return;
+        MoveTo(CurrentLayout().Move(cur, dx, dy, rtl), shift);
     }
 
     /// <summary>Move the selection cursor to <paramref name="index"/> (clamped), extending the
-    /// range when Shift is held, and scroll it into view.</summary>
-    void MoveTo(int index, bool shift)
+    /// range when Shift is held, and scroll it into view. <paramref name="smooth"/> glides the scroll
+    /// (type-ahead); arrows and friends pass false and jump.</summary>
+    void MoveTo(int index, bool shift, bool smooth = false)
     {
         if (_viewModels.Count == 0) return;
         index = Math.Clamp(index, 0, _viewModels.Count - 1);
         if (shift) RangeTo(_viewModels[index]); else SelectOne(_viewModels[index]);
-        _lastClickIdx = index;   // advance the cursor — the old code never did, so arrows stuck
-        ScrollToIndex(index);
+        _cursor = _viewModels[index];   // advance the cursor — the old code never did, so arrows stuck
+        ScrollToIndex(index, smooth);
     }
 
-    /// <summary>Columns per row for the current view (1 for the vertical Details/List views).</summary>
-    int ColsPerRow()
-    {
-        if (ViewMode is ViewMode.Details or ViewMode.List) return 1;
-        double itemW = ViewMode switch
-        {
-            ViewMode.LargeIcons => 80,
-            ViewMode.SmallIcons => 180,
-            ViewMode.Thumbnails => 120,
-            _ => 80,
-        };
-        return Math.Max(1, (int)(ItemsScroller.Bounds.Width / itemW));
-    }
+    /// <summary>The geometry of what is on screen: the wrap panel's last layout, or one row per item for
+    /// Details (a VirtualizingStackPanel).</summary>
+    internal WrapLayout CurrentLayout()
+        => ItemsPresenter.ItemsPanelRoot is VirtualizingWrapPanel p
+            ? p.Layout
+            : WrapLayout.SingleColumn(_viewModels.Count, ItemsScroller.Viewport.Width, CellSize(ViewMode.Details).Height);
 
-    int PageStep()
+    /// <summary>Scroll the minimum that reveals item <paramref name="index"/>, on the axis the view
+    /// scrolls: down for the icon views and Details, sideways for List. <paramref name="smooth"/>
+    /// (bevel-rzz, type-ahead) animates the move as an ease-out over 120 ms via the render loop,
+    /// cancelled by the next scroll request; a target more than three viewports away jumps instead
+    /// of animating across the whole folder.</summary>
+    void ScrollToIndex(int index, bool smooth = false)
     {
-        double itemH = ViewMode switch { ViewMode.LargeIcons => 60, ViewMode.Thumbnails => 120, _ => 20 };
-        int rows = Math.Max(1, (int)(ItemsScroller.Bounds.Height / itemH));
-        return Math.Max(1, rows * ColsPerRow());
-    }
-
-    void ScrollToIndex(int index)
-    {
-        int cols = ColsPerRow();
-        double rowH = ViewMode switch { ViewMode.LargeIcons => 60, ViewMode.Thumbnails => 120, _ => 20 };
-        double y = index / cols * rowH;
-        double vpH = ItemsScroller.Viewport.Height;
+        var layout = CurrentLayout();
+        if (layout.PerLine <= 0 || ItemsPresenter.ItemsPanelRoot is not { } panel) return;
+        bool rtl = FlowDirection == Avalonia.Media.FlowDirection.RightToLeft;
+        var r = layout.RectFor(index, panel.Bounds.Width, rtl);
+        var vp = ItemsScroller.Viewport;
         var off = ItemsScroller.Offset;
-        if (y < off.Y) ItemsScroller.Offset = new Vector(off.X, y);
-        else if (y + rowH > off.Y + vpH) ItemsScroller.Offset = new Vector(off.X, y + rowH - vpH);
+        double x = off.X, y = off.Y;
+        if (layout.Horizontal)
+        {
+            if (r.Y < off.Y) y = r.Y;
+            else if (r.Bottom > off.Y + vp.Height) y = r.Bottom - vp.Height;
+        }
+        else
+        {
+            if (r.X < off.X) x = r.X;
+            else if (r.Right > off.X + vp.Width) x = r.Right - vp.Width;
+        }
+        if (x == off.X && y == off.Y) return;
+
+        double axisDelta = layout.Horizontal ? Math.Abs(y - off.Y) : Math.Abs(x - off.X);
+        double axisViewport = layout.Horizontal ? vp.Height : vp.Width;
+        _scrollAnim?.Cancel();
+        if (!smooth)
+        {
+            ItemsScroller.Offset = new Vector(x, y);
+            return;
+        }
+
+        var cts = _scrollAnim = new CancellationTokenSource();
+        var start = off;
+        var target = new Vector(x, y);
+        if (axisDelta > 3 * axisViewport)
+        {
+            // Far target: jump synchronously to one viewport short (so a 100k jump never animates —
+            // and never realizes — the whole path), then animate the remaining viewport.
+            start = layout.Horizontal
+                ? new Vector(off.X, y - Math.Sign(y - off.Y) * vp.Height)
+                : new Vector(x - Math.Sign(x - off.X) * vp.Width, off.Y);
+            ItemsScroller.Offset = start;
+        }
+        var tl = TopLevel.GetTopLevel(this);
+        int frames = 0;
+        void Tick(TimeSpan _)
+        {
+            if (cts.IsCancellationRequested) return;
+            // Frame-counted progress (~16 ms per frame, i.e. 120 ms at 60 fps): deterministic under a
+            // driven render loop, where frame timestamps do not necessarily advance.
+            double t = Math.Min(1, ++frames * 16.0 / 120.0);
+            double ease = 1 - Math.Pow(1 - t, 3);   // ease-out cubic
+            ItemsScroller.Offset = new Vector(
+                start.X + (target.X - start.X) * ease,
+                start.Y + (target.Y - start.Y) * ease);
+            if (t < 1) tl?.RequestAnimationFrame(Tick);
+        }
+        tl?.RequestAnimationFrame(Tick);
     }
+
+    private CancellationTokenSource? _scrollAnim;
+
+    /// <summary>Test hook (bevel-rzz): true while a smooth scroll animation is in flight — distinguishes
+    /// the animated type-ahead path from the jump path (arrows, distant matches), which cancels and never starts one.</summary>
+    internal bool ScrollAnimationRunning => _scrollAnim is { IsCancellationRequested: false };
 
 
     // ── Rename ────────────────────────────────────────────────────────
@@ -878,14 +1404,29 @@ public partial class ItemView : UserControl
     /// <summary>Begin inline rename of the single selected item (F2, or the Rename menu item).</summary>
     public void BeginRenameSelected() => BeginRename();
 
+    Control? RealizedContainerOf(ItemViewModel vm)
+    {
+        foreach (var c in ItemsPresenter.GetRealizedContainers())
+            if (c is Control ctl && ctl.DataContext == vm) return ctl;
+        return null;
+    }
+
     void BeginRename()
     {
         if (SelectedItem is null || _selected.Count != 1) return;
         var vm = SelectedItem;
-        Control? host = null;
-        foreach (var c in ItemsPresenter.GetRealizedContainers())
-            if (c is Control ctl && ctl.DataContext == vm) { host = ctl; break; }
-        if (host is null) return;
+        var host = RealizedContainerOf(vm);
+        if (host is null)
+        {
+            // bevel-rzz: the row is outside the realized window (huge folder). Scroll to it, force a
+            // layout pass so the panel realizes it, then look the container up again.
+            int idx = _viewModels.IndexOf(vm);
+            if (idx < 0) return;
+            ScrollToIndex(idx, smooth: false);
+            UpdateLayout();
+            host = RealizedContainerOf(vm);
+            if (host is null) return;
+        }
         var tb = host.FindDescendantOfType<TextBlock>();
         if (tb is null) return;
         // Rename edits the REAL on-disk name, not the possibly extension-hidden DisplayName, so hiding
@@ -912,7 +1453,7 @@ public partial class ItemView : UserControl
 
         // Commit through the controller (which drives FileOperationService); the optimistic
         // EditName is only a visual echo until the directory reloads with the real name.
-        // Compare against RealName — the box was seeded with RealName (line ~864), not the possibly
+        // Compare against RealName — the box was seeded with RealName (BeginRename), not the possibly
         // extension-hidden DisplayName. Comparing to DisplayName fired a spurious rename when the
         // name was left unchanged, and DROPPED a real "x.txt"→"x" edit (ce-review: correctness).
         if (commit && !string.IsNullOrWhiteSpace(newName)
@@ -937,17 +1478,15 @@ public sealed class ItemActivatedEventArgs(ItemViewModel item) : EventArgs
     public ItemViewModel Item { get; } = item;
 }
 
-public sealed class DropEventArgs : EventArgs
+/// <summary>The file operation a drop performs. Decided by <see cref="ItemView.DecideDropOperation"/>.</summary>
+public enum DropOperation { Copy, Move }
+
+public sealed class DropEventArgs(IReadOnlyList<VfsPath> paths, DropOperation operation, VfsPath? target = null) : EventArgs
 {
-    public IReadOnlyList<VfsPath> Paths { get; }
-    public bool IsCopy { get; }
-    public bool IsLink { get; }
+    public IReadOnlyList<VfsPath> Paths { get; } = paths;
+    public DropOperation Operation { get; } = operation;
     /// <summary>The folder the payload was dropped onto, or null for empty space (= current dir).</summary>
-    public VfsPath? TargetFolder { get; }
-    public DropEventArgs(IReadOnlyList<VfsPath> paths, bool ctrl, bool shift, VfsPath? target = null)
-    {
-        Paths = paths; IsCopy = ctrl && !shift; IsLink = ctrl && shift; TargetFolder = target;
-    }
+    public VfsPath? TargetFolder { get; } = target;
 }
 
 public sealed class RenameCommittedEventArgs(VfsPath path, string newName) : EventArgs

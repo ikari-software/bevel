@@ -1,11 +1,9 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using Bevel.Core.Vfs;
 using Bevel.Interop;
 using Bevel.Interop.AppleEvents;
+using Bevel.Interop.Cli;
 using Bevel.Pal.MacOS;
+using Bevel.UI;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Bevel.App;
@@ -32,24 +30,20 @@ public static class AppleEventBridge
         var registry = services.GetService<FileManagerWindowRegistry>();
 
         AppleEventInbound.Handler = request => _ = DispatchAsync(automation, resolver, known, request);
-        AppleEventInbound.QueryHandler = query => Answer(query, known, registry, resolver);
+        AppleEventInbound.QueryHandler = query => Answer(query, known, registry);
+        // bevel-odf: path/window/selection queries arrive on a SUSPENDED event and are answered
+        // asynchronously (off the UI thread) — windows/selection via the automation query, which
+        // reaches live Filers in their own process through SpawningShellSurface.
+        AppleEventInbound.AsyncQueryHandler = (query, ct) => AnswerAsync(query, known, automation, resolver, ct);
         AppleEventInbound.Install();
     }
 
-    /// <summary>Synchronously answers a get/count/exists (bevel-3i4). Reads only synchronously-available
-    /// state — known folders, the window registry, the active controller's selection — plus a blocking
-    /// resolve for filesystem specifiers (VFS I/O, no UI-thread round-trip, so no deadlock).
-    ///
-    /// <para>Deadlock-safety is NOT the same as boundedness: this runs on Avalonia's AE dispatch (UI)
-    /// thread, so an unbounded <c>count of every file of folder &lt;hugeDir&gt;</c> would freeze the whole
-    /// shell for the length of the directory walk (bevel-o3sa). The resolve is therefore hard-capped at
-    /// <see cref="AppleEventObjectResolver.UiThreadEnumerationCap"/> entries per container, and
-    /// <c>exists</c> uses the short-circuiting <see cref="AppleEventObjectResolver.ExistsAsync"/>. Net
-    /// semantics under the cap: <c>count</c> returns at most the cap, <c>get</c> returns at most the cap,
-    /// <c>exists</c> short-circuits on the first match (so it is exact whenever the target lies within
-    /// the first cap entries — a match beyond the cap position reads as false). The async command path
-    /// (DispatchAsync) stays unbounded — it doesn't run on the UI thread.</para></summary>
-    private static AeResult? Answer(AeQuery query, IKnownFolders known, FileManagerWindowRegistry? registry, AppleEventObjectResolver resolver)
+    /// <summary>Synchronously answers the INLINE get/count/exists kinds only (bevel-3i4/odf): the five
+    /// property reads from synchronously-available state (known folders, version). Path resolution,
+    /// window count and selection are NOT inline — the PAL suspends those events and they are answered
+    /// by <see cref="AnswerAsync"/> off the UI thread, unbounded (no more UiThreadEnumerationCap
+    /// truncation, no more blocking the UI thread on a directory walk).</summary>
+    private static AeResult? Answer(AeQuery query, IKnownFolders known, FileManagerWindowRegistry? registry)
     {
         // `exists <application property>` (home/desktop/…) is always true.
         if (query.Op == QueryOp.Exists && query.Kind != AeQueryKind.ResolvePaths)
@@ -68,23 +62,48 @@ public static class AppleEventBridge
             case AeQueryKind.Selection:
                 var selection = registry?.First()?.ActiveController?.Selection ?? Array.Empty<VfsPath>();
                 return new AePaths(selection.Where(p => p.Scheme == "file").Select(p => p.Value).ToArray());
+            // bevel-odf: ResolvePaths never arrives here — it is not an inline query, so the PAL
+            // suspends the event and AnswerAsync resolves it unbounded off the UI thread. No
+            // blocking wait remains on the UI thread.
+            default:
+                return null;
+        }
+    }
+
+    /// <summary>bevel-odf: answers a get/count/exists on a SUSPENDED Apple Event, off the UI thread
+    /// (internal for tests). Unlike <see cref="Answer"/> this is unbounded: filesystem specifiers
+    /// resolve with enumerationCap 0 (the walk may be huge — that is the point of suspending), and
+    /// window/selection counts come from <see cref="IShellAutomation.QueryAsync"/>, which reaches the
+    /// live Filers (the local window registry is empty in the taskbar process — the multi-process
+    /// finding). Missing targets still get a defined answer (exists=false / count=0 / get=empty).</summary>
+    internal static async Task<AeResult?> AnswerAsync(
+        AeQuery query, IKnownFolders known, IShellAutomation automation, AppleEventObjectResolver resolver,
+        CancellationToken ct = default)
+    {
+        switch (query.Kind)
+        {
+            case AeQueryKind.WindowCount:
+            {
+                var snap = await automation.QueryAsync(AutomationQuery.Windows, ct).ConfigureAwait(false);
+                return new AeCount(snap.Windows.Count);
+            }
+            case AeQueryKind.Selection:
+            {
+                var snap = await automation.QueryAsync(AutomationQuery.Selection, ct).ConfigureAwait(false);
+                return new AePaths(snap.Selection.Where(p => p.Scheme == "file").Select(p => p.Value).ToArray());
+            }
             case AeQueryKind.ResolvePaths when query.Specifier is not null:
                 try
                 {
-                    // Bounded on the UI thread (bevel-o3sa): cap the walk, and let exists short-circuit.
-                    const int cap = AppleEventObjectResolver.UiThreadEnumerationCap;
                     if (query.Op == QueryOp.Exists)
-                        return new AeBool(resolver.ExistsAsync(ConvertSpec(query.Specifier), default, cap).GetAwaiter().GetResult());
-                    var paths = resolver.ResolveAsync(ConvertSpec(query.Specifier), default, cap).GetAwaiter().GetResult();
+                        return new AeBool(await resolver.ExistsAsync(ConvertSpec(query.Specifier), ct, 0).ConfigureAwait(false));
+                    var paths = await resolver.ResolveAsync(ConvertSpec(query.Specifier), ct, 0).ConfigureAwait(false);
                     return query.Op == QueryOp.Count
                         ? new AeCount(paths.Count)
                         : new AePaths(paths.Where(p => p.Scheme == "file").Select(p => p.Value).ToArray());
                 }
                 catch (AutomationException)
                 {
-                    // A specifier that doesn't resolve (missing folder/file) gets a DEFINED answer —
-                    // exists=false / count=0 / get=empty — instead of an exception that escapes to
-                    // HandleEvent and drops the reply as an empty success (REL-2 review).
                     return query.Op switch
                     {
                         QueryOp.Exists => new AeBool(false),
@@ -93,11 +112,12 @@ public static class AppleEventBridge
                     };
                 }
             default:
-                return null;
+                return Answer(query, known, null);   // the five inline property kinds
         }
     }
 
-    private static async Task DispatchAsync(
+    // internal (not private) so the dispatch is unit-testable from Bevel.Taskbar.Tests (bevel-whz).
+    internal static async Task DispatchAsync(
         IShellAutomation automation, AppleEventObjectResolver resolver, IKnownFolders known, AppleEventInbound.AeRequest request)
     {
         try
@@ -108,6 +128,18 @@ public static class AppleEventBridge
                     ? known.Desktop   // `make new folder` with no `at` → Finder defaults to the desktop
                     : (await resolver.ResolveAsync(ConvertSpec(request.Container))).FirstOrDefault();
                 await automation.MakeAsync(container, NewItemKind.Folder, request.Name, default);
+                return;
+            }
+
+            if (request.Verb == AppleEventInbound.Verb.Launch)
+            {
+                // bevel-vs10: `launch program "<bundle id>"` — the SAME guard as bevelctl/bevel://:
+                // a bundle id only, never a filesystem path (LooksLikePath is shared, public).
+                var appId = request.Name;
+                if (appId is not null && !AutomationCommandRouter.LooksLikePath(appId))
+                    await automation.LaunchAsync(appId, default);
+                else
+                    Console.Error.WriteLine("[apple-event] launch needs an application bundle id, not a path.");
                 return;
             }
 
@@ -140,6 +172,11 @@ public static class AppleEventBridge
                     var destination = (await resolver.ResolveAsync(ConvertSpec(request.Container))).FirstOrDefault();
                     if (await ConfirmDestructiveAsync("move", items.Count))
                         await automation.MoveAsync(items, destination, default);
+                    break;
+                case AppleEventInbound.Verb.Open:
+                    // bevel-whz: `open <targets>` / odoc — each target opens in the filer, one call each.
+                    foreach (var item in items)
+                        await automation.OpenAsync(item, new OpenOptions(), default);
                     break;
                 case AppleEventInbound.Verb.SetSelection:
                     // `set selection to <items>`: select them in the frontmost window.

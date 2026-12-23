@@ -45,6 +45,30 @@ internal static class WindowsTaskbarNative
             SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+
+    public static void SetKeyFocus(Window window, bool enabled, ref IntPtr prior)
+    {
+        var hwnd = HwndOf(window);
+        if (hwnd == IntPtr.Zero) return;
+        long style = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE,
+            new IntPtr(enabled ? style & ~WS_EX_NOACTIVATE : style | WS_EX_NOACTIVATE));
+        if (enabled)
+        {
+            prior = GetForegroundWindow();
+            SetForegroundWindow(hwnd);
+        }
+        else
+        {
+            if (prior != IntPtr.Zero && prior != hwnd && GetForegroundWindow() == hwnd && IsWindow(prior))
+                SetForegroundWindow(prior);
+            prior = IntPtr.Zero;
+        }
+    }
+
     private static IntPtr HwndOf(Window window)
     {
         var handle = ((TopLevel)window).TryGetPlatformHandle();

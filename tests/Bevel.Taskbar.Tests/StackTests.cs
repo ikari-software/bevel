@@ -1,10 +1,7 @@
-using System;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
-using Bevel.Taskbar;
+using Bevel.Pal.Abstractions;
+using Bevel.UI;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -12,6 +9,7 @@ namespace Bevel.Taskbar.Tests;
 /// <summary>
 /// The taskbar folder stack (bevel-12g): the recent-contents discovery that feeds the flyout.
 /// </summary>
+[Collection("TaskbarTheme")]   // ApplyLiveSettings mutates the shared TaskbarTheme metrics
 public class StackTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "bevel-stack-" + Guid.NewGuid().ToString("N")[..10]);
@@ -64,6 +62,50 @@ public class StackTests : IDisposable
     [Fact]
     public void RecentEntries_missing_folder_is_empty()
         => Assert.Empty(StackViewModel.RecentEntries(Path.Combine(_dir, "nope", "gone"), 16));
+
+    // ── "Open folder" routing (bevel-hsvx): an injected Filer opener wins over LaunchAsync ──
+
+    [AvaloniaFact]
+    public async Task Open_folder_uses_the_injected_filer_opener_when_present()
+    {
+        var env = new RecordingAppEnvironment();
+        var opened = new List<string>();
+        using var stack = new StackViewModel(_dir, env, new IconLoader(null), openFolder: opened.Add);
+
+        stack.OpenFolderCommand.Execute(null);
+        Assert.True(await WaitUntil(() => opened.Count == 1), "the injected Filer opener should fire");
+
+        Assert.Equal(new[] { _dir }, opened);
+        Assert.Empty(env.Launched);   // Finder/LaunchAsync must NOT be used when the opener is set
+    }
+
+    [AvaloniaFact]
+    public async Task Open_folder_falls_back_to_launch_async_without_an_injected_opener()
+    {
+        var env = new RecordingAppEnvironment();
+        using var stack = new StackViewModel(_dir, env, new IconLoader(null));
+
+        stack.OpenFolderCommand.Execute(null);
+        Assert.True(await WaitUntil(() => env.Launched.Count == 1), "LaunchAsync should fire");
+
+        Assert.Equal(new[] { _dir }, env.Launched);
+    }
+
+    private sealed class RecordingAppEnvironment : IAppEnvironment
+    {
+        public List<string> Launched { get; } = new();
+        public ValueTask<IReadOnlyList<InstalledApp>> EnumerateInstalledAppsAsync(CancellationToken ct = default)
+            => ValueTask.FromResult<IReadOnlyList<InstalledApp>>([]);
+        public ValueTask<IReadOnlyList<RunningApp>> GetRunningAppsAsync(CancellationToken ct = default)
+            => ValueTask.FromResult<IReadOnlyList<RunningApp>>([]);
+        public Task LaunchAsync(string appIdOrPath, CancellationToken ct = default)
+        { Launched.Add(appIdOrPath); return Task.CompletedTask; }
+#pragma warning disable CS0067
+        public event EventHandler<RunningApp>? AppLaunched;
+        public event EventHandler<RunningApp>? AppTerminated;
+        public event EventHandler<IReadOnlyList<InstalledApp>>? InstalledAppsChanged;
+#pragma warning restore CS0067
+    }
 
     [AvaloniaFact]
     public async Task Refresh_populates_items_newest_first_and_clears_new_cue()
@@ -228,5 +270,57 @@ public class StackTests : IDisposable
             await Task.Delay(5);
         }
         Dispatcher.UIThread.RunJobs();
+    }
+
+    private string Folder(string name)
+    {
+        var path = Path.Combine(_dir, name);
+        Directory.CreateDirectory(path);
+        return path;
+    }
+
+    private static string[] Paths(StacksViewModel vm) => vm.Stacks.Select(s => s.FolderPath).ToArray();
+
+    [AvaloniaFact]
+    public void Reconcile_keeps_survivors_adds_new_removes_gone_and_follows_order()
+    {
+        var a = Folder("a"); var b = Folder("b"); var c = Folder("c");
+        using var vm = new StacksViewModel(new[] { a, b }, appEnv: null, icons: null);
+        var survivor = vm.Stacks[0];
+
+        vm.Reconcile(new[] { c, a });
+
+        Assert.Equal(new[] { c, a }, Paths(vm));
+        Assert.Same(survivor, vm.Stacks[1]);
+
+        var changes = 0;
+        vm.Stacks.CollectionChanged += (_, _) => changes++;
+        vm.Reconcile(new[] { c, a });
+        Assert.Equal(0, changes);
+    }
+
+    private static async Task<bool> WaitUntil(Func<bool> cond)
+    {
+        for (var i = 0; i < 400 && !cond(); i++)
+        {
+            Dispatcher.UIThread.RunJobs();
+            await Task.Delay(10);
+        }
+        return cond();
+    }
+
+    [AvaloniaFact]
+    public async Task Reconcile_disposes_removed_stacks_and_releases_their_watchers()
+    {
+        var a = Folder("a"); var b = Folder("b");
+        using var vm = new StacksViewModel(new[] { a, b }, appEnv: null, icons: null);
+        var kept = vm.Stacks[0];
+        var gone = vm.Stacks[1];
+        Assert.True(await WaitUntil(() => kept.IsWatching && gone.IsWatching), "watchers should arm off-thread");
+
+        vm.Reconcile(new[] { a });
+
+        Assert.False(gone.IsWatching, "a removed stack must release its watcher");
+        Assert.True(kept.IsWatching, "a surviving stack keeps its watcher");
     }
 }

@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using Bevel.Core.Components;
 using Microsoft.Data.Sqlite;
 
@@ -133,33 +132,27 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// <summary>
     /// Write current settings to the DB (blob + version bump) in a transaction — a whole-blob write that
     /// serializes whatever <see cref="Current"/> + overrides currently hold. Used for whole-object saves
-    /// (mostly tests, and the deliberate <c>CopyFrom</c> "revert to baseline"); the per-setting delta paths
-    /// (<see cref="UpdateAsync"/> / <see cref="UpdateThemeOverridesAsync"/>) go through
-    /// <see cref="MutateMergeAndSaveAsync"/> instead. Under core-owns-settings (bevel-6nve) the core is the
-    /// SOLE writer, so there is no concurrent peer to reconcile against.
+    /// (mostly tests, and the deliberate <c>CopyFrom</c> "revert to baseline"); it is the delta path
+    /// (<see cref="MutateMergeAndSaveAsync"/>) with no delta. Under core-owns-settings (bevel-6nve) the core
+    /// is the SOLE writer, so there is no concurrent peer to reconcile against.
     /// </summary>
-    public async Task SaveAsync(CancellationToken ct = default)
-    {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            var conn = await OpenAsync(ct).ConfigureAwait(false);
-            var json = SerializeRaw();
-            _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
-            await WritePassiveExportAsync(json, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+    public Task SaveAsync(CancellationToken ct = default)
+        => MutateMergeAndSaveAsync(static () => { }, ct);
 
     /// <summary>Update a single setting and persist. The delta MERGES onto the current in-memory state
     /// (see <see cref="MutateMergeAndSaveAsync"/>) — changing one key never drops the others.</summary>
     public Task UpdateAsync(Action<BevelSettings> update, CancellationToken ct = default)
         // Re-read the _settings FIELD on each apply (not a captured local) so the delta always lands on the
         // live instance, even if a reload swapped it out from under us.
-        => MutateMergeAndSaveAsync(() => update(_settings), ct);
+        => MutateMergeAndSaveAsync(() =>
+        {
+            var prior = _settings.TaskbarStacks;
+            var components = _settings.TaskbarComponents;
+            update(_settings);
+            if (!prior.AsSpan().SequenceEqual(_settings.TaskbarStacks) && ReferenceEquals(components, _settings.TaskbarComponents))
+                TaskbarLayout.SetStacks(_settings, _settings.TaskbarStacks);
+            TaskbarLayout.Upgrade(_settings);
+        }, ct);
 
     /// <summary>Update <paramref name="themeId"/>'s whitelisted overrides and persist, merging onto the
     /// current in-memory state.</summary>
@@ -206,15 +199,36 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// WriteAllText to the same path throw a sharing violation on Windows' exclusive locking. temp+replace makes
     /// each writer touch its own file; the replace is a fast atomic rename, and a lost race is harmless (the DB
     /// already holds the value). Callers hold <see cref="_writeLock"/>.</summary>
-    private async Task WritePassiveExportAsync(string json, CancellationToken ct)
+    private Task WritePassiveExportAsync(string json, CancellationToken ct) =>
+        WriteBestEffortExportAsync(_configPath, json, move: null, ct);
+
+    /// <summary>
+    /// The export write itself, scoped by INTENT: this mirror is best-effort by contract, so NO failure
+    /// of it may escape into a settings save.
+    ///
+    /// <para>The catch used to be typed to <see cref="IOException"/>, which does not cover the way the
+    /// race actually loses on Windows: <c>MoveFile</c> onto a destination another writer holds open
+    /// throws <see cref="UnauthorizedAccessException"/>, a sibling of IOException, not a subclass. So
+    /// two instances saving concurrently — the exact scenario the temp+replace dance exists for —
+    /// threw straight out of <see cref="SaveAsync"/> on Windows while POSIX's rename sailed through.
+    /// Intermittent, platform-specific, and invisible on a macOS dev machine; CI's windows-latest
+    /// runner is what caught it. Same lesson as ShellCoreServer's seed retry: type the catch to the
+    /// contract, not to the exception you happened to see.</para>
+    /// </summary>
+    /// <param name="move">Fault-injection seam for the replace step, so a test can assert the
+    /// swallow-and-clean-up behaviour without needing the platform whose failure mode it models.
+    /// Null uses the real atomic move.</param>
+    internal static async Task WriteBestEffortExportAsync(
+        string path, string json, Action<string, string>? move, CancellationToken ct)
     {
-        var tmp = _configPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             await File.WriteAllTextAsync(tmp, json, ct).ConfigureAwait(false);
-            File.Move(tmp, _configPath, overwrite: true);
+            if (move is null) File.Move(tmp, path, overwrite: true);
+            else move(tmp, path);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             try { File.Delete(tmp); } catch { /* leave nothing behind */ }
         }
@@ -265,35 +279,48 @@ public sealed class SettingsService : ISettingsService, IDisposable
     /// whole-blob replace. Reuses <see cref="MigrateRaw"/>/<see cref="ApplyRaw"/>/<see cref="SerializeRaw"/>;
     /// no serialization is duplicated.
     /// </summary>
-    public async Task ApplyPatchJsonAsync(string patchJson, CancellationToken ct = default)
-    {
-        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
-        try
+    public Task ApplyPatchJsonAsync(string patchJson, CancellationToken ct = default)
+        => MutateMergeAndSaveAsync(() =>
         {
-            var conn = await OpenAsync(ct).ConfigureAwait(false);
-
             // Overlay the changed keys onto current state (a torn/blank patch degrades to no-op, matching
             // ParseRawOrDefault's "malformed yields defaults" contract). RFC 7386 JSON Merge Patch
             // semantics: a key whose value is JSON null is a DELETION (revert-to-default), so a peer can
             // express "this knob went back to its default" — which prunes to an absent key — through the
             // same changed-keys patch instead of only ever adding/overwriting.
-            foreach (var (key, value) in ParseRawOrDefault(patchJson))
+            var changes = ParseRawOrDefault(patchJson);
+            // Arrays are replaced as a unit. Refuse a stale ordering before touching ANY key in
+            // this edit. Peers re-apply the gesture to the latest slot list, preserving other pins.
+            if (changes.Remove("$expectedPins", out var expectedPins) &&
+                !JsonElement.DeepEquals(expectedPins, JsonSerializer.SerializeToElement(
+                    TaskbarLaunchKeys.Read(_settings), SettingsJsonContext.Default.StringArray)))
+                throw new InvalidOperationException("Taskbar pins changed");
+            if (changes.Remove("$expectedTray", out var expectedTray) &&
+                !JsonElement.DeepEquals(expectedTray, JsonSerializer.SerializeToElement(
+                    _settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray)))
+                throw new InvalidOperationException("Tray preferences changed");
+            if (changes.Remove("$expectedLayout", out var expectedLayout) &&
+                !JsonElement.DeepEquals(expectedLayout, JsonSerializer.SerializeToElement(
+                    _settings.TaskbarComponents, SettingsJsonContext.Default.ComponentInstanceArray)))
+                throw new InvalidOperationException("Taskbar layout changed. Reopen Properties and try again.");
+            // The stored schema may already be current when an older peer sends an hours edit.
+            // Normalize the patch itself so this edit can replace or reset the stored minutes.
+            if (changes.Remove("updateCheckIntervalHours", out var legacyInterval) &&
+                !changes.ContainsKey("updateCheckIntervalMinutes"))
+            {
+                if (legacyInterval.ValueKind == JsonValueKind.Null)
+                    changes["updateCheckIntervalMinutes"] = NullJson;
+                else if (TryReadLegacyUpdateHours(legacyInterval, out var hours))
+                    changes["updateCheckIntervalMinutes"] = hours == 8 ? NullJson : UpdateHoursAsMinutes(hours);
+            }
+            foreach (var (key, value) in changes)
             {
                 if (value.ValueKind == JsonValueKind.Null) _raw.Remove(key);
                 else _raw[key] = value;
             }
 
             MigrateRaw();   // a peer mid-upgrade may still carry an older-schema key set
-            ApplyRaw();
-            var json = SerializeRaw();
-            _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
-            await WritePassiveExportAsync(json, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
+            ApplyRaw(oldPeerStacks: changes.ContainsKey("taskbarStacks") && !changes.ContainsKey("taskbarComponents"));
+        }, ct);
 
     // ── DB-free blob projection / diff (bevel-6nve): the reuse points a REMOTE peer decodes core
     //    snapshots and computes its write patches through, so the peer's projection stays byte-identical
@@ -388,6 +415,14 @@ public sealed class SettingsService : ISettingsService, IDisposable
         foreach (var key in before.Keys)
             if (!after.ContainsKey(key))
                 patch[key] = NullJson;              // removed → RFC 7386 null = delete
+        if (patch.ContainsKey("taskbarTrayPolicies"))
+            patch["$expectedTray"] = JsonSerializer.SerializeToElement(
+                ProjectBlob(beforeBlob).Settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
+        if (patch.ContainsKey("taskbarComponents") && before.TryGetValue("taskbarComponents", out var expectedLayout))
+            patch["$expectedLayout"] = expectedLayout;
+        if (patch.ContainsKey("taskbarPinnedApps") || patch.ContainsKey("taskbarLaunchSlots"))
+            patch["$expectedPins"] = JsonSerializer.SerializeToElement(TaskbarLaunchKeys.Read(
+                ProjectBlob(beforeBlob).Settings), SettingsJsonContext.Default.StringArray);
         return JsonSerializer.Serialize(patch, SettingsJsonContext.Default.DictionaryStringJsonElement);
     }
 
@@ -415,6 +450,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             DataSource = _dbPath,
             Mode = SqliteOpenMode.ReadWriteCreate,
             DefaultTimeout = 3, // seconds; ADO command-level busy retry
+            Pooling = false,
         }.ToString();
 
         var conn = new SqliteConnection(cs);
@@ -492,25 +528,29 @@ public sealed class SettingsService : ISettingsService, IDisposable
         // Stamp the schema version so every saved blob advertises its shape (bevel-4er2) — but never
         // DOWNGRADE one written by a newer app (MigrateRaw already lifted _raw to at least the current
         // version on load, and left an even-newer stamp intact).
-        var stored = _raw.TryGetValue(SchemaVersionKey, out var sv) && sv.ValueKind == JsonValueKind.Number ? sv.GetInt32() : 0;
+        var stored = StoredSchemaVersion();
         if (stored < CurrentSchemaVersion)
             _raw[SchemaVersionKey] = JsonSerializer.SerializeToElement(CurrentSchemaVersion, SettingsJsonContext.Default.Int32);
         SetOrPrune("themeId", _settings.ThemeId, d.ThemeId, SettingsJsonContext.Default.String);
         SetOrPrune("colorScheme", _settings.ColorScheme, d.ColorScheme, SettingsJsonContext.Default.String);
-        SetOrPrune("lunaColor", _settings.LunaColor, d.LunaColor, SettingsJsonContext.Default.String);
-        SetOrPrune("lunaGloss", _settings.LunaGloss, d.LunaGloss, SettingsJsonContext.Default.String);
+        SetOrPrune("blue2001Color", _settings.Blue2001Color, d.Blue2001Color, SettingsJsonContext.Default.String);
+        SetOrPrune("blue2001Gloss", _settings.Blue2001Gloss, d.Blue2001Gloss, SettingsJsonContext.Default.String);
+        SetOrPrune("flatVariant", _settings.FlatVariant, d.FlatVariant, SettingsJsonContext.Default.String);
         SetOrPrune("uiFontFamily", _settings.UiFontFamily, d.UiFontFamily, SettingsJsonContext.Default.String);
         SetOrPrune("shellEnabled", _settings.ShellEnabled, d.ShellEnabled, SettingsJsonContext.Default.Boolean);
         SetOrPrune("showHiddenFiles", _settings.ShowHiddenFiles, d.ShowHiddenFiles, SettingsJsonContext.Default.Boolean);
         SetOrPrune("hideKnownExtensions", _settings.HideKnownExtensions, d.HideKnownExtensions, SettingsJsonContext.Default.Boolean);
         SetOrPrune("filerLeftPaneWidth", _settings.FilerLeftPaneWidth, d.FilerLeftPaneWidth, SettingsJsonContext.Default.Int32);
-        SetOrPrune("filerFoldersOpen", _settings.FilerFoldersOpen, d.FilerFoldersOpen, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("filerBar", _settings.FilerBar, d.FilerBar, SettingsJsonContext.Default.String);
         SetOrPrune("defaultViewMode", _settings.DefaultViewMode, d.DefaultViewMode, SettingsJsonContext.Default.String);
         SetOrPrune("infoPaneStyle", _settings.InfoPaneStyle.ToString(), d.InfoPaneStyle.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("workAreaStrategy", _settings.WorkAreaStrategy.ToString(), d.WorkAreaStrategy.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("runAtLogin", _settings.RunAtLogin, d.RunAtLogin, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidth", _settings.TaskbarButtonWidth, d.TaskbarButtonWidth, SettingsJsonContext.Default.Int32);
+        SetOrPrune("taskbarPreviewWidth", _settings.TaskbarPreviewWidth, d.TaskbarPreviewWidth, SettingsJsonContext.Default.Int32);   // bevel-mzcg
+        SetOrPrune("taskbarPreviewHeight", _settings.TaskbarPreviewHeight, d.TaskbarPreviewHeight, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarStartMenuFrequentCount", _settings.TaskbarStartMenuFrequentCount, d.TaskbarStartMenuFrequentCount, SettingsJsonContext.Default.Int32);
+        SetOrPrune("taskbarStartMenuFrequentExcludeOpen", _settings.TaskbarStartMenuFrequentExcludeOpen, d.TaskbarStartMenuFrequentExcludeOpen, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarButtonWidthMode", _settings.TaskbarButtonWidthMode.ToString(), d.TaskbarButtonWidthMode.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarMinButtonWidth", _settings.TaskbarMinButtonWidth, d.TaskbarMinButtonWidth, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarButtonSize", _settings.TaskbarButtonSize.ToString(), d.TaskbarButtonSize.ToString(), SettingsJsonContext.Default.String);
@@ -525,17 +565,42 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("taskbarButtonLabels", _settings.TaskbarButtonLabels.ToString(), d.TaskbarButtonLabels.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarMiddleClickCloses", _settings.TaskbarMiddleClickCloses, d.TaskbarMiddleClickCloses, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarReclickMinimize", _settings.TaskbarReclickMinimize.ToString(), d.TaskbarReclickMinimize.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAttentionAnimation", _settings.TaskbarAttentionAnimation.ToString(), d.TaskbarAttentionAnimation.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAttentionDuration", _settings.TaskbarAttentionDuration.ToString(), d.TaskbarAttentionDuration.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarWindowSort", _settings.TaskbarWindowSort.ToString(), d.TaskbarWindowSort.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("windowlessAppsLast", _settings.WindowlessAppsLast, d.WindowlessAppsLast, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarShowOtherSpaceWindows", _settings.TaskbarShowOtherSpaceWindows, d.TaskbarShowOtherSpaceWindows, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarFontSize", _settings.TaskbarFontSize, d.TaskbarFontSize, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarBackgroundColor", _settings.TaskbarBackgroundColor, d.TaskbarBackgroundColor, SettingsJsonContext.Default.String);
         SetOrPrune("taskbarOpacity", _settings.TaskbarOpacity, d.TaskbarOpacity, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarTrayOverflowCap", _settings.TaskbarTrayOverflowCap, d.TaskbarTrayOverflowCap, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarTrayIconSize", _settings.TaskbarTrayIconSize, d.TaskbarTrayIconSize, SettingsJsonContext.Default.Int32);
         SetOrPrune("updateFeedUrl", _settings.UpdateFeedUrl, d.UpdateFeedUrl, SettingsJsonContext.Default.String);
-        SetOrPrune("updateCheckIntervalHours", _settings.UpdateCheckIntervalHours, d.UpdateCheckIntervalHours, SettingsJsonContext.Default.Int32);
+        SetOrPrune("updateCheckIntervalMinutes", _settings.UpdateCheckIntervalMinutes, d.UpdateCheckIntervalMinutes, SettingsJsonContext.Default.Int32);
         SetOrPrune("taskbarConsolidateMenuBar", _settings.TaskbarConsolidateMenuBar, d.TaskbarConsolidateMenuBar, SettingsJsonContext.Default.Boolean);
         SetOrPrune("startBadgeFullDetail", _settings.StartBadgeFullDetail, d.StartBadgeFullDetail, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarLaunchSlots.Length == 0) _raw.Remove("taskbarLaunchSlots");
+        else _raw["taskbarLaunchSlots"] = JsonSerializer.SerializeToElement(_settings.TaskbarLaunchSlots, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarAnchorPins", _settings.TaskbarAnchorPins, d.TaskbarAnchorPins, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarWheelCycle", _settings.TaskbarWheelCycle, d.TaskbarWheelCycle, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarShowOverview", _settings.TaskbarShowOverview, d.TaskbarShowOverview, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarRecentFolders", _settings.TaskbarRecentFolders, d.TaskbarRecentFolders, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("filerRememberHistory", _settings.FilerRememberHistory, d.FilerRememberHistory, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarEdge", _settings.TaskbarEdge.ToString(), d.TaskbarEdge.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAlignment", _settings.TaskbarAlignment.ToString(), d.TaskbarAlignment.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarDisplayMode", _settings.TaskbarDisplayMode.ToString(), d.TaskbarDisplayMode.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarAutoHide", _settings.TaskbarAutoHide, d.TaskbarAutoHide, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarTrayPolicies.Length == 0) _raw.Remove("taskbarTrayPolicies");
+        else _raw["taskbarTrayPolicies"] = JsonSerializer.SerializeToElement(_settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarReplaceExplorer", _settings.TaskbarReplaceExplorer, d.TaskbarReplaceExplorer, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarQuiet", _settings.TaskbarQuiet, d.TaskbarQuiet, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarClockTimeZones.Length == 0) _raw.Remove("taskbarClockTimeZones");
+        else _raw["taskbarClockTimeZones"] = JsonSerializer.SerializeToElement(_settings.TaskbarClockTimeZones, SettingsJsonContext.Default.StringArray);
+        if (_settings.TaskbarShortcuts.Length == 0) _raw.Remove("taskbarShortcuts");
+        else _raw["taskbarShortcuts"] = JsonSerializer.SerializeToElement(_settings.TaskbarShortcuts, SettingsJsonContext.Default.StringArray);
+        SetOrPrune("taskbarTrayLiveCapture", _settings.TaskbarTrayLiveCapture, d.TaskbarTrayLiveCapture, SettingsJsonContext.Default.Boolean);
+        if (_settings.TaskbarTrayExclusions.Length == 0) _raw.Remove("taskbarTrayExclusions");
+        else _raw["taskbarTrayExclusions"] = JsonSerializer.SerializeToElement(_settings.TaskbarTrayExclusions, SettingsJsonContext.Default.StringArray);
         SetOrPrune("taskbarLocked", _settings.TaskbarLocked, d.TaskbarLocked, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarAlwaysOnTop", _settings.TaskbarAlwaysOnTop, d.TaskbarAlwaysOnTop, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarShowDesktopButton", _settings.TaskbarShowDesktopButton, d.TaskbarShowDesktopButton, SettingsJsonContext.Default.Boolean);
@@ -543,6 +608,17 @@ public sealed class SettingsService : ISettingsService, IDisposable
         // Arrays + per-theme overrides: prune when identical to the default / empty.
         if (_settings.TaskbarStacks.SequenceEqual(d.TaskbarStacks)) _raw.Remove("taskbarStacks");
         else _raw["taskbarStacks"] = JsonSerializer.SerializeToElement(_settings.TaskbarStacks, SettingsJsonContext.Default.StringArray);
+        // bevel-4pgk: empty = no favorites yet → prune (an empty array equals the default).
+        if (_settings.FilerFavorites.Length == 0) _raw.Remove("filerFavorites");
+        else _raw["filerFavorites"] = JsonSerializer.SerializeToElement(_settings.FilerFavorites, SettingsJsonContext.Default.StringArray);
+        if (_settings.FilerHistory.Length == 0) _raw.Remove("filerHistory");
+        else _raw["filerHistory"] = JsonSerializer.SerializeToElement(_settings.FilerHistory, SettingsJsonContext.Default.StringArray);
+        // bevel-ze3o: empty = no per-folder states recorded yet → prune, like the other arrays.
+        if (_settings.FilerFolderViews.Length == 0) _raw.Remove("filerFolderViews");
+        else _raw["filerFolderViews"] = JsonSerializer.SerializeToElement(_settings.FilerFolderViews, SettingsJsonContext.Default.StringArray);
+        // bevel-be86: empty = no pinned apps → prune (an empty array equals the default).
+        if (_settings.TaskbarPinnedApps.Length == 0) _raw.Remove("taskbarPinnedApps");
+        else _raw["taskbarPinnedApps"] = JsonSerializer.SerializeToElement(_settings.TaskbarPinnedApps, SettingsJsonContext.Default.StringArray);
         // bevel-aqr7: keyed on the VERSION marker, not emptiness — an empty list is a legitimate user
         // choice (spec §6), and keying on Length==0 would silently re-migrate it on every start.
         if (_settings.TaskbarComponentsVersion == 0) _raw.Remove("taskbarComponents");
@@ -575,9 +651,25 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     /// <summary>Current settings-blob schema version. Bump ONLY when a stored key is renamed, re-shaped,
     /// or removed (adding a key needs no bump); each bump adds one <see cref="Migrations"/> entry.</summary>
-    public const int CurrentSchemaVersion = 1;
+    public const int CurrentSchemaVersion = 3;
 
     private const string SchemaVersionKey = "schemaVersion";
+
+    /// <summary>The Filer Bar selector is a string in Core because the enum lives in FileManager; only
+    /// these values have meaning (bevel-o6cc). Anything else is treated as "not set" rather than being
+    /// round-tripped and forever shadowing the legacy boolean.</summary>
+    private static readonly HashSet<string> ValidFilerBars =
+        new(StringComparer.Ordinal) { "None", "Folders", "Search", "History", "Favorites" };
+
+    /// <summary>Defensive read of a hand-edited/torn schema stamp: negative, fractional and oversized
+    /// numbers fall back to version 0 instead of throwing out of LoadAsync or indexing Migrations[-1].</summary>
+    private int StoredSchemaVersion()
+        => _raw.TryGetValue(SchemaVersionKey, out var v)
+           && v.ValueKind == JsonValueKind.Number
+           && v.TryGetInt32(out var version)
+           && version >= 0
+            ? version
+            : 0;
 
     /// <summary><c>Migrations[v]</c> upgrades a version-<c>v</c> blob in place to version-<c>(v+1)</c>. A blob
     /// with no <see cref="SchemaVersionKey"/> is treated as version 0. Each guards on the presence of the
@@ -597,22 +689,61 @@ public sealed class SettingsService : ISettingsService, IDisposable
             }
             raw.Remove("taskbarGroupWindows");
         },
+        // 1 → 2: the Filer's boolean "folders open" flag became the Filer Bar selector
+        // (`filerBar` = None/Folders/Search/History/Favorites, bevel-o6cc). Only "Folders" has a
+        // non-default meaning; an absent/false flag was the info pane, which is the None bar.
+        raw =>
+        {
+            var legacy = raw.TryGetValue("filerFoldersOpen", out var el)
+                         && el.ValueKind is JsonValueKind.True or JsonValueKind.False;
+            var storedBar = raw.TryGetValue("filerBar", out var barEl) && barEl.ValueKind == JsonValueKind.String
+                ? barEl.GetString()
+                : null;
+            if (!ValidFilerBars.Contains(storedBar!))
+            {
+                // An invalid stored value must NOT shadow the legacy flag and then be persisted as
+                // authoritative: that made the old Folders state unrecoverable (ce-review).
+                if (legacy && el.GetBoolean())
+                    raw["filerBar"] = JsonSerializer.SerializeToElement("Folders", SettingsJsonContext.Default.String);
+                else
+                    raw.Remove("filerBar");
+            }
+            raw.Remove("filerFoldersOpen");
+        },
+        // 2 → 3: most profiles omit the old eight-hour default. Carry over custom intervals,
+        // preferring an explicit minutes value if both keys are present.
+        raw =>
+        {
+            if (raw.Remove("updateCheckIntervalHours", out var value)
+                && !raw.ContainsKey("updateCheckIntervalMinutes")
+                && TryReadLegacyUpdateHours(value, out var hours) && hours != 8)
+            {
+                raw["updateCheckIntervalMinutes"] = UpdateHoursAsMinutes(hours);
+            }
+        },
     };
+
+    private static bool TryReadLegacyUpdateHours(JsonElement value, out int hours)
+    {
+        hours = 0;
+        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out hours) && hours > 0;
+    }
+
+    private static JsonElement UpdateHoursAsMinutes(int hours) =>
+        JsonSerializer.SerializeToElement(Math.Min(hours, 7 * 24) * 60, SettingsJsonContext.Default.Int32);
 
     /// <summary>Upgrades <c>_raw</c> in place from its stored schema version to
     /// <see cref="CurrentSchemaVersion"/>. A blob from a NEWER app (version &gt; current) is left untouched —
     /// we never downgrade — so forward-compat is preserved. Purely in-memory; persists on the next Save.</summary>
     private void MigrateRaw()
     {
-        var from = _raw.TryGetValue(SchemaVersionKey, out var v) && v.ValueKind == JsonValueKind.Number
-            ? v.GetInt32() : 0;
+        var from = StoredSchemaVersion();
         for (var ver = from; ver < CurrentSchemaVersion && ver < Migrations.Length; ver++)
             Migrations[ver](_raw);
         if (from < CurrentSchemaVersion)
             _raw[SchemaVersionKey] = JsonSerializer.SerializeToElement(CurrentSchemaVersion, SettingsJsonContext.Default.Int32);
     }
 
-    /// <summary>Project <c>_raw</c> onto the typed model + per-theme overrides (defaults fill gaps).</summary>
     /// <summary>Deserialize the blob to the raw dict, falling back to defaults (empty) on a MALFORMED
     /// blob rather than throwing. A torn write or a hand-edited settings.db would otherwise throw
     /// JsonException out of LoadAsync — called via GetResult() before the UI starts — and hard-crash
@@ -642,7 +773,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }
     }
 
-    private void ApplyRaw()
+    /// <summary>Project <c>_raw</c> onto the typed model + per-theme overrides (defaults fill gaps).</summary>
+    private void ApplyRaw(bool oldPeerStacks = false)
     {
         // Read together, not as two independent object-initializer lines: a corrupt "taskbarComponents"
         // must force the version marker back to 0 too, or it would be indistinguishable from a
@@ -653,29 +785,36 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
         _settings = new BevelSettings
         {
-            ThemeId = GetString("themeId") ?? "win2000",
+            ThemeId = ThemeIds.OrDefault(GetString("themeId")),
             ColorScheme = GetString("colorScheme") ?? "",
-            LunaColor = GetString("lunaColor") ?? "",
-            LunaGloss = GetString("lunaGloss") ?? "",
+            Blue2001Color = GetString("blue2001Color") ?? "",
+            Blue2001Gloss = GetString("blue2001Gloss") ?? "",
+            FlatVariant = GetString("flatVariant") ?? "",
             UiFontFamily = GetString("uiFontFamily") ?? "",
             ShellEnabled = GetBool("shellEnabled") ?? true,
             ShowHiddenFiles = GetBool("showHiddenFiles") ?? false,
             HideKnownExtensions = GetBool("hideKnownExtensions") ?? false,
             FilerLeftPaneWidth = GetInt("filerLeftPaneWidth") ?? 200,
-            FilerFoldersOpen = GetBool("filerFoldersOpen") ?? false,
+            FilerBar = GetString("filerBar") is { } bar && ValidFilerBars.Contains(bar) ? bar : "None",
             DefaultViewMode = GetString("defaultViewMode") ?? "LargeIcons",
-            InfoPaneStyle = Enum.TryParse<InfoPaneStyle>(GetString("infoPaneStyle"), out var ips) ? ips : InfoPaneStyle.Auto,
-            WorkAreaStrategy = Enum.TryParse<WorkAreaStrategy>(GetString("workAreaStrategy"), out var was)
-                ? was : WorkAreaStrategy.Nudge,
+            InfoPaneStyle = GetEnum<InfoPaneStyle>("infoPaneStyle") ?? InfoPaneStyle.Auto,
+            WorkAreaStrategy = GetEnum<WorkAreaStrategy>("workAreaStrategy") ?? WorkAreaStrategy.Nudge,
             RunAtLogin = GetBool("runAtLogin") ?? false,
             TaskbarButtonWidth = GetInt("taskbarButtonWidth") ?? 160,
+            TaskbarPreviewWidth = GetInt("taskbarPreviewWidth") ?? 248,   // bevel-mzcg: was never read back
+            TaskbarPreviewHeight = GetInt("taskbarPreviewHeight") ?? 168,
             TaskbarStartMenuFrequentCount = GetInt("taskbarStartMenuFrequentCount") ?? 6,
-            TaskbarButtonWidthMode = Enum.TryParse<TaskbarButtonWidthMode>(GetString("taskbarButtonWidthMode"), out var twm)
-                ? twm : TaskbarButtonWidthMode.ShrinkToFit,
+            TaskbarStartMenuFrequentExcludeOpen = GetBool("taskbarStartMenuFrequentExcludeOpen") ?? true,
+            TaskbarButtonWidthMode = GetEnum<TaskbarButtonWidthMode>("taskbarButtonWidthMode") ?? TaskbarButtonWidthMode.ShrinkToFit,
             TaskbarMinButtonWidth = GetInt("taskbarMinButtonWidth") ?? 80,
-            TaskbarButtonSize = Enum.TryParse<TaskbarButtonSize>(GetString("taskbarButtonSize"), out var tbs)
-                ? tbs : TaskbarButtonSize.Normal,
+            TaskbarButtonSize = GetEnum<TaskbarButtonSize>("taskbarButtonSize") ?? TaskbarButtonSize.Normal,
             TaskbarStacks = GetStringArray("taskbarStacks") ?? BevelSettings.DefaultStacks,
+            FilerFavorites = GetStringArray("filerFavorites") ?? Array.Empty<string>(),
+            FilerHistory = GetStringArray("filerHistory") ?? Array.Empty<string>(),
+            FilerFolderViews = GetStringArray("filerFolderViews") ?? Array.Empty<string>(),
+            // bevel-be86: pins load through TaskbarPins.Sanitize — a path-shaped or oversized entry in
+            // the blob is dropped here, at the load boundary, before it can ever reach the launch sink.
+            TaskbarPinnedApps = TaskbarPins.Sanitize(GetStringArray("taskbarPinnedApps")),
             TaskbarComponents = components ?? Array.Empty<ComponentInstance>(),
             TaskbarComponentsVersion = componentsVersion,
             TaskbarRows = GetInt("taskbarRows") ?? 1,
@@ -687,51 +826,65 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarStartLabel = GetString("taskbarStartLabel") ?? BevelSettings.DefaultStartLabel,
             // The legacy `taskbarGroupWindows` bool is folded into `taskbarGrouping` by migration 0→1
             // (bevel-4er2), so this only reads the current key.
-            TaskbarGrouping = Enum.TryParse<TaskbarGroupingMode>(GetString("taskbarGrouping"), out var tg)
-                ? tg : TaskbarGroupingMode.Never,
-            TaskbarButtonLabels = Enum.TryParse<TaskbarButtonLabels>(GetString("taskbarButtonLabels"), out var tbl)
-                ? tbl : TaskbarButtonLabels.Auto,
+            TaskbarGrouping = GetEnum<TaskbarGroupingMode>("taskbarGrouping") ?? TaskbarGroupingMode.Never,
+            TaskbarButtonLabels = GetEnum<TaskbarButtonLabels>("taskbarButtonLabels") ?? TaskbarButtonLabels.Auto,
             TaskbarMiddleClickCloses = GetBool("taskbarMiddleClickCloses") ?? true,
-            TaskbarReclickMinimize = Enum.TryParse<TaskbarReclickMinimize>(GetString("taskbarReclickMinimize"), out var trm)
-                ? trm : TaskbarReclickMinimize.Click,
-            TaskbarWindowSort = Enum.TryParse<TaskbarWindowSort>(GetString("taskbarWindowSort"), out var tws)
-                ? tws : TaskbarWindowSort.OpenOrder,
+            TaskbarReclickMinimize = GetEnum<TaskbarReclickMinimize>("taskbarReclickMinimize") ?? TaskbarReclickMinimize.Click,
+            // bevel-qb19 review: definedOnly rejects numeric out-of-range values ("99" parses
+            // fine with TryParse alone and would stick as an undefined enum member).
+            TaskbarAttentionAnimation = GetEnum<TaskbarAttentionAnimation>("taskbarAttentionAnimation", definedOnly: true) ?? TaskbarAttentionAnimation.Pulse,
+            TaskbarAttentionDuration = GetEnum<TaskbarAttentionDuration>("taskbarAttentionDuration", definedOnly: true) ?? TaskbarAttentionDuration.Bounded,
+            TaskbarWindowSort = GetEnum<TaskbarWindowSort>("taskbarWindowSort") ?? TaskbarWindowSort.OpenOrder,
             WindowlessAppsLast = GetBool("windowlessAppsLast") ?? false,
+            TaskbarShowOtherSpaceWindows = GetBool("taskbarShowOtherSpaceWindows") ?? true,
             TaskbarFontSize = GetInt("taskbarFontSize") ?? 0,
             TaskbarBackgroundColor = GetString("taskbarBackgroundColor") ?? "",
             TaskbarOpacity = GetInt("taskbarOpacity") ?? 100,
             TaskbarTrayOverflowCap = GetInt("taskbarTrayOverflowCap") ?? 8,
             TaskbarTrayIconSize = GetInt("taskbarTrayIconSize") ?? 16,
-            UpdateFeedUrl = GetString("updateFeedUrl") ?? "",
-            UpdateCheckIntervalHours = GetInt("updateCheckIntervalHours")
-                ?? Updates.UpdateCheckPolicy.DefaultIntervalHours,
+            UpdateFeedUrl = GetString("updateFeedUrl") ?? BevelSettings.DefaultUpdateFeedUrl,
+            UpdateCheckIntervalMinutes = GetInt("updateCheckIntervalMinutes")
+                ?? Updates.UpdateCheckPolicy.DefaultIntervalMinutes,
             TaskbarConsolidateMenuBar = GetBool("taskbarConsolidateMenuBar") ?? false,
             StartBadgeFullDetail = GetBool("startBadgeFullDetail") ?? false,
+            TaskbarLaunchSlots = TaskbarLaunchKeys.Sanitize(GetStringArray("taskbarLaunchSlots")),
+            TaskbarAnchorPins = GetBool("taskbarAnchorPins") ?? false,
+            TaskbarWheelCycle = GetBool("taskbarWheelCycle") ?? false,
+            TaskbarShowOverview = GetBool("taskbarShowOverview") ?? false,
+            TaskbarRecentFolders = GetBool("taskbarRecentFolders") ?? false,
+            FilerRememberHistory = GetBool("filerRememberHistory") ?? true,
+            TaskbarEdge = GetEnum<TaskbarEdge>("taskbarEdge") ?? TaskbarEdge.Bottom,
+            TaskbarAlignment = GetEnum<TaskbarAlignment>("taskbarAlignment") ?? TaskbarAlignment.Leading,
+            TaskbarDisplayMode = GetEnum<TaskbarDisplayMode>("taskbarDisplayMode") ?? TaskbarDisplayMode.Primary,
+            TaskbarAutoHide = GetBool("taskbarAutoHide") ?? false,
+            TaskbarTrayPolicies = TrayPolicy.Sanitize(GetStringArray("taskbarTrayPolicies")),
+            TaskbarReplaceExplorer = GetBool("taskbarReplaceExplorer") ?? false,
+            TaskbarQuiet = GetBool("taskbarQuiet") ?? false,
+            TaskbarClockTimeZones = GetStringArray("taskbarClockTimeZones")?.Where(id => id is { Length: > 0 and <= 128 } && !id.Any(char.IsControl)).Distinct().Take(2).ToArray() ?? Array.Empty<string>(),
+            TaskbarShortcuts = GetStringArray("taskbarShortcuts")?.Where(s => s is { Length: > 0 and <= 80 }).Take(12).ToArray() ?? Array.Empty<string>(),
+            TaskbarTrayLiveCapture = GetBool("taskbarTrayLiveCapture") ?? true,
+            TaskbarTrayExclusions = TrayPolicy.Exclusions(GetStringArray("taskbarTrayExclusions")),
             TaskbarLocked = GetBool("taskbarLocked") ?? false,
             TaskbarAlwaysOnTop = GetBool("taskbarAlwaysOnTop") ?? true,
             TaskbarShowDesktopButton = GetBool("taskbarShowDesktopButton") ?? false,
         };
 
-        // One-time fold of the legacy flat taskbar keys (bevel-aqr7). Gated on the VERSION marker,
-        // not on emptiness: an empty list is a legitimate user choice, and re-migrating it every
-        // start would silently resurrect components they removed. Placed here — inside ApplyRaw,
-        // the single "project the raw blob into the typed model" chokepoint shared by LoadAsync,
-        // ReloadIfChangedAsync, ApplyPatchJsonAsync and the static ProjectBlob/TryProjectBlob — so
-        // the migration runs through the exact same pipeline every caller uses, with the settings
-        // object still local to this method and not yet published to any caller.
-        if (_settings.TaskbarComponentsVersion == 0)
-        {
-            _settings.TaskbarComponents = TaskbarComponentsMigration.BuildDefaultList(_settings);
-            _settings.TaskbarComponentsVersion = 1;
-        }
+        TaskbarLayout.Upgrade(_settings, oldPeerStacks);
 
         _themeOverrides.Clear();
         foreach (var (key, el) in _raw)
         {
             if (key.StartsWith("theme:", StringComparison.Ordinal) && el.ValueKind == JsonValueKind.Object)
-                _themeOverrides[key["theme:".Length..]] = el.Deserialize(SettingsJsonContext.Default.ThemeOverrides) ?? new ThemeOverrides();
+                _themeOverrides[key["theme:".Length..]] =
+                    el.Deserialize(SettingsJsonContext.Default.ThemeOverrides) ?? new ThemeOverrides();
         }
     }
+
+    /// <summary>The enum stored under <paramref name="key"/>, or null when it is absent or does not parse.
+    /// <paramref name="definedOnly"/> also rejects a numeric string outside the enum ("99" parses fine with
+    /// TryParse alone and would stick as an undefined member).</summary>
+    private T? GetEnum<T>(string key, bool definedOnly = false) where T : struct, Enum
+        => Enum.TryParse<T>(GetString(key), out var v) && (!definedOnly || Enum.IsDefined(v)) ? v : null;
 
     private string? GetString(string key)
         => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.String
@@ -743,11 +896,22 @@ public sealed class SettingsService : ISettingsService, IDisposable
 
     private int? GetInt(string key)
         => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.Number
-            ? el.GetInt32() : null;
+            && el.TryGetInt32(out var value) ? value : null;
 
     private string[]? GetStringArray(string key)
-        => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.Array
-            ? el.Deserialize(SettingsJsonContext.Default.StringArray) : null;
+    {
+        if (!_raw.TryGetValue(key, out var el) || el.ValueKind != JsonValueKind.Array) return null;
+        // Per-element (bevel-be86 review): one wrong-typed element (e.g. [42] or ["a",5]) must not
+        // throw a JsonException out of Load and kill the boot / receive loop — mirror
+        // GetComponentInstances' corrupt tolerance and drop just the bad element, keeping the rest.
+        var items = new List<string?>(el.GetArrayLength());
+        foreach (var element in el.EnumerateArray())
+        {
+            try { items.Add(element.Deserialize(SettingsJsonContext.Default.String)); }
+            catch (JsonException) { items.Add(null); }
+        }
+        return items.OfType<string>().ToArray();
+    }
 
     /// <summary>
     /// Reads the persisted component list. On a corrupt or foreign-shaped value, sets
@@ -775,7 +939,10 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }
         try
         {
-            return el.Deserialize(SettingsJsonContext.Default.ComponentInstanceArray);
+            var list = el.Deserialize(SettingsJsonContext.Default.ComponentInstanceArray);
+            corrupt = list == null || list.Any(i => i == null || string.IsNullOrWhiteSpace(i.TypeId) ||
+                string.IsNullOrWhiteSpace(i.InstanceId) || i.Settings.Values.Any(v => v == null));
+            return corrupt ? null : list;
         }
         catch (JsonException)
         {
@@ -797,7 +964,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
 /// <summary>Typed settings model.</summary>
 public sealed class BevelSettings
 {
-    public string ThemeId { get; set; } = "win2000";
+    public string ThemeId { get; set; } = ThemeIds.Default;
 
     /// <summary>Win2000 colour scheme id (Classic <c>Colors/&lt;id&gt;.axaml</c>, W2K-01 / bevel-9js).
     /// Empty = "Windows Standard" (the default palette). This is the Win2000 theme's variant option;
@@ -805,11 +972,14 @@ public sealed class BevelSettings
     public string ColorScheme { get; set; } = "";
 
     /// <summary>Luna colour variant (Blue/Silver/Black/Purple) — the Luna theme's colour axis. Empty =
-    /// Blue (the reference). Combined at runtime with <see cref="LunaGloss"/> by the variant engine.</summary>
-    public string LunaColor { get; set; } = "";
+    /// Blue (the reference). Combined at runtime with <see cref="Blue2001Gloss"/> by the variant engine.</summary>
+    public string Blue2001Color { get; set; } = "";
 
     /// <summary>Luna gloss variant (Hybrid/Gloss/Matte) — the Luna theme's gloss axis. Empty = Hybrid.</summary>
-    public string LunaGloss { get; set; } = "";
+    public string Blue2001Gloss { get; set; } = "";
+
+    /// <summary>Flat Whistler Watercolor variation (Blue/Ergonomic/Silver/Amber). Empty = Blue.</summary>
+    public string FlatVariant { get; set; } = "";
 
     /// <summary>UI font family override (FNT-01 / bevel-9js). Empty = the theme's bundled face
     /// (Noto Sans). Any installed family name shadows <c>Bevel.Font.UI</c> shell-wide.</summary>
@@ -834,8 +1004,10 @@ public sealed class BevelSettings
     /// <summary>Filer left-pane width in px (drag the splitter to resize). Persisted so the pane keeps its size.</summary>
     public int FilerLeftPaneWidth { get; set; } = 200;
 
-    /// <summary>Whether the Filer left pane shows the Folders tree (true) instead of the info pane (false).</summary>
-    public bool FilerFoldersOpen { get; set; }
+    /// <summary>Which Filer Bar the left pane shows: None (the web-view info pane), Folders, Search,
+    /// History or Favorites. Stored as a string because the enum lives in Bevel.FileManager.
+    /// Replaces the old boolean filerFoldersOpen (migration 1 → 2, bevel-o6cc).</summary>
+    public string FilerBar { get; set; } = "None";
 
     /// <summary>M2: work-area strategy (how the taskbar coexists with the Dock).</summary>
     public WorkAreaStrategy WorkAreaStrategy { get; set; } = WorkAreaStrategy.Nudge;
@@ -846,8 +1018,18 @@ public sealed class BevelSettings
     /// <summary>M2: maximum width (logical px) of a taskbar window button.</summary>
     public int TaskbarButtonWidth { get; set; } = 160;
 
+    /// <summary>bevel-14yw: hover-preview width (logical px); live-applied. Click a preview to activate its window.</summary>
+    public int TaskbarPreviewWidth { get; set; } = 248;
+
+    /// <summary>bevel-14yw: hover-preview height (logical px); live-applied.</summary>
+    public int TaskbarPreviewHeight { get; set; } = 168;
+
     /// <summary>How many entries the Start menu's curated left column shows (newest + most-used). Default 6.</summary>
     public int TaskbarStartMenuFrequentCount { get; set; } = 6;
+
+    /// <summary>bevel-xrx6: exclude apps that already have a taskbar button from the Start menu's
+    /// frequent column (the column backfills to the cap). Default true.</summary>
+    public bool TaskbarStartMenuFrequentExcludeOpen { get; set; } = true;
 
     /// <summary>bevel-m2.10: how button width is chosen — shrink-to-fit (default) or fixed at the max.</summary>
     public TaskbarButtonWidthMode TaskbarButtonWidthMode { get; set; } = TaskbarButtonWidthMode.ShrinkToFit;
@@ -862,6 +1044,18 @@ public sealed class BevelSettings
     /// <summary>bevel-12g: folders shown as taskbar "stacks" — a tray-adjacent button whose flyout lists
     /// the folder's most-recent contents (the macOS Downloads-stack equivalent). Default: ~/Downloads.</summary>
     public string[] TaskbarStacks { get; set; } = DefaultStacks;
+
+    /// <summary>bevel-4pgk: Filer favorites (Favorites menu + info-pane links), as
+    /// <c>VfsPath.ToString()</c> values in display order. Empty = none.</summary>
+    public string[] FilerFavorites { get; set; } = Array.Empty<string>();
+
+    /// <summary>Filer History bar visit log (bevel-o6cc): capped "unix-ms|vfsPath" entries, oldest
+    /// first. Added within the current schema, so it needs no migration; bounded by FilerHistory.DefaultCap.</summary>
+    public string[] FilerHistory { get; set; } = Array.Empty<string>();
+    /// <summary>bevel-ze3o: per-folder view mode + sort state, one entry per folder in the
+    /// <c>"ViewMode|SortColumn|A|D|path"</c> format <see cref="FolderViewStates"/> parses — MRU last,
+    /// capped at 200. Empty when nothing recorded yet.</summary>
+    public string[] FilerFolderViews { get; set; } = Array.Empty<string>();
 
     internal static string[] DefaultStacks { get; } = new[]
     {
@@ -905,8 +1099,8 @@ public sealed class BevelSettings
 
     // ── Window buttons (bevel-cust.buttons) ─────────────────────────────────────────────────────
 
-    /// <summary>How an app's multiple windows collapse onto the taskbar. On first load, if this key is
-    /// absent, it is seeded from the legacy <c>taskbarGroupWindows</c> bool for back-compat (ApplyRaw).</summary>
+    /// <summary>How an app's multiple windows collapse onto the taskbar. A blob that predates this key is
+    /// seeded from the legacy <c>taskbarGroupWindows</c> bool by schema migration 0→1.</summary>
     public TaskbarGroupingMode TaskbarGrouping { get; set; } = TaskbarGroupingMode.Never;
 
     /// <summary>When a window button shows its label vs. just the icon.</summary>
@@ -921,6 +1115,20 @@ public sealed class BevelSettings
     /// a click to only ever raise. See <c>docs/design/taskbar-reclick-minimize.md</c>.</summary>
     public TaskbarReclickMinimize TaskbarReclickMinimize { get; set; } = TaskbarReclickMinimize.Click;
 
+    /// <summary>bevel-qb19: how a taskbar button animates while its window requests attention (the
+    /// helper stamps <c>attention_at</c> when a window newly appears or changes title while its app
+    /// is NOT foreground). Defaults to <see cref="TaskbarAttentionAnimation.Pulse"/>. The effective
+    /// mode is forced to <see cref="TaskbarAttentionAnimation.TintOnly"/> when the OS reduced-motion
+    /// setting is on, regardless of this value.</summary>
+    public TaskbarAttentionAnimation TaskbarAttentionAnimation { get; set; } = TaskbarAttentionAnimation.Pulse;
+
+    /// <summary>bevel-qb19: how long the attention animation runs. <see cref="TaskbarAttentionDuration.Bounded"/>
+    /// (default) pulses at most 3 times (~4s) then settles into a static tint — the classic Windows
+    /// bounded flash-then-tint. <see cref="TaskbarAttentionDuration.UntilActivated"/> animates until the
+    /// window is activated/focused or closed, closer to the macOS Dock bounce. Ignored (treated as
+    /// Bounded) when <see cref="TaskbarAttentionAnimation"/> is TintOnly or Off.</summary>
+    public TaskbarAttentionDuration TaskbarAttentionDuration { get; set; } = TaskbarAttentionDuration.Bounded;
+
     /// <summary>How taskbar buttons are ordered. OpenOrder keeps the classic positional order (a window
     /// stays put — muscle memory); Name sorts by app name A→Z.</summary>
     public TaskbarWindowSort TaskbarWindowSort { get; set; } = TaskbarWindowSort.OpenOrder;
@@ -928,6 +1136,18 @@ public sealed class BevelSettings
     /// <summary>Push running-but-windowless "app-presence" buttons (the dock-dot entries) to the end of
     /// the strip, after every window button — independent of, and layered on top of, the sort mode.</summary>
     public bool WindowlessAppsLast { get; set; }
+
+    /// <summary>bevel-be86: apps pinned to the taskbar, as bundle ids in pin order. A pinned app renders
+    /// as a taskbar button even with no open window (clicking it launches the app); when the app has a
+    /// window, that window's button covers the pin, so the two never duplicate. Empty = none pinned.
+    /// Keys are bundle ids ONLY — never paths (see <see cref="TaskbarPins"/>); invalid entries are dropped
+    /// at load. The key is written as a whole-array replace: with two taskbar instances writing
+    /// concurrently the LAST WRITE WINS for the whole list (TogglePinAsync re-reads Current and retries
+    /// once on a store version mismatch to shrink that window).</summary>
+    public string[] TaskbarPinnedApps { get; set; } = Array.Empty<string>();
+
+    /// <summary>bevel-jt30: list windows that live on other Spaces as taskbar buttons (default on).</summary>
+    public bool TaskbarShowOtherSpaceWindows { get; set; } = true;
 
     // ── Appearance (bevel-cust.appearance) ──────────────────────────────────────────────────────
 
@@ -953,14 +1173,17 @@ public sealed class BevelSettings
     /// <summary>Displayed size (px) of each mirrored tray icon. Default 16 (classic).</summary>
     public int TaskbarTrayIconSize { get; set; } = 16;
 
-    /// <summary>Where to look for updates. EMPTY BY DEFAULT, and empty means disabled — a shell nobody
-    /// has configured makes no network calls. There is no default URL to point at yet: publishing one
-    /// depends on the site, which is gated on bevel-legal-branding.</summary>
-    public string UpdateFeedUrl { get; set; } = "";
+    /// <summary>Velopack's GitHub release feed (UPD-01 / bevel-ym0). The releases ARE the feed;
+    /// <c>VelopackUpdateSource</c> maps a github.com URL to Velopack's GithubSource.</summary>
+    public const string DefaultUpdateFeedUrl = "https://github.com/ikari-software/bevel";
 
-    /// <summary>How often to ask, in hours. Clamped to 1..168 when used; the check never applies anything
-    /// mid-session (UPD-01), it only notices.</summary>
-    public int UpdateCheckIntervalHours { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalHours;
+    /// <summary>The update feed URL. Defaults to <see cref="DefaultUpdateFeedUrl"/> for new profiles and
+    /// for profiles with no stored key. An explicitly stored empty URL stays empty and disables checks
+    /// (the policy treats an empty URL as off); a non-empty custom URL wins.</summary>
+    public string UpdateFeedUrl { get; set; } = DefaultUpdateFeedUrl;
+
+    /// <summary>How often to check in minutes. The shell only installs on an explicit restart.</summary>
+    public int UpdateCheckIntervalMinutes { get; set; } = Updates.UpdateCheckPolicy.DefaultIntervalMinutes;
 
     /// <summary>Strategy C (bevel-7hf4): hide the real macOS menu bar and consolidate its items into
     /// Bevel's tray. Off (default) keeps today's mirror behaviour.</summary>
@@ -968,6 +1191,23 @@ public sealed class BevelSettings
 
     // ── Behavior (bevel-cust.behavior) ──────────────────────────────────────────────────────────
 
+    public string[] TaskbarLaunchSlots { get; set; } = Array.Empty<string>();
+    public bool TaskbarAnchorPins { get; set; }
+    public bool TaskbarWheelCycle { get; set; }
+    public bool TaskbarShowOverview { get; set; }
+    public bool TaskbarRecentFolders { get; set; }
+    public bool FilerRememberHistory { get; set; } = true;
+    public TaskbarEdge TaskbarEdge { get; set; } = TaskbarEdge.Bottom;
+    public TaskbarAlignment TaskbarAlignment { get; set; } = TaskbarAlignment.Leading;
+    public TaskbarDisplayMode TaskbarDisplayMode { get; set; } = TaskbarDisplayMode.Primary;
+    public bool TaskbarAutoHide { get; set; }
+    public string[] TaskbarTrayPolicies { get; set; } = Array.Empty<string>();
+    public bool TaskbarReplaceExplorer { get; set; }
+    public bool TaskbarQuiet { get; set; }
+    public string[] TaskbarClockTimeZones { get; set; } = Array.Empty<string>();
+    public string[] TaskbarShortcuts { get; set; } = Array.Empty<string>();
+    public bool TaskbarTrayLiveCapture { get; set; } = true;
+    public string[] TaskbarTrayExclusions { get; set; } = Array.Empty<string>();
     /// <summary>Locked taskbar can't be resized (the row-resize gripper is hidden), Win-style.</summary>
     public bool TaskbarLocked { get; set; }
 
@@ -1005,6 +1245,15 @@ public sealed class BevelSettings
                 && p.PropertyType != typeof(string[]) && p.PropertyType != typeof(ComponentInstance[]))
                 p.SetValue(this, p.GetValue(other));
         TaskbarStacks = (string[])other.TaskbarStacks.Clone();
+        FilerFavorites = (string[])other.FilerFavorites.Clone();
+        FilerHistory = (string[])other.FilerHistory.Clone();
+        FilerFolderViews = (string[])other.FilerFolderViews.Clone();
+        TaskbarLaunchSlots = (string[])other.TaskbarLaunchSlots.Clone();
+        TaskbarTrayPolicies = (string[])other.TaskbarTrayPolicies.Clone();
+        TaskbarClockTimeZones = (string[])other.TaskbarClockTimeZones.Clone();
+        TaskbarShortcuts = (string[])other.TaskbarShortcuts.Clone();
+        TaskbarTrayExclusions = (string[])other.TaskbarTrayExclusions.Clone();
+        TaskbarPinnedApps = (string[])other.TaskbarPinnedApps.Clone();
         TaskbarComponents = Array.ConvertAll(other.TaskbarComponents, i => i.DeepClone());
     }
 }
@@ -1013,24 +1262,25 @@ public sealed class BevelSettings
 /// code-drawn vector template — not HTML — selectable in Folder Options.</summary>
 public enum InfoPaneStyle
 {
-    /// <summary>No info pane (Win95-era Explorer had none).</summary>
+    /// <summary>No info pane (1995-era Explorer had none).</summary>
     Off,
 
-    /// <summary>Flat, minimal panel — Win9x "Web View" era, understated.</summary>
-    Win9x,
+    /// <summary>Flat, minimal panel — 1995 "Web View" era, understated.</summary>
+    Minimal1995,
 
-    /// <summary>Sky-gradient banner + vector illustration + metadata/links (current default).</summary>
-    Win2000,
+    /// <summary>Sky-gradient banner + vector illustration + metadata/links (1999 web view, current default style).</summary>
+    WebView1999,
 
-    /// <summary>XP Luna task-pane: pastel rounded group boxes (Tasks / Other Places / Details).</summary>
-    WinXP,
+    /// <summary>2001 task-pane: pastel rounded group boxes (Tasks / Other Places / Details).</summary>
+    Tasks2001,
 
-    /// <summary>Vista/Windows 7-inspired navigation pane: favorites, places, and contextual details.</summary>
-    Modern,
+    /// <summary>2006 navigation pane: favorites, places, and contextual details.</summary>
+    Navigation2006,
 
-    /// <summary>Match the active theme: the XP Luna task-pane under Luna, the Win2000 banner under Win2000.
+    /// <summary>Match the active theme: the 2001 task-pane under the 2001 skin, the 1999 banner under the 1999 skin.
     /// The default — a fresh install shows the pane that fits whatever skin it boots in. Resolved to a
-    /// concrete style at apply time (never handed to the InfoPane control directly).</summary>
+    /// concrete style at apply time (never handed to the InfoPane control directly).
+    /// bevel-zvo0: members are named by era, not vendor; old persisted names fall back to Auto.</summary>
     Auto,
 }
 
@@ -1088,6 +1338,35 @@ public enum TaskbarReclickMinimize
     Never,
 }
 
+/// <summary>bevel-qb19: attention animation played on a taskbar button whose window requested
+/// attention (new window / title change while the app was backgrounded).</summary>
+public enum TaskbarAttentionAnimation
+{
+    /// <summary>Default: a token-bound glow overlay breathing on a ~1.2s period (opacity only).</summary>
+    Pulse,
+
+    /// <summary>One linear-gradient whoosh left→right per cycle.</summary>
+    Sweep,
+
+    /// <summary>Static attention tint, no animation (also forced by OS reduced-motion).</summary>
+    TintOnly,
+
+    /// <summary>No attention visuals at all — overrides every other attention setting.</summary>
+    Off,
+}
+
+/// <summary>bevel-qb19: how long the taskbar attention animation runs before settling.</summary>
+public enum TaskbarAttentionDuration
+{
+    /// <summary>Default: bounded — max 3 pulses (~4s), then a static tint (classic Windows
+    /// bounded flash-then-tint).</summary>
+    Bounded,
+
+    /// <summary>Animate perpetually until the window is activated/focused or closed
+    /// (closer to the macOS Dock bounce).</summary>
+    UntilActivated,
+}
+
 /// <summary>bevel-m2.10.1: taskbar button height tier (drives button, row, and bar height).</summary>
 public enum TaskbarButtonSize
 {
@@ -1139,3 +1418,7 @@ public sealed class ThemeOverrides
     /// <summary>Chrome spec §8: pixel-authentic hard edge bands instead of Smooth gradients.</summary>
     public bool? CrispBevels { get; set; }
 }
+
+public enum TaskbarEdge { Bottom, Top, Left, Right }
+public enum TaskbarAlignment { Leading, Center, Trailing }
+public enum TaskbarDisplayMode { Primary, All, Local, PrimaryAndLocal }

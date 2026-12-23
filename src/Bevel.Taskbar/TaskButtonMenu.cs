@@ -1,18 +1,16 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Windows.Input;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
 
 /// <summary>
 /// Builds the app-centric taskbar-button context menu (bevel-ww71): the app icon + name header, a
-/// "Windows ▶" submenu (each window → Activate / Minimize / Close), and Quit (or Force Quit when Option
+/// "Windows ▶" submenu (each window → Activate / Minimize / Restore / Maximize / Close), and Quit (or Force Quit when Option
 /// is held WHILE right-clicking — decide-at-open; a live relabel is impossible, see Build). Built in code
 /// (not XAML) so the per-window nesting + native modifier/dismiss hooks stay simple, and so one shape
 /// covers single windows, groups, and windowless app-presence entries.
@@ -40,16 +38,39 @@ public static class TaskButtonMenu
 
     /// <summary>One prefetched tab plus its favicon, decoded OFF the UI thread by the caller —
     /// Build runs on the UI thread and must only compose already-decoded bitmaps.</summary>
-    public sealed record TabMenuRow(AppTab Tab, Bitmap? Icon);
+    public sealed record TabMenuRow(AppTab Tab, Bitmap? Icon)
+    {
+        /// <summary>bevel-vtc6: alias for <see cref="Icon"/> so the Start-menu search results view's
+        /// <c>Tag.IconSource</c> reflection binding renders the favicon when a tab row is a hit's Tag.</summary>
+        public Bitmap? IconSource => Icon;
+    }
+
+    /// <summary>bevel-s5x: a per-app jump-list entry (header + action) for the button menu — the
+    /// view supplies them via Build's appActions parameter: bundle id in, actions out.</summary>
+    public sealed record TaskMenuAction(string Header, Action Invoke, string? Group = null,
+        string? Hint = null);
+
+    /// <summary>bevel-44vg: one "Move to Space ▶" row — a Mission Control Space the window can be
+    /// moved onto. The view supplies the list (fetched before the menu opens, like tabs) only when the
+    /// dev flag is on; null/empty means the whole submenu is omitted. <see cref="IsWindowSpace"/> marks
+    /// the Space the WINDOW itself currently lives on (not the display's current Space) — that row is
+    /// disabled, since moving onto the window's own Space is a no-op.</summary>
+    public sealed record SpaceMenuRow(ulong Id, string Label, bool IsWindowSpace);
 
     public static MenuFlyout? TryShow(
         Control button, object? dc, IReadOnlyList<TabMenuRow>? tabs = null, ITabProvider? tabProvider = null,
-        Action? onActivateForeign = null)
+        Action? onActivateForeign = null, Action? onActivationFailed = null,
+        Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
+        Action<string>? onShowInFinder = null,
+        Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
+        IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
+        Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
     {
         // dc is passed in (not re-read from button.DataContext): the caller captured it before an
         // async tab prefetch and has verified the button still binds it — re-reading here would
         // reopen the race the caller just closed.
-        if (Build(dc, tabs, tabProvider, onActivateForeign) is not { } flyout) return null;
+        if (Build(dc, tabs, tabProvider, onActivateForeign, onActivationFailed, appActions, onShowInFinder,
+                isPinned, onTogglePin, spaces, launchKey, shiftPin, pinOrder) is not { } flyout) return null;
         flyout.ShowAt(button);   // anchored (not showAtPointer) — steadier light-dismiss coverage
         return flyout;
     }
@@ -63,7 +84,12 @@ public static class TaskButtonMenu
     // to the front is chosen (window Activate, a Tab, or Quit/Force Quit) — the taskbar uses it to cancel
     // the key-focus handback so the menu's Closed doesn't re-raise the prior app over the new front.
     internal static MenuFlyout? Build(object? dc, IReadOnlyList<TabMenuRow>? tabs, ITabProvider? tabProvider,
-        Action? onActivateForeign = null)
+        Action? onActivateForeign = null, Action? onActivationFailed = null,
+        Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
+        Action<string>? onShowInFinder = null,
+        Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
+        IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
+        Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
     {
         var model = Describe(dc);
         if (model is null) return null;
@@ -73,6 +99,71 @@ public static class TaskButtonMenu
             header.Icon = new Image { Source = bmp, Width = 16, Height = 16 };
 
         var items = new List<object> { header, new Separator() };
+
+        // bevel-s5x: per-app jump-list actions render directly under the header separator, keyed on
+        // the bundle id (AppId is only a display name).
+        if (appActions?.Invoke(model.BundleId) is { Count: > 0 } actions)
+        {
+            foreach (var section in actions.GroupBy(a => a.Group))
+            {
+                var rows = new List<MenuItem>();
+                foreach (var action in section)
+                {
+                    var item = new MenuItem
+                    {
+                        Header = action.Header,
+                        Command = new AsyncRelayCommand(() => { action.Invoke(); return Task.CompletedTask; })
+                    };
+                    if (action.Hint != null) ToolTip.SetTip(item, action.Hint);
+                    rows.Add(item);
+                }
+                if (section.Key is null) items.AddRange(rows);
+                else items.Add(new MenuItem { Header = section.Key, ItemsSource = rows });
+            }
+            items.Add(new Separator());
+        }
+
+        // bevel-be86: Pin/Unpin — keyed on the bundle id, so the same row serves a window button, an app
+        // group, and a windowless pinned button. The key is normalized (an "app:" prefix is stripped) and
+        // validated: a path-shaped id is never keyed, never persisted, never launched. Omitted when the
+        // app can't be keyed (no valid bundle id) or the caller wired no hooks — never a dead verb.
+        var pinKey = launchKey ?? TaskbarPins.NormalizeKey(model.BundleId);
+        if (isPinned is not null && onTogglePin is not null
+            && TaskbarLaunchKeys.Valid(pinKey))
+        {
+            var captured = pinKey!;
+            var pinnedAtBuild = isPinned(captured);
+            items.Add(new MenuItem
+            {
+                Header = pinnedAtBuild ? "Un_pin from taskbar" : "_Pin to taskbar",
+                // The header is a snapshot from Build time; the command re-evaluates the pinned state
+                // INSIDE itself at click time and only fires when it still matches what this row
+                // promised — a menu that went stale (the pin was toggled elsewhere, e.g. by another
+                // taskbar instance, since the menu opened) must not flip the pin back (bevel-be86 review).
+                Command = new AsyncRelayCommand(() =>
+                {
+                    if (isPinned(captured) == pinnedAtBuild) onTogglePin(captured);
+                    return Task.CompletedTask;
+                })
+            });
+            if (pinnedAtBuild && shiftPin != null && pinOrder is { Count: > 1 })
+            {
+                foreach (int direction in new[] { -1, 1 })
+                    items.Add(new MenuItem
+                    {
+                        Header = direction < 0 ? "Move pin _earlier" : "Move pin _later",
+                        IsEnabled = captured != (direction < 0 ? pinOrder[0] : pinOrder[^1]),
+                        Command = new AsyncRelayCommand(() =>
+                        {
+                            if (isPinned(captured)) shiftPin(captured, direction);
+                            return Task.CompletedTask;
+                        })
+                    });
+            }
+            items.Add(new Separator());
+        }
+
+        if (dc is TaskItemViewModel { IsLauncher: true }) return new MenuFlyout { ItemsSource = items };
 
         if (model.Windows.Count > 0)
         {
@@ -84,11 +175,41 @@ public static class TaskButtonMenu
                 if (onActivateForeign is not null) activate.Click += (_, _) => onActivateForeign();
                 per.Items.Add(activate);
                 per.Items.Add(new MenuItem { Header = "Mi_nimize", Command = win.MinimizeCommand });
+                per.Items.Add(new MenuItem { Header = "_Restore", Command = win.RestoreCommand });
+                // bevel-kpkx: the macOS green-button zoom (Windows: Maximize).
+                per.Items.Add(new MenuItem { Header = "Ma_ximize", Command = win.ZoomCommand });
                 per.Items.Add(new MenuItem { Header = "_Close", Command = win.CloseCommand });
+                // bevel-44vg (dev-flagged): "Move to Space ▶" per window, one row per Space. The row
+                // matching the WINDOW's own Space is disabled (bevel-44vg review) — moving onto the
+                // Space the window already lives on is a no-op the WindowServer would refuse anyway.
+                if (spaces is { Count: > 0 })
+                {
+                    var moveToSpace = new MenuItem { Header = "Move to _Space" };
+                    foreach (var space in spaces)
+                    {
+                        var captured = space;
+                        moveToSpace.Items.Add(new MenuItem
+                        {
+                            Header = EscapeHeader(captured.Label),
+                            IsEnabled = !captured.IsWindowSpace,
+                            Command = new AsyncRelayCommand(() => win.MoveToSpace(captured.Id)),
+                        });
+                    }
+                    per.Items.Add(moveToSpace);
+                }
                 windows.Items.Add(per);
             }
             items.Add(windows);
             items.Add(new Separator());
+            // bevel-apm: app-scoped verbs, only for a real group with something to act on. The commands
+            // live on TaskGroupViewModel.
+            if (model.IsGroup && model.Windows.Count >= 2)
+            {
+                items.Add(new MenuItem { Header = "Minimize _All", Command = model.MinimizeAllCommand });
+                items.Add(new MenuItem { Header = "R_estore All", Command = model.RestoreAllCommand });
+                items.Add(new MenuItem { Header = "Close A_ll", Command = model.CloseAllCommand });
+                items.Add(new Separator());
+            }
         }
 
         // Tabs (bevel-a40b): prefetched by the caller BEFORE the flyout opens — an open MenuFlyout
@@ -111,13 +232,20 @@ public static class TaskButtonMenu
                 var tabItem = new MenuItem
                 {
                     Header = EscapeHeader(Ellipsize(captured.Title)),
-                    Icon = row.Icon is { } fav ? new Image { Source = fav, Width = 16, Height = 16 } : null,
+                    // bevel-l17f: favicon when there is one; otherwise an iTerm session-tint swatch
+                    // (code-drawn vector Border — no bitmap).
+                    Icon = row.Icon is { } fav ? new Image { Source = fav, Width = 16, Height = 16 }
+                        : TintSwatch(captured.Tint),
                     // Budgeted: activation walks a foreign app (AX tree / Apple Events) and a wedged
                     // target must cost a bounded threadpool wait, not an open-ended one.
                     Command = new AsyncRelayCommand(async () =>
                     {
                         using var cts = new System.Threading.CancellationTokenSource(TabActivateBudget);
-                        await tabProvider.ActivateAsync(captured, cts.Token);
+                        var outcome = await tabProvider.ActivateAsync(captured, cts.Token);
+                        // bevel-bw1v: a non-activated outcome means the row was stale or the press
+                        // failed — tell the caller so it can drop the prefetched list. The open
+                        // popup never repaints, so the refresh lands on the NEXT menu open.
+                        if (outcome != TabActivationResult.Activated) onActivationFailed?.Invoke();
                     }),
                 };
                 // Activating a tab raises its window + activates the app — a foreign front change, so
@@ -142,7 +270,31 @@ public static class TaskButtonMenu
         // only ships on macOS, but this menu is unit-tested headless on CI's Linux/Windows runners, so the
         // Option-key read (and the two monitor calls below) short-circuit there. `&&` never touches the type
         // when IsMacOS() is false, so the cctor never runs.
+        // bevel-4nct: "Show in Finder" reveals the owning app's bundle in a file-manager window.
+        // Offered only when the window carried a bundle path AND the caller wired a reveal hook —
+        // never guessed when unknown, and never shown as a dead verb when hook-less.
+        if (model.BundlePath is { } bundlePath && onShowInFinder is not null)
+        {
+            items.Add(new MenuItem
+            {
+                Header = "Show in _Finder",
+                Command = new AsyncRelayCommand(() => { onShowInFinder(bundlePath); return Task.CompletedTask; })
+            });
+        }
+
         var force = OperatingSystem.IsMacOS() && TaskbarNative.OptionKeyDown();
+        // bevel-d2j9: Hide sits directly above Quit (the macOS app-menu order). Hiding the target
+        // hands the front to whatever the OS surfaces next, so — exactly like Quit — cancel the
+        // key-focus handback (bevel-nxic).
+        // Dead when there is no bundle id to key HideAppAsync on (HideAsync no-ops then) — keep the
+        // row for a stable menu shape but grey it out (bevel-d2j9 review).
+        var hide = new MenuItem { Header = "_Hide", Command = model.HideCommand, IsEnabled = !string.IsNullOrEmpty(model.BundleId) };
+        // handledEventsToo: a MenuItem with a Command has a class handler (OnClick) that executes the
+        // command and marks ClickEvent HANDLED before plain `Click +=` handlers run — without this the
+        // handback-cancel would never fire (bevel-nxic).
+        if (onActivateForeign is not null) hide.AddHandler(MenuItem.ClickEvent, (_, _) => onActivateForeign(), handledEventsToo: true);
+        items.Add(hide);
+        items.Add(new Separator());
         var quit = new MenuItem
         {
             Header = force ? "_Force Quit" : "_Quit",
@@ -172,31 +324,59 @@ public static class TaskButtonMenu
 
     // ── Adapt either button VM to a common menu shape ────────────────────────
 
-    private sealed record WindowRow(string Title, ICommand ActivateCommand, ICommand MinimizeCommand, ICommand CloseCommand);
-    private sealed record MenuModel(string AppName, Bitmap? Icon, IReadOnlyList<WindowRow> Windows, ICommand QuitCommand, ICommand ForceQuitCommand);
+    private sealed record WindowRow(string Title, ICommand ActivateCommand, ICommand MinimizeCommand, ICommand RestoreCommand, ICommand ZoomCommand, ICommand CloseCommand,
+        Func<ulong, Task> MoveToSpace);
+    private sealed record MenuModel(string AppName, Bitmap? Icon, IReadOnlyList<WindowRow> Windows, ICommand QuitCommand, ICommand ForceQuitCommand,
+        bool IsGroup = false, ICommand? MinimizeAllCommand = null, ICommand? RestoreAllCommand = null, ICommand? CloseAllCommand = null,
+        string? BundleId = null, string? BundlePath = null, ICommand? HideCommand = null);
 
     private static MenuModel? Describe(object? dc) => dc switch
     {
         TaskGroupViewModel g => new MenuModel(
             g.DisplayName, g.IconSource,
             g.Windows.Select(Row).ToList(),
-            g.QuitCommand, g.ForceQuitCommand),
+            g.QuitCommand, g.ForceQuitCommand,
+            IsGroup: true, g.MinimizeAllCommand, g.RestoreAllCommand, g.CloseAllCommand,
+            BundleId: g.BundleId, BundlePath: g.BundlePath, HideCommand: g.HideCommand),
 
         // App-presence has no windows → the Windows section is omitted (Windows is empty).
         TaskItemViewModel t => new MenuModel(
             TaskbarGrouping.DisplayName(t.AppId), t.IconSource,
             t.IsAppPresence ? Array.Empty<WindowRow>() : new[] { Row(t) },
-            t.QuitCommand, t.ForceQuitCommand),
+            t.QuitCommand, t.ForceQuitCommand,
+            BundleId: t.BundleId, BundlePath: t.BundlePath, HideCommand: t.HideCommand),
 
         _ => null,
     };
 
     private static WindowRow Row(TaskItemViewModel w) =>
-        new(w.Title, w.ActivateCommand, w.MinimizeCommand, w.CloseCommand);
+        new(w.Title, w.ActivateCommand, w.MinimizeCommand, w.RestoreCommand, w.ZoomCommand, w.CloseCommand,
+            w.MoveToSpaceAsync);
 
     /// <summary>Menu headers treat "_" as the access-key marker; tab titles are foreign text, so
     /// double any literal underscore to keep it visible (and un-hotkeyed).</summary>
     internal static string EscapeHeader(string title) => title.Replace("_", "__");
+
+    /// <summary>bevel-l17f: a 12×12 colour swatch for iTerm rows without a favicon. The tint is external
+    /// content (like a favicon), so a literal colour is allowed here; border uses the theme token.</summary>
+    internal static Control? TintSwatch(string? tintHex)
+    {
+        if (tintHex is null || tintHex.Length != 7 || tintHex[0] != '#'
+            || !int.TryParse(tintHex[1..], System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out var rgb))
+            return null;
+        var color = Avalonia.Media.Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8 & 0xFF), (byte)(rgb & 0xFF));
+        return new Border
+        {
+            Width = 12,
+            Height = 12,
+            CornerRadius = new Avalonia.CornerRadius(2),
+            Background = new Avalonia.Media.SolidColorBrush(color),
+            BorderBrush = Avalonia.Application.Current?.FindResource(Bevel.UI.ThemeTokens.BrushButtonShadow) as Avalonia.Media.IBrush
+                ?? Avalonia.Media.Brushes.Gray,
+            BorderThickness = new Avalonia.Thickness(1),
+        };
+    }
 
     /// <summary>Single-line cap for foreign tab titles so one verbose page can't stretch the menu.
     /// The cut backs off a high surrogate so an emoji-leading title never leaves half a pair

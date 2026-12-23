@@ -1,4 +1,3 @@
-using System;
 using System.Runtime.InteropServices;
 
 namespace Bevel.Pal.MacOS;
@@ -98,12 +97,34 @@ internal static class CoreFoundationInterop
         IntPtr allocator, IntPtr[] keys, IntPtr[] values, nint numValues,
         IntPtr keyCallBacks, IntPtr valueCallBacks);
 
-    // `type` is left as int, against the CFIndex rule above, deliberately. CFNumberType is
-    // `typedef CFIndex CFNumberType`, so pointer-sized would be correct — but unlike the nint/long and
-    // nuint/IntPtr swaps elsewhere here (identical 8-byte widths, provably no-ops), widening 4 bytes to 8
-    // is a real ABI change. It works today and the thumbnail pixel tests cover it, so changing it is a
-    // behaviour change with no demonstrated defect behind it. Tracked separately rather than smuggled
-    // into a consolidation commit.
+    /// <summary>
+    /// Creates a CFNumber. <paramref name="type"/> is nint (not int) because CFNumberType is
+    /// typedef'd as CFIndex, which is pointer-sized on all platforms. Using int would cause an ABI
+    /// mismatch on 64-bit systems where nint=8 bytes but int=4 bytes.
+    /// </summary>
     [DllImport(Frameworks.CoreFoundation)]
-    public static extern IntPtr CFNumberCreate(IntPtr allocator, int type, ref int value);
+    public static extern IntPtr CFNumberCreate(IntPtr allocator, nint type, ref int value);
+
+    internal static string? CFStringToManaged(IntPtr cfString)
+    {
+        const uint kCFStringEncodingUTF8 = 0x08000100;
+        if (cfString == IntPtr.Zero)
+            return null;
+
+        // Fast path: the internal buffer is already UTF-8/ASCII and needs no copy.
+        var direct = CFStringGetCStringPtr(cfString, kCFStringEncodingUTF8);
+        if (direct != IntPtr.Zero)
+            return Marshal.PtrToStringUTF8(direct);
+
+        var length = CFStringGetLength(cfString);
+        var capacity = checked((length * 4) + 1);
+        var buffer = Marshal.AllocHGlobal((int)capacity);
+        try
+        {
+            return CFStringGetCString(cfString, buffer, capacity, kCFStringEncodingUTF8)
+                ? Marshal.PtrToStringUTF8(buffer)
+                : null;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
 }

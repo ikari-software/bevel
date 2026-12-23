@@ -107,6 +107,7 @@ public class PrimitiveRendererTests
     public void A_glyph_renders_a_control_for_a_known_semantic_id()
     {
         var c = Render(new GlyphPrimitive("icon", "folder"));
+        new Window { Content = c }.Show();   // a GlyphIcon builds only while attached
         var icon = Assert.IsType<GlyphIcon>(Assert.IsType<Button>(c).Content);
         var box = Assert.IsType<Viewbox>(icon.Child);
         Assert.Equal(16, box.Width);
@@ -123,6 +124,7 @@ public class PrimitiveRendererTests
     public void An_unknown_glyph_id_falls_back_to_a_visible_icon_rather_than_an_empty_hole()
     {
         var c = Render(new GlyphPrimitive("icon", "not.a.real.glyph"));
+        new Window { Content = c }.Show();   // a GlyphIcon builds only while attached
         var box = Assert.IsType<Viewbox>(Assert.IsType<GlyphIcon>(Assert.IsType<Button>(c).Content).Child);
         Assert.Equal(16, box.Width);                      // sized, not collapsed
         var canvas = Assert.IsType<Canvas>(box.Child);

@@ -1,11 +1,7 @@
-using System.Diagnostics;
 using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
-using Avalonia.Interactivity;
-using Avalonia.Threading;
 using Bevel.Core.Vfs;
-using Bevel.FileManager;
 using Xunit;
 
 namespace Bevel.FileManager.Tests;
@@ -41,21 +37,32 @@ public sealed class FileManagerWindowTreeTests : IDisposable
         var item = new TreeViewItem { Tag = new VfsPath("file", dir) };
         item.Items.Add(new TreeViewItem { Header = "..." });
 
-        var handler = typeof(FileManagerWindow).GetMethod("OnTreeNodeExpanded", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        handler.Invoke(win, new object?[] { item, new RoutedEventArgs() });
-
-        // The enumeration streams into item.Items; pump until the placeholder is gone.
-        var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < 3000
-               && item.Items.Count == 1
-               && item.Items[0] is TreeViewItem p && (p.Header as string) == "...")
-        {
-            Dispatcher.UIThread.RunJobs();
-            Thread.Sleep(10);
-        }
-        Dispatcher.UIThread.RunJobs();
+        // The listing is read on the pool and lands in batches (bevel-so27): pump until the expansion
+        // itself reports done, not until the placeholder is merely gone.
+        DispatcherPump.PumpUntil(win.ExpandTreeNodeAsync(item));
 
         return item.Items.OfType<TreeViewItem>().Select(t => t.Header as string ?? "").ToList();
+    }
+
+    [AvaloniaFact]
+    public void Selecting_the_network_node_loads_without_an_unknown_scheme()
+    {
+        // bevel-lkib: the "net" scheme is registered (NetworkProvider), so the tree node is browsable
+        // and a network volume navigates to its file:// mount via ResolveNavigationTarget (bevel-cq7g).
+        var vfs = new VfsRoot();
+        vfs.Register(new LocalFsProvider());
+        vfs.Register(new ComputerProvider());
+        vfs.Register(new TrashProvider());
+        vfs.Register(new NetworkProvider(() => new[] { ("photos", "/Volumes/photos") }));
+        Assert.Contains("net", vfs.Schemes);
+
+        var win = new FileManagerWindow();
+        SetPrivate(win, "_vfsRoot", vfs);
+        SetPrivate(win, "_treeCts", new CancellationTokenSource());
+
+        var volumePath = VfsPath.Combine(VfsPath.Root("net"), Uri.EscapeDataString("/Volumes/photos"));
+        Assert.Equal(new VfsPath("file", "/Volumes/photos"), win.ToNavigablePath(volumePath));
+        Assert.Equal(VfsPath.Root("net"), win.ToNavigablePath(VfsPath.Root("net")));
     }
 
     [AvaloniaFact]

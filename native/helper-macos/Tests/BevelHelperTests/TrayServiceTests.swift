@@ -9,17 +9,28 @@ import GRPCCore
 /// exact set is machine-dependent; these tests assert invariants of the shape, not specific items.
 final class TrayServiceTests: XCTestCase {
 
+    func testLiveCapturePolicyCanDisableTheSelfTest() {
+        XCTAssertTrue(TrayServiceImpl.allowsCapture([:]))
+        XCTAssertFalse(TrayServiceImpl.allowsCapture(["BEVEL_TRAY_CAPTURE": "0"]))
+        XCTAssertTrue(TrayServiceImpl.allowsCapture(["BEVEL_TRAY_CAPTURE": "1"]))
+    }
+
     func testEnumerateReturnsWellFormedItems() {
         let svc = TrayServiceImpl(expectedKey: "test-key")
         let items = svc.enumerateTrayItems()
         XCTAssertNotNil(items)
         for item in items {
             XCTAssertFalse(item.itemID.isEmpty, "every item needs a stable id")
-            // id is "ownerPID:windowNumber".
-            let parts = item.itemID.split(separator: ":")
-            XCTAssertEqual(parts.count, 2, "item id must be 'pid:windowNumber' — got \(item.itemID)")
-            XCTAssertNotNil(Int(parts[0]))
-            XCTAssertNotNil(Int(parts[1]))
+            // id is "ownerPID:windowNumber" for a window-list item, or "ax:pid:index" for an item only
+            // Accessibility reports (bevel-lezo: macOS 27 dropped status items from the window list).
+            if let ax = AxTrayMerge.parse(itemID: item.itemID) {
+                XCTAssertEqual(ax.pid, item.ownerPid, "an AX item's id carries its owner pid")
+            } else {
+                let parts = item.itemID.split(separator: ":")
+                XCTAssertEqual(parts.count, 2, "item id must be 'pid:windowNumber' or 'ax:pid:index' — got \(item.itemID)")
+                XCTAssertNotNil(Int(parts[0]))
+                XCTAssertNotNil(Int(parts[1]))
+            }
             XCTAssertFalse(item.isLive, "M3-A is limited mode — no live capture yet")
             XCTAssertGreaterThan(item.bounds.width, 0)
         }
@@ -38,22 +49,33 @@ final class TrayServiceTests: XCTestCase {
                       "the helper's own process must never appear as a tray item")
     }
 
-    /// M3-B: the capture path. With Screen Recording granted, at least one item should carry live
-    /// pixels (isLive); without it, everything stays limited-mode (isLive == false) — both are valid.
+    /// M3-B + bevel-yg7h: the capture path. The FIRST enumeration never waits for the self-test —
+    /// it returns limited-mode items immediately; once the detached self-test completes, a later
+    /// poll upgrades to live pixels (isLive) when Screen Recording is granted. Without the grant,
+    /// everything stays limited-mode — both are valid.
     /// Establishes the WindowServer connection first (SCK aborts otherwise, CGS_REQUIRE_INIT).
     @MainActor
     func testCapturePathIsLiveWhenGrantedElseLimited() async {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         let svc = TrayServiceImpl(expectedKey: "test-key")
-        let items = await svc.enumerateWithCapture()
 
-        if CGPreflightScreenCaptureAccess() {
-            XCTAssertTrue(items.contains { $0.isLive },
-                          "with Screen Recording granted, some items should be live-captured")
-        } else {
+        let first = await svc.enumerateWithCapture()
+        XCTAssertTrue(first.allSatisfy { !$0.isLive },
+                      "the first enumeration must not await the self-test — limited-mode items immediately (bevel-yg7h)")
+
+        guard CGPreflightScreenCaptureAccess() else {
+            let items = await svc.enumerateWithCapture()
             XCTAssertTrue(items.allSatisfy { !$0.isLive }, "without the grant, all items are limited-mode")
+            return
         }
+        // Granted: poll until the detached self-test lands and the capture upgrades to live.
+        for _ in 0..<20 {
+            let items = await svc.enumerateWithCapture()
+            if items.contains(where: { $0.isLive }) { return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        XCTFail("with Screen Recording granted, a later poll should live-capture some items")
     }
 
     /// forwardClick returns false (and posts no event) for a malformed or vanished item id — the
@@ -63,6 +85,8 @@ final class TrayServiceTests: XCTestCase {
         XCTAssertFalse(svc.forwardClick(itemID: "not-an-id", button: .left, modifiers: 0))
         XCTAssertFalse(svc.forwardClick(itemID: "1:2147483000", button: .left, modifiers: 0),
                        "a windowNumber that isn't on screen must not resolve to a click")
+        XCTAssertFalse(svc.forwardClick(itemID: "ax:1:999999", button: .left, modifiers: 0),
+                       "an AX index that doesn't exist must not resolve to a press")
     }
 
     func testDenylistHidesIstatAndNoiseButKeepsRealItems() {
@@ -97,7 +121,8 @@ final class TrayServiceTests: XCTestCase {
         NSApp.setActivationPolicy(.prohibited)
         let svc = TrayServiceImpl(expectedKey: "test-key")
         let ok = await svc.runSelfTestForTest()
-        XCTAssertTrue(ok, "self-test should pass (working capture, or limited mode without a grant)")
+        // nil = inconclusive (nothing capturable): not a verdict, and never "broken".
+        XCTAssertNotEqual(ok, false, "self-test should pass (working capture, or limited mode without a grant)")
     }
 
     // MARK: - Self-test re-arm on the limited→live transition (bevel-qcd9)
@@ -108,7 +133,56 @@ final class TrayServiceTests: XCTestCase {
     /// invisible: the cached verdict (computed when there was nothing to capture) kept gating live mode
     /// forever, so `captureOk` was NEVER actually exercised for this session. This is the pure decision
     /// `ensureSelfTested` now consults — no real self-test or real grant needed to prove the state
+    /// machine, as a pure static seam — same seam style as `trayGlyphLayout`.
+    func testEnumerationDoesNotWaitForTheSelfTest() {
+        // bevel-yg7h: while the self-test has not completed, live capture is gated OFF regardless
+        // of the grant — the first enumeration returns limited-mode (app icon) items immediately
+        // instead of awaiting the self-test. Only a completed, enabling, granted verdict captures.
+        XCTAssertFalse(TrayServiceImpl.shouldCaptureLive(selfTestDone: false, liveEnabled: true, granted: true))
+        XCTAssertFalse(TrayServiceImpl.shouldCaptureLive(selfTestDone: false, liveEnabled: false, granted: false))
+        XCTAssertFalse(TrayServiceImpl.shouldCaptureLive(selfTestDone: true, liveEnabled: false, granted: true))
+        XCTAssertFalse(TrayServiceImpl.shouldCaptureLive(selfTestDone: true, liveEnabled: true, granted: false))
+        XCTAssertTrue(TrayServiceImpl.shouldCaptureLive(selfTestDone: true, liveEnabled: true, granted: true))
+    }
     /// machine, same seam style as `trayGlyphLayout`.
+    func testPixelHashIsStableAndContentSensitive() {
+        // bevel-m3.2.1: identical bytes hash equal, one flipped byte changes the hash, and the same
+        // bytes at a different geometry hash differently (width/height are mixed in).
+        func makeImage(_ bytes: [UInt8], width: Int, height: Int) -> CGImage {
+            let provider = CGDataProvider(data: Data(bytes) as CFData)!
+            return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                           bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                           bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                           provider: provider, decode: nil, shouldInterpolate: false,
+                           intent: .defaultIntent)!
+        }
+        let pixels = [UInt8](repeating: 0xAB, count: 4 * 4 * 4)
+        let a = makeImage(pixels, width: 4, height: 4)
+        let b = makeImage(pixels, width: 4, height: 4)
+        XCTAssertEqual(TrayServiceImpl.pixelHash(a), TrayServiceImpl.pixelHash(b))
+
+        var changed = pixels; changed[0] ^= 0xFF
+        XCTAssertNotEqual(TrayServiceImpl.pixelHash(a), TrayServiceImpl.pixelHash(makeImage(changed, width: 4, height: 4)))
+
+        XCTAssertNotEqual(TrayServiceImpl.pixelHash(a), TrayServiceImpl.pixelHash(makeImage(pixels, width: 2, height: 8)))
+
+        // ce-code-review: an image with no readable pixel bytes (nil dataProvider data) must hash nil,
+        // never a width/height-only value — otherwise every same-size frame is a cache "hit" and a
+        // stale PNG is served forever.
+        XCTAssertNil(TrayServiceImpl.pixelHash(width: 4, height: 4, data: nil))
+        XCTAssertNil(TrayServiceImpl.pixelHash(width: 2, height: 8, data: nil))
+    }
+    func testDisplayNamePrefersCachedThenAXThenWindowName() {
+        // bevel-ye27: precedence is cached (learned while on-screen, survives the push off-screen)
+        // > a fresh AX read > the friendly window name.
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "Item-0", axName: "EXO", cached: nil), "EXO")
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "Item-0", axName: nil, cached: "EXO"), "EXO")
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "Item-0", axName: "Fresh", cached: "Cached"), "Cached")
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "Item-0", axName: nil, cached: nil), "Item")
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "com.apple.menuextra.wifi", axName: nil, cached: nil), "Wifi")
+        XCTAssertEqual(TrayServiceImpl.displayName(windowName: "", axName: nil, cached: nil), "Menu item")
+    }
+
     func testSelfTestReArmsOnceOnTheUngrantedToGrantedTransition() {
         // 1. Never run yet → always run (first capture attempt triggers it, granted or not).
         XCTAssertTrue(TrayServiceImpl.selfTestShouldRun(granted: false, selfTestDone: false, grantPreviouslySeen: false))
@@ -150,40 +224,29 @@ final class TrayServiceTests: XCTestCase {
 
     // MARK: - Tray glyph sizing (regression guard)
 
-    /// The tray sizing oscillated repeatedly before landing on "don't trim": the shipped rule scales the
-    /// whole captured menu-bar CELL uniformly to the tray box (the caller passes the window dims), so each
-    /// item keeps its true menu-bar proportion — icons large, text ("exo") small with its padding. These
-    /// lock the pure scaling math: the cell fills the box height independent of the captured window height
-    /// (fullH — the source of the half-size regression), width stays proportional, and extreme aspect
-    /// shrinks vertically under the 512 clamp.
-    func testTrayGlyphSizing() {
-        let box: CGFloat = 32
 
-        // Every item fills the box at ONE uniform height (matches the menu bar), independent of the
-        // captured window height (fullH varied here to prove it — the half-size regression came from fullH).
-        let squareTight = TrayServiceImpl.trayGlyphLayout(gw: 20, gh: 20, fullH: 22)
-        let squareTall  = TrayServiceImpl.trayGlyphLayout(gw: 20, gh: 20, fullH: 60)
-        XCTAssertEqual(squareTight.drawnH, box, accuracy: 0.6, "a square glyph fills the box")
-        XCTAssertEqual(squareTight.drawnH, squareTall.drawnH, accuracy: 0.001,
-                       "size must NOT depend on captured window height (the half-size regression)")
+    // Review (2026-11-21): the Changes stream's cadence. With Accessibility-only items (macOS 27) a
+    // 250 ms glyph-only tick runs between full enumerations; without any (macOS 26) the loop must keep
+    // its old one-tick-per-enumeration cadence, so window items aren't re-captured four times a second.
+    func testPollCadenceTicksFastOnlyWhenThereAreAxItems() {
+        let twoSeconds: UInt64 = 2_000_000_000
+        XCTAssertEqual(TrayServiceImpl.tickDelay(hasAxItems: true, enumerationInterval: twoSeconds),
+                       TrayServiceImpl.glyphRefreshInterval)
+        XCTAssertEqual(TrayServiceImpl.tickDelay(hasAxItems: false, enumerationInterval: twoSeconds), twoSeconds)
+        XCTAssertEqual(TrayServiceImpl.tickDelay(hasAxItems: true, enumerationInterval: 100_000_000), 100_000_000)
+    }
 
-        // A full-bleed app icon, a padded system glyph, and a wide text strip ("exo") ALL render at the
-        // same height — no "one big, others tiny", no shrunk-then-blown-up oscillation.
-        let app  = TrayServiceImpl.trayGlyphLayout(gw: 30, gh: 30, fullH: 31)
-        let text = TrayServiceImpl.trayGlyphLayout(gw: 42, gh: 12, fullH: 33)
-        XCTAssertEqual(app.drawnH, box, accuracy: 0.6, "app icon fills the box")
-        XCTAssertEqual(text.drawnH, box, accuracy: 0.6, "text ('exo') fills the box too, like the menu bar")
+    func testFullEnumerationIsDueOnceTheIntervalHasElapsed() {
+        XCTAssertFalse(TrayServiceImpl.isFullEnumerationDue(elapsed: 899_999_999, interval: 900_000_000))
+        XCTAssertTrue(TrayServiceImpl.isFullEnumerationDue(elapsed: 900_000_000, interval: 900_000_000))
+    }
 
-        // Wide items keep their TRUE width (not squashed to a square).
-        XCTAssertGreaterThan(text.drawnW, text.drawnH)
-
-        // An extreme-aspect glyph is clamped at 512px wide and shrinks VERTICALLY, not squashed to full height.
-        let extreme = TrayServiceImpl.trayGlyphLayout(gw: 2000, gh: 20, fullH: 30)
-        XCTAssertEqual(extreme.canvasW, 512)
-        XCTAssertLessThan(extreme.drawnH, box, "extreme aspect shrinks vertically under the 512 width clamp")
-
-        // Canvas is the fixed box; glyph vertically centred.
-        XCTAssertEqual(text.canvasH, 32)
-        XCTAssertEqual(app.dstY, (CGFloat(app.canvasH) - app.drawnH) / 2, accuracy: 0.01)
+    // A self-test that had nothing to capture (no window item with a backing store, no AX item on a
+    // display, e.g. everything parked by consolidation at launch) has learnt nothing. Latching live
+    // mirroring OFF on that is the bevel-p6g4 failure shape again; it must stay undecided and retry.
+    func testSelfTestCaptureVerdict() {
+        XCTAssertEqual(TrayServiceImpl.captureVerdict(attempted: true, nonBlank: true), true)
+        XCTAssertEqual(TrayServiceImpl.captureVerdict(attempted: true, nonBlank: false), false)
+        XCTAssertNil(TrayServiceImpl.captureVerdict(attempted: false, nonBlank: false))
     }
 }

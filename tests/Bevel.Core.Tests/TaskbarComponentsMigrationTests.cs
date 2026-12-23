@@ -1,6 +1,3 @@
-using System.Linq;
-using System.Threading.Tasks;
-using Bevel.Core;
 using Bevel.Core.Components;
 using Xunit;
 
@@ -12,6 +9,70 @@ namespace Bevel.Core.Tests;
 /// </summary>
 public class TaskbarComponentsMigrationTests
 {
+    [Fact]
+    public void V1_preserves_edits_since_seed_and_matches_stacks_by_folder_before_projecting_legacy_fields()
+    {
+        var s = new BevelSettings { TaskbarStacks = ["/a", "/b"] };
+        s.TaskbarComponents = TaskbarComponentsMigration.BuildDefaultList(s);
+        s.TaskbarComponentsVersion = 1;
+        var b = s.TaskbarComponents.Single(i => i.Settings.GetValueOrDefault("folder") == "/b");
+        b.Settings["style"] = "list";
+        s.TaskbarComponents = [new("keep", "org.example.future", new() { ["option"] = "v" }, true),
+            ..s.TaskbarComponents];
+        s.TaskbarStacks = ["/b", "/fresh"];
+        s.TaskbarShowClock = false;
+        s.TaskbarClockShowSeconds = true;
+        TaskbarLayout.Upgrade(s);
+        Assert.Equal("keep", s.TaskbarComponents[0].InstanceId);
+        Assert.Equal("v", s.TaskbarComponents[0].Settings["option"]);
+        var stacks = s.TaskbarComponents.Where(i => i.TypeId == TaskbarComponentTypes.Stack).ToArray();
+        Assert.Equal(b.InstanceId, stacks[0].InstanceId);
+        Assert.Equal("list", stacks[0].Settings["style"]);
+        Assert.Equal(["/b", "/fresh"], TaskbarLayout.Folders(s));
+        var clock = s.TaskbarComponents.Single(i => i.TypeId == TaskbarComponentTypes.Clock);
+        Assert.False(clock.Visible);
+        Assert.Equal("true", clock.Settings["showSeconds"]);
+        var ids = s.TaskbarComponents.Select(i => i.InstanceId).ToArray();
+        TaskbarLayout.Upgrade(s);
+        Assert.Equal(ids, s.TaskbarComponents.Select(i => i.InstanceId));
+    }
+
+    [Fact]
+    public async Task Old_peer_stack_delta_survives_reload_and_rejects_an_older_whole_layout()
+    {
+        string dir = Directory.CreateTempSubdirectory("bevel-config").FullName;
+        try
+        {
+            using var store = new SettingsService(dir);
+            await store.LoadAsync();
+            var before = store.SnapshotJson();
+            var after = store.Current.Clone();
+            TaskbarLayout.SetStacks(after, ["/override"]);
+            string patch = SettingsService.ComputeMergePatch(before,
+                SettingsService.SerializeBlob(after, new Dictionary<string, ThemeOverrides>()));
+            await store.ApplyPatchJsonAsync("""{"taskbarStacks":["/old-peer"]}""");
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyPatchJsonAsync(patch));
+            using var reload = new SettingsService(dir);
+            await reload.LoadAsync();
+            Assert.Equal(["/old-peer"], TaskbarLayout.Folders(reload.Current));
+            Assert.Equal(reload.Current.TaskbarStacks, TaskbarLayout.Folders(reload.Current));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Corrupt_or_future_layouts_keep_a_working_fallback()
+    {
+        var view = SettingsService.ProjectBlob("""{"taskbarComponentsVersion":2,"taskbarComponents":[null]}""").Settings;
+        Assert.Contains(TaskbarLayout.Visible(view), i => i.TypeId == TaskbarComponentTypes.Clock);
+        view.TaskbarComponentsVersion = 42;
+        view.TaskbarComponents = [new("unrecognized", "future.slot", new(), true)];
+        TaskbarLayout.Upgrade(view);
+        Assert.Equal(42, view.TaskbarComponentsVersion);
+        Assert.Equal("unrecognized", Assert.Single(view.TaskbarComponents).InstanceId);
+        Assert.Contains(TaskbarLayout.Visible(view), i => i.TypeId == TaskbarComponentTypes.Clock);
+    }
+
     [Fact]
     public void Default_settings_produce_the_Win2000_arrangement_in_order()
     {
@@ -47,7 +108,7 @@ public class TaskbarComponentsMigrationTests
     public void ShowClock_false_hides_the_clock_instead_of_removing_it()
     {
         var list = TaskbarComponentsMigration.BuildDefaultList(new BevelSettings { TaskbarShowClock = false });
-        var clock = Assert.Single(list.Where(i => i.TypeId == TaskbarComponentTypes.Clock));
+        var clock = Assert.Single(list, i => i.TypeId == TaskbarComponentTypes.Clock);
         Assert.False(clock.Visible);
     }
 
@@ -81,7 +142,7 @@ public class TaskbarComponentsMigrationTests
     public void The_window_strip_is_the_only_greedy_participant_by_construction()
     {
         var list = TaskbarComponentsMigration.BuildDefaultList(new BevelSettings());
-        Assert.Single(list.Where(i => i.TypeId == TaskbarComponentTypes.WindowStrip));
+        Assert.Single(list, i => i.TypeId == TaskbarComponentTypes.WindowStrip);
         Assert.DoesNotContain(TaskbarComponentTypes.Spacer, list.Select(i => i.TypeId));
     }
 
@@ -156,7 +217,7 @@ public class TaskbarComponentsMigrationTests
             await second.LoadAsync();
             var list = second.Current.TaskbarComponents;
 
-            Assert.Equal(1, second.Current.TaskbarComponentsVersion);
+            Assert.Equal(TaskbarLayout.Version, second.Current.TaskbarComponentsVersion);
             Assert.Equal(2, list.Count(i => i.TypeId == TaskbarComponentTypes.Stack));
             Assert.False(list.Single(i => i.TypeId == TaskbarComponentTypes.Clock).Visible);
         }
@@ -226,7 +287,7 @@ public class TaskbarComponentsMigrationTests
 
             // Corruption degrades to "not migrated" and BuildDefaultList re-runs — the bar recovers
             // with the Win2000 arrangement rather than coming back permanently empty.
-            Assert.Equal(1, service.Current.TaskbarComponentsVersion);
+            Assert.Equal(TaskbarLayout.Version, service.Current.TaskbarComponentsVersion);
             Assert.NotEmpty(service.Current.TaskbarComponents);
             Assert.Contains(TaskbarComponentTypes.Start, service.Current.TaskbarComponents.Select(i => i.TypeId));
         }
