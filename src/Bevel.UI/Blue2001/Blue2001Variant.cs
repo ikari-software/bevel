@@ -30,11 +30,6 @@ internal readonly record struct ColorXform(double HueShift, double SatMul, doubl
     /// (blue 220 + 46 = violet), so it is meaningless for a surface that does not start blue.</summary>
     public const double ReferenceHue = 225.0;
 
-    /// <summary>When set, light control surfaces (<see cref="Surface.Control"/>) keep their lightness instead of
-    /// taking <see cref="LightMul"/>: Purple's 0.6 compresses DEEP chrome, and on a near-white well it would
-    /// paint a dark purple slab.</summary>
-    public bool KeepControlLight { get; init; }
-
     /// <summary>Progress-bar fill hue override (degrees). Null = the reference Luna green in every colourway.
     /// Re-hues the fill's own stops and boosts saturation (<see cref="ProgressSatMul"/>), keeping their lightness
     /// ramp, so the glossy sheen survives.</summary>
@@ -54,14 +49,15 @@ internal readonly record struct ColorXform(double HueShift, double SatMul, doubl
     /// <summary>Re-tints a beige control surface (progress well, group frame, tab faces) toward the colourway.
     /// The beige sits at ~49 degrees, so rotating it by the chrome's <see cref="HueShift"/> lands Purple on GREEN
     /// (49 + 46 = 95). Anchor the hue to the blue family first, then rotate: blue-family hue + shift is the
-    /// colourway's own hue, at the surface's own (low) saturation.</summary>
+    /// colourway's own hue, at the surface's own (low) saturation. Lightness is left alone: <see cref="LightMul"/>
+    /// is tuned for DEEP chrome, and on these light surfaces it painted Black's tabs as dark as its title bar
+    /// under black text, and washed Silver's to white.</summary>
     public Color ApplyControl(Color c)
     {
         if (this == Identity) return c;
         var (_, s, l) = ToHsl(c);
         var h = (ReferenceHue + HueShift) % 360.0; if (h < 0) h += 360.0;
         s = Math.Clamp(s * SatMul, 0, 1);
-        if (!KeepControlLight) l = Math.Clamp(l * LightMul + LightShift, 0, 1);
         return FromHsl(h, s, l, c.A);
     }
 }
@@ -113,7 +109,7 @@ public static class Blue2001VariantService
         // BandContrast re-expands the taskbar/caption gradient the LightMul:0.6 compression flattens —
         // violet lightness steps read weakly, so the bands need a punchier light→dark spread than blue.
         Blue2001ColorVariant.Purple => new ColorXform(HueShift: 46, SatMul: 1.18, LightMul: 0.6, LightShift: -0.02) {
-            BandContrast = 2.2, KeepControlLight = true,
+            BandContrast = 2.2,
             // Orange blocks (violet's complement) on a warm cream well. The lavender tint the other control
             // surfaces take would turn orange muddy, so the well is pinned warm. Hue 30 / sat x1.5: at the
             // green's own saturation the same ramp reads as tan.

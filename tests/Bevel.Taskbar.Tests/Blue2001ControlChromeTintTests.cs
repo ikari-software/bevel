@@ -110,6 +110,45 @@ public class Blue2001ControlChromeTintTests
         }
     }
 
+    /// <summary>The chrome's darkening once reached the tabs: Black drew black header text on a near-black,
+    /// title-bar-like face. Every colourway keeps the tabs light enough for the theme's dark text.</summary>
+    [AvaloniaTheory]
+    [InlineData("Blue")]
+    [InlineData("Silver")]
+    [InlineData("Black")]
+    [InlineData("Purple")]
+    public void Tab_header_text_is_readable_and_the_selected_tab_stands_out(string variant)
+    {
+        static double Lum(Color c)
+        {
+            static double Lin(byte v) { var x = v / 255.0; return x <= 0.04045 ? x / 12.92 : Math.Pow((x + 0.055) / 1.055, 2.4); }
+            return 0.2126 * Lin(c.R) + 0.7152 * Lin(c.G) + 0.0722 * Lin(c.B);
+        }
+        static double Contrast(Color a, Color b)
+        {
+            double x = Lum(a), y = Lum(b);
+            return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05);
+        }
+        try
+        {
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
+            Blue2001VariantService.Apply(variant, "Hybrid");
+            var text = Assert.IsAssignableFrom<ISolidColorBrush>(Application.Current!.FindResource("Bevel.Brush.WindowText")).Color;
+            var face = Solid("Blue2001.Brush.TabFace");
+            var selected = Assert.IsType<LinearGradientBrush>(Application.Current!.Resources["Blue2001.Brush.TabFaceSelected"])
+                .GradientStops.Select(g => g.Color).ToList();
+
+            foreach (var c in selected.Append(face))
+                Assert.True(Contrast(text, c) >= 7, $"{variant}: text on {c} is {Contrast(text, c):F1}:1");
+            Assert.True(Lum(selected[0]) > Lum(face) + 0.1, $"{variant}: selected {selected[0]} vs {face}");
+        }
+        finally
+        {
+            Blue2001VariantService.Clear();
+            Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999);
+        }
+    }
+
     [AvaloniaFact]
     public void Render_purple_progress_bar_for_eyeballing()
     {
