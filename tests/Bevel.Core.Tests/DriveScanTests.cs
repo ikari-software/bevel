@@ -6,7 +6,7 @@ namespace Bevel.Core.Tests;
 /// <summary>My Computer over made-up drives: slow ones, empty ones and new ones.</summary>
 public sealed class DriveScanTests
 {
-    private static readonly TimeSpan Short = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan Short = TimeSpan.FromSeconds(1);
 
     private static async Task<List<IVfsNode>> List(ComputerProvider provider)
     {

@@ -43,15 +43,24 @@ internal static class WindowsTaskbarNative
         // Leaving the always-on-top band puts a window above all ordinary ones, the full-screen app
         // included, so it has to go behind the app by name.
         if (cover != IntPtr.Zero && IsWindow(cover)) SetWindowPos(hwnd, cover, 0, 0, 0, 0, keep);
-        else SetWindowPos(hwnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, keep);
+        else
+        {
+            SetWindowPos(hwnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, keep);
+            if (!onTop || IsOnTop(hwnd)) return;
+            // Windows now and then ignores the request and still reports success. Leaving the band first
+            // makes the next request a real change.
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, keep);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, keep);
+        }
     }
 
     /// <summary>Windows sometimes ignores a request to be on top, without an error. Asks again when it did.</summary>
     internal static void KeepOnTop(IntPtr hwnd)
     {
-        const long topmost = 0x8;
-        if (hwnd != IntPtr.Zero && (GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64() & topmost) == 0) SetOrder(hwnd, true, IntPtr.Zero);
+        if (hwnd != IntPtr.Zero && !IsOnTop(hwnd)) SetOrder(hwnd, true, IntPtr.Zero);
     }
+
+    private static bool IsOnTop(IntPtr hwnd) => (GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64() & 0x8 /* WS_EX_TOPMOST */) != 0;
 
     public static IntPtr HandleOf(Window window) => OperatingSystem.IsWindows() ? HwndOf(window) : IntPtr.Zero;
 

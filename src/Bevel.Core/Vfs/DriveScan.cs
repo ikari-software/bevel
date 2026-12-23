@@ -49,11 +49,11 @@ internal sealed class DriveScan(
         // A look that hangs is never doubled: threads would pile up behind a dead share.
         if (_looks.TryGetValue(drive.Mount, out var last) && (!last.Now.IsCompleted || !again)) return last;
         var before = last?.Now.Result;
-        return _looks[drive.Mount] = new Look(Task.Run(() =>
+        return _looks[drive.Mount] = new Look(Task.Factory.StartNew(() =>
         {
             try { return look(drive); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
-        }), before);
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default), before);
     }
 
     // ── The real drives ───────────────────────────────────────────────────────

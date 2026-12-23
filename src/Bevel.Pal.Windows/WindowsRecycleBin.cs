@@ -115,12 +115,23 @@ public sealed class WindowsRecycleBin : ITrashStore
         // shell may need longer to add up the size of a huge folder.
         var worker = new Thread(() =>
         {
-            try { done.SetResult(Recycle(path)); }
+            try { done.SetResult(RecycleWithRetry(path)); }
             catch (Exception e) { done.SetException(e); }
         }) { IsBackground = true, Name = "Bevel.Recycle" };
         worker.SetApartmentState(ApartmentState.STA);
         worker.Start();
         return done.Task;
+    }
+
+    /// <summary>A virus scanner or the search index often holds a new file open for a moment.</summary>
+    [SupportedOSPlatform("windows")]
+    private TrashedItem RecycleWithRetry(string path)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            try { return Recycle(path); }
+            catch (IOException e) when (attempt < 4 && e.InnerException is COMException) { Thread.Sleep(150 * attempt); }
+        }
     }
 
     [SupportedOSPlatform("windows")]
@@ -156,7 +167,7 @@ public sealed class WindowsRecycleBin : ITrashStore
                 "To delete it permanently, press Shift+Delete.");
         if (File.Exists(path) || Directory.Exists(path))
             throw new IOException($"'{name}' couldn't be moved to the Recycle Bin. It may be open in another program, " +
-                "or you may not have permission to delete it.");
+                "or you may not have permission to delete it.", new COMException($"The shell answered 0x{sink.Result:X8}.", sink.Result));
 
         if (sink.Recycled is { } native && Path.GetPathRoot(native) is { } drive && Read(drive, Path.GetFileName(native)) is { } added)
             return added;
@@ -183,6 +194,9 @@ internal sealed class RecycleSink : IFileOperationProgressSink
     public bool Refused { get; private set; }
     public string? Recycled { get; private set; }
 
+    /// <summary>What the shell said about the last item.</summary>
+    public int Result { get; private set; }
+
     public int PreDeleteItem(uint flags, IntPtr item)
     {
         if ((flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0) return S_OK;
@@ -192,6 +206,7 @@ internal sealed class RecycleSink : IFileOperationProgressSink
 
     public int PostDeleteItem(uint flags, IntPtr item, int result, IntPtr created)
     {
+        Result = result;
         if (result < 0 || created == IntPtr.Zero || SHGetIDListFromObject(created, out var pidl) < 0) return S_OK;
         try
         {

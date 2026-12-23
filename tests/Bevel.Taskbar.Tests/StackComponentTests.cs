@@ -1081,6 +1081,8 @@ public class StackComponentTests : IDisposable
             // A paint now snapshots the CURRENT assignment (slot 11) and then parks on the gate.
             component.RequestRepaint();
             Pump(() => false, iterations: 20);
+            // A second first paint may have been announced just before the gate closed. Nothing can pass it now.
+            lock (announced) announced.Clear();
 
             // The newer assignment lands while that publish is parked — same geometry so the size
             // check cannot be what refuses it, different slot so a frame published against the

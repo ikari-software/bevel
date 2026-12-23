@@ -24,9 +24,9 @@ public sealed class ContextMenuBuilderTests
     {
         var menu = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"), new ContextMenuActions());
 
-        Assert.Equal(KeyGesture.Parse("Ctrl+X"), Item(menu, "Cu_t").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+C"), Item(menu, "_Copy").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Delete"), Item(menu, "_Delete").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+X")), Item(menu, "Cu_t").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+C")), Item(menu, "_Copy").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Delete")), Item(menu, "_Delete").InputGesture);
         Assert.Equal(KeyGesture.Parse("F2"), Item(menu, "R_name").InputGesture);
         Assert.Equal(KeyGesture.Parse("Alt+Enter"), Item(menu, "Propertie_s").InputGesture);
         Assert.Null(Item(menu, "Create _Shortcut").InputGesture); // no accelerator in Win2000
@@ -38,8 +38,8 @@ public sealed class ContextMenuBuilderTests
         var menu = ContextMenuBuilder.BuildFolderBackgroundMenu(new ContextMenuActions());
 
         Assert.Equal(KeyGesture.Parse("F5"), Item(menu, "_Refresh").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+V"), Item(menu, "_Paste").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+Z"), Item(menu, "_Undo").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+V")), Item(menu, "_Paste").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+Z")), Item(menu, "_Undo").InputGesture);
     }
 
     // ── Open With / Reveal (bevel-wxt) ─────────────────────────────────

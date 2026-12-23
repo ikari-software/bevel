@@ -388,7 +388,7 @@ public class PinnedAppsTests
                 RoutedEvent = InputElement.KeyDownEvent });
             Assert.Equal("1", Button("com.b").SlotNumber);
             Assert.Equal("3", Button("com.a").SlotNumber);
-            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.Right, KeyModifiers = KeyModifiers.Control,
+            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.Right, KeyModifiers = TaskbarShortcuts.Move.Keys,
                 RoutedEvent = InputElement.KeyDownEvent });
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(["com.c", "com.b", "com.a"], vm.PinnedApps);
