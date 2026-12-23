@@ -31,7 +31,7 @@ public sealed partial class WindowPicker : StackPanel
     private readonly Button _arrange = new() { Content = "Arrange" };
     private readonly TextBlock _result = new() { FontSize = 11 };
     private readonly Dictionary<TaskItemViewModel, long> _chosen = new();
-    private static readonly SemaphoreSlim CaptureSlots = new(2);
+    private readonly SemaphoreSlim _captureSlots = new(2);   // its own: a capture stuck in another picker must not block this one
     private CancellationTokenSource? _lifetime;
     private TaskbarViewModel? _view;
     private TaskGroupViewModel? _group;
@@ -336,7 +336,7 @@ public sealed partial class WindowPicker : StackPanel
         Bitmap? frame = null;
         try
         {
-            await CaptureSlots.WaitAsync(token);
+            await _captureSlots.WaitAsync(token);
             try
             {
                 // A just-released slot can win its race with cancellation of a queued waiter.
@@ -352,7 +352,7 @@ public sealed partial class WindowPicker : StackPanel
                 row.Preview = frame;
                 frame = null;
             }
-            finally { CaptureSlots.Release(); }
+            finally { _captureSlots.Release(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception e) { TaskbarLog.Swallowed("Picker preview", e); }
