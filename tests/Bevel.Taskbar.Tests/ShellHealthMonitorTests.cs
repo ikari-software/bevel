@@ -122,11 +122,28 @@ public sealed class ShellHealthMonitorTests
     public void Stale_ready_heartbeat_is_communication_restart()
     {
         var m = Mon();
-        var v = m.Observe(ShellRole.Taskbar, true,
-            Hb(ShellRole.Taskbar, "1|ok|1", HeartbeatStatus.Ready, stale: true));
+        var stale = Hb(ShellRole.Taskbar, "1|ok|1", HeartbeatStatus.Ready, stale: true);
+        for (var i = 1; i < 5; i++)
+            Assert.Equal(HealthAction.Continue, m.Observe(ShellRole.Taskbar, true, stale).Action);
+        var v = m.Observe(ShellRole.Taskbar, true, stale);
         Assert.Equal(HealthAction.Restart, v.Action);
         Assert.Equal(HealthFault.Communication, v.Fault);
         Assert.Equal(ShellRole.Taskbar, v.Target);
+    }
+
+    /// <summary>After sleep every heartbeat is old for the seconds its owner needs to write again.</summary>
+    [Fact]
+    public void Waking_from_sleep_again_and_again_restarts_nothing()
+    {
+        var m = Mon();
+        for (var wake = 0; wake < 5; wake++)
+        {
+            for (var i = 0; i < 3; i++)
+                Assert.Equal(HealthAction.Continue, m.Observe(ShellRole.Core, true,
+                    Hb(ShellRole.Core, "1|ok|1", HeartbeatStatus.Ready, stale: true)).Action);
+            Assert.Equal(HealthAction.Continue, m.Observe(ShellRole.Core, true,
+                Hb(ShellRole.Core, "1|ok|1", HeartbeatStatus.Ready)).Action);
+        }
     }
 
     [Fact]

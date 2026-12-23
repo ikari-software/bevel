@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Media.Imaging;
+using System.Reflection;
 
 namespace Bevel.TestSupport;
 
@@ -13,14 +14,12 @@ namespace Bevel.TestSupport;
 /// chrome. Bevel's whole premise is the classic design at modern quality, not a pixel-accurate
 /// reproduction of a 2001 CRT, and the screenshots have to make that argument rather than undermine it.
 ///
-/// Avalonia headless has no scaling knob (AvaloniaHeadlessPlatformOptions exposes only
-/// UseHeadlessDrawing and FrameBufferFormat), so this goes through RenderTargetBitmap, whose DPI
-/// argument scales the render. That is a genuine re-rasterisation and not an upscale: glyph stems come
-/// out hinted and clean, and the output carries FEWER unique colours than a Lanczos upscale of the 1x
-/// (2260 vs 6821 when measured) because real rendering makes clean edges where interpolation invents
-/// intermediate values.
+/// The window itself is drawn at 2x, by the same compositor that draws it on screen. Avalonia headless has no
+/// public scaling knob, so <see cref="SetScale"/> sets the scale of its window. Drawing through a
+/// RenderTargetBitmap instead misplaces clipped and animated content above 1x: buttons and task icons came
+/// out blank or magnified (bevel-xwex).
 ///
-/// The logical size comes from a 1x capture rather than from Bounds/ClientSize, so the result is
+/// The logical size comes from a 1x capture, so the result is
 /// exactly 2x what the page used to ship. index.html keeps declaring the LOGICAL size: the browser
 /// lays out to the attributes and spends the extra pixels on HiDPI displays.
 /// </summary>
@@ -31,24 +30,28 @@ public static class SiteShot
 
     /// <summary>
     /// Renders <paramref name="window"/> at <paramref name="scale"/> (default <see cref="Scale"/>) and
-    /// writes a PNG.
-    ///
-    /// A window whose content forces an intermediate composition layer — a TabControl's presenter, for
-    /// instance — renders WRONG above 1x here: Avalonia allocates that layer at the bitmap's device size
-    /// and then blits it into logical space, so the chrome comes out at 1x while the content is magnified
-    /// and clipped. Nine of the ten landing-page shots are unaffected; the one that isn't passes scale: 1
-    /// rather than have product code bent around a screenshot.
+    /// writes a PNG. Returns the logical size.
     /// </summary>
     public static PixelSize Save(Window window, string path, double scale = Scale)
     {
-        var logical = WaitForStableFrame(window, path);
+        var logical = WaitForStableFrame(window, path).PixelSize;
 
-        using var bitmap = new RenderTargetBitmap(
-            new PixelSize((int)(logical.Width * scale), (int)(logical.Height * scale)),
-            new Vector(96 * scale, 96 * scale));
-        bitmap.Render(window);
-        bitmap.Save(path);
+        SetScale(window, scale);
+        try
+        {
+            WaitForStableFrame(window, path, new PixelSize((int)(logical.Width * scale), (int)(logical.Height * scale))).Save(path);
+        }
+        finally { SetScale(window, 1); }
         return logical;
+    }
+
+    private static void SetScale(Window window, double scale)
+    {
+        var impl = window.PlatformImpl!;
+        var field = impl.GetType().GetField("<RenderScaling>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Avalonia's headless window changed: SiteShot can no longer set its scale");
+        field.SetValue(impl, scale);
+        (impl.GetType().GetProperty("ScalingChanged")?.GetValue(impl) as Action<double>)?.Invoke(scale);
     }
 
     /// <summary>
@@ -114,9 +117,9 @@ public static class SiteShot
     /// still saved at the last size seen (the shot is then reported by the site's drift check, not lost), and
     /// only a window that never rendered at all throws.
     /// </summary>
-    private static PixelSize WaitForStableFrame(Window window, string path)
+    private static WriteableBitmap WaitForStableFrame(Window window, string path, PixelSize? size = null)
     {
-        var settled = TryCaptureSettled(window, ready: null, TimeSpan.FromSeconds(5), out var last);
-        return (settled ?? last)?.PixelSize ?? throw new InvalidOperationException($"nothing rendered for {path}");
+        var settled = TryCaptureSettled(window, size is null ? null : f => f.PixelSize == size, TimeSpan.FromSeconds(5), out var last);
+        return settled ?? last ?? throw new InvalidOperationException($"nothing rendered for {path}");
     }
 }

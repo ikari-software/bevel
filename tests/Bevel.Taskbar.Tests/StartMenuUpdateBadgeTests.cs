@@ -37,6 +37,19 @@ public class StartMenuUpdateBadgeTests
     }
 
     [AvaloniaFact]
+    public async Task An_update_that_needs_an_administrator_says_so()
+    {
+        var menu = new StartMenu(
+            queryUpdate: () => Task.FromResult((true, (string?)"9.9.9", true)),
+            updateNeedsAdministrator: () => true);
+
+        await menu.RefreshUpdateBadgeAsync();
+
+        Assert.Equal("Restart to _update (v9.9.9, needs administrator)", menu.ClassicRestartLabel);
+        Assert.Equal("Restart to update (v9.9.9, needs administrator)", menu.Blue2001RestartLabel);
+    }
+
+    [AvaloniaFact]
     public async Task No_update_keeps_the_plain_restart_labels()
     {
         var menu = new StartMenu(

@@ -6,27 +6,38 @@ namespace Bevel.Taskbar;
 internal enum ToolbarTargetKind { Directory, Document, Web }
 
 /// <summary>Address entries are locations. Never interpret command lines, environment expansions,
-/// custom URI schemes or shell shortcuts. Quick Launch applications use installed catalog IDs.</summary>
+/// custom URI schemes or shell shortcuts. Quick Launch applications use installed catalog IDs.
+/// A row the user clicks in a folder listing is different: that opens whatever the file is.</summary>
 internal sealed record ToolbarTarget(ToolbarTargetKind Kind, string Value)
 {
     internal static bool Document(string path) => Path.GetExtension(path).ToLowerInvariant() is
         ".pdf" or ".txt" or ".md" or ".rtf" or ".csv" or ".odt" or ".ods" or ".docx" or ".xlsx" or ".pptx" or
         ".png" or ".jpg" or ".jpeg" or ".tiff" or ".webp" or ".gif" or ".wav" or ".mp3" or ".mp4" or ".mov";
 
-    internal static async Task<ToolbarTarget?> ResolveAsync(string? input, CancellationToken ct = default)
+    internal static Task<ToolbarTarget?> ResolveAsync(string? input, CancellationToken ct = default)
     {
         string value = input?.Trim() ?? "";
-        if (ToolbarEditor.WebAddress(value) is { } web) return new(ToolbarTargetKind.Web, web.AbsoluteUri);
+        if (ToolbarEditor.WebAddress(value) is { } web)
+            return Task.FromResult<ToolbarTarget?>(new(ToolbarTargetKind.Web, web.AbsoluteUri));
         if (value == "~" || value.StartsWith("~/", StringComparison.Ordinal))
             value = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + value[1..];
-        if (!ToolbarEditor.LocalPath(value)) return null;
+        return ToolbarEditor.LocalPath(value) ? ProbeAsync(value, Document, ct) : Task.FromResult<ToolbarTarget?>(null);
+    }
+
+    /// <summary>Resolves a path that <see cref="ListAsync"/> listed. Shortcuts, programs and network folders
+    /// are fine here, because the user picked the folder and clicked the row.</summary>
+    internal static Task<ToolbarTarget?> ResolveListedAsync(string path, CancellationToken ct = default) =>
+        ToolbarEditor.FolderPath(path) ? ProbeAsync(path, _ => true, ct) : Task.FromResult<ToolbarTarget?>(null);
+
+    private static async Task<ToolbarTarget?> ProbeAsync(string value, Func<string, bool> allowed, CancellationToken ct)
+    {
         try
         {
             return await Task.Run<ToolbarTarget?>(() =>
             {
                 string path = Path.GetFullPath(value);
                 if (Directory.Exists(path)) return new(ToolbarTargetKind.Directory, path);
-                if (!Document(path) || !File.Exists(path) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
+                if (!allowed(path) || !File.Exists(path) || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
                     return null;
                 return new(ToolbarTargetKind.Document, path);
             }, ct).WaitAsync(TimeSpan.FromSeconds(2), ct);
@@ -46,7 +57,7 @@ internal sealed record ToolbarTarget(ToolbarTargetKind Kind, string Value)
             {
                 var handlers = await files.GetHandlersAsync(Value, ct);
                 return handlers.Where(h => !string.IsNullOrWhiteSpace(h.AppName) &&
-                        !h.AppName.Any(char.IsControl) && ToolbarEditor.LocalPath(h.AppPath))
+                        !h.AppName.Any(char.IsControl) && (h.BundleId != null || ToolbarEditor.LocalPath(h.AppPath)))
                     .DistinctBy(h => h.AppPath).OrderByDescending(h => h.IsDefault).Take(24).ToArray();
             }, ct).WaitAsync(TimeSpan.FromSeconds(3), ct);
         }
@@ -70,12 +81,17 @@ internal sealed record ToolbarTarget(ToolbarTargetKind Kind, string Value)
         catch (Exception ex) { TaskbarLog.Swallowed("Open document with selected application", ex); return false; }
     }
 
-    internal static async Task<(string Path, bool Folder)[]?> ListAsync(string directory, CancellationToken ct)
+    internal const int RowLimit = 100;
+    private const int ScanLimit = 5000;
+
+    /// <summary>The folder's visible items, folders first. <c>More</c> is set when some are left out. Null when
+    /// the folder cannot be read.</summary>
+    internal static async Task<((string Path, bool Folder)[] Items, bool More)?> ListAsync(string directory, CancellationToken ct)
     {
-        if (!ToolbarEditor.LocalPath(directory)) return null;
+        if (!ToolbarEditor.FolderPath(directory)) return null;
         try
         {
-            return await Task.Run(() =>
+            return await Task.Run<((string, bool)[], bool)?>(() =>
             {
                 var entries = new List<(string Path, bool Folder)>();
                 var options = new EnumerationOptions
@@ -83,13 +99,14 @@ internal sealed record ToolbarTarget(ToolbarTargetKind Kind, string Value)
                     IgnoreInaccessible = false, RecurseSubdirectories = false,
                     AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint
                 };
-                foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos("*", options).Take(256))
+                foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos("*", options).Take(ScanLimit + 1))
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (entry is DirectoryInfo || Document(entry.Name)) entries.Add((entry.FullName, entry is DirectoryInfo));
+                    entries.Add((entry.FullName, entry is DirectoryInfo));
                 }
-                return entries.OrderByDescending(e => e.Folder).ThenBy(e => e.Path, StringComparer.CurrentCultureIgnoreCase)
-                    .Take(40).ToArray();
+                var rows = entries.OrderByDescending(e => e.Folder).ThenBy(e => e.Path, StringComparer.CurrentCultureIgnoreCase)
+                    .Take(RowLimit).ToArray();
+                return (rows, entries.Count > rows.Length);
             }, ct).WaitAsync(TimeSpan.FromSeconds(3), ct);
         }
         catch (Exception ex) when (ex is IOException or ArgumentException or NotSupportedException or

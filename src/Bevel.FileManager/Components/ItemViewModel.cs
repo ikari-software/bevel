@@ -97,14 +97,7 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     public string TypeDescription => _node.TypeDescription;
     public IconKey IconKey => _node.IconKey;
 
-    public string SizeDisplay => Size switch
-    {
-        null => "",
-        < 1024 => $"{Size} B",
-        < 1024 * 1024 => $"{Size / 1024.0:0} KB",
-        < 1024 * 1024 * 1024 => $"{Size / (1024.0 * 1024):0} MB",
-        _ => $"{Size / (1024.0 * 1024 * 1024):0} GB",
-    };
+    public string SizeDisplay => Size is { } size ? FileSize.Format(size) : "";
 
     public string ModifiedDisplay => Modified?.ToLocalTime().ToString("g") ?? "";
 

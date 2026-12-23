@@ -19,19 +19,17 @@ public class WindowsFullscreenWatcherTests
             ShowWindow(bar, 4);   // Windows sometimes ignores the always-on-top request of a hidden window
             ShowWindow(app, 4);
             SetWindowPos(app, IntPtr.Zero, 0, 0, 0, 0, 0x13);   // top of the ordinary windows, not activated
-            WindowsTaskbarNative.SetOrder(bar, true, IntPtr.Zero);
-            Assert.True(IsAbove(bar, app));
+            AssertComesOnTop(bar, app);
 
             var cover = WindowsFullscreenWatcher.FindCover(bar);
             if (cover != app) return;   // someone is using a real full-screen app on this desktop
 
             WindowsTaskbarNative.SetOrder(bar, true, cover);
-            Assert.True(IsAbove(app, bar));
+            Assert.True(IsAbove(app, bar), "behind: " + State(bar, app));
 
             SetWindowPos(app, IntPtr.Zero, 50, 50, 300, 200, 0x14);   // leaves full screen
             Assert.Equal(IntPtr.Zero, WindowsFullscreenWatcher.FindCover(bar));
-            WindowsTaskbarNative.SetOrder(bar, true, IntPtr.Zero);
-            Assert.True(IsAbove(bar, app));
+            AssertComesOnTop(bar, app);
         }
         finally { DestroyWindow(app); DestroyWindow(bar); }
     }
@@ -44,12 +42,37 @@ public class WindowsFullscreenWatcherTests
         return hwnd;
     }
 
+    /// <summary>Asks more than once, as the taskbar does: a busy Windows can ignore the request.</summary>
+    private static void AssertComesOnTop(IntPtr bar, IntPtr app)
+    {
+        WindowsTaskbarNative.SetOrder(bar, true, IntPtr.Zero);
+        for (int i = 0; i < 20 && !IsAbove(bar, app); i++)
+        {
+            Thread.Sleep(50);
+            WindowsTaskbarNative.KeepOnTop(bar);
+        }
+        Assert.True(IsAbove(bar, app), State(bar, app));
+    }
+
+    private static string State(IntPtr bar, IntPtr app)
+    {
+        var order = new List<IntPtr>();
+        EnumWindows((hwnd, _) => { order.Add(hwnd); return true; }, IntPtr.Zero);
+        return $"bar at {order.IndexOf(bar)} ex={GetWindowLong(bar, -20):x} app at {order.IndexOf(app)} ex={GetWindowLong(app, -20):x} of {order.Count}";
+    }
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr hwnd, int index);
+
     private static bool IsAbove(IntPtr upper, IntPtr lower)
     {
-        for (var next = GetWindow(upper, 2); next != IntPtr.Zero; next = GetWindow(next, 2))
-            if (next == lower) return true;
-        return false;
+        // One snapshot, topmost first. Walking with GetWindow breaks off when any program closes a window meanwhile.
+        var order = new List<IntPtr>();
+        EnumWindows((hwnd, _) => { order.Add(hwnd); return true; }, IntPtr.Zero);
+        int at = order.IndexOf(upper);
+        return at >= 0 && at < order.IndexOf(lower);
     }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc visit, IntPtr param);
 
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode)]
     private static extern IntPtr CreateWindowEx(uint ex, string cls, string title, uint style, int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr module, IntPtr param);
@@ -57,6 +80,5 @@ public class WindowsFullscreenWatcherTests
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
-    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hwnd, uint command);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
 }

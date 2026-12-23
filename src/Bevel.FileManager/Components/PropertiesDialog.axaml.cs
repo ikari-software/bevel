@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
+using Bevel.FileManager.Navigation;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -29,9 +30,8 @@ namespace Bevel.FileManager.Components;
 /// agree, no per-item dates/attributes) rather than showing every item's full detail.
 /// </item>
 /// <item>
-/// Commit failures (permission denied, name collision, node raced away, ...) are swallowed:
-/// the dialog stays open rather than crashing, so the user can adjust and retry. There's no
-/// surfaced error message yet — a follow-up if that's needed.
+/// When a commit fails (permission denied, name collision, node raced away, ...) a message says why and
+/// the dialog stays open, so the user can adjust and retry.
 /// </item>
 /// </list>
 /// </remarks>
@@ -131,8 +131,7 @@ public partial class PropertiesDialog : BevelWindow
 
     protected override void OnClosed(EventArgs e)
     {
-        _cts.Cancel();
-        _cts.Dispose();
+        _cts.Cancel();   // not disposed: a drive may still be answering
         base.OnClosed(e);
     }
 
@@ -165,6 +164,12 @@ public partial class PropertiesDialog : BevelWindow
         TypeText.Text = node.TypeDescription;
         LocationText.Text = DescribeLocation(node.Path);
 
+        if (node.Kind == VfsNodeKind.Volume)
+        {
+            PopulateVolume(node);
+            return;
+        }
+
         var isFolder = IsFolderKind(node.Kind);
         ContainsRow.IsVisible = isFolder;
 
@@ -178,8 +183,8 @@ public partial class PropertiesDialog : BevelWindow
         else
         {
             var size = node.Size ?? 0;
-            SizeText.Text = FormatSizeWithBytes(size);
-            SizeOnDiskText.Text = FormatSizeWithBytes(RoundUpToCluster(size));
+            SizeText.Text = FileSize.WithBytes(size);
+            SizeOnDiskText.Text = FileSize.WithBytes(RoundUpToCluster(size));
         }
 
         CreatedText.Text = node.Created?.ToLocalTime().ToString("g") ?? "-";
@@ -192,11 +197,45 @@ public partial class PropertiesDialog : BevelWindow
         _initialName = node.DisplayName;
         _initialAttributes = node.Attributes;
 
-        NameBox.IsReadOnly = false;
-        ReadOnlyCheckBox.IsEnabled = true;
-        HiddenCheckBox.IsEnabled = true;
+        // My Computer and the like have no name to change, and renaming a file in the bin would cut it off from
+        // the record of where it came from.
+        var editable = node.Kind != VfsNodeKind.VirtualRoot && node.Path.Scheme != "trash";
+        NameBox.IsReadOnly = !editable;
+        ReadOnlyCheckBox.IsEnabled = editable;
+        HiddenCheckBox.IsEnabled = editable;
         ReadOnlyCheckBox.IsChecked = node.Attributes.HasFlag(VfsNodeAttributes.ReadOnly);
         HiddenCheckBox.IsChecked = node.Attributes.HasFlag(VfsNodeAttributes.Hidden);
+    }
+
+    /// <summary>A drive has room rather than contents, and nothing about it can be edited here.</summary>
+    private void PopulateVolume(IVfsNode node)
+    {
+        NameBox.IsReadOnly = true;
+        DatesAndAttributes.IsVisible = false;
+        ReadOnlyCheckBox.IsEnabled = false;
+        HiddenCheckBox.IsEnabled = false;
+        LocationLabel.Text = "File system:";
+        SizeLabel.Text = "Used space:";
+        SizeOnDiskLabel.Text = "Free space:";
+        ContainsLabel.Text = "Capacity:";
+
+        Show(node.Volume);
+        if (node.Volume is { TotalSize: 0 } unknown) ContainsScanTask = ReadAsync(unknown.MountPath);
+
+        void Show(VolumeInfo? drive)
+        {
+            var known = drive is { TotalSize: > 0 };
+            LocationText.Text = known && drive!.Format.Length > 0 ? drive.Format : "-";
+            SizeText.Text = known ? FileSize.WithBytes(drive!.TotalSize - drive.FreeSpace) : "-";
+            SizeOnDiskText.Text = known ? FileSize.WithBytes(drive!.FreeSpace) : "-";
+            ContainsText.Text = known ? FileSize.WithBytes(drive!.TotalSize) : "-";
+        }
+
+        // The Network list doesn't ask its drives, because one that is offline takes long to answer.
+        async Task ReadAsync(string mount)
+        {
+            if (await Task.Run(() => VolumeInfo.Read(mount)) is { } read && !_cts.IsCancellationRequested) Show(read);
+        }
     }
 
     private void PopulateMulti(IReadOnlyList<IVfsNode> items)
@@ -219,15 +258,17 @@ public partial class PropertiesDialog : BevelWindow
         // the combined size. Size-on-disk sums each individual file's size rounded up to a 4 KiB
         // cluster boundary (no per-volume cluster probe — see class remarks).
         var topFiles = items.Where(i => !IsFolderKind(i.Kind)).ToList();
-        var topFolders = items.Where(i => IsFolderKind(i.Kind)).ToList();
+        var topFolders = items.Where(i => IsFolderKind(i.Kind) && i.Volume is null).ToList();
 
-        var fileSize = topFiles.Where(i => i.Size.HasValue).Sum(i => i.Size!.Value);
-        var fileSizeOnDisk = topFiles.Sum(i => RoundUpToCluster(i.Size ?? 0));
+        // A drive counts with its used space.
+        var used = items.Sum(i => i.Volume is { } v ? v.TotalSize - v.FreeSpace : 0);
+        var fileSize = used + topFiles.Where(i => i.Size.HasValue).Sum(i => i.Size!.Value);
+        var fileSizeOnDisk = used + topFiles.Sum(i => RoundUpToCluster(i.Size ?? 0));
 
         if (topFolders.Count == 0)
         {
-            SizeText.Text = FormatSizeWithBytes(fileSize);
-            SizeOnDiskText.Text = FormatSizeWithBytes(fileSizeOnDisk);
+            SizeText.Text = FileSize.WithBytes(fileSize);
+            SizeOnDiskText.Text = FileSize.WithBytes(fileSizeOnDisk);
         }
         else
         {
@@ -286,9 +327,8 @@ public partial class PropertiesDialog : BevelWindow
 
     /// <summary>
     /// Commits the pending name/attribute changes for the single selected node via its parent
-    /// folder's <see cref="IVfsMutator"/>. Best-effort: any failure (permission denied, name
-    /// collision, node raced away, read-only folder, ...) is swallowed and reported as
-    /// <c>false</c> rather than thrown, so the caller can leave the dialog open.
+    /// folder's <see cref="IVfsMutator"/>. On a failure (permission denied, name collision, node raced
+    /// away, ...) says why and returns <c>false</c>, so the caller can leave the dialog open.
     /// </summary>
     private async Task<bool> CommitAsync()
     {
@@ -298,236 +338,145 @@ public partial class PropertiesDialog : BevelWindow
         OkButton.IsEnabled = false;
         CancelButton.IsEnabled = false;
         ApplyButton.IsEnabled = false;
+        CommitError = null;
 
         try
         {
             var parent = _currentPath.Parent;
-            var mutator = await _vfsRoot.GetProvider(parent).GetMutatorAsync(parent, _cts.Token);
-            if (mutator is null) return false; // read-only folder — nothing we can commit.
+            var mutator = await _vfsRoot.GetProvider(parent).GetMutatorAsync(parent, _cts.Token)
+                ?? throw new IOException("This item can't be changed.");
 
-            var newPath = _currentPath;
-            var newName = NameBox.Text ?? "";
-            if (newName.Length > 0 && !string.Equals(newName, _initialName, StringComparison.Ordinal))
+            // An untouched name is left alone, even one with spaces around it.
+            var newName = NameBox.Text == _initialName ? _initialName : NameBox.Text?.Trim() ?? "";
+            if (!string.Equals(newName, _initialName, StringComparison.Ordinal))
             {
-                await mutator.RenameAsync(_currentPath, newName, _cts.Token);
-                newPath = VfsPath.Combine(parent, newName);
+                var from = _currentPath;
+                await Task.Run(async () => await mutator.RenameAsync(from, newName, _cts.Token));
+                // Recorded at once: if the attributes fail below, a retry must look for the new name.
+                _currentPath = VfsPath.Combine(parent, newName);
+                _initialName = newName;
+                CommittedChange = true;
             }
+            NameBox.Text = _initialName;
 
             var newEditableAttrs = CurrentEditableAttributes();
             if (newEditableAttrs != (_initialAttributes & EditableAttributeMask))
             {
                 var mergedAttrs = (_initialAttributes & ~EditableAttributeMask) | newEditableAttrs;
-                await mutator.SetAttributesAsync(newPath, mergedAttrs, _cts.Token);
+                var path = _currentPath;
+                await Task.Run(async () => await mutator.SetAttributesAsync(path, mergedAttrs, _cts.Token));
                 _initialAttributes = mergedAttrs;
+                CommittedChange = true;
             }
-
-            _currentPath = newPath;
-            _initialName = newPath.FileName;
-            CommittedChange = true;
-            _dirty = false;
-            return true;
         }
-        catch
-        {
-            return false;
-        }
+        catch (OperationCanceledException) { return false; }   // closed meanwhile
+        catch (Exception e) { CommitError = e.Message; }
         finally
         {
             _committing = false;
             OkButton.IsEnabled = true;
             CancelButton.IsEnabled = true;
-            ApplyButton.IsEnabled = _dirty;
+            UpdateDirty();
         }
+
+        if (CommitError is null) return true;
+        if (IsVisible) await new MessageDialog("Properties", CommitError).ShowDialog(this);
+        return false;
     }
 
+    /// <summary>Why the last OK or Apply failed, as shown to the user; null when it worked.</summary>
+    internal string? CommitError { get; private set; }
+
     private static string DescribeLocation(VfsPath path)
-    {
-        var parent = path.ParentValue;
-        return string.IsNullOrEmpty(parent) ? path.Scheme : parent;
-    }
+        => FilerPaths.Full(FilerPaths.Parent(path) ?? path);
 
     // ── Folder size / contents scan ─────────────────────────────────────
 
+    /// <summary>What a walk through some folders added up to.</summary>
+    /// <param name="Truncated">The walk stopped at its limit, so the numbers are too low.</param>
+    /// <param name="Unread">Folders that couldn't be read, usually for lack of permission.</param>
+    private sealed record Totals(long Size, long SizeOnDisk, int Files, int Folders, bool Truncated, int Unread)
+    {
+        public string Note => Truncated ? " (partial — large folder)" : Unread > 0 ? " (partial — some folders can't be read)" : "";
+    }
+
     /// <summary>
-    /// Recursively walks <paramref name="root"/> to compute a total size and file/folder count,
+    /// Recursively walks <paramref name="roots"/> to compute a total size and file/folder count,
     /// depth- and node-capped (mirrors SearchService's approach) so a pathologically large tree
-    /// can't hang the dialog. Folders that fail to enumerate (permissions, races) are skipped
-    /// rather than aborting the whole walk. Runs off the constructor so the dialog paints
-    /// immediately with "Calculating..." and fills in the real numbers once done.
+    /// can't hang the dialog. Folders that fail to enumerate (permissions, races) are counted and
+    /// skipped rather than aborting the whole walk. Hidden and system files count; what a link to
+    /// another folder points at does not.
     /// </summary>
-    private async Task ScanFolderAsync(VfsPath root, CancellationToken ct)
+    private async Task<Totals> WalkAsync(IEnumerable<VfsPath> roots, CancellationToken ct)
     {
         const int MaxNodes = 50_000;
         const int MaxDepth = 32;
+        var options = new EnumerateOptions { IncludeHidden = true, IncludeSystem = true };
 
-        long size = 0;
-        long sizeOnDisk = 0;
-        var files = 0;
-        var folders = 0;
-        var visited = 0;
-        var truncated = false;
-
-        var stack = new Stack<(VfsPath Path, int Depth)>();
-        stack.Push((root, 0));
-
-        try
+        long size = 0, sizeOnDisk = 0;
+        int files = 0, folders = 0, unread = 0;
+        var stack = new Stack<(VfsPath Path, int Depth)>(roots.Select(r => (r, 0)));
+        while (stack.Count > 0)
         {
-            while (stack.Count > 0 && !truncated)
+            var (path, depth) = stack.Pop();
+            try
             {
-                ct.ThrowIfCancellationRequested();
-                var (path, depth) = stack.Pop();
-
-                List<IVfsNode> children;
-                try
+                await foreach (var child in _vfsRoot.EnumerateAsync(path, options, ct).ConfigureAwait(false))
                 {
-                    children = await CollectChildrenAsync(path, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    continue; // inaccessible / unsupported / raced-away folder — skip, keep walking.
-                }
-
-                foreach (var child in children)
-                {
-                    if (visited >= MaxNodes) { truncated = true; break; }
-                    visited++;
-
+                    if (files + folders >= MaxNodes) return new Totals(size, sizeOnDisk, files, folders, true, unread);
                     if (IsFolderKind(child.Kind))
                     {
                         folders++;
-                        if (depth < MaxDepth) stack.Push((child.Path, depth + 1));
+                        if (depth < MaxDepth && !FileOperations.FileOpHelpers.IsFolderLink(_vfsRoot, child.Path))
+                            stack.Push((child.Path, depth + 1));
                     }
                     else
                     {
                         files++;
                         var childSize = child.Size ?? 0;
                         size += childSize;
-                        sizeOnDisk += RoundUpToCluster(childSize); // per-file cluster rounding, not total
+                        sizeOnDisk += RoundUpToCluster(childSize);   // per file, not on the total
                     }
                 }
             }
+            catch (Exception e) when (e is not OperationCanceledException) { unread++; }
         }
-        catch (OperationCanceledException)
-        {
-            return; // Dialog closed — stop updating a window that's going away.
-        }
+        return new Totals(size, sizeOnDisk, files, folders, false, unread);
+    }
 
-        var suffix = truncated ? "+" : "";
+    /// <summary>Fills in a single folder's sheet once the walk is done; until then it says "Calculating...".</summary>
+    private async Task ScanFolderAsync(VfsPath root, CancellationToken ct)
+    {
+        Totals found;
+        try { found = await Task.Run(() => WalkAsync([root], ct), ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }   // the dialog was closed
 
+        var plus = found.Truncated ? "+" : "";
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            SizeText.Text = FormatSizeWithBytes(size) + (truncated ? " (partial — large folder)" : "");
-            SizeOnDiskText.Text = FormatSizeWithBytes(sizeOnDisk) + (truncated ? " (partial)" : "");
-            ContainsText.Text = $"{files}{suffix} Files, {folders}{suffix} Folders";
+            SizeText.Text = FileSize.WithBytes(found.Size) + found.Note;
+            SizeOnDiskText.Text = FileSize.WithBytes(found.SizeOnDisk) + (found.Note.Length > 0 ? " (partial)" : "");
+            ContainsText.Text = $"{found.Files}{plus} Files, {found.Folders}{plus} Folders";
         });
     }
 
-    /// <summary>
-    /// Recurses the folders within a multi-selection (same capped, skip-on-error walk as
-    /// <see cref="ScanFolderAsync"/>) and adds their file sizes — raw and per-file cluster-rounded
-    /// — on top of the already-summed top-level file sizes from the selection.
-    /// </summary>
+    /// <summary>Adds what is in the folders of a multi-selection to the sizes already summed.</summary>
     private async Task ScanMultiAsync(IReadOnlyList<IVfsNode> folders, long baseSize, long baseSizeOnDisk, CancellationToken ct)
     {
-        const int MaxNodes = 50_000;
-        const int MaxDepth = 32;
-
-        var size = baseSize;
-        var sizeOnDisk = baseSizeOnDisk;
-        var visited = 0;
-        var truncated = false;
-
-        var stack = new Stack<(VfsPath Path, int Depth)>();
-        foreach (var folder in folders)
-            stack.Push((folder.Path, 0));
-
-        try
-        {
-            while (stack.Count > 0 && !truncated)
-            {
-                ct.ThrowIfCancellationRequested();
-                var (path, depth) = stack.Pop();
-
-                List<IVfsNode> children;
-                try
-                {
-                    children = await CollectChildrenAsync(path, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    continue; // inaccessible / unsupported / raced-away folder — skip, keep walking.
-                }
-
-                foreach (var child in children)
-                {
-                    if (visited >= MaxNodes) { truncated = true; break; }
-                    visited++;
-
-                    if (IsFolderKind(child.Kind))
-                    {
-                        if (depth < MaxDepth) stack.Push((child.Path, depth + 1));
-                    }
-                    else
-                    {
-                        var childSize = child.Size ?? 0;
-                        size += childSize;
-                        sizeOnDisk += RoundUpToCluster(childSize);
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            return; // Dialog closed — stop updating a window that's going away.
-        }
-
-        var suffix = truncated ? " (partial — large folder)" : "";
-        var suffixDisk = truncated ? " (partial)" : "";
+        Totals found;
+        try { found = await Task.Run(() => WalkAsync(folders.Select(f => f.Path), ct), ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }   // the dialog was closed
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            SizeText.Text = FormatSizeWithBytes(size) + suffix;
-            SizeOnDiskText.Text = FormatSizeWithBytes(sizeOnDisk) + suffixDisk;
+            SizeText.Text = FileSize.WithBytes(baseSize + found.Size) + found.Note;
+            SizeOnDiskText.Text = FileSize.WithBytes(baseSizeOnDisk + found.SizeOnDisk) + (found.Note.Length > 0 ? " (partial)" : "");
         });
-    }
-
-    private async Task<List<IVfsNode>> CollectChildrenAsync(VfsPath folder, CancellationToken ct)
-    {
-        // LocalFsProvider.EnumerateAsync is synchronous, so route through Task.Run to
-        // ensure enumeration happens off the UI thread (bevel-2vls).
-        return await Task.Run(async () =>
-        {
-            var list = new List<IVfsNode>();
-            await foreach (var node in _vfsRoot.EnumerateAsync(folder, new EnumerateOptions(), ct).ConfigureAwait(false))
-                list.Add(node);
-            return list;
-        }, ct);
     }
 
     private static bool IsFolderKind(VfsNodeKind kind)
         => kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
 
-    // ── Formatting (matches StatusBar.FormatSize) ───────────────────────
-
     private static long RoundUpToCluster(long bytes, long clusterSize = 4096)
         => bytes <= 0 ? 0 : (bytes + clusterSize - 1) / clusterSize * clusterSize;
-
-    private static string FormatSize(long bytes)
-    {
-        if (bytes < 1024) return $"{bytes} bytes";
-        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
-        if (bytes < 1024 * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
-        return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
-    }
-
-    private static string FormatSizeWithBytes(long bytes) => $"{FormatSize(bytes)} ({bytes:N0} bytes)";
-
 }

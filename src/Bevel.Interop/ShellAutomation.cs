@@ -38,8 +38,12 @@ public sealed class ShellAutomation : IShellAutomation
         return new RevealResult(window, items.Count);
     }
 
-    public Task<WindowRef> OpenAsync(VfsPath containerOrFile, OpenOptions opts, CancellationToken ct)
-        => _surface.OpenAsync(containerOrFile, opts.View, ct);
+    /// <summary>Opens a folder. A file is shown in its folder, never started: web pages can reach this verb
+    /// through <c>bevel://</c>.</summary>
+    public async Task<WindowRef> OpenAsync(VfsPath containerOrFile, OpenOptions opts, CancellationToken ct)
+        => containerOrFile.Scheme == "file" && (await _vfs.ResolveAsync(containerOrFile, ct)).Kind != VfsNodeKind.Folder
+            ? await _surface.RevealAsync([containerOrFile], newWindow: true, ct)
+            : await _surface.OpenAsync(containerOrFile, opts.View, ct);
 
     public Task SelectAsync(WindowRef window, IReadOnlyList<VfsPath> items, CancellationToken ct)
         => _surface.SelectAsync(window, items, ct);
@@ -89,6 +93,7 @@ public sealed class ShellAutomation : IShellAutomation
         {
             var node = await _vfs.ResolveAsync(item, ct);
             var container = target ?? item.Parent;
+            RefuseInsideItself(item, container);
             var existing = await NamesInAsync(container, ct);
             var newName = FinderNaming.DuplicateName(item.FileName, node.Kind == VfsNodeKind.Folder, existing.Contains);
             results.Add(await CopyNodeAsync(node, container, newName, ct));
@@ -99,6 +104,7 @@ public sealed class ShellAutomation : IShellAutomation
     public async Task<IReadOnlyList<VfsPath>> MoveAsync(IReadOnlyList<VfsPath> items, VfsPath destination, CancellationToken ct)
     {
         var results = new List<VfsPath>(items.Count);
+        foreach (var item in items) RefuseInsideItself(item, destination);
         foreach (var item in items)
         {
             var mutator = await MutatorForAsync(item.Parent, ct);
@@ -135,6 +141,12 @@ public sealed class ShellAutomation : IShellAutomation
 
     // ── Helpers ──────────────────────────────────────────────────────────────────────────────
 
+    private static void RefuseInsideItself(VfsPath item, VfsPath container)
+    {
+        if (container.IsAtOrUnder(item))
+            throw new AutomationException($"'{item.FileName}' cannot go into itself or a folder inside it.");
+    }
+
     /// <summary>Recursively copies a node into <paramref name="destContainer"/> under
     /// <paramref name="destName"/>; children keep their own leaf names.</summary>
     private async Task<VfsPath> CopyNodeAsync(IVfsNode node, VfsPath destContainer, string destName, CancellationToken ct)
@@ -143,6 +155,14 @@ public sealed class ShellAutomation : IShellAutomation
 
         if (node.Kind == VfsNodeKind.Folder)
         {
+            // A link is copied as a link. Walking into one that points at its own parent would never end.
+            if (node.Path.Scheme == "file" && destContainer.Scheme == "file" && FolderLink.TargetOf(node.Path.Value) is { } linkTarget)
+            {
+                var link = VfsPath.Combine(destContainer, destName);
+                FolderLink.Create(link.Value, linkTarget);
+                return link;
+            }
+
             var destFolder = await mutator.CreateFolderAsync(destContainer, destName, ct);
             await foreach (var child in _vfs.EnumerateAsync(node.Path, AllItems, ct))
                 await CopyNodeAsync(child, destFolder, child.Path.FileName, ct);

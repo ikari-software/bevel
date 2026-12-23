@@ -24,6 +24,10 @@ public static class CrashLog
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "bevel", "logs")
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state", "bevel", "logs");
 
+    /// <summary>Where the restart trace and the Filer error logs go: the temp folder, except on Linux, where all
+    /// users share it.</summary>
+    public static string TraceDir => OperatingSystem.IsLinux() ? DefaultDir : Path.GetTempPath();
+
     /// <summary>Writes one <c>crash-&lt;utcStamp&gt;-&lt;role&gt;-&lt;pid&gt;.txt</c> file and prunes the dir to
     /// the newest <see cref="MaxFiles"/>. Never throws.</summary>
     public static void Write(string dir, string role, int pid, string version, Exception? ex, string? text)

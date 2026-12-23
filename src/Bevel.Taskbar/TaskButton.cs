@@ -48,21 +48,21 @@ public sealed class TaskButton : ToggleButton
     internal void Present(double width, bool label, bool immediate = false)
     {
         // A pre-sized item (restored presentation) should paint at its final size on frame one.
-        var transitions = immediate || TaskAttentionPolicy.Shared.ReduceMotion ||
-            _extent == 0 && DataContext is ITaskbarItem { Width: > 0 } ? Transitions : null;
-        if (transitions != null) Transitions = null;
+        immediate |= _extent == 0 && DataContext is ITaskbarItem { Width: > 0 };
         _extent = width;
         SetValue(ShowLabelProperty, label);
         SetValue(IconMarginProperty, label ? new Thickness(0, 0, 4, 0) : default);
         SetValue(ContentAlignmentProperty, label ? HorizontalAlignment.Left : HorizontalAlignment.Center);
-        ApplyExtent();
-        if (transitions != null) Transitions = transitions;
+        ApplyExtent(immediate);
     }
 
-    private void ApplyExtent()
+    private void ApplyExtent(bool immediate = false)
     {
+        var transitions = immediate || TaskAttentionPolicy.Shared.ReduceMotion ? Transitions : null;
+        if (transitions != null) Transitions = null;
         Width = Closing ? 0 : _extent;
         Opacity = Closing || _extent <= 0 ? 0 : 1;
+        if (transitions != null) Transitions = transitions;
     }
 
     protected override Type StyleKeyOverride => typeof(ToggleButton);

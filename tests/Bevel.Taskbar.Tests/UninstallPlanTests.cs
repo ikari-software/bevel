@@ -32,10 +32,25 @@ public sealed class UninstallPlanTests : IDisposable
         {
             ConfigDir = config,
             DockMarkerFile = Path.Combine(bevelDir, "dock-claimed.json"),
+            Os = UninstallOs.MacOS,
+            LogDir = runtime,
             RuntimeRoot = runtime,
             AppBundlePath = bundle,
             KeepSettings = keepSettings,
         };
+    }
+
+    [Fact]
+    public void On_Linux_the_plan_removes_the_autostart_entry()
+    {
+        var entry = Path.Combine(_root, "autostart", "bevel.desktop");
+        var plan = UninstallPlan.Build(new UninstallEnvironment
+        {
+            Os = UninstallOs.Linux, AutostartFile = entry, AppBundlePath = "",
+            ConfigDir = _root, DockMarkerFile = Path.Combine(_root, ".bevel", "dock-claimed.json"), RuntimeRoot = _root, LogDir = _root,
+        });
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == entry);
+        Assert.DoesNotContain(UninstallPlan.Build(Env()), a => a.Target.EndsWith("bevel.desktop", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -64,6 +79,7 @@ public sealed class UninstallPlanTests : IDisposable
                 UninstallActionKind.DeletePath,   // bevel-core
                 UninstallActionKind.DeletePath,   // bevel-filers
                 UninstallActionKind.DeletePath,   // bevel-health
+                UninstallActionKind.DeletePath,   // bevel-surfaces
                 UninstallActionKind.DeletePath,   // bevel-helper
                 UninstallActionKind.DeletePath,   // bevel-restart.log
                 UninstallActionKind.DeletePath,   // bevel-filer-*.log
@@ -72,7 +88,7 @@ public sealed class UninstallPlanTests : IDisposable
             kinds);
 
         var targets = plan.Select(a => a.Target).ToArray();
-        Assert.Contains(Path.Combine(env.ConfigDir, "shell.lock.pid"), targets);
+        Assert.Contains(env.LockFile, targets);
         Assert.Contains(env.DockMarkerFile, targets);
         Assert.Contains(env.ConfigDir, targets);
         Assert.Contains(Path.Combine(env.RuntimeRoot, "bevel-core"), targets);

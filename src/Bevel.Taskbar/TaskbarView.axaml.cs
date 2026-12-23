@@ -25,6 +25,7 @@ public partial class TaskbarView : UserControl
     private Func<Bevel.Pal.Abstractions.LogoutKind, Task>? _session;   // bevel-4vce
     private Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;  // bevel-ij3n
     private Action? _applyUpdate;   // bevel-ym0: apply the pending package + restart
+    private Func<bool>? _updateNeedsAdministrator;
     private DispatcherTimer? _updateBadgeTimer;
     /// Targeted repair for a lost core link: respawn only the shell-core process (the launcher owns it).
     /// Null when unsupervised — the repair menu then offers only the whole-shell restart.
@@ -181,6 +182,8 @@ public partial class TaskbarView : UserControl
         PreviewFrame.PointerEntered += OnPreviewPointerEntered;  // bevel-14yw: keep open over preview
         PreviewFrame.PointerExited += OnPreviewPointerExited;
         ApplyTaskIconMetric();   // seed the glyph token from the tier App already Configure()d
+        MenuTaskManager.IsVisible = SystemOpen.For(SystemOpen.Place.TaskManager) is not null;
+        StartButton.PropertyChanged += (_, e) => { if (e.Property == FontSizeProperty) SizeStartLabel(); };
     }
 
     /// <summary>
@@ -259,8 +262,10 @@ public partial class TaskbarView : UserControl
         // bevel-ij3n: pull the core's update-availability answer for the Start-menu badge/relabel.
         Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
         // bevel-ym0: apply the pending package and restart the shell.
-        Action? applyUpdate = null)
+        Action? applyUpdate = null,
+        Func<bool>? updateNeedsAdministrator = null)
     {
+        _updateNeedsAdministrator = updateNeedsAdministrator;
         // Non-settings wiring (PAL services + the shell-command callbacks).
         _appEnv = appEnv;
         _iconProvider = iconProvider;
@@ -450,7 +455,7 @@ public partial class TaskbarView : UserControl
     /// and ApplyLiveSettings, never pre-attach where resource lookup fails).</summary>
     private void ApplyAppearance(int fontSize, string bgColor, int opacity)
     {
-        FontSize = fontSize > 0 ? Math.Clamp(fontSize, 8, 32) : 11;
+        ApplyFontSize(fontSize > 0 ? Math.Clamp(fontSize, 8, 32) : ThemeFontSize);
 
         // Opacity is the ALPHA of the taskbar fill (RGBA/HSVA): scale the whole themed background LAYER's
         // alpha uniformly, so the theme's real fill — Luna's purple GRADIENT, Win2000's grey — is kept
@@ -467,6 +472,42 @@ public partial class TaskbarView : UserControl
             // the DynamicResource keeps the layer live-tracking the token across theme changes (bevel-dob).
             TaskbarBg[!Avalonia.Controls.Border.BackgroundProperty] =
                 new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("Bevel.Brush.TaskbarBackground");
+    }
+
+    private const int ThemeFontSize = 11;
+
+    private void ApplyFontSize(int size)
+    {
+        FontSize = size;
+        Resources["Bevel.Metric.TaskbarFontSize"] = (double)size;
+        Clock.SetFontSize(size);
+        SizeStartLabel();
+        int height = MinButtonHeightFor(size);
+        if (Metrics.Contributions.GetValueOrDefault("text") == height) return;
+        _initialMetrics.SetContribution("text", height);
+        _window?.ContributeHeight("text", height);
+        RefreshMetrics();
+    }
+
+    /// <summary>The button height larger text needs, or 0 when every button size already fits it.</summary>
+    internal static int MinButtonHeightFor(int fontSize) =>
+        fontSize <= ThemeFontSize ? 0 : 18 + (int)Math.Ceiling((fontSize - ThemeFontSize) * 1.4);
+
+    /// <summary>The Start caption grows with the bar's text but keeps the theme's own size as its base. A
+    /// theme that sets none inherits the bar's size already.</summary>
+    private void SizeStartLabel()
+    {
+        if (FontSize == ThemeFontSize || !StartButton.IsSet(FontSizeProperty)) StartLabelText.ClearValue(FontSizeProperty);
+        else StartLabelText.FontSize = StartButton.FontSize + FontSize - ThemeFontSize;
+    }
+
+    /// <summary>Everything that follows the button height, after it changed.</summary>
+    private void RefreshMetrics()
+    {
+        _vm?.Tray.SetGeometry(Metrics);
+        StartButton.MaxHeight = StartButtonMaxHeight();
+        ReapplyButtonHeights();
+        ApplyTaskIconMetric();
     }
 
     /// <summary>The taskbar fill's alpha as a 0–1 opacity (bevel-cust.appearance). Pure + testable.
@@ -577,7 +618,7 @@ public partial class TaskbarView : UserControl
         {
             _trayOverflowCap = s.TaskbarTrayOverflowCap;
             _trayIconSize = s.TaskbarTrayIconSize;
-            _vm?.Tray.Configure(s.TaskbarTrayOverflowCap, s.TaskbarTrayIconSize);
+            _vm?.Tray.Configure(IsVertical ? 1 : s.TaskbarTrayOverflowCap, s.TaskbarTrayIconSize);
             _vm?.Tray.SetConsolidated(s.TaskbarConsolidateMenuBar);   // Strategy C (bevel-7hf4): in-process apply path
         }
 
@@ -615,11 +656,8 @@ public partial class TaskbarView : UserControl
             {
                 _buttonSize = s.TaskbarButtonSize;
                 _initialMetrics.SetContribution("tasks", BarGeometry.ButtonHeightFor(_buttonSize));
-                _window?.ConfigureButtons(_buttonSize);
-                _vm?.Tray.SetGeometry(Metrics);     // resize + re-anchor + refresh band; raises RowsChanged → ApplyRowLayout
-                StartButton.MaxHeight = StartButtonMaxHeight();
-                ReapplyButtonHeights();
-                ApplyTaskIconMetric();         // bigger/smaller glyphs follow the tier, live (bevel-c54t)
+                _window?.ConfigureButtons(_buttonSize);   // resize + re-anchor + refresh band; raises RowsChanged → ApplyRowLayout
+                RefreshMetrics();
             }
         }
         // Width fields or the row count (applied is non-null whenever widthFieldsChanged is false). Row
@@ -706,16 +744,12 @@ public partial class TaskbarView : UserControl
         }
     }
 
-    /// <summary>Taskbar right-click → Task Manager: opens macOS Activity Monitor (bevel-cust.ctxmenu).</summary>
-    private void OnTaskManagerClick(object? sender, RoutedEventArgs e)
+    /// <summary>Taskbar right-click → Task Manager (Activity Monitor on macOS, bevel-cust.ctxmenu).</summary>
+    private async void OnTaskManagerClick(object? sender, RoutedEventArgs e)
     {
-        if (OperatingSystem.IsMacOS())
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "open",
-                Arguments = "-a \"Activity Monitor\"",
-                UseShellExecute = true,
-            });
+        if (SystemOpen.For(SystemOpen.Place.TaskManager) is not { } what) return;
+        _window?.CancelKeyFocusHandback();
+        if (await SystemOpen.StartAsync(what, "Task Manager") is { } problem) TaskbarLog.Info(problem);
     }
 
     private void OnLockTaskbarClick(object? sender, RoutedEventArgs e) => _toggleLock?.Invoke();
@@ -751,6 +785,7 @@ public partial class TaskbarView : UserControl
             _vm.PropertyChanged += OnBarStateChanged;
             _vm.Model.Activity.Changed += OnActivity;
             OnActivity();
+            MenuQuick.Header = _vm.Tray.MirrorsIcons ? "_Quick settings and tray icons…" : "_Quick settings…";
         }
 
         // Apply the grouping mode before the first layout so Items is already in its final shape
@@ -788,7 +823,8 @@ public partial class TaskbarView : UserControl
             tabProvider: _tabProvider,
             queryUpdate: _queryUpdate,
             applyUpdate: _applyUpdate,
-            updateBadgeChanged: ShowStartUpdateBadge);
+            updateBadgeChanged: ShowStartUpdateBadge,
+            updateNeedsAdministrator: _updateNeedsAdministrator);
         // The menu hosts its content in a Popup, which only opens once attached to a visual tree
         // (it needs a TopLevel). It contributes no layout size, so parenting it in the taskbar
         // grid is invisible but is what lets the Start menu appear on screen.
@@ -891,6 +927,8 @@ public partial class TaskbarView : UserControl
             if (Application.Current?.TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime life)
                 life.Deactivated += OnAppDeactivated;
 
+            if (_window is not null) WatchFocus(_window);
+
             // Drag-to-resize the bar in whole button-row steps (bevel-0ml).
             if (_window is not null)
                 _window.RowsChanged += _ => ApplyRowLayout();
@@ -962,7 +1000,7 @@ public partial class TaskbarView : UserControl
     {
         _vm?.Model.Activity.UpdateReady(version);
         StartUpdateBadge.IsVisible = version is not null;
-        UpdateTip.Set(StartButton, version, PopupDirection);
+        UpdateTip.Set(StartButton, version, PopupDirection, _updateNeedsAdministrator?.Invoke() == true);
     }
 
     protected override void OnUnloaded(RoutedEventArgs e)
@@ -1171,7 +1209,8 @@ public partial class TaskbarView : UserControl
         if (e.Key is not (Key.Enter or Key.Space)) return;
         if (sender is not Control c || c.DataContext is not TrayItemViewModel item || _vm is null) return;
         e.Handled = true;
-        await _vm.Tray.Forward(item.Id, TrayButton.Left, ToTrayModifiers(e.KeyModifiers));
+        try { await _vm.Tray.Forward(item.Id, TrayButton.Left, ToTrayModifiers(e.KeyModifiers)); }
+        catch (Exception ex) { TaskbarLog.Swallowed("Tray icon key", ex); }   // async void: an escape ends the taskbar
     }
 
     private static TrayModifiers ToTrayModifiers(KeyModifiers mods)
@@ -1249,6 +1288,7 @@ public partial class TaskbarView : UserControl
     private void OnPreviewPointerExited(object? sender, PointerEventArgs e)
     {
         _pointerOverPreview = false;
+        ArmConceal();
         ScheduleHideTooltip();       // leaving the preview (and not re-entering a button) hides it
     }
 
@@ -1326,6 +1366,7 @@ public partial class TaskbarView : UserControl
         if (TooltipPopup.IsOpen)
             TaskbarLog.Debug("TOOLTIP hide (open=true->false)");
         _hideTooltipTimer?.Stop();
+        if (_pointerOverPreview) ArmConceal();   // closed under the pointer, so no exit event will come
         _pointerOverPreview = false;
         _tooltipTimer?.Stop();
         _tooltipAnchor = null;
@@ -1362,6 +1403,7 @@ public partial class TaskbarView : UserControl
         HideTaskbarTooltip();
         _startMenu?.Close();
         _openTaskMenu?.Hide();   // the app-centric task-button menu (bevel-ww71) — same non-activating reason
+        EndKeyboard(activating: true);
     }
 
     /// <summary>Start button height cap, in button rows (user: "cap start at 2x-3x row height").</summary>
@@ -1675,7 +1717,7 @@ public partial class TaskbarView : UserControl
             $"expectedH={Metrics.HeightForRows(rows)} screen={screen?.Bounds} workArea={screen?.Work} " +
             $"band={_window?.GetWorkAreaBand()}");
         _vm?.Tray.SetRows(IsVertical ? 1 : rows);   // tray visible cap is PER ROW, and it lays out that many rows (bevel-m3)
-        Clock.SetRows(rows);       // date drops under the time on a multi-row bar
+        Clock.SetRows(IsVertical ? Math.Max(2, rows) : rows);   // date drops under the time on a multi-row or side bar
         LayoutButtons();
     }
 
@@ -1961,6 +2003,7 @@ public partial class TaskbarView : UserControl
     {
         if (_menuScopeDepth > 0 && --_menuScopeDepth == 0)
             _window?.SetKeyFocusAllowed(false);
+        QueueEndIfFocusLost();
         ArmConceal();
     }
 

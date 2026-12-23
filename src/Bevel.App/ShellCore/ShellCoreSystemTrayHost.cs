@@ -146,6 +146,7 @@ public sealed class ShellCoreSystemTrayHost : ISystemTrayHost
             return r.Ok && r.Delivered == true;
         }
         catch (IOException) { return false; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }   // no answer in time
         catch (InvalidOperationException) when (!_core.IsConnected) { return false; }
     }
 

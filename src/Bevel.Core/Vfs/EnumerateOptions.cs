@@ -5,10 +5,10 @@ namespace Bevel.Core.Vfs;
 /// </summary>
 public sealed record EnumerateOptions
 {
-    /// <summary>Include hidden files (dot-files on macOS/Linux).</summary>
+    /// <summary>Include hidden files (and dot-files on macOS and Linux).</summary>
     public bool IncludeHidden { get; init; }
 
-    /// <summary>Include system files.</summary>
+    /// <summary>Include protected system files: those that are both hidden and system.</summary>
     public bool IncludeSystem { get; init; }
 
     /// <summary>Optional filter predicate applied after enumeration.</summary>

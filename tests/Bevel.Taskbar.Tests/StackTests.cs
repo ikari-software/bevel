@@ -299,14 +299,43 @@ public class StackTests : IDisposable
         Assert.Equal(0, changes);
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> cond)
+    private static async Task<bool> WaitUntil(Func<bool> cond, int tries = 400)
     {
-        for (var i = 0; i < 400 && !cond(); i++)
+        for (var i = 0; i < tries && !cond(); i++)
         {
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(10);
         }
         return cond();
+    }
+
+    [AvaloniaFact]
+    public async Task Hidden_files_do_not_raise_the_new_items_cue_but_a_visible_one_does()
+    {
+        using var stack = new StackViewModel(_dir, appEnv: null, icons: null);
+        Assert.True(await WaitUntil(() => stack.IsWatching));
+        File(".DS_Store", 0);
+        await WaitUntil(() => stack.HasNew, 50);
+        Assert.False(stack.HasNew);
+        File("report.pdf", 0);
+        Assert.True(await WaitUntil(() => stack.HasNew));
+    }
+
+    [AvaloniaFact]
+    public async Task A_folder_that_comes_back_is_watched_again_after_a_refresh()
+    {
+        var folder = Path.Combine(_dir, "usb");
+        using var stack = new StackViewModel(folder, appEnv: null, icons: null);
+        await stack.RefreshAsync();
+        Assert.False(stack.IsWatching);
+
+        Directory.CreateDirectory(folder);
+        await stack.RefreshAsync();
+        Assert.True(stack.IsWatching);
+
+        Directory.Delete(folder);
+        await stack.RefreshAsync();
+        Assert.False(stack.IsWatching);
     }
 
     [AvaloniaFact]

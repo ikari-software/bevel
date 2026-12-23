@@ -10,15 +10,14 @@ namespace Bevel.App;
 /// <para>On Windows the root is <c>%LOCALAPPDATA%\bevel</c> rather than <c>%TEMP%</c>: it inherits the
 /// user profile's user-only ACL (the "0700 equivalent" — no explicit DACL needed) and, unlike
 /// <c>%TEMP%</c>, is not subject to Storage Sense cleanup, which can delete a live AF_UNIX
-/// reparse-point socket mid-session. Everywhere else the historical <see cref="Path.GetTempPath"/>
-/// location is kept verbatim, so macOS/Linux paths are byte-identical to before.</para>
+/// reparse-point socket mid-session. On Linux it is <c>$XDG_RUNTIME_DIR</c>, or a folder in the user's home without one:
+/// <c>/tmp</c> is shared there, so another account could own (or squat on) the folder. macOS keeps
+/// <see cref="Path.GetTempPath"/>, which is per user.</para>
 /// </summary>
 internal static class BevelRuntimeDir
 {
     /// <summary>The per-user root under which all runtime subdirs live.</summary>
-    public static string Root => OperatingSystem.IsWindows()
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "bevel")
-        : Path.GetTempPath();
+    public static string Root => Bevel.Core.UserRuntimeDir.Root;
 
     /// <summary>Shell-core socket + token + icon pool live here (peers must agree).</summary>
     public static string CoreDir => Path.Combine(Root, "bevel-core");

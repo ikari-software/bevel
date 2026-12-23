@@ -76,6 +76,8 @@ public static class CompositionRoot
         services.AddSingleton<IWindowManager, ShellCore.ShellCoreWindowManager>();
         services.AddSingleton<IAppEnvironment, ShellCore.ShellCoreAppEnvironment>();
         services.AddSingleton<IShellConnectionStatus>(sp => sp.GetRequiredService<ShellCore.ShellCoreClient>());
+        // Only so that Properties can say whether this copy updates itself. The core does the checking.
+        services.AddSingleton<Bevel.Core.Updates.IUpdatePreparer, Updates.VelopackUpdatePreparer>();
     }
 
     // Shared icon-pool geometry (bevel-gww.6). Co-located with the shell-core runtime dir so a
@@ -117,16 +119,37 @@ public static class CompositionRoot
         {
             PalKind.MacOS => services.AddMacOSPal(role),
             PalKind.Windows => services.AddWindowsPal(role),
-            _ when OperatingSystem.IsLinux() => services.AddFakePal(role).AddLinuxFiles(),
-            _ => services.AddFakePal(role),
+            PalKind.Linux => services.AddLinuxPal(role),
+            // Filer shows real files, so on Linux even the demo needs the real trash.
+            _ when OperatingSystem.IsLinux() => services.AddFakePal(role).AddSingleton(PreviewNotice.Demo).AddLinuxFiles(),
+            _ => services.AddFakePal(role).AddSingleton(PreviewNotice.Demo),
         };
     }
 
-    /// <summary>There is no Linux PAL yet, but Filer shows the user's real files, so the trash and
-    /// opening a file have to be real too. Registered after the fakes, which they replace.</summary>
+    /// <summary>The Linux preview. Bevel cannot see windows or tray icons there yet, so it shows none and says
+    /// so. The later registrations replace the fakes.</summary>
+    private static IServiceCollection AddLinuxPal(this IServiceCollection services, ShellRole role)
+    {
+        services.AddFakePal(role).AddLinuxFiles();
+        services.AddSingleton<IWindowManager>(_ => new Pal.Fake.FakeWindowManager([]));
+        services.AddSingleton<ISystemTrayHost>(_ => new Pal.Fake.FakeSystemTrayHost([], new(false, TrayCapability.Authoritative, [])));
+        services.AddSingleton<IShellSession, Bevel.Core.LogindShellSession>();
+        services.AddSingleton<IAppEnvironment>(_ => new Bevel.Core.XdgAppEnvironment(new Bevel.Core.XdgFileOpener()));
+        services.AddSingleton<IThumbnailProvider>(_ => NullThumbnailProvider.Instance);
+        services.AddSingleton(PreviewNotice.Linux);
+        if (role is ShellRole.Core) AddUpdateChecking(services);
+        return services;
+    }
+
+    /// <summary>Filer shows the user's real files, so the trash and opening a file have to be real too.
+    /// There is also no Dock, no menu bar to mirror and no permission to grant, so Properties must not offer
+    /// them. Registered after the fakes, which they replace.</summary>
     internal static IServiceCollection AddLinuxFiles(this IServiceCollection services) => services
         .AddSingleton<ITrashStore, Bevel.Core.Vfs.XdgTrashStore>()
         .AddSingleton<IFileOpener, Bevel.Core.XdgFileOpener>()
+        .AddSingleton<IDockController>(_ => new Pal.Fake.FakeDockController(Capabilities.None))
+        .AddSingleton<ISystemTrayHost>(_ => new Pal.Fake.FakeSystemTrayHost(capabilities: new(true, TrayCapability.Authoritative, [])))
+        .AddSingleton<IPermissionBroker>(_ => new Pal.Fake.FakePermissionBroker(PermissionState.NotApplicable))
         .AddSingleton<IAppEnvironment>(sp => new Pal.Fake.FakeAppEnvironment(sp.GetRequiredService<IFileOpener>().OpenPathAsync));
 
     private static IServiceCollection AddFakePal(this IServiceCollection services, ShellRole role)
@@ -304,10 +327,7 @@ public static class CompositionRoot
         // No badge source on Windows yet (bevel-ijln): the shell-integration taskbar overlay-icon API is
         // per-owning-process like NSDockTile, so there is nothing to read cross-app. Empty, never invented.
         services.AddSingleton<IAppBadgeSource>(_ => NullAppBadgeSource.Instance);
-        // No thumbnail engine on Windows yet (bevel-9elh): the macOS provider is ImageIO/CGPDFDocument.
-        // Registered explicitly rather than left unbound, so stack cells fall back to type icons as a
-        // stated platform fact instead of depending on an optional ctor param resolving to null.
-        services.AddSingleton<IThumbnailProvider>(_ => NullThumbnailProvider.Instance);
+        services.AddSingleton<IThumbnailProvider, Pal.Windows.WindowsThumbnailProvider>();
 
         // Window management + app environment: the same single-source-of-truth split as macOS. In the
         // taskbar process these are shell-core CLIENTS (one UDS connection to the core); in the Core and

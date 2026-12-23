@@ -155,15 +155,8 @@ public sealed class AutomationSocketServer : IAsyncDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
-        {
-            Socket connection;
-            try { connection = await _listener!.AcceptAsync(ct); }
-            catch (OperationCanceledException) { break; }
-            catch (ObjectDisposedException) { break; }
-            catch { break; }
+        while (await UdsSocketClaim.AcceptAsync(_listener!.AcceptAsync, ct) is { } connection)
             _ = HandleConnectionAsync(connection, ct);
-        }
     }
 
     private async Task HandleConnectionAsync(Socket connection, CancellationToken ct)

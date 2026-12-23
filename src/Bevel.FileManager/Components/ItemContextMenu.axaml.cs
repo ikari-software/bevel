@@ -31,10 +31,11 @@ public partial class ItemContextMenu : UserControl
     /// viewport position. The menu is rebuilt on each open so that
     /// capability gating (Rename, Delete, etc.) matches the current node.
     /// </summary>
-    public void Show(IVfsNode node, Control placement, Point position)
+    public void Show(IVfsNode node, Control placement, Point position, bool atPointer = true)
     {
         var menu = ContextMenuBuilder.BuildItemMenu(node, _actions);
-        menu.Placement = PlacementMode.Pointer;   // open at the cursor, not the corner of the list
+        menu.Placement = atPointer ? PlacementMode.Pointer : PlacementMode.BottomEdgeAlignedLeft;
+        if (!atPointer) menu.PlacementRect = new Rect(position, new Size(1, 1));   // asked for with the keyboard
         menu.Open(placement);
     }
 }

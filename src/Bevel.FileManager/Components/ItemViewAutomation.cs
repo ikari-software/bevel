@@ -1,3 +1,4 @@
+using Avalonia.Automation;
 using Avalonia.Automation.Peers;
 using Avalonia.Automation.Provider;
 using Avalonia.Controls;
@@ -20,6 +21,28 @@ namespace Bevel.FileManager.Components;
 /// </summary>
 internal sealed class ItemRow : Decorator
 {
+    public ItemRow()
+    {
+        Focusable = true;      // a screen reader follows the focus; ItemView moves it with the cursor
+        IsTabStop = false;     // Tab stops at the list, not at each row
+        FocusAdorner = null;   // the highlight shows it
+    }
+
+    /// <summary>Runs when the row loses the focus, also when it does so by leaving the tree, where events no longer
+    /// reach the list.</summary>
+    public Action? FocusLost { get; set; }
+
+    protected override void OnLostFocus(Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        base.OnLostFocus(e);
+        FocusLost?.Invoke();
+    }
+
+    /// <summary>Tells a screen reader that is listening that the row was selected or deselected.</summary>
+    public void AnnounceSelection(bool selected)
+        => ControlAutomationPeer.FromElement(this)?.RaisePropertyChangedEvent(
+            SelectionItemPatternIdentifiers.IsSelectedProperty, !selected, selected);
+
     protected override AutomationPeer OnCreateAutomationPeer() => new ItemRowAutomationPeer(this);
 }
 

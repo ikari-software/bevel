@@ -1,4 +1,5 @@
 using Bevel.Core.Vfs;
+using Bevel.Pal.Abstractions;
 using Xunit;
 
 namespace Bevel.Core.Tests;
@@ -26,6 +27,43 @@ public sealed class XdgFileOpenerTests : IDisposable
 
         var handlers = new XdgFileOpener([_data]).Handlers("text/plain", "a.desktop");
         Assert.Equal([("Alpha", true), ("Beta", false)], handlers.Select(h => (h.AppName, h.IsDefault)));
+    }
+
+    [Fact]
+    public async Task Installed_programs_are_the_menu_entries_and_only_they_can_be_launched_by_name()
+    {
+        App("b.desktop", "[Desktop Entry]\nName=Beta\nExec=bevel-no-such-program --new %u\n");
+        App("a.desktop", "[Desktop Entry]\nName=Alpha\nExec=alpha\n");
+        App("helper.desktop", "[Desktop Entry]\nName=Helper\nExec=helper\nNoDisplay=true\n");
+        App("gone.desktop", "[Desktop Entry]\nName=Gone\nExec=gone\nHidden=true\n");
+        var system = Path.Combine(_data, "system");
+        Directory.CreateDirectory(Path.Combine(system, "applications"));
+        File.WriteAllText(Path.Combine(system, "applications", "a.desktop"), "[Desktop Entry]\nName=System\nExec=alpha\n");
+
+        var programs = new XdgAppEnvironment(new XdgFileOpener([_data, system, Path.Combine(_data, "missing")]));
+        Assert.Equal([("a.desktop", "Alpha"), ("b.desktop", "Beta")],
+            (await programs.EnumerateInstalledAppsAsync()).Select(a => (a.AppId, a.DisplayName)));
+        Assert.Equal(["app", "--new"], XdgFileOpener.Command("app --new %u", null));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => programs.LaunchAsync("b.desktop"));
+        Assert.Contains("bevel-no-such-program", error.Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => programs.LaunchAsync("../b.desktop"));
+    }
+
+    [Fact]
+    public async Task Session_commands_name_the_session_and_login_start_is_an_autostart_file()
+    {
+        Assert.Equal(["loginctl", "lock-session", "3"], LogindShellSession.Command(LogoutKind.Lock, "3"));
+        Assert.Equal(["loginctl", "terminate-session", "3"], LogindShellSession.Command(LogoutKind.LogOut, "3"));
+        Assert.Equal(["systemctl", "poweroff"], LogindShellSession.Command(LogoutKind.Shutdown, null));
+        Assert.Throws<InvalidOperationException>(() => LogindShellSession.Command(LogoutKind.Lock, ""));
+
+        var session = new LogindShellSession(_data);
+        await session.SetRunAtLoginAsync(true);
+        Assert.True(await session.IsRunAtLoginEnabledAsync());
+        await session.SetRunAtLoginAsync(false);
+        Assert.False(await session.IsRunAtLoginEnabledAsync());
+        Assert.Contains("Exec=\"/opt/My \\\\$App/100%%.AppImage\"\n", LogindShellSession.AutostartEntry("/opt/My $App/100%.AppImage"));
     }
 
     [Theory]

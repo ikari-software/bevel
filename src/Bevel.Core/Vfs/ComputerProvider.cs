@@ -10,35 +10,36 @@ namespace Bevel.Core.Vfs;
 /// </summary>
 public sealed class ComputerProvider : IVfsProvider
 {
-    private readonly IVolumeLabelSource? _labels;
+    private static readonly TimeSpan Patience = TimeSpan.FromMilliseconds(500);
+
+    private readonly DriveScan _drives;
 
     /// <param name="labels">Platform lookup for real volume labels ("Macintosh HD") —
     /// bevel-1cc. Null (tests, platforms without one) renders mount-path-derived names.</param>
-    public ComputerProvider(IVolumeLabelSource? labels = null) => _labels = labels;
+    public ComputerProvider(IVolumeLabelSource? labels = null)
+        : this(new DriveScan(DriveScan.System, d => DriveScan.LookAt(d, labels is null ? null : labels.LabelFor), Patience)) { }
+
+    internal ComputerProvider(DriveScan drives) => _drives = drives;
 
     public string Scheme => "computer";
 
-    public ValueTask<IVfsNode> ResolveAsync(VfsPath path, CancellationToken ct)
+    public async ValueTask<IVfsNode> ResolveAsync(VfsPath path, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         if (path.IsRoot)
         {
-            return ValueTask.FromResult<IVfsNode>(VirtualNode.VirtualRoot(
-                path, "My Computer", IconKey.Computer()));
+            return VirtualNode.VirtualRoot(path, "My Computer", IconKey.Computer());
         }
 
         // Resolve a volume by its mount identity — the path segment is the ESCAPED mount path,
         // never the display name (which embeds '/' on macOS, e.g. "Macintosh HD (/)", and would
         // be mangled by VfsPath's separator handling — bevel-d3b).
         var mount = MountPathFor(path);
-        var drives = DriveInfo.GetDrives();
-        var drive = drives.FirstOrDefault(d => d.RootDirectory.FullName == mount);
-
-        if (drive is null)
-            throw new DirectoryNotFoundException($"Volume not found: {mount}");
-
-        return ValueTask.FromResult<IVfsNode>(CreateVolumeNode(path, drive));
+        var found = await _drives.ReadAsync(d => d.Mount == mount, recheckNetwork: true, ct).ConfigureAwait(false);
+        return found is [var (drive, state)]
+            ? CreateVolumeNode(path, drive, state)
+            : throw new DirectoryNotFoundException($"Volume not found: {mount}");
     }
 
     public async IAsyncEnumerable<IVfsNode> EnumerateAsync(
@@ -54,26 +55,8 @@ public sealed class ComputerProvider : IVfsProvider
             yield break; // Volumes enumerate their root via the file scheme, not here
         }
 
-        // My Computer root: enumerate all mounted volumes
-        DriveInfo[] drives;
-        try
-        {
-            drives = DriveInfo.GetDrives();
-        }
-        catch
-        {
-            yield break;
-        }
-
-        foreach (var drive in drives)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            if (!drive.IsReady) continue;
-
-            var childPath = VfsPath.Combine(folder, VolumeKeyFor(drive));
-            yield return CreateVolumeNode(childPath, drive);
-        }
+        foreach (var (drive, state) in await _drives.ReadAsync(d => DriveScan.IsUserMount(d.Mount), recheckNetwork: true, ct).ConfigureAwait(false))
+            yield return CreateVolumeNode(VfsPath.Combine(folder, VolumeKeyFor(drive)), drive, state);
     }
 
     public ValueTask<Stream> OpenReadAsync(VfsPath file, CancellationToken ct)
@@ -82,7 +65,13 @@ public sealed class ComputerProvider : IVfsProvider
     public ValueTask<IVfsMutator?> GetMutatorAsync(VfsPath folder, CancellationToken ct)
         => ValueTask.FromResult<IVfsMutator?>(null);
 
-    public IDirectoryWatcher? CreateWatcher(VfsPath folder) => null;
+    public IDirectoryWatcher? CreateWatcher(VfsPath folder)
+        => folder.IsRoot ? new PollingWatcher(Fingerprint, TimeSpan.FromSeconds(3)) : null;
+
+    // Free space is left out: it changes all the time.
+    private long Fingerprint() => _drives.ReadAsync(d => DriveScan.IsUserMount(d.Mount), recheckNetwork: false, CancellationToken.None)
+        .GetAwaiter().GetResult()
+        .Aggregate(0L, (sum, d) => HashCode.Combine(sum, d.Drive.Mount, d.State with { Free = 0 }));
 
     public NameValidationResult ValidateName(VfsPath folder, string proposedName)
         => NameValidationResult.Fail("Cannot rename items in Computer.");
@@ -116,65 +105,42 @@ public sealed class ComputerProvider : IVfsProvider
     /// The path segment for a volume: its native mount path, percent-escaped so the segment
     /// contains no '/' or '\' (VfsPath splits segments on separators; bevel-d3b). This is the
     /// volume's IDENTITY — stable across label changes and collision-free — while
-    /// <see cref="GetVolumeDisplayName"/> is presentation only and never appears in paths.
+    /// the display name is presentation only and never appears in paths.
     /// </summary>
-    private static string VolumeKeyFor(DriveInfo drive) => Uri.EscapeDataString(drive.RootDirectory.FullName);
+    private static string VolumeKeyFor(DriveEntry drive) => Uri.EscapeDataString(drive.Mount);
 
     /// <summary>Inverse of <see cref="VolumeKeyFor"/>: the native mount path a volume path segment stands for.</summary>
     private static string MountPathFor(VfsPath path) => Uri.UnescapeDataString(path.FileName);
 
-    private IVfsNode CreateVolumeNode(VfsPath path, DriveInfo drive)
+    private static IVfsNode CreateVolumeNode(VfsPath path, DriveEntry drive, DriveState state)
     {
-        var icon = drive.DriveType switch
+        var (icon, type) = state.Type switch
         {
-            DriveType.CDRom => IconKey.CdDrive(),
-            DriveType.Network => IconKey.NetDrive(),
-            DriveType.Removable => IconKey.RemovableDrive(),
-            _ => IconKey.FixedDrive(),
+            DriveType.Fixed => (IconKey.FixedDrive(), "Local Disk"),
+            DriveType.CDRom => (IconKey.CdDrive(), "CD Drive"),
+            DriveType.Network => (IconKey.NetDrive(), "Network Drive"),
+            DriveType.Removable => (IconKey.RemovableDrive(), "Removable Disk"),
+            _ => (IconKey.FixedDrive(), "Drive"),
         };
+
+        // Win2000 presentation: "Label (mount)". Trimming the POSIX root "/" would leave an
+        // empty mount, so keep the name verbatim then.
+        var mount = drive.Mount.TrimEnd(Path.DirectorySeparatorChar);
+        if (mount.Length == 0) mount = drive.Mount;
+        var label = state.Label ?? (state.Problem is null ? null : type);
 
         return new VirtualNode
         {
             Path = path,
-            DisplayName = GetVolumeDisplayName(drive),
+            DisplayName = label is null ? mount : $"{label} ({mount})",
             Kind = VfsNodeKind.Volume,
             MightHaveChildren = true,
-            Size = drive.TotalSize,
+            Size = state.Problem is null ? state.Total : null,
             Modified = null,
-            TypeDescription = drive.DriveType switch
-            {
-                DriveType.Fixed => "Local Disk",
-                DriveType.CDRom => "CD Drive",
-                DriveType.Network => "Network Drive",
-                DriveType.Removable => "Removable Disk",
-                _ => "Drive",
-            },
+            TypeDescription = state.Problem is null ? type : $"{type} ({state.Problem})",
             IconKey = icon,
             Caps = VfsCapabilities.Properties,
-            Volume = new VolumeInfo(
-                MountPath: drive.RootDirectory.FullName,
-                TotalSize: drive.TotalSize,
-                FreeSpace: drive.TotalFreeSpace,
-                Format: drive.DriveFormat),
+            Volume = new VolumeInfo(drive.Mount, state.Total, state.Free, state.Format),
         };
-    }
-
-    private string GetVolumeDisplayName(DriveInfo drive)
-    {
-        // Win2000 presentation: "Label (mount)". Trimming the POSIX root "/" would leave an
-        // empty mount, so keep the name verbatim then.
-        var mount = drive.Name.TrimEnd(Path.DirectorySeparatorChar);
-        if (mount.Length == 0) mount = drive.Name;
-
-        // The PAL knows real labels ("Macintosh HD") — bevel-1cc. Without it, DriveInfo is
-        // the only source, and on Unix .NET reports VolumeLabel as the mount path itself
-        // (no real label) — treat that as unlabeled rather than rendering "/ (/)".
-        var label = _labels?.LabelFor(drive.RootDirectory.FullName);
-        if (string.IsNullOrWhiteSpace(label))
-            label = string.IsNullOrWhiteSpace(drive.VolumeLabel) || drive.VolumeLabel == drive.Name
-                ? null
-                : drive.VolumeLabel;
-
-        return label is null ? mount : $"{label} ({mount})";
     }
 }

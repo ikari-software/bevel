@@ -163,7 +163,18 @@ public class AutomationCommandRouterTests
         // only a bundle id (LaunchServices resolves those against installed apps).
         var res = await Run(new ParsedCommand { Verb = BevelVerb.Launch, AppId = target });
         Assert.Equal(ExitCodes.BadArgs, res.ExitCode);
-        Assert.Empty(_auto.Calls);   // never reached the launcher
+        Assert.DoesNotContain(_auto.Calls, c => c.StartsWith("launch"));
+    }
+
+    [Fact]
+    public async Task Launch_accepts_a_path_only_when_it_is_the_id_of_an_installed_program()
+    {
+        const string id = @"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\App.lnk";
+        _auto.Programs = new[] { new ProgramInfo(id, "App") };
+        Assert.Equal(ExitCodes.Ok, (await Run(new ParsedCommand { Verb = BevelVerb.Launch, AppId = id })).ExitCode);
+        Assert.Contains($"launch:{id}", _auto.Calls);
+        Assert.Equal(ExitCodes.BadArgs,
+            (await Run(new ParsedCommand { Verb = BevelVerb.Launch, AppId = @"C:\Users\Public\App.lnk" })).ExitCode);
     }
 
     [Fact]

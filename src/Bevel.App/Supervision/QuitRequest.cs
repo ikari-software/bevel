@@ -12,13 +12,16 @@ namespace Bevel.App.Supervision;
 /// </summary>
 internal static class QuitRequest
 {
-    public static string Path => System.IO.Path.Combine(BevelRuntimeDir.Root, "quit-requested");
+    /// <summary>Settable so tests never write the marker a running Bevel is watching.</summary>
+    internal static string Dir { get; set; } = BevelRuntimeDir.Root;
+
+    public static string Path => System.IO.Path.Combine(Dir, "quit-requested");
 
     public static void Write()
     {
         try
         {
-            Directory.CreateDirectory(BevelRuntimeDir.Root);
+            Directory.CreateDirectory(Dir);
             File.WriteAllText(Path, "1");
         }
         catch { /* a failed write still leaves TrySend(Quit) / ShutdownLocal as fallbacks */ }

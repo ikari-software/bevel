@@ -165,6 +165,10 @@
                 <GradientStop Offset="0.5" Color="#7FA0D2" />
                 <GradientStop Offset="1" Color="#5E82B8" />
             </LinearGradientBrush>
+            <!-- Details view column headers, in the warm face colour of the rest of the window. -->
+            <SolidColorBrush x:Key="Bevel.Brush.ColumnHeader" Color="#ECE9D8" />
+            <SolidColorBrush x:Key="Bevel.Brush.ColumnHeaderLight" Color="#FFFFFF" />
+            <SolidColorBrush x:Key="Bevel.Brush.ColumnSeparator" Color="#ACA899" />
             <!-- Mid of the inactive caption ramp: the 3px side/bottom frame dims with the title bar. -->
             <SolidColorBrush x:Key="Bevel.Brush.WindowFrameInactive" Color="#7FA0D2" />
 
@@ -808,6 +812,8 @@
                  live. :checked is the focused window = the sunken active-task look. White text for the
                  blue ground. Combo/ScrollBar toggle-buttons set their Theme locally, so they aren't hit. -->
             <ControlTheme x:Key="Bevel.Theme.ToggleButton" TargetType="ToggleButton">
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
                 <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.TrayText}" />
                 <Setter Property="Background" Value="{DynamicResource Bevel.Brush.TaskButton}" />
                 <Setter Property="BorderBrush" Value="{DynamicResource Bevel.Brush.TaskButtonBorder}" />

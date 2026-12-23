@@ -291,6 +291,10 @@ public static class Blue2001VariantService
         if (hsl.L > 0.55) hl = FromHsl(hsl.H, hsl.S, 0.55, hl.A);
         res["Bevel.Color.Highlight"] = hl;
         res["Bevel.Brush.Highlight"] = new SolidColorBrush(hl);   // keys already tracked from the loops
+        Put(Classic.CommonControls.SystemColors.HighlightBrushKey, new SolidColorBrush(hl));   // Classic list, combo and tree rows
+        var selectText = ReadableOnBrush.For(new SolidColorBrush(hl));   // white, except on Silver's mid grey
+        Put("Bevel.Brush.HighlightText", selectText);
+        Put(Classic.CommonControls.SystemColors.HighlightTextBrushKey, selectText);
 
         // On-chrome text: a light chrome (Silver) needs DARK text on the taskbar buttons, caption and
         // clock; a dark chrome (Blue/Black/Purple) needs light text. Decide from the transformed taskbar
@@ -300,6 +304,7 @@ public static class Blue2001VariantService
         var onChromeBrush = new SolidColorBrush(onChrome);
         Put("Bevel.Brush.TrayText", onChromeBrush);           // tray arrows, clock, task-button + chevron text
         Put(Classic.CommonControls.SystemColors.ActiveCaptionTextBrushKey, onChromeBrush);   // caption title
+        Put("Bevel.Brush.CaptionTextInactive", onChromeBrush);
 
         // The symbols sit on buttons whose own lightness varies, so each takes the ink its button needs.
         Put("Blue2001.Brush.CaptionGlyph", ReadableOnBrush.For((IBrush)res["Bevel.Brush.CaptionButton"]!));

@@ -94,7 +94,7 @@ public static class TaskButtonMenu
         var model = Describe(dc);
         if (model is null) return null;
 
-        var header = new MenuItem { Header = model.AppName, IsEnabled = false };
+        var header = new MenuItem { Header = EscapeHeader(model.AppName), IsEnabled = false };
         if (model.Icon is { } bmp)
             header.Icon = new Image { Source = bmp, Width = 16, Height = 16 };
 
@@ -170,7 +170,7 @@ public static class TaskButtonMenu
             var windows = new MenuItem { Header = "_Windows" };
             foreach (var win in model.Windows)
             {
-                var per = new MenuItem { Header = string.IsNullOrEmpty(win.Title) ? model.AppName : win.Title };
+                var per = new MenuItem { Header = EscapeHeader(string.IsNullOrEmpty(win.Title) ? model.AppName : win.Title) };
                 var activate = new MenuItem { Header = "_Activate", Command = win.ActivateCommand };
                 if (onActivateForeign is not null) activate.Click += (_, _) => onActivateForeign();
                 per.Items.Add(activate);
@@ -333,7 +333,7 @@ public static class TaskButtonMenu
     private static MenuModel? Describe(object? dc) => dc switch
     {
         TaskGroupViewModel g => new MenuModel(
-            g.DisplayName, g.IconSource,
+            EscapeHeader(g.DisplayName), g.IconSource,
             g.Windows.Select(Row).ToList(),
             g.QuitCommand, g.ForceQuitCommand,
             IsGroup: true, g.MinimizeAllCommand, g.RestoreAllCommand, g.CloseAllCommand,
@@ -341,7 +341,7 @@ public static class TaskButtonMenu
 
         // App-presence has no windows → the Windows section is omitted (Windows is empty).
         TaskItemViewModel t => new MenuModel(
-            TaskbarGrouping.DisplayName(t.AppId), t.IconSource,
+            EscapeHeader(t.AppName), t.IconSource,
             t.IsAppPresence ? Array.Empty<WindowRow>() : new[] { Row(t) },
             t.QuitCommand, t.ForceQuitCommand,
             BundleId: t.BundleId, BundlePath: t.BundlePath, HideCommand: t.HideCommand),
@@ -350,10 +350,10 @@ public static class TaskButtonMenu
     };
 
     private static WindowRow Row(TaskItemViewModel w) =>
-        new(w.Title, w.ActivateCommand, w.MinimizeCommand, w.RestoreCommand, w.ZoomCommand, w.CloseCommand,
+        new(w.Title, new AsyncRelayCommand(() => w.SelectWindowAsync()), w.MinimizeCommand, w.RestoreCommand, w.ZoomCommand, w.CloseCommand,
             w.MoveToSpaceAsync);
 
-    /// <summary>Menu headers treat "_" as the access-key marker; tab titles are foreign text, so
+    /// <summary>Menu headers treat "_" as the access-key marker; window and tab titles are foreign text, so
     /// double any literal underscore to keep it visible (and un-hotkeyed).</summary>
     internal static string EscapeHeader(string title) => title.Replace("_", "__");
 

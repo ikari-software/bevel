@@ -61,6 +61,9 @@
       <SolidColorBrush x:Key="Bevel.Brush.ActiveTitleText" Color="#FFFFFF" />
       <SolidColorBrush x:Key="Bevel.Brush.InactiveTitleText" Color="#2C3A52" />
       <SolidColorBrush x:Key="{x:Static common:SystemColors.ControlBrushKey}" Color="#ECE9D8" />
+      <!-- The Classic list, combo box and tree rows paint their selection with these two. -->
+      <SolidColorBrush x:Key="{x:Static common:SystemColors.HighlightBrushKey}" Color="#316AC5" />
+      <SolidColorBrush x:Key="{x:Static common:SystemColors.HighlightTextBrushKey}" Color="#FFFFFF" />
       <SolidColorBrush x:Key="Flat.Brush.TitleToneDark" Color="#1E4EAA" />
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuFooterButtonBorder" Color="#8CB8FF" />
       <SolidColorBrush x:Key="Flat.Brush.CaptionButton" Color="#3570D6" />
@@ -218,6 +221,7 @@
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuPinIconFallback" Color="#D9E3F3" />
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuPlaceIconBorder" Color="#A6AED5" />
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuHelpIcon" Color="#3570D6" />
+      <SolidColorBrush x:Key="Bevel.Brush.StartMenuAllProgramsGlyph" Color="#3570D6" />
       <!-- Session buttons (footer Log Off / Turn Off): fully saturated warm yellow and red. -->
       <LinearGradientBrush x:Key="Bevel.Brush.StartMenuLogOffButton" StartPoint="0%,0%" EndPoint="0%,100%"><GradientStop Offset="0" Color="#FFC53D"/><GradientStop Offset="1" Color="#E89400"/></LinearGradientBrush>
       <SolidColorBrush x:Key="Bevel.Brush.StartMenuLogOffButtonBorder" Color="#FFE08A" />
@@ -259,18 +263,23 @@
         <Setter Property="Template"><ControlTemplate TargetType="Button"><Border Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Content="{TemplateBinding Content}"/></Border></ControlTemplate></Setter>
         <Style Selector="^:pointerover /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.CaptionButtonHover}"/></Style>
         <Style Selector="^:pressed /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.CaptionButtonPressed}"/></Style>
+        <Style Selector="^:disabled /template/ Border#Face"><Setter Property="Opacity" Value=".45"/></Style>
       </ControlTheme>
       <ControlTheme x:Key="{x:Type CaptionButtons}" TargetType="CaptionButtons">
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Template"><ControlTemplate><StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="2" Margin="0,0,2,0">
-          <Button x:Name="PART_FullScreenButton" IsVisible="False" Focusable="False" Theme="{StaticResource Flat.Theme.CaptionButton}"/>
+          <Button x:Name="PART_FullScreenButton" IsVisible="False" Focusable="False" Theme="{StaticResource Flat.Theme.CaptionButton}"><Path Data="M5,1 L5,5 1,5 M7,11 L7,7 11,7" Stroke="{DynamicResource Flat.Brush.CaptionGlyph}" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
           <Button x:Name="PART_MinimizeButton" Focusable="False" AutomationProperties.Name="Minimize" Theme="{StaticResource Flat.Theme.CaptionButton}"><Path Data="M2,9 L10,9 L10,11 L2,11 Z" Fill="{DynamicResource Flat.Brush.CaptionGlyph}" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
-          <Button x:Name="PART_RestoreButton" Focusable="False" AutomationProperties.Name="Maximize" Theme="{StaticResource Flat.Theme.CaptionButton}"><Path Data="M1,1 L11,1 11,11 1,11 Z" Fill="Transparent" Stroke="{DynamicResource Flat.Brush.CaptionGlyph}" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
+          <Button x:Name="PART_RestoreButton" Focusable="False" AutomationProperties.Name="Maximize" Theme="{StaticResource Flat.Theme.CaptionButton}"><Path Name="RestoreButtonPath" Data="M1,1 L11,1 11,11 1,11 Z" Fill="Transparent" Stroke="{DynamicResource Flat.Brush.CaptionGlyph}" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
           <Button x:Name="PART_CloseButton" Focusable="False" AutomationProperties.Name="Close" Theme="{StaticResource Flat.Theme.CaptionButton}" Background="{DynamicResource Flat.Brush.CaptionClose}"><Path Data="M2,2 L10,10 M10,2 L2,10" Stroke="{DynamicResource Flat.Brush.CaptionGlyph}" StrokeThickness="1.5" HorizontalAlignment="Center" VerticalAlignment="Center"/></Button>
         </StackPanel></ControlTemplate></Setter>
         <Style Selector="^:fullscreen /template/ Button#PART_FullScreenButton"><Setter Property="IsVisible" Value="True"/></Style>
         <Style Selector="^:fullscreen /template/ Button#PART_RestoreButton"><Setter Property="IsVisible" Value="False"/></Style>
         <Style Selector="^:fullscreen /template/ Button#PART_MinimizeButton"><Setter Property="IsVisible" Value="False"/></Style>
+        <Style Selector="^:maximized /template/ Path#RestoreButtonPath"><Setter Property="Data" Value="M1,4 L8,4 8,11 1,11 Z M4,4 L4,1 11,1 11,8 8,8"/></Style>
+        <Style Selector="^:dialog /template/ Button#PART_MinimizeButton"><Setter Property="IsEnabled" Value="False"/></Style>
+        <Style Selector="^:dialog:cantresize /template/ Button#PART_MinimizeButton"><Setter Property="IsVisible" Value="False"/></Style>
+        <Style Selector="^:dialog:cantresize /template/ Button#PART_RestoreButton"><Setter Property="IsVisible" Value="False"/></Style>
       </ControlTheme>
 
       <ControlTheme x:Key="Bevel.Theme.Button" TargetType="Button">
@@ -281,9 +290,14 @@
         <Setter Property="HorizontalContentAlignment" Value="Center"/><Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template"><ControlTemplate>
           <Border Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="0">
-            <ContentPresenter Name="PART_ContentPresenter" Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
+            <Panel>
+              <Border Name="DefaultRing" BorderThickness="1" CornerRadius="0" IsHitTestVisible="False"/>
+              <ContentPresenter Name="PART_ContentPresenter" Margin="{TemplateBinding Padding}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
+            </Panel>
           </Border>
         </ControlTemplate></Setter>
+        <Style Selector="^[IsDefault=True]"><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.Focus}"/></Style>
+        <Style Selector="^[IsDefault=True] /template/ Border#DefaultRing"><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.Focus}"/></Style>
         <Style Selector="^:pointerover /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.ButtonHover}"/><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.BorderHover}"/></Style>
         <Style Selector="^:pressed /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.ButtonPressed}"/></Style>
         <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
@@ -318,13 +332,35 @@
       </ControlTheme>
       <ControlTheme x:Key="Bevel.Theme.TextBox" TargetType="TextBox">
         <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.WindowText}"/><Setter Property="Background" Value="{DynamicResource Flat.Brush.Field}"/><Setter Property="BorderBrush" Value="{DynamicResource Bevel.Brush.Border}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="5,3"/><Setter Property="MinHeight" Value="24"/><Setter Property="CaretBrush" Value="{DynamicResource Bevel.Brush.HotTracking}"/><Setter Property="SelectionBrush" Value="{DynamicResource Bevel.Brush.Highlight}"/><Setter Property="SelectionForegroundBrush" Value="{DynamicResource Bevel.Brush.HighlightText}"/>
-        <Setter Property="Template"><ControlTemplate><Border Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="0"><ScrollViewer Name="PART_ScrollViewer" Margin="{TemplateBinding Padding}" AllowAutoHide="{TemplateBinding (ScrollViewer.AllowAutoHide)}" HorizontalScrollBarVisibility="{TemplateBinding (ScrollViewer.HorizontalScrollBarVisibility)}" VerticalScrollBarVisibility="{TemplateBinding (ScrollViewer.VerticalScrollBarVisibility)}"><TextPresenter Name="PART_TextPresenter" Text="{TemplateBinding Text, Mode=TwoWay}" CaretBrush="{TemplateBinding CaretBrush}" SelectionBrush="{TemplateBinding SelectionBrush}" SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}" CaretIndex="{TemplateBinding CaretIndex}" SelectionStart="{TemplateBinding SelectionStart}" SelectionEnd="{TemplateBinding SelectionEnd}" PasswordChar="{TemplateBinding PasswordChar}" RevealPassword="{TemplateBinding RevealPassword}" TextWrapping="{TemplateBinding TextWrapping}" TextAlignment="{TemplateBinding TextAlignment}"/></ScrollViewer></Border></ControlTemplate></Setter>
+        <Setter Property="Template"><ControlTemplate>
+          <DataValidationErrors>
+            <Border Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="0">
+              <Grid ColumnDefinitions="Auto,*,Auto">
+                <ContentPresenter Grid.Column="0" Content="{TemplateBinding InnerLeftContent}"/>
+                <ScrollViewer Name="PART_ScrollViewer" Grid.Column="1" Margin="{TemplateBinding Padding}" AllowAutoHide="{TemplateBinding (ScrollViewer.AllowAutoHide)}" BringIntoViewOnFocusChange="{TemplateBinding (ScrollViewer.BringIntoViewOnFocusChange)}" HorizontalScrollBarVisibility="{TemplateBinding (ScrollViewer.HorizontalScrollBarVisibility)}" VerticalScrollBarVisibility="{TemplateBinding (ScrollViewer.VerticalScrollBarVisibility)}">
+                  <Panel>
+                    <TextBlock Name="watermark" Foreground="{DynamicResource Bevel.Brush.GrayText}" Text="{TemplateBinding Watermark}" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" TextAlignment="{TemplateBinding TextAlignment}" TextWrapping="{TemplateBinding TextWrapping}">
+                      <TextBlock.IsVisible>
+                        <MultiBinding Converter="{x:Static BoolConverters.And}">
+                          <Binding ElementName="PART_TextPresenter" Path="PreeditText" Converter="{x:Static StringConverters.IsNullOrEmpty}"/>
+                          <Binding RelativeSource="{RelativeSource TemplatedParent}" Path="Text" Converter="{x:Static StringConverters.IsNullOrEmpty}"/>
+                        </MultiBinding>
+                      </TextBlock.IsVisible>
+                    </TextBlock>
+                    <TextPresenter Name="PART_TextPresenter" Text="{TemplateBinding Text, Mode=TwoWay}" CaretBrush="{TemplateBinding CaretBrush}" SelectionBrush="{TemplateBinding SelectionBrush}" SelectionForegroundBrush="{TemplateBinding SelectionForegroundBrush}" CaretIndex="{TemplateBinding CaretIndex}" SelectionStart="{TemplateBinding SelectionStart}" SelectionEnd="{TemplateBinding SelectionEnd}" PasswordChar="{TemplateBinding PasswordChar}" RevealPassword="{TemplateBinding RevealPassword}" TextWrapping="{TemplateBinding TextWrapping}" TextAlignment="{TemplateBinding TextAlignment}"/>
+                  </Panel>
+                </ScrollViewer>
+                <ContentPresenter Grid.Column="2" Content="{TemplateBinding InnerRightContent}"/>
+              </Grid>
+            </Border>
+          </DataValidationErrors>
+        </ControlTemplate></Setter>
         <Style Selector="^:focus-within /template/ Border#Frame"><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.Focus}"/><Setter Property="BorderThickness" Value="2"/></Style>
         <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
       </ControlTheme>
       <ControlTheme x:Key="Bevel.Theme.ComboBox" TargetType="ComboBox">
         <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.WindowText}"/><Setter Property="Background" Value="{DynamicResource Flat.Brush.Field}"/><Setter Property="BorderBrush" Value="{DynamicResource Bevel.Brush.Border}"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="6,3"/><Setter Property="MinHeight" Value="25"/>
-        <Setter Property="Template"><ControlTemplate><Grid ColumnDefinitions="*,26"><Border Grid.ColumnSpan="2" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="0"/><ContentPresenter Grid.Column="0" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/><ToggleButton Grid.Column="1" Name="DropDownButton" Focusable="False" IsChecked="{TemplateBinding IsDropDownOpen, Mode=TwoWay}" Background="{DynamicResource Flat.Brush.Button}" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1" CornerRadius="0"><Path Data="M0,0 L8,0 4,5 Z" Fill="{DynamicResource Bevel.Brush.HotTracking}" HorizontalAlignment="Center" VerticalAlignment="Center"/></ToggleButton><Popup Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}" Placement="Bottom" MinWidth="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}" IsLightDismissEnabled="True"><Border Background="{DynamicResource Bevel.Brush.Menu}" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1" CornerRadius="0"><ScrollViewer><ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}"/></ScrollViewer></Border></Popup></Grid></ControlTemplate></Setter>
+        <Setter Property="Template"><ControlTemplate><Grid ColumnDefinitions="*,26"><Border Grid.ColumnSpan="2" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="0"/><ContentPresenter Grid.Column="0" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/><ToggleButton Grid.Column="1" Name="DropDownButton" Focusable="False" Padding="0" IsChecked="{TemplateBinding IsDropDownOpen, Mode=TwoWay}" Background="{DynamicResource Flat.Brush.Button}" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1" CornerRadius="0"><Path Data="M0,0 L8,0 4,5 Z" Fill="{DynamicResource Bevel.Brush.HotTracking}" HorizontalAlignment="Center" VerticalAlignment="Center"/></ToggleButton><Popup Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}" Placement="Bottom" MinWidth="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}" IsLightDismissEnabled="True"><Border Background="{DynamicResource Bevel.Brush.Menu}" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1" CornerRadius="0"><ScrollViewer><ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}"/></ScrollViewer></Border></Popup></Grid></ControlTemplate></Setter>
         <Style Selector="^:focus-within"><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.Focus}"/></Style>
         <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
       </ControlTheme>
@@ -371,11 +407,95 @@
         <Style Selector="^:vertical"><Setter Property="Width" Value="{DynamicResource Bevel.Metric.ScrollBarSize}"/><Setter Property="MinWidth" Value="{DynamicResource Bevel.Metric.ScrollBarSize}"/><Setter Property="Template"><ControlTemplate><Grid Background="{TemplateBinding Background}" RowDefinitions="Auto,*,Auto"><RepeatButton Name="PART_LineUpButton" Grid.Row="0" Theme="{StaticResource Flat.Theme.ScrollLineButton}" Height="{DynamicResource Bevel.Metric.ScrollBarSize}" Content="M0,5 L8,5 4,0 Z"/><Track Name="PART_Track" Grid.Row="1" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" Value="{TemplateBinding Value, Mode=TwoWay}" ViewportSize="{TemplateBinding ViewportSize}" Orientation="{TemplateBinding Orientation}" DeferThumbDrag="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}" IsDirectionReversed="True"><Track.DecreaseButton><RepeatButton Name="PART_PageUpButton" Theme="{StaticResource Flat.Theme.ScrollPageButton}"/></Track.DecreaseButton><Track.IncreaseButton><RepeatButton Name="PART_PageDownButton" Theme="{StaticResource Flat.Theme.ScrollPageButton}"/></Track.IncreaseButton><Track.Thumb><Thumb Theme="{StaticResource Flat.Theme.ScrollThumb}"/></Track.Thumb></Track><RepeatButton Name="PART_LineDownButton" Grid.Row="2" Theme="{StaticResource Flat.Theme.ScrollLineButton}" Height="{DynamicResource Bevel.Metric.ScrollBarSize}" Content="M0,0 L4,5 8,0 Z"/></Grid></ControlTemplate></Setter></Style>
         <Style Selector="^:horizontal"><Setter Property="Height" Value="{DynamicResource Bevel.Metric.ScrollBarSize}"/><Setter Property="MinHeight" Value="{DynamicResource Bevel.Metric.ScrollBarSize}"/><Setter Property="Template"><ControlTemplate><Grid Background="{TemplateBinding Background}" ColumnDefinitions="Auto,*,Auto"><RepeatButton Name="PART_LineUpButton" Grid.Column="0" Theme="{StaticResource Flat.Theme.ScrollLineButton}" Width="{DynamicResource Bevel.Metric.ScrollBarSize}" Content="M5,0 L5,8 0,4 Z"/><Track Name="PART_Track" Grid.Column="1" Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}" Value="{TemplateBinding Value, Mode=TwoWay}" ViewportSize="{TemplateBinding ViewportSize}" Orientation="{TemplateBinding Orientation}" DeferThumbDrag="{TemplateBinding ScrollViewer.IsDeferredScrollingEnabled}"><Track.DecreaseButton><RepeatButton Name="PART_PageUpButton" Theme="{StaticResource Flat.Theme.ScrollPageButton}"/></Track.DecreaseButton><Track.IncreaseButton><RepeatButton Name="PART_PageDownButton" Theme="{StaticResource Flat.Theme.ScrollPageButton}"/></Track.IncreaseButton><Track.Thumb><Thumb Theme="{StaticResource Flat.Theme.ScrollThumbH}"/></Track.Thumb></Track><RepeatButton Name="PART_LineDownButton" Grid.Column="2" Theme="{StaticResource Flat.Theme.ScrollLineButton}" Width="{DynamicResource Bevel.Metric.ScrollBarSize}" Content="M0,0 L5,4 0,8 Z"/></Grid></ControlTemplate></Setter></Style>
       </ControlTheme>
+      <!-- Menus: a white item area with an icon gutter down the left, in a thin border. The menu bar's own
+           items need their own theme, because their popup opens below and they have no gutter. -->
+      <conv:PlatformKeyGestureConverter x:Key="KeyGestureConverter" />
+      <ControlTheme x:Key="Flat.Theme.TopLevelMenuItem" TargetType="MenuItem">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.MenuText}"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="6,2"/>
+        <Setter Property="Template"><ControlTemplate>
+          <Border Name="root" Background="{TemplateBinding Background}" CornerRadius="0">
+            <Panel>
+              <ContentPresenter Name="PART_HeaderPresenter" Margin="{TemplateBinding Padding}" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" RecognizesAccessKey="True" VerticalContentAlignment="Center"/>
+              <Popup Name="PART_Popup" IsLightDismissEnabled="False" IsOpen="{TemplateBinding IsSubMenuOpen, Mode=TwoWay}" Placement="BottomEdgeAlignedLeft">
+                <Border Background="{DynamicResource Flat.Brush.MenuArea}" BorderBrush="{DynamicResource Flat.Brush.MenuBorder}" BorderThickness="1" CornerRadius="0" BoxShadow="0 4 16 0 #26000000">
+                  <Panel>
+                    <Border Width="24" HorizontalAlignment="Left" Margin="2" Background="{DynamicResource Flat.Brush.MenuGutter}"/>
+                    <ScrollViewer Theme="{StaticResource SimpleMenuScrollViewer}"><ItemsPresenter Name="PART_ItemsPresenter" Margin="2" Grid.IsSharedSizeScope="True" ItemsPanel="{TemplateBinding ItemsPanel}"/></ScrollViewer>
+                  </Panel>
+                </Border>
+              </Popup>
+            </Panel>
+          </Border>
+        </ControlTemplate></Setter>
+        <Style Selector="^:selected /template/ Border#root"><Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}"/></Style>
+        <Style Selector="^[IsSubMenuOpen=True] /template/ Border#root"><Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}"/></Style>
+        <Style Selector="^:selected /template/ ContentPresenter#PART_HeaderPresenter"><Setter Property="TextElement.Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^[IsSubMenuOpen=True] /template/ ContentPresenter#PART_HeaderPresenter"><Setter Property="TextElement.Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
+      </ControlTheme>
       <ControlTheme x:Key="Bevel.Theme.Menu" TargetType="Menu" BasedOn="{StaticResource {x:Type Menu}}">
         <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Menu}"/><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.MenuText}"/>
+        <Setter Property="ItemContainerTheme" Value="{StaticResource Flat.Theme.TopLevelMenuItem}"/>
       </ControlTheme>
-      <ControlTheme x:Key="Bevel.Theme.MenuItem" TargetType="MenuItem" BasedOn="{StaticResource {x:Type MenuItem}}">
-        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.MenuText}"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="7,3"/>
+      <ControlTheme x:Key="Bevel.Theme.MenuItem" TargetType="MenuItem">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.MenuText}"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="6,0"/><Setter Property="Height" Value="{DynamicResource Bevel.Metric.MenuItemHeight}"/>
+        <Setter Property="Template"><ControlTemplate>
+          <Border Name="root" Background="{TemplateBinding Background}" CornerRadius="0">
+            <Grid ColumnDefinitions="24,*,Auto,16">
+              <ContentControl Name="PART_IconPresenter" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center" Content="{TemplateBinding Icon}"/>
+              <Path Name="CheckGlyph" IsVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center" Data="M0,3.2 L2.6,6 L7,0.4" Stroke="{DynamicResource Bevel.Brush.MenuText}" StrokeThickness="1.7" StrokeLineCap="Round" StrokeJoin="Round"/>
+              <Ellipse Name="RadioGlyph" IsVisible="False" Width="6" Height="6" HorizontalAlignment="Center" VerticalAlignment="Center" Fill="{DynamicResource Bevel.Brush.MenuText}"/>
+              <ContentPresenter Name="PART_HeaderPresenter" Grid.Column="1" Margin="{TemplateBinding Padding}" VerticalAlignment="Center" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" RecognizesAccessKey="True"/>
+              <TextBlock Name="PART_InputGestureText" Grid.Column="2" Margin="12,0,0,0" VerticalAlignment="Center" Foreground="{DynamicResource Bevel.Brush.GrayText}" Text="{TemplateBinding InputGesture, Converter={StaticResource KeyGestureConverter}}"/>
+              <Path Name="rightArrow" Grid.Column="3" Margin="8,0,0,0" VerticalAlignment="Center" Data="M0,0 L4,3.5 0,7 Z" Fill="{DynamicResource Bevel.Brush.MenuText}"/>
+              <Popup Name="PART_Popup" IsLightDismissEnabled="False" IsOpen="{TemplateBinding IsSubMenuOpen, Mode=TwoWay}" Placement="RightEdgeAlignedTop" HorizontalOffset="-3" VerticalOffset="-3">
+                <Border Background="{DynamicResource Flat.Brush.MenuArea}" BorderBrush="{DynamicResource Flat.Brush.MenuBorder}" BorderThickness="1" CornerRadius="0" BoxShadow="0 4 16 0 #26000000">
+                  <Panel>
+                    <Border Width="24" HorizontalAlignment="Left" Margin="2" Background="{DynamicResource Flat.Brush.MenuGutter}"/>
+                    <ScrollViewer Theme="{StaticResource SimpleMenuScrollViewer}"><ItemsPresenter Name="PART_ItemsPresenter" Margin="2" Grid.IsSharedSizeScope="True" ItemsPanel="{TemplateBinding ItemsPanel}"/></ScrollViewer>
+                  </Panel>
+                </Border>
+              </Popup>
+            </Grid>
+          </Border>
+        </ControlTemplate></Setter>
+        <Style Selector="^:separator"><Setter Property="Height" Value="NaN"/><Setter Property="Template"><ControlTemplate><Separator/></ControlTemplate></Setter></Style>
+        <Style Selector="^:empty /template/ Path#rightArrow"><Setter Property="IsVisible" Value="False"/></Style>
+        <Style Selector="^:checked /template/ Path#CheckGlyph"><Setter Property="IsVisible" Value="True"/></Style>
+        <Style Selector="^:checked:radio /template/ Path#CheckGlyph"><Setter Property="IsVisible" Value="False"/></Style>
+        <Style Selector="^:checked:radio /template/ Ellipse#RadioGlyph"><Setter Property="IsVisible" Value="True"/></Style>
+        <Style Selector="^:selected /template/ Border#root"><Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}"/></Style>
+        <Style Selector="^:selected /template/ ContentPresenter#PART_HeaderPresenter"><Setter Property="TextElement.Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:selected /template/ TextBlock#PART_InputGestureText"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:selected /template/ Path#rightArrow"><Setter Property="Fill" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:selected /template/ Path#CheckGlyph"><Setter Property="Stroke" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:selected /template/ Ellipse#RadioGlyph"><Setter Property="Fill" Value="{DynamicResource Bevel.Brush.HighlightText}"/></Style>
+        <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
+      </ControlTheme>
+      <ControlTheme x:Key="{x:Type ContextMenu}" TargetType="ContextMenu">
+        <Setter Property="TextBlock.FontSize" Value="{DynamicResource FontSizeNormal}"/><Setter Property="TextBlock.FontWeight" Value="Normal"/>
+        <Setter Property="Template"><ControlTemplate>
+          <Border Background="{DynamicResource Flat.Brush.MenuArea}" BorderBrush="{DynamicResource Flat.Brush.MenuBorder}" BorderThickness="1" CornerRadius="0" BoxShadow="0 4 16 0 #26000000">
+            <Panel>
+              <Border Width="24" HorizontalAlignment="Left" Margin="2" Background="{DynamicResource Flat.Brush.MenuGutter}"/>
+              <ScrollViewer Theme="{StaticResource SimpleMenuScrollViewer}"><ItemsPresenter Name="PART_ItemsPresenter" Margin="2" Grid.IsSharedSizeScope="True" ItemsPanel="{TemplateBinding ItemsPanel}" KeyboardNavigation.TabNavigation="Continue"/></ScrollViewer>
+            </Panel>
+          </Border>
+        </ControlTemplate></Setter>
+      </ControlTheme>
+      <ControlTheme x:Key="{x:Type MenuFlyoutPresenter}" TargetType="MenuFlyoutPresenter">
+        <Setter Property="Template"><ControlTemplate>
+          <Border Background="{DynamicResource Flat.Brush.MenuArea}" BorderBrush="{DynamicResource Flat.Brush.MenuBorder}" BorderThickness="1" CornerRadius="0" BoxShadow="0 4 16 0 #26000000">
+            <Panel>
+              <Border Width="24" HorizontalAlignment="Left" Margin="2" Background="{DynamicResource Flat.Brush.MenuGutter}"/>
+              <ScrollViewer Theme="{StaticResource SimpleMenuScrollViewer}"><ItemsPresenter Name="PART_ItemsPresenter" Margin="2" Grid.IsSharedSizeScope="True" ItemsPanel="{TemplateBinding ItemsPanel}" KeyboardNavigation.TabNavigation="Continue"/></ScrollViewer>
+            </Panel>
+          </Border>
+        </ControlTemplate></Setter>
+      </ControlTheme>
+      <ControlTheme x:Key="{x:Type Separator}" TargetType="Separator">
+        <Setter Property="Margin" Value="28,2,4,2"/><Setter Property="Height" Value="1"/>
+        <Setter Property="Template"><ControlTemplate><Border Background="{DynamicResource Flat.Brush.MenuSeparator}" Height="1"/></ControlTemplate></Setter>
       </ControlTheme>
       <ControlTheme x:Key="Bevel.Theme.ToggleButton" TargetType="ToggleButton">
         <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.WindowText}"/>

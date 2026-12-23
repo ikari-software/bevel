@@ -37,7 +37,10 @@ public sealed class MacOSShellSession : IShellSession
     public Task SetRunAtLoginAsync(bool enabled, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsMacOS()) return Task.CompletedTask;
-        return Task.Run(() => LoginItemRegistrar.SetEnabled(enabled), ct);
+        return Task.Run(() =>
+        {
+            if (LoginItemRegistrar.SetEnabled(enabled) is { } problem) throw new InvalidOperationException(problem);
+        }, ct);
     }
 
     public ValueTask<bool> IsRunAtLoginEnabledAsync(CancellationToken ct = default)

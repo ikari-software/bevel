@@ -4,7 +4,8 @@ using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
 
-public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge);
+/// <param name="Scale">Rect units per logical pixel: the display's scale on Windows, 1 where rects are points.</param>
+public readonly record struct TaskbarReservation(PalRect Band, PalRect Zoom, TaskbarEdge Edge, double Scale = 1);
 
 
 /// <summary>
@@ -246,8 +247,8 @@ public sealed class WorkAreaMitigator : IDisposable
             var id = w.Id.Value;
             live.Add(id);
 
-            var (band, zoomArea, edge) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
-            if (!IsCandidate(w) || !IsZoomShaped(w.Bounds, zoomArea) || !Overlaps(w.Bounds, band))
+            var (band, zoomArea, edge, scale) = bars[TaskbarPlacement.DisplayFor(w.Bounds, areas)];
+            if (!IsCandidate(w) || !IsZoomShaped(w.Bounds, zoomArea, scale) || !Overlaps(w.Bounds, band))
             {
                 // Clear of the band (or gone from view): whatever we last attempted for this window
                 // took, so it can be corrected again immediately next time it crosses in — a
@@ -319,7 +320,8 @@ public sealed class WorkAreaMitigator : IDisposable
         => !w.IsMinimized && !w.IsFullscreen && !w.IsOnOtherSpace;
 
     /// <summary>Slack per edge for <see cref="IsZoomShaped"/>: Sequoia+ tiling can inset tiled windows by
-    /// a margin, and apps round their frames.</summary>
+    /// a margin, apps round their frames, and a maximized Windows window hangs over each edge by its
+    /// border. In logical pixels: that border is 8 pixels at 100% but 13 at 200%.</summary>
     internal const int ZoomShapeTolerance = 12;
 
     /// <summary>
@@ -335,9 +337,10 @@ public sealed class WorkAreaMitigator : IDisposable
     /// the bar on purpose, and windows still opening (a pre-warmed Filer, built hidden across the band,
     /// was snapped to 1920 wide). Neither spans the zoom height from one of those tops.
     /// </summary>
-    internal static bool IsZoomShaped(PalRect w, PalRect zoomArea)
+    internal static bool IsZoomShaped(PalRect w, PalRect zoomArea, double scale = 1)
     {
-        static bool Near(int a, int b) => Math.Abs(a - b) <= ZoomShapeTolerance;
+        var slack = ZoomShapeTolerance * Math.Max(1, scale);
+        bool Near(int a, int b) => Math.Abs(a - b) <= slack;
         var top = Near(w.Y, zoomArea.Y) || Near(w.Y, zoomArea.Y + zoomArea.Height / 2);
         return top && Near(w.Y + w.Height, zoomArea.Y + zoomArea.Height);
     }

@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -23,7 +24,7 @@ public partial class TabStrip : UserControl
     private sealed class TabEntry
     {
         public required Guid Id { get; init; }
-        public required Border Container { get; init; }
+        public required StripTab Container { get; init; }
         public required TextBlock HeaderText { get; init; }
         public required Button CloseButton { get; init; }
     }
@@ -45,13 +46,18 @@ public partial class TabStrip : UserControl
         InitializeComponent();
         Bevel.UI.CommandKey.Localize(this);
         NewTabButton.Click += (_, _) => NewTabRequested?.Invoke();
+        ScrollBackButton.Click += (_, _) => ScrollBy(-60);
+        ScrollForwardButton.Click += (_, _) => ScrollBy(60);
+        TabsScroller.PointerWheelChanged += (_, e) => { ScrollBy(-60 * (e.Delta.Y + e.Delta.X)); e.Handled = true; };
+        TabsScroller.LayoutUpdated += (_, _) => UpdateScrollButtons();
+        TabsPanel.KeyDown += OnTabKeyDown;
     }
 
     public int Count => _entries.Count;
 
     /// <summary>Adds a new tab with the given header and returns its id — an opaque token to pass
     /// back to <see cref="RemoveTab"/>/<see cref="SetHeader"/>/<see cref="SetActive"/>.</summary>
-    public Guid AddTab(string header)
+    public Guid AddTab(string header, string? tip = null)
     {
         var id = Guid.NewGuid();
 
@@ -60,6 +66,8 @@ public partial class TabStrip : UserControl
             Text = header,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(6, 2, 4, 2),
+            MaxWidth = 160,
+            TextTrimming = TextTrimming.CharacterEllipsis,
         };
         var closeButton = new Button
         {
@@ -79,8 +87,10 @@ public partial class TabStrip : UserControl
         content.Children.Add(headerText);
         content.Children.Add(closeButton);
 
-        var container = new Border
+        var container = new StripTab
         {
+            Activate = () => TabSelected?.Invoke(id),
+            Focusable = true,
             BorderThickness = new Thickness(1, 1, 1, 0),
             Margin = new Thickness(0, 0, 1, 0),
             Cursor = new Cursor(StandardCursorType.Hand),
@@ -89,6 +99,8 @@ public partial class TabStrip : UserControl
         // Theme tokens, not baked brushes, so a live theme / colour-scheme switch recolours the tabs (bevel-5rel).
         container[!Border.BorderBrushProperty] = new DynamicResourceExtension(ThemeTokens.BrushButtonShadow);
         Avalonia.Automation.AutomationProperties.SetName(container, header);   // the tab's accessible name
+        ToolTip.SetTip(container, tip ?? header);
+        FocusRing.Attach(container);
 
         var entry = new TabEntry { Id = id, Container = container, HeaderText = headerText, CloseButton = closeButton };
         _entries.Add(entry);
@@ -97,7 +109,7 @@ public partial class TabStrip : UserControl
         // the tab (it's inside the tab's own selection surface).
         closeButton.AddHandler(PointerPressedEvent, (_, e) => e.Handled = true, RoutingStrategies.Tunnel);
         closeButton.Click += (_, e) => { e.Handled = true; TabCloseRequested?.Invoke(id); };
-        container.PointerPressed += (_, e) => { if (!e.Handled) TabSelected?.Invoke(id); };
+        container.PointerPressed += (_, e) => { if (!e.Handled && e.GetCurrentPoint(container).Properties.IsLeftButtonPressed) TabSelected?.Invoke(id); };
 
         TabsPanel.Children.Add(container);
         UpdateVisuals();
@@ -117,11 +129,12 @@ public partial class TabStrip : UserControl
     }
 
     /// <summary>Updates the visible label of the tab with the given id (no-op if not found).</summary>
-    public void SetHeader(Guid id, string header)
+    public void SetHeader(Guid id, string header, string? tip = null)
     {
         var entry = _entries.FirstOrDefault(e => e.Id == id);
         if (entry is null) return;
         entry.HeaderText.Text = header;
+        ToolTip.SetTip(entry.Container, tip ?? header);
         // Keep the accessible names in sync with the visible label (bevel-6zs6).
         Avalonia.Automation.AutomationProperties.SetName(entry.Container, header);
         Avalonia.Automation.AutomationProperties.SetName(entry.CloseButton, $"Close tab {header}");
@@ -136,6 +149,46 @@ public partial class TabStrip : UserControl
     {
         _activeId = id;
         UpdateVisuals();
+        ShowActiveTab();
+    }
+
+    // Posted: a new tab has no place in the strip until the next layout.
+    private void ShowActiveTab() => Dispatcher.UIThread.Post(
+        () => _entries.Find(e => e.Id == _activeId)?.Container.BringIntoView(), DispatcherPriority.Loaded);
+
+    private void ScrollBy(double by) => TabsScroller.Offset = TabsScroller.Offset.WithX(
+        Math.Clamp(TabsScroller.Offset.X + by, 0, Math.Max(0, TabsScroller.Extent.Width - TabsScroller.Viewport.Width)));
+
+    private void UpdateScrollButtons()
+    {
+        // Measured against the space without the buttons, or showing them could be the reason to show them.
+        var room = TabsScroller.Bounds.Width
+            + (ScrollButtons.IsVisible ? ScrollButtons.Bounds.Width + ScrollButtons.Margin.Left : 0);
+        var overflow = TabsPanel.DesiredSize.Width > room + 0.5;
+        if (overflow == ScrollButtons.IsVisible) return;
+        ScrollButtons.IsVisible = overflow;
+        ShowActiveTab();
+    }
+
+    private void OnTabKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.KeyModifiers != KeyModifiers.None) return;
+        var at = _entries.FindIndex(t => t.Container == e.Source);
+        if (at < 0) return;
+        var next = e.Key switch
+        {
+            Key.Left => at - 1,
+            Key.Right => at + 1,
+            Key.Home => 0,
+            Key.End => _entries.Count - 1,
+            Key.Enter or Key.Space => at,
+            _ => -2,
+        };
+        if (next == -2) return;
+        e.Handled = true;
+        if (next < 0 || next >= _entries.Count) return;
+        _entries[next].Container.Focus(NavigationMethod.Directional);
+        TabSelected?.Invoke(_entries[next].Id);
     }
 
     private void UpdateVisuals()
@@ -144,6 +197,7 @@ public partial class TabStrip : UserControl
         foreach (var entry in _entries)
         {
             var isActive = entry.Id == _activeId;
+            entry.Container.IsActive = isActive;
             entry.Container[!Border.BackgroundProperty] =
                 new DynamicResourceExtension(isActive ? ThemeTokens.BrushWindow : ThemeTokens.BrushButtonFace);
             entry.HeaderText.FontWeight = isActive ? FontWeight.Bold : FontWeight.Normal;

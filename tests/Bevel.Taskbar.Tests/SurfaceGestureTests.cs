@@ -103,6 +103,22 @@ public class SurfaceGestureTests : IDisposable
     }
 
     [AvaloniaFact]
+    public void A_finger_that_drifts_a_little_still_taps()
+    {
+        var view = (Control)_window.Content!;
+        var finger = new Pointer(7, PointerType.Touch, true);
+        var down = new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed);
+        var up = new PointerPointProperties(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased);
+        view.RaiseEvent(new PointerPressedEventArgs(view, finger, _window, new Point(50, 50), 0, down, KeyModifiers.None));
+        view.RaiseEvent(new PointerEventArgs(InputElement.PointerMovedEvent, view, finger, _window, new Point(58, 50), 0,
+            new PointerPointProperties(RawInputModifiers.LeftMouseButton, PointerUpdateKind.Other), KeyModifiers.None));
+        view.RaiseEvent(new PointerReleasedEventArgs(view, finger, _window, new Point(58, 50), 0, up, KeyModifiers.None, MouseButton.Left));
+        Assert.Equal(["pressed", "tapped"], Buttons);
+        Down(50); Move(58); Up(58);   // the same drift with a mouse is a drag
+        Assert.Equal(["pressed", "tapped", "pressed"], Buttons);
+    }
+
+    [AvaloniaFact]
     public void A_press_released_elsewhere_with_nothing_to_drag_is_not_a_tap()
     {
         Down(50); Move(120); Up(120);

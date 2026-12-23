@@ -81,7 +81,7 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("report.txt Properties", dialog.Title);
         Assert.Equal("report.txt", dialog.NameField.Text);
         Assert.Equal("Text Document", dialog.TypeValue.Text);
-        Assert.Equal("/Users/test/Documents", dialog.LocationValue.Text);
+        Assert.Equal(Navigation.FilerPaths.Native("/Users/test/Documents"), dialog.LocationValue.Text);
         Assert.Equal("12.1 KB (12,345 bytes)", dialog.SizeValue.Text);
         Assert.Equal("16.0 KB (16,384 bytes)", dialog.SizeOnDiskValue.Text); // rounded up to a 4 KiB cluster
         Assert.False(dialog.ContainsRowGrid.IsVisible);
@@ -198,7 +198,7 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("2 items selected", dialog.NameField.Text);
         Assert.True(dialog.NameField.IsReadOnly);
         Assert.Equal("Files", dialog.TypeValue.Text);
-        Assert.Equal("/Users/test", dialog.LocationValue.Text); // shared parent
+        Assert.Equal(Navigation.FilerPaths.Native("/Users/test"), dialog.LocationValue.Text); // shared parent
         Assert.Equal("2.9 KB (3,000 bytes)", dialog.SizeValue.Text);
         Assert.False(dialog.ContainsRowGrid.IsVisible);
         Assert.Null(dialog.ContainsScanTask);

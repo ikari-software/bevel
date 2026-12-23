@@ -9,12 +9,14 @@ namespace Bevel.Taskbar;
 /// whole row (and Start button) also open on keyboard navigation.</summary>
 internal static class UpdateTip
 {
-    internal static void Set(Control target, string? version, PlacementMode placement = PlacementMode.BottomEdgeAlignedLeft)
+    internal static void Set(Control target, string? version, PlacementMode placement = PlacementMode.BottomEdgeAlignedLeft,
+        bool needsAdministrator = false)
     {
         target.GotFocus -= ShowOnKeyboardFocus;
         target.LostFocus -= Hide;
         ToolTip.SetIsOpen(target, false);
-        var tip = version is null ? null : $"Restart to update Bevel from v{BevelVersion.Display} to v{version}";
+        var tip = version is null ? null : $"Restart to update Bevel from v{BevelVersion.Display} to v{version}"
+            + (needsAdministrator ? ". Windows will ask for an administrator." : "");
         ToolTip.SetTip(target, tip);
         AutomationProperties.SetHelpText(target, tip);
         if (tip is null) return;

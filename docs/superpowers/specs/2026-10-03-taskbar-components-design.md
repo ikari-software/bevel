@@ -273,8 +273,11 @@ Because filesystem permissions no longer protect the channel, the HMAC becomes t
 |---|---|
 | HMAC mandatory on connect | `Handshake.ComputeHmac` carries over unchanged — it is a pure function of nonce + capability and transport-agnostic by design. Immediate rejection; **no state disclosed to an unauthenticated peer.** |
 | Separate nonce per bus | A component that discovers the internal port still cannot reach the internal bus. |
-| Ephemeral random port | Port + nonce written to a per-session file with a user-only ACL — the replacement for socket-directory permissions. |
-| Connection-flood limiting | Any local process can now attempt connects. |
+| One key per component instance | `InstanceKey = HMAC(nonce, instanceId)`. The Hello is keyed with it, and the Dealer identity is derived from it, so a component can only authenticate as itself and nobody can guess the identity of one that crashed. The bus nonce never leaves the bar. |
+| Ephemeral random port | Port, instance key and identity written to a per-instance, per-session file (`ComponentBusEndpointFile`) that only the user can read from the moment it exists — the replacement for socket-directory permissions. |
+| Revoke when the process ends | The launcher calls `ComponentBusServer.Revoke` when a component's process exits or is quarantined. Closing a channel does not revoke: a settings change replaces the channel while the process keeps running. |
+| Message size limits | 256 KiB for any message and 1 KiB before authentication. Pixels never use the bus. |
+| Connection-flood limiting | Any local process can now attempt connects. Not built yet. |
 | ZMQ CURVE on the component bus | Under consideration for the untrusted bus specifically. |
 | ~~Verify NetMQ against `PublishAot` early~~ — **done, and it fails** | Verified 2026-10-03 by publishing *and running* the binary (`bevel-la9j`). NetMQ is not AOT-viable on Windows; AOT is deferred by decision. Note the method, because the obvious version of this check is useless: the publish was clean, so only executing reachable code revealed it. |
 

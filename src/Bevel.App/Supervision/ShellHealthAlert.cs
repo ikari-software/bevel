@@ -17,7 +17,7 @@ internal enum HealthAlertChoice
 
 internal static class ShellHealthAlert
 {
-    public static string StatusPath => Path.Combine(BevelRuntimeDir.HealthDir, "status");
+    public static string StatusPath => Path.Combine(RoleHeartbeatStore.Dir, "status");
 
     /// <summary>bevel-f4g5: leads with one plain sentence per fault, then the stamps in Detail rewritten
     /// by <see cref="BuildStamp.Describe"/> (the two builds, readable), and keeps the raw detail under a
@@ -73,14 +73,14 @@ internal static class ShellHealthAlert
             native: native is null ? null : (t, b) => { native(t, b); return null; });
 
     /// <param name="native">Override the OS dialog (tests): title, body → the pressed button, or null when
-    /// the user never answered. Null → osascript / MessageBox.</param>
+    /// the user dismissed it. Null → osascript / MessageBox.</param>
     public static void Show(HealthVerdict v, Action<HealthAlertChoice>? onChoice, Func<string, string, HealthAlertChoice?>? native)
     {
         var body = Format(v);
         RestartDiag.Log($"health: {v.Action} {v.Fault} {v.Target}: {v.Detail}");
         try
         {
-            Directory.CreateDirectory(BevelRuntimeDir.HealthDir);
+            Directory.CreateDirectory(RoleHeartbeatStore.Dir);
             File.WriteAllText(StatusPath,
                 $"[{DateTimeOffset.Now:o}] {v.Action} {v.Fault} {v.Target}\n{v.Detail}\n");
         }
@@ -136,37 +136,61 @@ internal static class ShellHealthAlert
             return;
         }
 
-        Console.Error.WriteLine($"{title}: {body}");
+        ShowLinux(title, body);
     }
 
-    /// <summary>bevel-f4g5: the Hold dialog with a way forward — macOS offers {"Quit Bevel","Restart Bevel"}
-    /// (default Restart, read back from osascript's "button returned:"); Windows MB_RETRYCANCEL maps
-    /// Retry→Restart, Cancel→Quit. Null when the dialog timed out unanswered.</summary>
+    /// <summary>A launch from the app menu has no terminal, so stderr alone looks like nothing happened.</summary>
+    private static void ShowLinux(string title, string body)
+    {
+        Console.Error.WriteLine($"{title}: {body}");
+        try { RunBounded(NotifySend(title, body), TimeSpan.FromSeconds(5), killOnTimeout: true, out _); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { /* no notify-send */ }
+    }
+
+    internal static ProcessStartInfo NotifySend(string title, string body)
+    {
+        var psi = new ProcessStartInfo("notify-send") { UseShellExecute = false };
+        foreach (var arg in new[] { "--urgency=critical", "--", title, body }) psi.ArgumentList.Add(arg);
+        return psi;
+    }
+
+    /// <summary>bevel-f4g5: the Hold dialog with a way forward: restart Bevel, quit it, or (Windows only)
+    /// carry on. Waits as long as the user needs; it runs on its own thread. Null = no choice made.</summary>
     internal static HealthAlertChoice? ShowNativeChoice(string title, string body)
     {
         if (OperatingSystem.IsMacOS())
         {
             var psi = DisplayDialog(title, body, "buttons {\"Quit Bevel\",\"Restart Bevel\"} default button 2");
-            var ok = RunBounded(psi, TimeSpan.FromSeconds(15), killOnTimeout: false, out _, out var output);
-            if (ok && output is not null)
-            {
-                if (output.Contains("Restart Bevel", StringComparison.Ordinal)) return HealthAlertChoice.Restart;
-                if (output.Contains("Quit Bevel", StringComparison.Ordinal)) return HealthAlertChoice.Quit;
-            }
-            return null;
+            RunBounded(psi, Timeout.InfiniteTimeSpan, killOnTimeout: false, out _, out var output);
+            return ChoiceFromAppleScript(output);
         }
 
         if (OperatingSystem.IsWindows())
-        {
-            var r = MessageBoxW(IntPtr.Zero, body, title, 0x00000005); // MB_RETRYCANCEL
-            return r == 4 /* IDRETRY */ ? HealthAlertChoice.Restart
-                 : r == 2 /* IDCANCEL */ ? HealthAlertChoice.Quit
-                 : null;
-        }
+            return ChoiceFromMessageBox(MessageBoxW(IntPtr.Zero, WindowsChoiceText(body), title,
+                0x00000003 | 0x00000010)); // MB_YESNOCANCEL | MB_ICONERROR
 
-        Console.Error.WriteLine($"{title}: {body}");
+        ShowLinux(title, body);
         return null;
     }
+
+    internal static HealthAlertChoice? ChoiceFromAppleScript(string? output) =>
+        output is null ? null
+        : output.Contains("button returned:Restart Bevel", StringComparison.Ordinal) ? HealthAlertChoice.Restart
+        : output.Contains("button returned:Quit Bevel", StringComparison.Ordinal) ? HealthAlertChoice.Quit
+        : null;
+
+    // A message box cannot name its buttons, so the text says what each one does. TaskDialog can, but it
+    // needs the Common Controls v6 manifest, which this executable does not have.
+    internal static string WindowsChoiceText(string body) =>
+        body + "\n\nYes: restart Bevel\nNo: quit Bevel\nCancel: keep Bevel running as it is";
+
+    /// <summary>Esc and the close button also answer IDCANCEL, so dismissing the box does nothing.</summary>
+    internal static HealthAlertChoice? ChoiceFromMessageBox(int button) => button switch
+    {
+        6 /* IDYES */ => HealthAlertChoice.Restart,
+        7 /* IDNO */ => HealthAlertChoice.Quit,
+        _ => null,
+    };
 
     /// <summary>Runs <paramref name="psi"/> and waits at most <paramref name="timeout"/>; true when it
     /// exited in time. stdout/stderr are always redirected AND drained (an unread pipe fills at ~64 KB

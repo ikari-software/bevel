@@ -46,6 +46,13 @@ internal static class WindowsTaskbarNative
         else SetWindowPos(hwnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, keep);
     }
 
+    /// <summary>Windows sometimes ignores a request to be on top, without an error. Asks again when it did.</summary>
+    internal static void KeepOnTop(IntPtr hwnd)
+    {
+        const long topmost = 0x8;
+        if (hwnd != IntPtr.Zero && (GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64() & topmost) == 0) SetOrder(hwnd, true, IntPtr.Zero);
+    }
+
     public static IntPtr HandleOf(Window window) => OperatingSystem.IsWindows() ? HwndOf(window) : IntPtr.Zero;
 
     /// <summary>Forces the HWND to a physical-pixel rect, bypassing work-area clamping. Its place in the
@@ -62,6 +69,14 @@ internal static class WindowsTaskbarNative
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int pid);
+
+    /// <summary>Windows refuses a background process that brings its own window forward unless the process
+    /// the user is working in allows it first.</summary>
+    public static void AllowForeground(int pid)
+    {
+        if (OperatingSystem.IsWindows() && pid > 0) AllowSetForegroundWindow(pid);
+    }
 
     public static void SetKeyFocus(Window window, bool enabled, ref IntPtr prior)
     {
@@ -82,6 +97,21 @@ internal static class WindowsTaskbarNative
             prior = IntPtr.Zero;
         }
     }
+
+    /// <summary>Settings ▸ Accessibility ▸ Visual effects ▸ Animation effects is off.</summary>
+    public static bool AnimationsOff()
+    {
+        int on = 0;
+        return AnimationsOff(SystemParametersInfo(SPI_GETCLIENTAREAANIMATION, 0, ref on, 0), on);
+    }
+
+    /// <summary>A failed read counts as off, as on macOS: unwanted motion is the worse mistake.</summary>
+    internal static bool AnimationsOff(bool read, int on) => !read || on == 0;
+
+    private const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
+
+    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+    private static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
 
     private static IntPtr HwndOf(Window window)
     {

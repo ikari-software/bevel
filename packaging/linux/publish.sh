@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Package-ready publish of a self-contained linux-x64 Bevel.
 #
-# The Linux PAL is still incomplete (use --pal=fake for the UI demo), but the artifact is real:
+# The Linux build is a preview (no window list or tray icons yet), but the artifact is real:
 # single-file app + bevelctl, no PDBs, the same compiled-XAML gate as Windows/macOS.
 #
 # Usage:  [VERSION=x.y.z] packaging/linux/publish.sh [out]
@@ -66,6 +66,6 @@ if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
   echo "==> Version stamp verified: $VERSION"
 fi
 
-echo "Done. Run:  $OUT/Bevel.App --pal=fake"
+echo "Done. Run:  $OUT/Bevel.App"
 echo "Stage:      packaging/linux/package.sh $VERSION"
 echo "Velopack:   packaging/linux/velopack.sh $VERSION"

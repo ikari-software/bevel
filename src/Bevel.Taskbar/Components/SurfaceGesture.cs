@@ -20,7 +20,8 @@ namespace Bevel.Taskbar.Components;
 /// </summary>
 internal sealed class SurfaceGesture
 {
-    private const double DragThreshold = 4;
+    private const double MouseSlop = 4;
+    private const double TouchSlop = 12;   // a fingertip or pen drifts several pixels during a tap
     private const int MaxPaths = 64;
 
     private readonly Control _view;
@@ -108,7 +109,8 @@ internal sealed class SurfaceGesture
     private bool IsAway(PointerEventArgs e)
     {
         var d = e.GetPosition(_view) - _start;
-        return Math.Abs(d.X) >= DragThreshold || Math.Abs(d.Y) >= DragThreshold;
+        var slop = e.Pointer.Type == PointerType.Mouse ? MouseSlop : TouchSlop;
+        return Math.Abs(d.X) >= slop || Math.Abs(d.Y) >= slop;
     }
 
     private void Reset() => (_pressed, _moved, _at, _items) = (false, false, null, null);

@@ -144,8 +144,7 @@ public sealed class TrashProvider : IVfsProvider
         try { attrs = File.GetAttributes(native); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
 
-        var isHidden = attrs.HasFlag(FileAttributes.Hidden) || path.FileName.StartsWith('.');
-        if (isHidden && !options.IncludeHidden) return null;
+        if (LocalFsProvider.IsHidden(attrs, path.FileName) && !options.IncludeHidden) return null;
 
         var node = CreateNode(path, native, attrs);
         return options.Filter is not null && !options.Filter(node) ? null : node;
@@ -206,7 +205,7 @@ public sealed class TrashProvider : IVfsProvider
     {
         var native = NativePath(file);
         ct.ThrowIfCancellationRequested();
-        Stream stream = new FileStream(native, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 81920, useAsync: true);
+        Stream stream = new FileStream(native, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 81920, useAsync: true);
         return ValueTask.FromResult(stream);
     }
 

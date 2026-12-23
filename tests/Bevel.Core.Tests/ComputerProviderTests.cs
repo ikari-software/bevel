@@ -145,7 +145,7 @@ public sealed class ComputerProviderTests
         var labels = new FakeLabelSource { Label = "Macintosh HD" };
         var volumes = await EnumerateRootAsync(new ComputerProvider(labels));
 
-        Assert.All(volumes, v =>
+        Assert.All(volumes.Where(v => v.Size is not null), v =>   // an empty CD drive has no label
             Assert.Equal($"Macintosh HD ({MountForDisplay(v.Volume!.MountPath)})", v.DisplayName));
         // The provider asked the PAL about each volume's actual mount.
         Assert.All(volumes, v => Assert.Contains(v.Volume!.MountPath, labels.Asked));

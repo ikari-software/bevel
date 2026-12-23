@@ -142,7 +142,7 @@ public partial class FolderPickerDialog : BevelWindow
         root.IsExpanded = true;
     }
 
-    private static string RootLabel(VfsPath path) => path.IsRoot ? path.Scheme.ToUpperInvariant() : path.FileName;
+    private static string RootLabel(VfsPath path) => Navigation.HistoryEntry.LabelFor(path);
 
     private TreeViewItem CreateTreeNode(string header, VfsPath tag, bool mightHaveChildren)
     {

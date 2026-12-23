@@ -47,7 +47,13 @@ public sealed class ContextMenuActions
     public Func<bool>? CanPaste { get; init; }
     public Func<bool>? CanUndo { get; init; }
     public Action<string>? ViewChanged { get; init; }
+    /// <summary>The key of the view in use, as passed to <see cref="ViewChanged"/>.</summary>
+    public Func<string>? CurrentView { get; init; }
+    /// <summary>Sorts by a column. Picking the current one again changes nothing.</summary>
     public Action<string>? ArrangeIcons { get; init; }
+    /// <summary>True for ascending.</summary>
+    public Action<bool>? SortDirection { get; init; }
+    public Func<(string Key, bool Ascending)>? CurrentSort { get; init; }
     public Action<string>? NewItem { get; init; }
 }
 
@@ -118,7 +124,7 @@ public static class ContextMenuBuilder
 
         // 5) Create Shortcut / Delete / Rename
         var shortcut = MakeItem("Create _Shortcut", actions.CreateShortcut);
-        shortcut.IsEnabled = actions.CreateShortcut is not null;
+        shortcut.IsEnabled = actions.CreateShortcut is not null && node.Path.Scheme == "file";
         menu.Items.Add(shortcut);
 
         var del = MakeItem("_Delete", actions.Delete, gesture: "Delete");
@@ -207,6 +213,7 @@ public static class ContextMenuBuilder
         }
 
         // 1) View submenu
+        var currentView = actions.CurrentView?.Invoke();
         var view = new MenuItem { Header = "_View" };
         foreach (var (label, key) in new[]
         {
@@ -217,7 +224,7 @@ public static class ContextMenuBuilder
             ("Th_umbnails", "thumbnails"),
         })
         {
-            var item = new MenuItem { Header = label };
+            var item = MakeRadio(label, "View", key == currentView);
             var capturedKey = key;
             if (actions.ViewChanged is not null)
                 item.Click += (_, _) => actions.ViewChanged(capturedKey);
@@ -227,16 +234,7 @@ public static class ContextMenuBuilder
 
         // 2) Arrange Icons submenu
         var arrange = new MenuItem { Header = "Arrange _Icons" };
-        var arrangeKeys = new[] { "name", "type", "size", "date" };
-        var arrangeLabels = new[] { "by _Name", "by _Type", "by _Size", "by _Date" };
-        for (int i = 0; i < arrangeKeys.Length; i++)
-        {
-            var item = new MenuItem { Header = arrangeLabels[i] };
-            var capturedKey = arrangeKeys[i];
-            if (actions.ArrangeIcons is not null)
-                item.Click += (_, _) => actions.ArrangeIcons(capturedKey);
-            arrange.Items.Add(item);
-        }
+        FillArrangeIcons(arrange, actions);
         menu.Items.Add(arrange);
 
         // 3) Refresh + Open this folder in the system file browser — bevel-wxt.
@@ -255,7 +253,8 @@ public static class ContextMenuBuilder
         menu.Items.Add(paste);
 
         var pasteShortcut = MakeItem("Paste S_hortcut", actions.PasteShortcut);
-        pasteShortcut.IsEnabled = actions.CanPaste?.Invoke() == true && actions.PasteShortcut is not null;
+        pasteShortcut.IsEnabled = actions.CanPaste?.Invoke() == true && actions.PasteShortcut is not null
+            && actions.InTrash?.Invoke() != true;
         menu.Items.Add(pasteShortcut);
 
         var undo = MakeItem("_Undo", actions.Undo, gesture: "Ctrl+Z");
@@ -290,7 +289,31 @@ public static class ContextMenuBuilder
         return menu;
     }
 
+    /// <summary>Fills "Arrange Icons" with the sort columns and directions, the ones in use marked. The View menu
+    /// shares it and refills it each time it opens.</summary>
+    public static void FillArrangeIcons(MenuItem arrange, ContextMenuActions actions)
+    {
+        var sort = actions.CurrentSort?.Invoke();
+        arrange.Items.Clear();
+        foreach (var (label, key) in new[] { ("by _Name", "name"), ("by _Type", "type"), ("by _Size", "size"), ("by _Date", "date") })
+        {
+            var item = MakeRadio(label, "SortColumn", key == sort?.Key);
+            item.Click += (_, _) => actions.ArrangeIcons?.Invoke(key);
+            arrange.Items.Add(item);
+        }
+        arrange.Items.Add(new Separator());
+        foreach (var (label, ascending) in new[] { ("_Ascending", true), ("D_escending", false) })
+        {
+            var item = MakeRadio(label, "SortDirection", ascending == sort?.Ascending);
+            item.Click += (_, _) => actions.SortDirection?.Invoke(ascending);
+            arrange.Items.Add(item);
+        }
+    }
+
     // ── Helpers ────────────────────────────────────────────────────────
+
+    private static MenuItem MakeRadio(string header, string group, bool isChecked) => new()
+        { Header = header, ToggleType = MenuItemToggleType.Radio, GroupName = group, IsChecked = isChecked };
 
     private static MenuItem MakeItem(
         string header,

@@ -103,7 +103,7 @@ public class ComponentConformanceTests
         {
             _bus = new ComponentBusServer(Nonce, Cap);
             _port = _bus.BindLoopback();
-            Channel = new RemoteComponentChannel(_bus, "peer-" + inst.InstanceId, connectTimeoutMs: 4000);
+            Channel = new RemoteComponentChannel(_bus, ComponentBusServer.PeerIdentity(ComponentBusServer.InstanceKey(Nonce, inst.InstanceId)), connectTimeoutMs: 4000);
             _publish = publish;
         }
 
@@ -115,10 +115,10 @@ public class ComponentConformanceTests
         /// the local leg returns verbatim.</summary>
         public void Start(ComponentInstance inst)
         {
-            var identity = "peer-" + inst.InstanceId;
+            var identity = ComponentBusServer.PeerIdentity(ComponentBusServer.InstanceKey(Nonce, inst.InstanceId));
             _peer.Options.Identity = Encoding.UTF8.GetBytes(identity);
             _peer.Connect($"tcp://127.0.0.1:{_port}");
-            _peer.SendFrame(ComponentBusServer.BuildHello(inst.InstanceId, Nonce, Cap, 1));
+            _peer.SendFrame(ComponentBusServer.BuildHello(inst.InstanceId, ComponentBusServer.InstanceKey(Nonce, inst.InstanceId), Cap, 1));
             Assert.True(_bus.WaitForPeer(identity, TimeSpan.FromSeconds(5)));
 
             StatePublish statePublish;

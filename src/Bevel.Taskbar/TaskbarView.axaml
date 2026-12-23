@@ -24,6 +24,8 @@
                  re-sizes already-realized buttons without rebuilding them. Anything that must sit relative
                  to the task icon (e.g. the badge above) should read THIS token, never a hardcoded 16. -->
             <x:Double x:Key="Bevel.Metric.TaskbarIconSize">16</x:Double>
+            <!-- Text size on the bar, replaced at runtime by the Font size setting. -->
+            <x:Double x:Key="Bevel.Metric.TaskbarFontSize">11</x:Double>
         </ResourceDictionary>
     </UserControl.Resources>
     <UserControl.Styles>
@@ -103,7 +105,7 @@
                 <MenuItem Header="Raise arranged windows" Click="OnRecallLayout" IsVisible="{Binding Layouts.CanReverse}" />
                 <MenuItem x:Name="MenuWindows" Header="Focus _windows" Click="OnFocusWindows" />
                 <MenuItem x:Name="MenuTray" Header="Focus _notification area" Click="OnFocusTray" />
-                <MenuItem Header="_Task Manager…" Click="OnTaskManagerClick" />
+                <MenuItem x:Name="MenuTaskManager" Header="_Task Manager…" Click="OnTaskManagerClick" />
                 <Separator />
                 <MenuItem x:Name="LockMenuItem" Header="_Lock the Taskbar" Click="OnLockTaskbarClick" />
                 <MenuItem Header="P_roperties…" Click="OnPropertiesClick" />
@@ -217,7 +219,7 @@
                                       Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       FontWeight="{Binding TitleWeight}"
                                       MinWidth="0"
-                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
+                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}"
                                       HorizontalContentAlignment="Stretch"
                                       VerticalContentAlignment="Center"
                                       ClipToBounds="True"
@@ -305,7 +307,7 @@
                                       AutomationProperties.HelpText="{Binding StatusText}"
                                       Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       MinWidth="0"
-                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
+                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}"
                                       HorizontalContentAlignment="Stretch"
                                       VerticalContentAlignment="Center"
                                       ClipToBounds="True"
@@ -424,7 +426,8 @@
                     Margin="0,1,2,1">
             <Button x:Name="ActivityAlert" IsVisible="False" VerticalAlignment="Center" Focusable="True"
                     MaxWidth="125" Padding="4,1" Margin="0,0,3,0" Click="OnActivities">
-                <TextBlock x:Name="ActivityText" TextTrimming="CharacterEllipsis" FontSize="11" />
+                <TextBlock x:Name="ActivityText" TextTrimming="CharacterEllipsis"
+                           FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}" />
             </Button>
             <Button x:Name="WindowOverviewButton" IsVisible="False"
                     AutomationProperties.Name="Find a window" ToolTip.Tip="Find a window (Ctrl+F on the taskbar)"

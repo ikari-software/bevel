@@ -131,10 +131,10 @@ public class ItemViewSortTests
 
         var names = list.Cast<ItemViewModel>().Select(v => v.DisplayName).ToArray();
         Assert.Equal(new[] { "a.txt", "c.txt", "b.txt" }, names);
-        Assert.Equal("40 B", b.SizeDisplay);
+        Assert.Equal("40 bytes", b.SizeDisplay);
         var container = (Control)view.ItemsControl.ContainerFromItem(b)!;
         Assert.Contains(Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(container)
-            .OfType<TextBlock>(), t => t.Text == "40 B");
+            .OfType<TextBlock>(), t => t.Text == "40 bytes");
     }
 
     private static readonly TimeSpan SortTimeout = TimeSpan.FromSeconds(10);

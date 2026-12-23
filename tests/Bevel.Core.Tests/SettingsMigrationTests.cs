@@ -21,6 +21,16 @@ public sealed class SettingsMigrationTests : IDisposable
         File.WriteAllText(Path.Combine(_dir, "settings.json"), json);
     }
 
+    [Fact]
+    public async Task A_stored_dock_shim_strategy_loads_as_nudge()
+    {
+        // The mode never existed, but Properties used to offer it.
+        SeedLegacyJson("""{"workAreaStrategy":"DockShim"}""");
+        using var settings = new SettingsService(_dir);
+        await settings.LoadAsync();
+        Assert.Equal(WorkAreaStrategy.Nudge, settings.Current.WorkAreaStrategy);
+    }
+
     private string ExportedBlob() => File.ReadAllText(Path.Combine(_dir, "settings.json"));
 
     [Theory]

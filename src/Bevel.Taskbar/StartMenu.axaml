@@ -102,10 +102,9 @@
                         <!-- Leaves. -->
                         <MenuItem x:Name="HelpItem" Header="_Help" Click="OnHelpClick" />
                         <MenuItem x:Name="RunItem" Header="_Run…" Click="OnRunClick" />
-                        <!-- Show/Hide the desktop surface on demand (bevel-gdie): the desktop-role child
-                             is OFF by default, spawned/killed here via the launcher. Header flips to
-                             "Hide Desktop" while it's up. -->
-                        <MenuItem x:Name="DesktopItem" Header="Show _Desktop" Click="OnToggleDesktopClick" />
+                        <!-- The desktop surface is still an empty placeholder, so the menu does not offer it. This
+                             row appears only while one is up (BEVEL_ENABLE_DESKTOP=1), as the way to close it. -->
+                        <MenuItem x:Name="DesktopItem" Header="Hide Bevel _Desktop" IsVisible="False" Click="OnToggleDesktopClick" />
 
                         <Separator />
 
@@ -131,68 +130,10 @@
             <Border x:Name="Blue2001Layout" IsVisible="False" Classes="start-layout"
                     Width="{DynamicResource Bevel.Metric.StartMenuWidth}" MinHeight="{DynamicResource Bevel.Metric.StartMenuHeight}" CornerRadius="{DynamicResource Bevel.Metric.StartMenuCornerRadius}"
                     BorderBrush="{DynamicResource Bevel.Brush.StartMenuBorder}" BorderThickness="1"
-                    ClipToBounds="True" Background="{DynamicResource Bevel.Brush.StartMenuPinnedColumn}">
+                    ClipToBounds="True" Background="{DynamicResource Bevel.Brush.StartMenuPinnedColumn}"
+                    XYFocus.NavigationModes="Keyboard">
                 <Border.Styles>
-                    <!-- Left-column pinned item + right-column place: flat until hover, then the blue
-                         full-row Luna selection with white text. -->
-                    <Style Selector="Button.lunarow">
-                        <Setter Property="Background" Value="Transparent" />
-                        <Setter Property="BorderThickness" Value="0" />
-                        <Setter Property="Padding" Value="10,5" />
-                        <Setter Property="HorizontalAlignment" Value="Stretch" />
-                        <Setter Property="HorizontalContentAlignment" Value="Left" />
-                        <Setter Property="Cursor" Value="Hand" />
-                        <Setter Property="Template">
-                            <ControlTemplate TargetType="Button">
-                                <Border Name="row" Background="{TemplateBinding Background}"
-                                        Padding="{TemplateBinding Padding}" CornerRadius="{DynamicResource Bevel.Metric.StartMenuRowCornerRadius}">
-                                    <ContentPresenter Content="{TemplateBinding Content}"
-                                                      HorizontalAlignment="Left" VerticalAlignment="Center" />
-                                </Border>
-                            </ControlTemplate>
-                        </Setter>
-                    </Style>
-                    <Style Selector="Button.lunarow:pointerover /template/ Border#row">
-                        <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
-                    </Style>
-                    <!-- Visible keyboard focus (WCAG 2.4.7, bevel-vk4n): a focused pinned/place row gets
-                         the same blue Luna selection as hover, so arrowing the menu is never invisible. -->
-                    <Style Selector="Button.lunarow:focus-visible /template/ Border#row">
-                        <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
-                    </Style>
-                    <Style Selector="TextBlock.pintitle">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPinTitle}" />
-                        <Setter Property="FontWeight" Value="SemiBold" />
-                        <Setter Property="FontSize" Value="13" />
-                    </Style>
-                    <Style Selector="TextBlock.pinsub">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPinSub}" />
-                        <Setter Property="FontSize" Value="11" />
-                    </Style>
-                    <Style Selector="TextBlock.place">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPlaceText}" />
-                        <Setter Property="FontSize" Value="13" />
-                        <Setter Property="VerticalAlignment" Value="Center" />
-                    </Style>
-                    <!-- Hover AND focus foregrounds LAST so they beat the per-class foregrounds above:
-                         Avalonia styles win by document order, so if these came first the row kept dark
-                         text on the blue highlight. Covers pintitle, pinsub and place (all descendant
-                         TextBlocks). The focus rule was originally declared up with its background
-                         partner, ABOVE TextBlock.pintitle — so a focused row drew the dark highlight and
-                         kept its dark caption, unreadable (the symptom on All Programs). The background
-                         and foreground halves of one state therefore live apart ON PURPOSE: the
-                         background targets /template/ Border#row and is unaffected by order, the
-                         foreground must come after every per-class Foreground. -->
-                    <Style Selector="Button.lunarow:pointerover TextBlock">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
-                    </Style>
-                    <Style Selector="Button.lunarow:focus-visible TextBlock">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
-                    </Style>
-                    <!-- A hovered row's selection text must not bleed onto its tooltip. -->
-                    <Style Selector="ToolTip TextBlock">
-                        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.InfoText}" />
-                    </Style>
+                    <tb:StartMenuRowStyles />
                     <Style Selector="Button.footer">
                         <Setter Property="Background" Value="Transparent" />
                         <Setter Property="BorderThickness" Value="0" />
@@ -269,6 +210,7 @@
                     <tb:StartSearchStrip x:Name="Blue2001SearchStrip"
                                          DockPanel.Dock="Top"
                                          IsVisible="False"
+                                         XYFocus.NavigationModes="Disabled"
                                          Classes="luna" />
 
                     <!-- Footer: coloured band with Search bar on left, Log Off / Turn Off on right -->
@@ -291,7 +233,7 @@
                                        Opacity="0.8" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8"
                                         VerticalAlignment="Center" Margin="0,0,10,0">
-                            <Button x:Name="Blue2001LogOffButton" Classes="footer-round" Click="OnBlue2001LogOffClick" ToolTip.Tip="Log Off">
+                            <Button x:Name="Blue2001LogOffButton" Classes="footer-round" Click="OnBlue2001LogOffClick" ToolTip.Tip="Log Off" AutomationProperties.Name="Log Off">
                                 <Border Width="26" Height="26" CornerRadius="13" Background="{DynamicResource Bevel.Brush.StartMenuLogOffButton}"
                                         BorderBrush="{DynamicResource Bevel.Brush.StartMenuLogOffButtonBorder}" BorderThickness="1">
                                     <!-- Log Off = exit-through-door, on the shared 24-grid (centred at 12,12); fixed-Canvas render. -->
@@ -303,7 +245,7 @@
                                     </Viewbox>
                                 </Border>
                             </Button>
-                            <Button x:Name="Blue2001TurnOffButton" Classes="footer-round" Click="OnBlue2001TurnOffClick" ToolTip.Tip="Turn Off">
+                            <Button x:Name="Blue2001TurnOffButton" Classes="footer-round" Click="OnBlue2001TurnOffClick" ToolTip.Tip="Turn Off" AutomationProperties.Name="Turn Off">
                                 <Border Width="26" Height="26" CornerRadius="13" Background="{DynamicResource Bevel.Brush.StartMenuTurnOffButton}"
                                         BorderBrush="{DynamicResource Bevel.Brush.StartMenuTurnOffButtonBorder}" BorderThickness="1">
                                     <!-- Turn Off = power symbol on the shared 24-grid (ring r6 at 12,12). Same glyph as Quit. -->
@@ -328,7 +270,7 @@
                             <!-- All Programs, bottom-anchored — the Button is bottom-most so the divider (docked
                                  bottom AFTER it) renders directly above it, not floored against the footer. -->
                             <Button x:Name="Blue2001AllProgramsButton" DockPanel.Dock="Bottom" Classes="lunarow" Padding="10,7"
-                                    HorizontalContentAlignment="Right">
+                                    HorizontalContentAlignment="Right" AutomationProperties.Name="All Programs">
                                 <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" HorizontalAlignment="Right">
                                     <TextBlock Text="All Programs" Classes="pintitle" VerticalAlignment="Center" />
                                     <Border Width="20" Height="20" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}"
@@ -346,7 +288,7 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate x:DataType="tb:ProgramItemViewModel">
                                             <Button Classes="lunarow" Command="{Binding LaunchCommand}" ContextRequested="OnProgramPinMenu"
-                                                    Click="OnBlue2001ProgramClick">
+                                                    Click="OnBlue2001ProgramClick" AutomationProperties.Name="{Binding DisplayName}">
                                                 <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
                                                     <!-- Icon slot: a neutral rounded tile shows while the real
                                                          icon loads off-thread (or if the provider yields none),
@@ -375,7 +317,7 @@
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
                             </ScrollViewer>
-                            <tb:StartSearchResultsView x:Name="Blue2001ResultsView" IsVisible="False" />
+                            <tb:StartSearchResultsView x:Name="Blue2001ResultsView" Classes="luna" IsVisible="False" />
                             </Grid>
                             </DockPanel>
                         </Border>
@@ -385,7 +327,7 @@
                              the top and the space below stays pale-blue instead of showing the white face. -->
                         <Border Grid.Column="1" Background="{DynamicResource Bevel.Brush.StartMenuPlacesColumn}">
                         <StackPanel Spacing="1" VerticalAlignment="Top">
-                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="documents">
+                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="documents" AutomationProperties.Name="My Documents">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconFolder}">
                                         <Panel>
@@ -397,7 +339,7 @@
                                     <TextBlock Text="My Documents" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="pictures">
+                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="pictures" AutomationProperties.Name="My Pictures">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconFolder}">
                                         <Panel>
@@ -409,7 +351,7 @@
                                     <TextBlock Text="My Pictures" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="music">
+                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="music" AutomationProperties.Name="My Music">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconFolder}">
                                         <Panel>
@@ -421,7 +363,7 @@
                                     <TextBlock Text="My Music" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="computer">
+                            <Button Classes="lunarow" Click="OnBlue2001PlaceClick" Tag="computer" AutomationProperties.Name="My Computer">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuComputerIcon}">
                                         <Panel>
@@ -434,7 +376,7 @@
                                 </StackPanel>
                             </Button>
                             <Border Height="1" Background="{DynamicResource Bevel.Brush.StartMenuPlacesDivider}" Margin="10,4" />
-                            <Button x:Name="Blue2001SettingsButton" Classes="lunarow" Click="OnBlue2001SettingsClick">
+                            <Button x:Name="Blue2001SettingsButton" Classes="lunarow" Click="OnBlue2001SettingsClick" AutomationProperties.Name="Control Panel">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconGeneric}" BorderBrush="{DynamicResource Bevel.Brush.StartMenuPlaceIconBorder}" BorderThickness="1">
                                         <Panel>
@@ -446,7 +388,7 @@
                                     <TextBlock Text="Control Panel" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001BevelSettingsClick">
+                            <Button Classes="lunarow" Click="OnBlue2001BevelSettingsClick" AutomationProperties.Name="Bevel Settings">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconGeneric}" BorderBrush="{DynamicResource Bevel.Brush.StartMenuPlaceIconBorder}" BorderThickness="1">
                                         <Panel>
@@ -457,7 +399,7 @@
                                     <TextBlock Text="Bevel Settings" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001HelpClick">
+                            <Button Classes="lunarow" Click="OnBlue2001HelpClick" AutomationProperties.Name="Help and Support">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuHelpIcon}">
                                         <TextBlock Text="?" Foreground="White" FontWeight="Bold" FontSize="15"
@@ -466,7 +408,7 @@
                                     <TextBlock Text="Help and Support" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001SearchClick">
+                            <Button Classes="lunarow" Click="OnBlue2001SearchClick" AutomationProperties.Name="Search">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconGeneric}" BorderBrush="{DynamicResource Bevel.Brush.StartMenuPlaceIconBorder}" BorderThickness="1">
                                         <Panel>
@@ -477,7 +419,7 @@
                                     <TextBlock Text="Search" Classes="place" />
                                 </StackPanel>
                             </Button>
-                            <Button Classes="lunarow" Click="OnBlue2001RunClick">
+                            <Button Classes="lunarow" Click="OnBlue2001RunClick" AutomationProperties.Name="Run">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconGeneric}" BorderBrush="{DynamicResource Bevel.Brush.StartMenuPlaceIconBorder}" BorderThickness="1">
                                         <Panel>
@@ -493,9 +435,8 @@
                                  "Quit Bevel" items), surfaced honestly here rather than hidden behind the
                                  footer's Log Off / Turn Off wording. -->
                             <Border Height="1" Background="{DynamicResource Bevel.Brush.StartMenuPlacesDivider}" Margin="10,4" />
-                            <!-- Show/Hide Desktop (bevel-gdie): spawns/kills the desktop-role child on demand.
-                                 Blue2001DesktopText flips to "Hide Desktop" while the surface is up. -->
-                            <Button x:Name="Blue2001DesktopButton" Classes="lunarow" Click="OnToggleDesktopClick">
+                            <!-- Shown only while the desktop surface is up, like DesktopItem above. -->
+                            <Button x:Name="Blue2001DesktopButton" Classes="lunarow" IsVisible="False" Click="OnToggleDesktopClick" AutomationProperties.Name="Hide Bevel Desktop">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuPlaceIconGeneric}" BorderBrush="{DynamicResource Bevel.Brush.StartMenuPlaceIconBorder}" BorderThickness="1">
                                         <!-- Desktop = monitor screen + stand, on the shared 24-grid. -->
@@ -505,10 +446,11 @@
                                             <Path Fill="#5A6472" Data="M10.5,15.5 L13.5,15.5 L14.5,18 L9.5,18 Z" />
                                         </Panel>
                                     </Border>
-                                    <TextBlock x:Name="Blue2001DesktopText" Text="Show Desktop" Classes="place" />
+                                    <TextBlock Text="Hide Bevel Desktop" Classes="place" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Button>
-                            <Button x:Name="Blue2001RestartButton" Classes="lunarow" Click="OnRestartClick">
+                            <Button x:Name="Blue2001RestartButton" Classes="lunarow" Click="OnRestartClick"
+                                    AutomationProperties.Name="{Binding #Blue2001RestartText.Text}">
                                 <Grid ColumnDefinitions="Auto,*,Auto">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuLogOffIcon}">
                                         <!-- All four session glyphs are authored in ONE shared 24x24 grid (matched size, circle
@@ -530,7 +472,7 @@
                                             VerticalAlignment="Center" />
                                 </Grid>
                             </Button>
-                            <Button Classes="lunarow" Click="OnQuitClick">
+                            <Button Classes="lunarow" Click="OnQuitClick" AutomationProperties.Name="Quit Bevel">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Border Width="24" Height="24" CornerRadius="{DynamicResource Bevel.Metric.StartMenuIconCornerRadius}" Background="{DynamicResource Bevel.Brush.StartMenuTurnOffIcon}">
                                         <!-- Quit = power symbol on the shared 24-grid: ring r6 centred at (12,12), bar down the middle.

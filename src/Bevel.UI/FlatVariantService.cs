@@ -57,11 +57,20 @@ public static class FlatVariantService
         Put(resources, "Flat.Brush.CaptionGlyph", ReadableOnBrush.For(new SolidColorBrush(Color.Parse(btn))));
         Put(resources, "Bevel.Brush.TaskbarBackground", Gradient(taskbar, taskbarEnd));
         Put(resources, "Bevel.Brush.Highlight", Gradient(select, selectEnd));
+        Put(resources, Classic.CommonControls.SystemColors.HighlightBrushKey, Gradient(select, selectEnd));   // Classic list, combo and tree rows
+        var selectText = ReadableOnBrush.For(Gradient(select, selectEnd));
+        Put(resources, "Bevel.Brush.HighlightText", selectText);
+        Put(resources, Classic.CommonControls.SystemColors.HighlightTextBrushKey, selectText);
         Put(resources, "Bevel.Color.Highlight", Color.Parse(select));
         Put(resources, "Bevel.Brush.HotTracking", new SolidColorBrush(Color.Parse(select)));
         Put(resources, "Bevel.Color.HotTracking", Color.Parse(select));
         Put(resources, "Bevel.Brush.WindowFrame", new SolidColorBrush(Color.Parse(frame)));
         Put(resources, "Bevel.Color.WindowFrame", Color.Parse(frame));
+        // The window behind: the look's own caption, paled towards the shell grey.
+        var (inactive, inactiveEnd) = (Pale(caption), Pale(captionEnd));
+        Put(resources, "Bevel.Brush.CaptionInactive", Gradient(inactive, inactiveEnd));
+        Put(resources, "Bevel.Brush.WindowFrameInactive", new SolidColorBrush(Color.Parse(inactiveEnd)));
+        Put(resources, "Flat.Brush.BorderHover", new SolidColorBrush(Color.Parse(select)));
         Put(resources, "Flat.Brush.CaptionButton", new SolidColorBrush(Color.Parse(btn)));
         Put(resources, "Flat.Brush.CaptionClose", new SolidColorBrush(Color.Parse(btn)));
         Put(resources, "Flat.Brush.CaptionButtonBorder", new SolidColorBrush(Color.Parse(btnBorder)));
@@ -72,8 +81,12 @@ public static class FlatVariantService
         Put(resources, "Flat.Brush.Progress", Gradient(caption, captionEnd));
         Put(resources, "Flat.Brush.TaskButtonChecked", Gradient(captionEnd, caption));   // sunken: shade at the top
         Put(resources, "Bevel.Brush.StartMenuHeader", Gradient(caption, captionEnd));
+        Put(resources, "Bevel.Brush.StartMenuBorder", new SolidColorBrush(Color.Parse(frame)));
+        Put(resources, "Bevel.Brush.StartMenuHeaderRule", new SolidColorBrush(Color.Parse(toneDark)));
+        Put(resources, "Bevel.Brush.StartMenuHeaderRuleLight", new SolidColorBrush(Color.Parse(btnBorder)));
         Put(resources, "Bevel.Brush.StartMenuPlacesColumn", Gradient(places, places));
         Put(resources, "Bevel.Brush.StartMenuFooter", Gradient(start, startEnd));
+        Put(resources, "Bevel.Brush.StartMenuPlacesDivider", new SolidColorBrush(Color.Parse(btnBorder)));
         Put(resources, "Bevel.Brush.StartMenuPlaceText", ReadableOnBrush.For(new SolidColorBrush(Color.Parse(places))));
         Put(resources, "Flat.Brush.TitleToneDark", new SolidColorBrush(Color.Parse(toneDark)));
         Glyphs.InvalidateThemeCache();   // AFTER the writes (bevel-yfkw); coalesces with Clear()'s above
@@ -97,6 +110,14 @@ public static class FlatVariantService
     {
         resources[key] = value;
         Injected.Add(key);
+    }
+
+    /// <summary>The colour mixed 60% into a light warm grey, so a background caption keeps a hint of the look.</summary>
+    private static string Pale(string hex)
+    {
+        var (c, grey) = (Color.Parse(hex), Color.Parse("#E2DFD6"));
+        static byte Mix(byte from, byte to) => (byte)(from * 0.4 + to * 0.6);
+        return Color.FromRgb(Mix(c.R, grey.R), Mix(c.G, grey.G), Mix(c.B, grey.B)).ToString();
     }
 
     private static LinearGradientBrush Gradient(string start, string end) => new()

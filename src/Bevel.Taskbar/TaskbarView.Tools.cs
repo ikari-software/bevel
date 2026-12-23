@@ -89,7 +89,7 @@ public partial class TaskbarView
     private Button FolderTool(ComponentInstance spec)
     {
         string path = spec.Settings.GetValueOrDefault("target", "");
-        if (!ToolbarEditor.LocalPath(path)) throw new ArgumentException("Invalid toolbar folder");
+        if (!ToolbarEditor.FolderPath(path)) throw new ArgumentException("Invalid toolbar folder");
         string title = Path.GetFileName(Path.TrimEndingDirectorySeparator(path));
         var button = ToolButton(new TextBlock { Text = (title.Length > 0 ? title : path) + " ▾",
             TextTrimming = TextTrimming.CharacterEllipsis }, path);
@@ -120,18 +120,18 @@ public partial class TaskbarView
             back.IsVisible = history.Count != 0;
             list.Children.Clear();
             list.Children.Add(new TextBlock { Text = "Loading…" });
-            var entries = await ToolbarTarget.ListAsync(path, token);
+            var listing = await ToolbarTarget.ListAsync(path, token);
             if (token.IsCancellationRequested) return;
             list.Children.Clear();
-            open.IsEnabled = entries != null;
-            if (entries == null)
+            open.IsEnabled = listing != null;
+            if (listing is not var (entries, more))
             {
                 var repair = new Button { Content = "Folder unavailable · edit Toolbars" };
                 repair.Click += (_, _) => { flyout.Hide(); _openSettings?.Invoke(); };
                 list.Children.Add(repair);
                 return;
             }
-            if (entries.Length == 0) list.Children.Add(new TextBlock { Text = "No folders or supported documents" });
+            if (entries.Length == 0) list.Children.Add(new TextBlock { Text = "This folder is empty" });
             foreach (var entry in entries)
             {
                 string name = Path.GetFileName(entry.Path);
@@ -146,16 +146,21 @@ public partial class TaskbarView
                 row.Click += async (_, _) =>
                 {
                     if (entry.Folder) { history.Push(current); Browse(entry.Path); back.Focus(); }
-                    else if (await OpenLocationAsync(entry.Path, token)) flyout.Hide();
+                    else if (await OpenLocationAsync(entry.Path, token, listed: true)) flyout.Hide();
                 };
                 list.Children.Add(row);
             }
+            if (!more) return;
+            var rest = new Button { Content = "More in Filer…", HorizontalAlignment = HorizontalAlignment.Stretch };
+            rest.Click += async (_, _) => await OpenFolder();
+            list.Children.Add(rest);
+        }
+        async Task OpenFolder()
+        {
+            if (await OpenLocationAsync(current, enumeration?.Token ?? default, directoryOnly: true, listed: true)) flyout.Hide();
         }
         back.Click += (_, _) => { if (history.TryPop(out var previous)) { Browse(previous); open.Focus(); } };
-        open.Click += async (_, _) =>
-        {
-            if (await OpenLocationAsync(current, enumeration?.Token ?? default, directoryOnly: true)) flyout.Hide();
-        };
+        open.Click += async (_, _) => await OpenFolder();
         flyout.Closed += () => { enumeration?.Cancel(); enumeration?.Dispose(); };
         flyout.Show(anchor);
         Browse(folder);
@@ -276,11 +281,12 @@ public partial class TaskbarView
         flyout.Show(anchor);
     }
 
-    private async Task<bool> OpenLocationAsync(string? value, CancellationToken ct = default, bool directoryOnly = false)
+    private async Task<bool> OpenLocationAsync(string? value, CancellationToken ct = default, bool directoryOnly = false,
+        bool listed = false)
     {
         try
         {
-            var target = await ToolbarTarget.ResolveAsync(value, ct);
+            var target = await (listed ? ToolbarTarget.ResolveListedAsync(value!, ct) : ToolbarTarget.ResolveAsync(value, ct));
             if (target == null || _released || ct.IsCancellationRequested ||
                 (directoryOnly && target.Kind != ToolbarTargetKind.Directory)) return false;
             switch (target.Kind)

@@ -40,4 +40,14 @@
     <SolidColorBrush x:Key="Bevel.Brush.HotTracking" Color="{DynamicResource {x:Static common:SystemColors.HotTrackColorKey}}" />
     <SolidColorBrush x:Key="Bevel.Brush.InfoWindow" Color="{DynamicResource {x:Static common:SystemColors.InfoColorKey}}" />
     <SolidColorBrush x:Key="Bevel.Brush.InfoText" Color="{DynamicResource {x:Static common:SystemColors.InfoTextColorKey}}" />
+
+    <!-- Taskbar and Details view headers: these have no colour role of their own in Win2000. -->
+    <SolidColorBrush x:Key="Bevel.Brush.TaskbarBackground" Color="{DynamicResource {x:Static common:SystemColors.ControlColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.TrayWell" Color="{DynamicResource {x:Static common:SystemColors.ControlColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.TrayText" Color="{DynamicResource {x:Static common:SystemColors.ControlTextColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.TaskbarDividerLight" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.TaskbarDividerDark" Color="{DynamicResource {x:Static common:SystemColors.ControlDarkColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.ColumnHeader" Color="{DynamicResource {x:Static common:SystemColors.ControlColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.ColumnHeaderLight" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" />
+    <SolidColorBrush x:Key="Bevel.Brush.ColumnSeparator" Color="{DynamicResource {x:Static common:SystemColors.ControlDarkColorKey}}" />
 </ResourceDictionary>

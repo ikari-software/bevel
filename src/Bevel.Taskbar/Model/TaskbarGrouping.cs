@@ -1,3 +1,5 @@
+using Bevel.Core;
+
 namespace Bevel.Taskbar;
 
 /// <summary>
@@ -14,12 +16,17 @@ public readonly record struct TaskbarPlanEntry(string Key, string? AppId, IReadO
 /// <summary>Pure grouping policy for the taskbar strip (bevel-m2.10.3).</summary>
 public static class TaskbarGrouping
 {
-    /// <summary>A human-friendly app name from a bundle id: the last non-empty dot-segment, title-cased
-    /// (<c>com.google.Chrome → Chrome</c>). Falls back to the id, then to "App".</summary>
+    /// <summary>A human-friendly app name from an app id, title-cased: the last dot-segment of a bundle id
+    /// (<c>com.google.Chrome → Chrome</c>) or of a Windows package name (<c>Microsoft.WindowsCalculator_8wek!App
+    /// → WindowsCalculator</c>). Any other id is already a name (<c>Paint.NET</c>). Falls back to "App".</summary>
     public static string DisplayName(string? appId)
     {
         if (string.IsNullOrEmpty(appId)) return "App";
-        var seg = appId.Split('.').LastOrDefault(s => s.Length > 0) ?? appId;
+        var package = appId.IndexOf('!');
+        var name = package > 0 ? appId[..package] : appId;
+        if (package > 0 && name.LastIndexOf('_') is > 0 and var publisher) name = name[..publisher];
+        var dotted = package > 0 || name.Count(c => c == '.') >= 2 && TaskbarPins.IsValidBundleId(name);
+        var seg = dotted ? name.Split('.').LastOrDefault(s => s.Length > 0) ?? name : name;
         return seg.Length == 0 ? "App" : char.ToUpperInvariant(seg[0]) + seg[1..];
     }
 

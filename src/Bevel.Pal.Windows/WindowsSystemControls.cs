@@ -31,7 +31,7 @@ public sealed class WindowsSystemControls : ISystemControls
         bool? online = null;
         try { audio = Endpoint(null, null, null, ct); } catch (COMException) { }
         catch (Exception ex) when (ex is InvalidCastException or UnauthorizedAccessException or NotSupportedException) { }
-        try { online = NetworkInterface.GetIsNetworkAvailable(); } catch (Exception) { }
+        try { online = IsOnline(Connectivity(), HasGateway()); } catch (NetworkInformationException) { }
         if (GetSystemPowerStatus(out var status)) power = PowerText(status.Ac, status.Flags, status.Percent);
         try
         {
@@ -41,6 +41,33 @@ public sealed class WindowsSystemControls : ISystemControls
         catch (CultureNotFoundException) { }
         return new SystemStatus(audio, online, power, input);
     }, ct);
+
+    // NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET
+    private const int Internet = 0x0040 | 0x0400;
+
+    /// <summary>A WSL or Hyper-V switch is always up, so an adapter being up proves nothing. Online means
+    /// Windows reports internet, or there is a router to talk to (a LAN with no internet).</summary>
+    internal static bool IsOnline(int? connectivity, bool hasGateway) =>
+        (connectivity & Internet) > 0 || connectivity != 0 && hasGateway;
+
+    private static bool HasGateway() => NetworkInterface.GetAllNetworkInterfaces().Any(n =>
+        n.OperationalStatus == OperationalStatus.Up &&
+        n.GetIPProperties().GatewayAddresses.Any(g => !g.Address.Equals(System.Net.IPAddress.Any)));
+
+    /// <summary>The Network List Manager's NLM_CONNECTIVITY flags (0 = disconnected), or null when it
+    /// cannot be asked.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static int? Connectivity()
+    {
+        object? manager = null;
+        try
+        {
+            manager = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B"))!);
+            return ((INetworkListManager)manager!).GetConnectivity();
+        }
+        catch (Exception ex) when (ex is COMException or InvalidCastException or UnauthorizedAccessException) { return null; }
+        finally { if (manager is not null) Marshal.ReleaseComObject(manager); }
+    }
 
     internal static string? PowerText(byte ac, byte flags, byte percent)
     {
@@ -87,6 +114,19 @@ public sealed class WindowsSystemControls : ISystemControls
             if (device != null) Marshal.ReleaseComObject(device);
             Marshal.ReleaseComObject(devices);
         }
+    }
+
+    // Method positions follow netlistmgr.h including the unused entries.
+    [ComImport, Guid("DCB00000-570F-4A9B-8D69-199FDBA5723B"), InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface INetworkListManager
+    {
+        nint GetNetworks(int flags);
+        nint GetNetwork(Guid id);
+        nint GetNetworkConnections();
+        nint GetNetworkConnection(Guid id);
+        [return: MarshalAs(UnmanagedType.VariantBool)] bool IsConnectedToInternet();
+        [return: MarshalAs(UnmanagedType.VariantBool)] bool IsConnected();
+        int GetConnectivity();
     }
 
     // Method positions follow mmdeviceapi.h and endpointvolume.h including the unused entries.

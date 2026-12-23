@@ -31,15 +31,12 @@ public sealed class AddressBarTests : IDisposable
         return root;
     }
 
-    // VfsPath.Value is canonical ('/') on every OS; Path.Combine is native ('\\' on Windows).
-    private static string Canonical(string native) => new VfsPath("file", native).Value;
-
     [AvaloniaFact]
     public async Task SuggestAsync_returns_matching_child_folders_only()
     {
         var matches = await AddressCompletion.SuggestAsync(Root(), Path.Combine(_dir, "al"));
 
-        Assert.Equal(new[] { Canonical(Path.Combine(_dir, "Alpha")), Canonical(Path.Combine(_dir, "Alps")) }, matches);
+        Assert.Equal(new[] { Path.Combine(_dir, "Alpha"), Path.Combine(_dir, "Alps") }, matches);
     }
 
     [AvaloniaFact]
@@ -58,7 +55,7 @@ public sealed class AddressBarTests : IDisposable
         DispatcherPump.PumpUntil(() => bar.SuggestionsPopup.IsOpen);
 
         var suggestions = bar.Suggestions.Items.Cast<string>().ToList();
-        Assert.Equal(new[] { Canonical(Path.Combine(_dir, "Alpha")), Canonical(Path.Combine(_dir, "Alps")) }, suggestions);
+        Assert.Equal(new[] { Path.Combine(_dir, "Alpha"), Path.Combine(_dir, "Alps") }, suggestions);
         Assert.Equal(0, bar.Suggestions.SelectedIndex);
 
         bar.AddressBox.RaiseEvent(new KeyEventArgs
@@ -66,7 +63,7 @@ public sealed class AddressBarTests : IDisposable
             RoutedEvent = InputElement.KeyDownEvent,
             Key = Key.Enter,
         });
-        Assert.Equal(Canonical(Path.Combine(_dir, "Alpha")), bar.AddressBox.Text);
+        Assert.Equal(Path.Combine(_dir, "Alpha"), bar.AddressBox.Text);
         Assert.False(bar.SuggestionsPopup.IsOpen);
         window.Close();
     }
@@ -132,8 +129,12 @@ public sealed class AddressBarTests : IDisposable
             AddressBar.SegmentsFor("/tmp/alpha/beta"));
 
         Assert.Equal(
-            new[] { ("C:/", "C:/"), ("Users", "C:/Users") },
+            new[] { ("C:\\", "C:/"), ("Users", "C:/Users") },
             AddressBar.SegmentsFor("C:\\Users"));
+
+        Assert.Equal(
+            new[] { (@"\\nas\media", "//nas/media"), ("films", "//nas/media/films") },
+            AddressBar.SegmentsFor("//nas/media/films"));
     }
 
     [AvaloniaFact]

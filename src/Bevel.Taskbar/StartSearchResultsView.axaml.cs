@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Bevel.Core.Search;
 
@@ -18,8 +19,15 @@ public partial class StartSearchResultsView : UserControl
     /// <summary>The flat row list bound to the ListBox (headers + hits).</summary>
     public System.Collections.ObjectModel.ObservableCollection<object> Rows { get; } = new();
 
-    /// <summary>Raised when a hit row is clicked; the Start menu also activates via Enter on TopHit.</summary>
+    /// <summary>The hits in the order shown, without the headers.</summary>
+    public List<SearchHit> Hits => Rows.OfType<SearchHit>().ToList();
+
+    /// <summary>Raised when a hit row is clicked.</summary>
     public event Action<SearchHit>? HitActivated;
+
+    /// <summary>Raised when the mouse moves over a row, so that one highlight follows mouse and keyboard.
+    /// Not raised when the rows change under a mouse that rests.</summary>
+    public event Action<SearchHit>? HitPointed;
 
     public StartSearchResultsView()
     {
@@ -51,6 +59,14 @@ public partial class StartSearchResultsView : UserControl
         Rebuild();
     }
 
+    /// <summary>Draws one row as selected.</summary>
+    public void Select(SearchHit? hit)
+    {
+        if (ReferenceEquals(ResultsList.SelectedItem, hit)) return;
+        ResultsList.SelectedItem = hit;
+        if (hit is not null) ResultsList.ScrollIntoView(hit);
+    }
+
     private void Rebuild()
     {
         Rows.Clear();
@@ -64,6 +80,11 @@ public partial class StartSearchResultsView : UserControl
                 Rows.Add(hit);
         }
         if (!any) Rows.Add(new SearchSectionHeader("(No matches)"));
+    }
+
+    private void OnHitPointerMoved(object? sender, PointerEventArgs e)
+    {
+        if ((sender as Control)?.DataContext is SearchHit hit) HitPointed?.Invoke(hit);
     }
 
     private void OnHitClick(object? sender, RoutedEventArgs e)

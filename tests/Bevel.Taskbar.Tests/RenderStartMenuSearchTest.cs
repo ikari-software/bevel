@@ -21,6 +21,8 @@ public class RenderStartMenuSearchTest
     [AvaloniaTheory]
     [InlineData(ThemeIds.Industrial1999)]
     [InlineData(ThemeIds.Blue2001)]
+    [InlineData(ThemeIds.Flat)]
+    [InlineData(ThemeIds.Pastel)]
     public async Task Render_searching_start_menu_to_png(string theme)
     {
         try
@@ -74,9 +76,9 @@ public class RenderStartMenuSearchTest
             window.Show();
             Dispatcher.UIThread.RunJobs();
 
-            var strip = menu.FindControl<Control>(theme == ThemeIds.Blue2001 ? "Blue2001SearchStrip" : "ClassicSearchStrip")!;
+            var strip = menu.FindControl<Control>(theme != ThemeIds.Industrial1999 ? "Blue2001SearchStrip" : "ClassicSearchStrip")!;
             Assert.True(strip.IsVisible);
-            string count = theme == ThemeIds.Blue2001 ? "Blue2001SearchCount" : "ClassicSearchCount";
+            string count = theme != ThemeIds.Industrial1999 ? "Blue2001SearchCount" : "ClassicSearchCount";
             Assert.Equal("4 matches", strip.FindControl<TextBlock>(count)!.Text);
             Assert.True(strip.Bounds.Height > 0, $"search strip has no height: {strip.Bounds}");
 

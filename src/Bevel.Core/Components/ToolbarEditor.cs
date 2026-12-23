@@ -21,7 +21,7 @@ public static class ToolbarEditor
         if (Entries(s).Length >= TaskbarLayout.MaxTools) return false;
         if (type is Status or Activity && s.TaskbarComponents.Any(i => i.TypeId == type && i.Visible)) return false;
         if (type == QuickLaunch && !TaskbarLaunchKeys.IsCatalog(target)) return false;
-        if (type == Folder && !LocalPath(target)) return false;
+        if (type == Folder && !FolderPath(target)) return false;
         if (type == WebLink && WebAddress(target) == null) return false;
         var list = s.TaskbarComponents.ToList();
         string before = TaskbarLayout.Notification(type) ? Clock : Tray;
@@ -71,6 +71,12 @@ public static class ToolbarEditor
         value.Length is > 0 and <= 4096 && !value.Any(char.IsControl) &&
         Uri.TryCreate(value, UriKind.Absolute, out var url) && url.Scheme is "http" or "https" &&
         url.Host.Length != 0 && url.UserInfo.Length == 0 ? url : null;
+
+    /// <summary>A folder the user picked. Unlike a typed address it may be a network share, but not a
+    /// Windows device path.</summary>
+    public static bool FolderPath(string value) => LocalPath(value) ||
+        value.Length is > 2 and <= 4096 && !value.Any(char.IsControl) && Path.IsPathFullyQualified(value) &&
+        value.StartsWith(@"\\", StringComparison.Ordinal) && value[2] is not ('?' or '.' or '\\' or '/');
 
     public static bool LocalPath(string value) =>
         value.Length is > 0 and <= 4096 && !value.Any(char.IsControl) && Path.IsPathFullyQualified(value) &&

@@ -3,7 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.VisualTree;
 using Bevel.Core.Vfs;
-
+using Bevel.FileManager.Navigation;
 
 namespace Bevel.FileManager.Components;
 
@@ -69,6 +69,14 @@ public partial class AddressBar : UserControl
         AddressBox.SelectAll();
     }
 
+    /// <summary>Moves keyboard focus into the bar: to the current folder's crumb, or the text box when there is none.</summary>
+    public bool FocusAddress()
+    {
+        if (!_editing && Crumbs.Children.OfType<Button>().LastOrDefault() is { } crumb && crumb.Focus(NavigationMethod.Tab)) return true;
+        BeginEdit();
+        return AddressBox.IsFocused;
+    }
+
     private void ShowCrumbs()
     {
         _editing = false;
@@ -98,7 +106,7 @@ public partial class AddressBar : UserControl
     }
 
     /// <summary>The breadcrumb segments for <paramref name="path"/>: (label, path it navigates to).
-    /// Pure, internal for tests. Handles POSIX roots, Windows drive roots and relative paths.</summary>
+    /// Pure, internal for tests. Handles POSIX roots, Windows drives and network shares, and relative paths.</summary>
     internal static IReadOnlyList<(string Label, string Path)> SegmentsFor(string? path)
     {
         var result = new List<(string Label, string Path)>();
@@ -110,7 +118,14 @@ public partial class AddressBar : UserControl
 
         var start = 0;
         string current;
-        if (p.StartsWith('/'))
+        if (p.StartsWith("//", StringComparison.Ordinal))
+        {
+            // A share has no folder above it, so it is one segment.
+            current = "//" + string.Join('/', parts.Take(2));
+            result.Add((current.Replace('/', '\\'), current));
+            start = 2;
+        }
+        else if (p.StartsWith('/'))
         {
             result.Add(("/", "/"));
             current = "/";
@@ -120,7 +135,7 @@ public partial class AddressBar : UserControl
             var first = parts[0];
             var isDrive = first.Length == 2 && first[1] == ':';
             current = isDrive ? first + "/" : first;
-            result.Add((current, current));
+            result.Add((isDrive ? first + "\\" : first, current));
             start = 1;
         }
 
@@ -209,10 +224,13 @@ public partial class AddressBar : UserControl
         if (!string.Equals(AddressBox.Text, typed, StringComparison.Ordinal)) return;
 
         Suggestions.ItemsSource = matches;
-        Suggestions.SelectedIndex = matches.Count > 0 ? 0 : -1;
+        // After a separator the folder is complete: Enter must open it, not its first subfolder.
+        Suggestions.SelectedIndex = matches.Count > 0 && !IsSeparator(typed[^1]) ? 0 : -1;
         Suggestions.Width = Math.Max(200, AddressField.Bounds.Width);
         SuggestionsPopup.IsOpen = matches.Count > 0;
     }
+
+    private static bool IsSeparator(char c) => c is '/' or '\\';
 
     private void MoveSuggestion(int delta)
     {
@@ -248,7 +266,8 @@ public partial class AddressBar : UserControl
         {
             if (string.IsNullOrEmpty(path) || !seen.Add(path)) continue;
             var captured = path;
-            var item = new MenuItem { Header = path };
+            var shown = VfsPath.TryParse(path, out var parsed) ? FilerPaths.Full(parsed) : path;
+            var item = new MenuItem { Header = shown.Replace("_", "__") };
             item.Click += (_, _) => AddressNavigated?.Invoke(this, captured);
             flyout.Items.Add(item);
             if (seen.Count == 25) break;
@@ -280,7 +299,12 @@ public partial class AddressBar : UserControl
                     SuggestionsPopup.IsOpen = false;
                     e.Handled = true;
                     return;
-                case Key.Enter or Key.Tab when Suggestions.SelectedItem is string path:
+                case Key.Tab when Suggestions.ItemCount > 0:
+                    AcceptSuggestion((string)(Suggestions.SelectedItem ?? Suggestions.Items[0])!);
+                    e.Handled = true;
+                    return;
+                case Key.Enter when Suggestions.SelectedItem is string path
+                    && !string.Equals(path, AddressBox.Text?.Trim(), StringComparison.OrdinalIgnoreCase):
                     AcceptSuggestion(path);
                     e.Handled = true;
                     return;

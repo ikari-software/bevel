@@ -34,7 +34,9 @@ public partial class App : Application
         // process's own Avalonia shutdown.
         // Latch quit intent FIRST so a failed control send (stale launcher.sock) cannot look
         // like a taskbar crash — the monitor honors the marker and will not respawn (bevel-0md2).
-        Supervision.QuitRequest.Write();
+        // Only for our own launcher: the marker now ends the shell that sees it, and a process started on
+        // its own (a dev run) must not end the user's installed Bevel.
+        if (Supervision.LauncherControl.IsSupervised) Supervision.QuitRequest.Write();
         if (Supervision.LauncherControl.TrySend(Supervision.LauncherControl.Command.Quit))
             return;
 
@@ -68,7 +70,7 @@ public partial class App : Application
     {
         if (Supervision.LauncherControl.TrySend(Supervision.LauncherControl.Command.RestartCore))
         {
-            RestartDiag.Log("RequestRestartCore: launcher-control send=true → core respawned in place");
+            RestartDiag.Log("RequestRestartCore: launcher-control send=true → launcher is respawning the core");
             return true;
         }
 
@@ -79,13 +81,18 @@ public partial class App : Application
 
     /// <summary>
     /// Start ▸ "Restart to update" (bevel-ym0). Keep the launcher round-trip off the UI thread.
-    /// If arming fails or the launcher disappears, leave the session running.
+    /// If arming fails or the launcher disappears, leave the session running and say so.
     /// </summary>
-    public static void RequestApplyUpdate(string feedUrl)
+    public static void RequestApplyUpdate(string feedUrl, Action<string> failed)
     {
-        _ = Task.Run(() => RestartDiag.Log(Supervision.LauncherControl.TryApplyUpdate(feedUrl)
-            ? "RequestApplyUpdate: update armed, shell will restart"
-            : "RequestApplyUpdate: no acknowledgement, leaving the shell running"));
+        _ = Task.Run(() =>
+        {
+            var armed = Supervision.LauncherControl.TryApplyUpdate(feedUrl);
+            RestartDiag.Log(armed
+                ? "RequestApplyUpdate: update armed, shell will restart"
+                : "RequestApplyUpdate: no acknowledgement, leaving the shell running");
+            if (!armed) failed(Updates.UpdateAttempt.NotStartedText(RestartDiag.LogPath));
+        });
     }
 
     /// <summary>
@@ -190,6 +197,13 @@ public partial class App : Application
                     foreach (var w in fmReg.All())
                         w.ApplyFolderOptions();   // info-pane style + column + re-list
             });
+
+            // The system's high contrast setting overrides the theme while it is on.
+            if (PlatformSettings is { } platform)
+                platform.ColorValuesChanged += (_, _) => Dispatcher.UIThread.Post(() =>
+                {
+                    if (UI.ThemeService.Apply(settings.Current.ThemeId)) UI.ThemeVariants.Apply(settings.Current);
+                });
 
             // Theme token bundle first (PKG-03) — the baseline the user overrides layer on top of.
             // Gate the theme-COUPLED engines (colour variant + crisp bevels) on the template swap
@@ -358,6 +372,17 @@ public partial class App : Application
     private static void CreateTaskbarSurfaceCore(
         IServiceProvider services, ISettingsService settings, IClassicDesktopStyleApplicationLifetime desktop)
     {
+        var activity = services.GetRequiredService<Taskbar.ShellModel>().Activity;
+        void ReportProblem(string text) => Dispatcher.UIThread.Post(() => activity.Report(text, problem: true));
+        // Blocks on the launcher's answer, so never call it on the UI thread.
+        bool RepairCore()
+        {
+            var accepted = RequestRestartCore();
+            Dispatcher.UIThread.Post(() => activity.RepairRequested(accepted));
+            return accepted;
+        }
+        var updateNeedsAdministrator = Task.Run(Updates.InstallRoot.NeedsAdministrator);
+
         Taskbar.TaskbarView CreateView(Taskbar.TaskbarViewModel presentation)
         {
             var taskbarView = new Taskbar.TaskbarView
@@ -375,7 +400,7 @@ public partial class App : Application
                 restart: RequestRestart,
                 // Only offered when a launcher is actually there to respawn the core; otherwise the repair
                 // menu falls back to the whole-shell restart above.
-                restartCore: Supervision.LauncherControl.IsSupervised ? () => RequestRestartCore() : null,
+                restartCore: Supervision.LauncherControl.IsSupervised ? () => _ = Task.Run(RepairCore) : null,
                 openSettings: () => OpenTaskbarSettings(services, taskbarView),
                 toggleLock: () => ToggleTaskbarLock(settings, taskbarView),
                 // Start-menu "places" (My Documents/Pictures/Music/Computer) open a Bevel Filer window
@@ -387,14 +412,15 @@ public partial class App : Application
                 revealInFiler: path => RevealInFiler(services, path),
                 // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
                 openSearch: () => OpenFilerSearch(services),
-                // Start ▸ Show/Hide Desktop (bevel-gdie): spawn/kill the --role=desktop child via the launcher,
-                // and a state probe so the item labels itself "Show" (hidden) vs "Hide" (shown) on each open.
+                // Start ▸ Hide Bevel Desktop (bevel-gdie): stop the --role=desktop child via the launcher, and a
+                // state probe, because the item only shows while that child runs.
                 toggleDesktop: ToggleDesktop,
                 desktopRunning: Supervision.LauncherControl.QueryDesktopRunning,
                 // Tab enumeration for the task-button menu's Tabs section (bevel-a40b).
                 tabProvider: services.GetService<Bevel.Pal.Abstractions.ITabProvider>(),
                 // Start-menu Log Off / Shut Down dialog OS entries (bevel-4vce).
-                session: services.GetService<Bevel.Pal.Abstractions.IShellSession>() is { } shellSession
+                session: services.GetService<Bevel.Pal.Abstractions.IShellSession>() is { } shellSession and not
+                    (Pal.Fake.FakeShellSession or Core.LogindShellSession { Capabilities.Available: false })
                     ? (Func<Bevel.Pal.Abstractions.LogoutKind, Task>)(kind => shellSession.LogOutAsync(kind))
                     : null,
                 // A peer's settings.Current can be stale at this exact moment (a cold/stale on-disk cache,
@@ -406,12 +432,14 @@ public partial class App : Application
                 queryUpdate: services.GetService<ShellCore.ShellCoreClient>() is { } core
                     ? async () =>
                     {
+                        await updateNeedsAdministrator.ConfigureAwait(false);
                         var resp = await core.SendAsync(new ShellCore.CoreCommand(ShellCore.CoreCommandKind.GetUpdateAvailability)).ConfigureAwait(false);
                         return (resp.UpdateAvailable ?? false, resp.UpdateVersion, resp.UpdateReady ?? false);
                     }
                     : null,
                 // bevel-ym0: Start ▸ "Restart to update" applies the downloaded package via the launcher.
-                applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl));
+                applyUpdate: () => RequestApplyUpdate(settings.Current.UpdateFeedUrl, ReportProblem),
+                updateNeedsAdministrator: () => updateNeedsAdministrator is { IsCompletedSuccessfully: true, Result: true });
             return taskbarView;
         }
 
@@ -451,12 +479,7 @@ public partial class App : Application
         if (Supervision.LauncherControl.IsSupervised && connection is not null)
         {
             var autoRepair = new Supervision.LostCoreAutoRepair(
-                connection, () =>
-                {
-                    bool accepted = RequestRestartCore();
-                    Dispatcher.UIThread.Post(() => shellModel.Activity.RepairRequested(accepted));
-                    return accepted;
-                }, log: RestartDiag.Log);
+                connection, RepairCore, log: RestartDiag.Log);
             desktop.Exit += (_, _) => autoRepair.Dispose();
         }
         // Persist the row count when the user drags the bar taller/shorter (bevel-0ml). Guarded like
@@ -501,7 +524,15 @@ public partial class App : Application
             settings.Current.TaskbarReplaceExplorer);
         taskbarWin.Show();
         desktop.MainWindow = taskbarWin;
+        services.GetService<PreviewNotice>()?.ShowOnce();
         Supervision.RoleHeartbeatStore.ReportReady(ShellRole.Taskbar, connection?.IsConnected ?? true);
+        if (Supervision.LauncherControl.IsSupervised)
+            _ = Task.Run(() =>
+            {
+                var running = Supervision.BuildStamp.VersionString().Split('+')[0];
+                if (new Updates.UpdateAttempt(BevelConfigDir.Path).TakeFailure(running) is { } target)
+                    ReportProblem(Updates.UpdateAttempt.FailedText(target, running, Updates.UpdateAttempt.LogPath()));
+            });
         // Idempotent fallback kick (ce-review bevel-qf95): if the Opened post above never fired, this
         // ContextIdle post after ReportReady still starts the app enumeration, so ProgramsLoaded can
         // never stay unlatched ("(Loading…)" forever). The _programsStarted guard makes the double-kick safe.
@@ -541,7 +572,7 @@ public partial class App : Application
         if (Role is ShellRole.Filer)
             services.GetRequiredService<FileManagerWindowFactory>().Create(path);
         else
-            SpawnFilerSupervised(services, path.Value);
+            SpawnFilerSupervised(services, Program.OpenPathArg(path));
     }
 
     /// <summary>Spawns a Filer through the SUPERVISED launcher path, off the UI thread (bevel-hsvx).
@@ -634,11 +665,15 @@ public partial class App : Application
         var openArg = cmdArgs
             .FirstOrDefault(a => a.StartsWith("--open-path=", StringComparison.OrdinalIgnoreCase));
         var startPath = !string.IsNullOrEmpty(openArg)
-            ? new VfsPath("file", openArg.Substring("--open-path=".Length))
+            ? Program.ParseOpenPath(openArg.Substring("--open-path=".Length))
             : VfsPath.Home;
         var fm = factory.Create(startPath, show: !parked);
         if (parked)
             services.GetRequiredService<ParkedFilerWindowHost>().SetWindow(fm);
+        // Spawned by `bevelctl open --view`.
+        if (cmdArgs.FirstOrDefault(a => a.StartsWith("--view=", StringComparison.OrdinalIgnoreCase)) is { } viewArg
+            && Enum.TryParse<Bevel.Interop.ViewMode>(viewArg["--view=".Length..], out var view))
+            fm.SetViewMode(FileManagerShellSurface.ToFiler(view));
         // Spawned via Start ▸ Search → open straight into Find mode (bevel-x6pv).
         if (!parked && cmdArgs.Any(a => a.Equals("--search", StringComparison.OrdinalIgnoreCase)))
             fm.BeginSearch();
@@ -667,6 +702,7 @@ public partial class App : Application
         // factory, reusing the shared VfsRoot/SettingsService with fresh per-window
         // navigation/undo state.
         FileManagerWindow.NewWindowRequested += path => factory.Create(path);
+        FileManagerWindow.AboutRequested += owner => _ = new Bevel.Taskbar.AboutDialog().ShowDialog(owner);
         // No Filer heartbeat writes (bevel-t48y, supervisor-only liveness): N filer instances would
         // clobber the single ShellRole.Filer slot in RoleHeartbeatStore — the FilerSupervisor reads
         // exit codes instead, and liveness/diagnostics flow through RestartDiag + per-child stderr.

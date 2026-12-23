@@ -10,6 +10,7 @@ namespace Bevel.Pal.Windows.Tests;
 /// <c>%WINDIR%</c> binaries and are gated with an early return so the file still passes on the
 /// macOS/Linux CI runners.
 /// </summary>
+[Collection("WindowsShellSta")]   // runs alone: other tests would add to the counted GDI objects
 public class WindowsIconBitsTests
 {
     [Fact]

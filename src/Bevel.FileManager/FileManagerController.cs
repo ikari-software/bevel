@@ -99,6 +99,23 @@ public sealed class FileManagerController : IDisposable
         Arrived(path);
     }
 
+    /// <summary>Makes <paramref name="path"/> the first entry of a fresh history, for a prepared window that is
+    /// now given to the user.</summary>
+    public void StartAt(VfsPath path)
+    {
+        if (_nav.Count > 0 && _nav.Current == path) return;
+        _nav.Clear();
+        NavigateTo(path);
+    }
+
+    /// <summary>A folder was renamed: follow it, in the current location and in the history.</summary>
+    public void Repoint(VfsPath from, VfsPath to)
+    {
+        var before = _nav.Current;
+        _nav.Repoint(from, to);
+        if (_nav.Current != before) Arrived(_nav.Current);
+    }
+
     public void GoBack() { if (_nav.GoBack() is { } p) Arrived(p); }
     public void GoForward() { if (_nav.GoForward() is { } p) Arrived(p); }
 

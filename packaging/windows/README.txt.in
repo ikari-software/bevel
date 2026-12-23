@@ -11,27 +11,32 @@ INSTALLED COPY
 
 PORTABLE COPY
   Bevel.App.exe                 start the shell (launcher role)
-  Bevel.App.exe --pal=fake      safe UI-only demo (no OS integration)
-  Bevel.App.exe --role=filer --open-path "%USERPROFILE%\Documents"
+  Bevel.App.exe --pal=fake      demo: the windows, tray icons and programs are
+                                made up, but Filer changes your REAL files
+  bevelctl.exe open "%USERPROFILE%\Documents"     while Bevel runs
 
   Self-contained: no .NET runtime install is required. The executable unpacks
   its native libraries to %TEMP% on first run.
 
-SET AS YOUR SHELL
-  Bevel writes only the per-user HKCU Winlogon\Shell value, never explorer.exe
-  back. If a session ends up without a desktop, run the Start-menu
-  "Restore Windows Explorer shell" shortcut, or:
+IF THE DESKTOP OR THE WINDOWS TASKBAR IS GONE
+  Start Bevel again: it brings back a Windows taskbar that it had hidden.
+  Bevel has no setting that replaces the Windows shell. If a script did that,
+  press Ctrl+Alt+Del > Task Manager > Run new task, and enter:
 
-      Bevel.App.exe --restore-shell
+      "%LOCALAPPDATA%\BevelDesktop\current\Bevel.App.exe" --restore-shell
 
-  Both work from Ctrl+Alt+Del > Task Manager > Run new task. See
-  RESTORE-SHELL.md.
+  See RESTORE-SHELL.md for the paths of the MSI and the portable copy.
 
 UNINSTALL
-  Use Settings or Apps & features. If you used the portable zip, exit the
-  shell, turn off "Run at login"/"make Bevel my shell" first, then delete the
-  folder.
+  1. Right-click the taskbar > Properties > General, and clear "Launch Bevel
+     at login".
+  2. Exit Bevel with Start > Shut Down > Quit Bevel.
+  3. Remove "Bevel Desktop" in Windows Settings > Apps. For the portable copy,
+     delete its folder.
+  4. To remove your settings and logs too, delete %USERPROFILE%\.config\bevel
+     and %LOCALAPPDATA%\bevel.
 
-bevelctl.exe is the automation CLI (bevelctl query version, open, ...).
+bevelctl.exe, beside Bevel.App.exe, is the automation CLI (bevelctl query
+version, open, ...). It is not on PATH.
 
 This tech-preview binary is not code-signed yet, so SmartScreen may warn.

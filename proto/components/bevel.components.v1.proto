@@ -189,6 +189,12 @@ message SurfaceTip {
 
 // First frame on every connection. `handshake` is the EXACT payload produced by
 // Handshake.BuildHelloPayload (UTF-8 "capability:hmacHex"), validated with Handshake.ValidateHello.
+//
+// The HMAC key is the INSTANCE's own key, not the bus nonce, which never leaves the bar. A component
+// reads `port`, `keyBase64` and `identity` from the endpoint file the launcher wrote for it, sets
+// `identity` as its Dealer socket identity, connects, and sends this message. A Hello whose key or
+// socket identity does not belong to `instance_id` is dropped without an answer. So is any message
+// over 256 KiB, or over 1 KiB before the Hello is accepted. The bar sends nothing before that either.
 message Hello {
   string instance_id = 1;
   bytes handshake = 2;

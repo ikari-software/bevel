@@ -13,7 +13,7 @@ public partial class TaskbarView
     {
         host.RegisterLocal(TaskbarComponentTypes.Status, _ =>
         {
-            var button = ToolButton("System", "Quick settings and tray icons");
+            var button = ToolButton("System", _vm?.Tray.MirrorsIcons == true ? "Quick settings and tray icons" : "Quick settings");
             button.Click += OnQuickSettings;
             return button;
         });

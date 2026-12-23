@@ -14,7 +14,8 @@ internal static class VelopackUpdateApplier
 {
     /// <summary>Only stop the shell once the updater is armed. A stale offer or an apply failure
     /// leaves the current session running.</summary>
-    public static bool TryApply(string feedUrl, string[] restartArgs, Action<string>? log = null)
+    public static bool TryApply(string feedUrl, string[] restartArgs, Action<string>? log = null,
+        UpdateAttempt? attempt = null)
     {
         if (string.IsNullOrWhiteSpace(feedUrl))
         {
@@ -43,14 +44,30 @@ internal static class VelopackUpdateApplier
 
             // Arms Update.exe to wait up to 60s for this process to exit, apply, and relaunch the
             // shell with the same args. The launcher then tears its children down and returns.
+            attempt?.Record(pending.Version.ToString());
             manager.WaitExitThenApplyUpdates(pending, silent: false, restart: true, restartArgs);
             log?.Invoke($"update: armed {pending.Version} for apply-on-exit");
             return true;
         }
         catch (Exception ex)
         {
+            attempt?.Clear(); // reported right away; the next start has nothing to add
             log?.Invoke($"update: apply failed ({ex.GetType().Name}: {ex.Message})");
             return false;
         }
+    }
+
+    /// <summary>Call after a start that was allowed to install a pending update. One that worked has restarted
+    /// Bevel as the new version, so an update that is still pending did not install.</summary>
+    public static void RecordFailedStartUpdate(UpdateAttempt attempt)
+    {
+        try
+        {
+            var manager = new UpdateManager(
+                VelopackUpdateSource.CreateSourceFor(Bevel.Core.BevelSettings.DefaultUpdateFeedUrl), new UpdateOptions(), locator: null);
+            if (manager.IsInstalled && VelopackUpdatePackage.Pending(manager) is { } pending)
+                attempt.Record(pending.Version.ToString());
+        }
+        catch (Exception ex) { RestartDiag.Log($"update: could not check the start update ({ex.Message})"); }
     }
 }

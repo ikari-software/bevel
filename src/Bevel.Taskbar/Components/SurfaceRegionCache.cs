@@ -12,26 +12,13 @@ namespace Bevel.Taskbar.Components;
 /// (fix round 1): it is world-traversable on Unix, and on Windows it is subject to Storage Sense
 /// cleanup, which can delete a live mapped file mid-session.
 ///
-/// <para>Root chosen to match <c>Bevel.App.BevelRuntimeDir</c> — <c>%LOCALAPPDATA%\bevel</c> on
-/// Windows (which inherits the user profile's user-only ACL, the 0700 equivalent, and is exempt from
-/// Storage Sense), the historical temp location elsewhere, where the 0700 mode below is what does the
-/// work. Duplicated rather than referenced for a reason stronger than any rule: <c>Bevel.App</c>
-/// already references <c>Bevel.Taskbar</c>, so a reference back the other way is a circular project
-/// dependency and simply cannot be written — and <c>BevelRuntimeDir</c> is <c>internal</c> to
-/// <c>Bevel.App</c> besides. (An earlier version of this comment cited ARCH-03 for it; ARCH-03's
-/// actual text is scoped to feature modules not referencing a CONCRETE PAL, which is a different
-/// rule, and a reference that does not say what it was invoked for is worse than none — fix round 2.)
-/// The shell can still pass its own directory explicitly, which is what production should do.</para>
+/// <para>The folder is private to the user on every system (<see cref="Bevel.Core.UserRuntimeDir"/>).</para>
 /// </summary>
 public static class SurfaceRegions
 {
     /// <summary>The default region directory. Not created by this property — see
     /// <see cref="EnsureDirectory"/>.</summary>
-    public static string DefaultDirectory => Path.Combine(
-        OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "bevel")
-            : Path.GetTempPath(),
-        "bevel-surfaces");
+    public static string DefaultDirectory => Path.Combine(Bevel.Core.UserRuntimeDir.Root, "bevel-surfaces");
 
     /// <summary>
     /// The region file one surface's frames live in — <b>the BAR's naming, not the component's</b>

@@ -23,6 +23,7 @@ public sealed class ActivityCenterTests
         center.Now = () => now;
         var snapshot = Enumerable.Range(1, 64).Select(id =>
             Op(id, id == 55 ? FileActivityState.Partial : FileActivityState.Completed)).ToArray();
+        center.Apply([]);
         center.Apply(snapshot);
         center.Apply(snapshot);
         Assert.Equal(ActivityCenter.HistoryLimit, center.History.Count);
@@ -51,6 +52,18 @@ public sealed class ActivityCenterTests
         center.UpdateReady("0.4.3");
         Assert.Empty(center.History);
         Assert.Equal(0, center.Unread);
+    }
+
+    [AvaloniaFact]
+    public void Results_from_before_the_taskbar_started_are_not_announced_again()
+    {
+        using var center = new ActivityCenter([]);
+        center.Disconnected();   // the link can drop before the first snapshot
+        center.Apply([Op(1, FileActivityState.Failed), Op(2, FileActivityState.Running)]);
+        Assert.Empty(center.History);
+        Assert.Equal(0, center.Unread);
+        center.Apply([Op(1, FileActivityState.Failed), Op(2, FileActivityState.Completed)]);
+        Assert.Contains("completed", Assert.Single(center.History).Message);
     }
 
     [AvaloniaFact]
@@ -90,6 +103,7 @@ public sealed class ActivityCenterTests
         model.Windows.Add(task);
         task.Update(window with { AttentionAt = 123 });
         Assert.Equal(TaskAttentionVisual.Tint, task.AttentionVisual);
+        center.Apply([]);
         center.Apply([Op(1, FileActivityState.Failed)]);
         Assert.Null(center.Preview);
         Assert.True(Assert.Single(center.History).Problem);

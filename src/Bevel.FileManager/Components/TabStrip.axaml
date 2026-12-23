@@ -14,10 +14,30 @@
                     Margin="2,0,2,2"
                     VerticalContentAlignment="Center"
                     HorizontalContentAlignment="Center"
+                    AutomationProperties.Name="New tab"
                     ToolTip.Tip="New Tab (Ctrl+T)" />
 
+            <!-- Shown only when the tabs do not fit -->
+            <StackPanel DockPanel.Dock="Right" x:Name="ScrollButtons" Orientation="Horizontal" IsVisible="False" Margin="2,0,0,2">
+                <RepeatButton x:Name="ScrollBackButton" Width="16" Height="20" Padding="0" Focusable="False"
+                              HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                              AutomationProperties.Name="Scroll tabs back">
+                    <Path Data="M4,0 L4,8 L0,4 Z" Fill="{DynamicResource Bevel.Brush.WindowText}" />
+                </RepeatButton>
+                <RepeatButton x:Name="ScrollForwardButton" Width="16" Height="20" Padding="0" Focusable="False"
+                              HorizontalContentAlignment="Center" VerticalContentAlignment="Center"
+                              AutomationProperties.Name="Scroll tabs forward">
+                    <Path Data="M0,0 L0,8 L4,4 Z" Fill="{DynamicResource Bevel.Brush.WindowText}" />
+                </RepeatButton>
+            </StackPanel>
+
             <!-- Tab buttons are added/removed in code-behind (AddTab/RemoveTab) -->
-            <StackPanel x:Name="TabsPanel" Orientation="Horizontal" />
+            <ScrollViewer x:Name="TabsScroller" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                <StackPanel x:Name="TabsPanel" Orientation="Horizontal"
+                            KeyboardNavigation.TabNavigation="Once"
+                            AutomationProperties.Name="Tabs"
+                            AutomationProperties.ControlTypeOverride="Tab" />
+            </ScrollViewer>
         </DockPanel>
     </Border>
 </UserControl>

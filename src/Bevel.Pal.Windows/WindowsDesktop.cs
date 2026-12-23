@@ -6,8 +6,7 @@ namespace Bevel.Pal.Windows;
 
 /// <summary>
 /// U7 (bevel-ncfp.7): the real <see cref="IDesktopEnvironment"/> — monitor enumeration, work-area
-/// reservation, best-effort wallpaper-layer hide, and a message-only window watching for display
-/// changes. Note the interface has NO wallpaper get/set (F6): its surface is monitors + reserve +
+/// reservation, best-effort wallpaper-layer hide, and a hidden window watching for display changes. Note the interface has NO wallpaper get/set (F6): its surface is monitors + reserve +
 /// SetWallpaperVisibleToHost + MonitorsChanged.
 ///
 /// Work-area reservation is dual-strategy per the plan. This implements the <b>shell-mode</b> path:
@@ -18,7 +17,7 @@ namespace Bevel.Pal.Windows;
 ///
 /// Every P/Invoke method is guarded with <see cref="OperatingSystem.IsWindows"/> so the assembly
 /// loads and no-ops on CI's macOS/Linux runners; nothing here P/Invokes from a constructor or static
-/// initializer (the message-only window is lazy-started on first <see cref="MonitorsChanged"/> sub).
+/// initializer (the hidden window is lazy-started on first <see cref="MonitorsChanged"/> sub).
 /// </summary>
 public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
 {
@@ -246,11 +245,29 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
             ShowWindow(progman, cmd);
     }
 
-    // ── MonitorsChanged (message-only window on a dedicated pump thread) ──────
+    // ── MonitorsChanged (hidden window on a dedicated pump thread) ────────────
 
     private readonly object _pumpGate = new();
-    private MessageOnlyMonitorWatcher? _watcher;
+    private MonitorWatcher? _watcher;
     private EventHandler? _monitorsChanged;
+    private Action? _nativeTaskbarsChanged;
+
+    /// <summary>Explorer may have made a new taskbar: it restarted, or the monitors changed.</summary>
+    internal event Action? NativeTaskbarsChanged
+    {
+        add
+        {
+            _nativeTaskbarsChanged += value;
+            EnsureWatcher();
+        }
+        remove => _nativeTaskbarsChanged -= value;
+    }
+
+    /// <summary>The watcher's window, or zero until it exists.</summary>
+    internal IntPtr WatcherWindow
+    {
+        get { lock (_pumpGate) return OperatingSystem.IsWindows() && _watcher is { } w ? w.Window : IntPtr.Zero; }
+    }
 
     public event EventHandler? MonitorsChanged
     {
@@ -270,40 +287,51 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
         {
             if (_watcher != null)
                 return;
-            _watcher = new MessageOnlyMonitorWatcher(() => _monitorsChanged?.Invoke(this, EventArgs.Empty));
+            _watcher = new MonitorWatcher(
+                displayChanged: () =>
+                {
+                    _monitorsChanged?.Invoke(this, EventArgs.Empty);
+                    _nativeTaskbarsChanged?.Invoke();
+                },
+                taskbarCreated: () => _nativeTaskbarsChanged?.Invoke());
         }
     }
 
     public void Dispose()
     {
-        MessageOnlyMonitorWatcher? w;
+        MonitorWatcher? w;
         lock (_pumpGate) { w = _watcher; _watcher = null; }
         w?.Dispose();
     }
 
     /// <summary>
-    /// A tiny HWND_MESSAGE window living on its own pump thread. It exists solely to receive
-    /// <c>WM_DISPLAYCHANGE</c> / <c>WM_DEVICECHANGE</c> and fire back on the CLR thread pool via the
-    /// supplied callback. Message-only windows get no broadcast messages by default, but display and
-    /// device notifications are delivered to them, which is exactly what we need.
+    /// A window that is never shown, on its own pump thread. It receives <c>WM_DISPLAYCHANGE</c> and
+    /// Explorer's <c>TaskbarCreated</c>, and fires back on the CLR thread pool. Both are broadcasts, which
+    /// a message-only window never gets, so it has to be a top-level one.
     /// </summary>
     [SupportedOSPlatform("windows")]
-    private sealed class MessageOnlyMonitorWatcher : IDisposable
+    private sealed class MonitorWatcher : IDisposable
     {
         private const uint WM_DISPLAYCHANGE = 0x007E;
-        private const uint WM_DEVICECHANGE = 0x0219;
-        private const uint WM_DESTROY = 0x0002;
+        private const uint WS_POPUP = 0x80000000;
+        private const uint WS_EX_TOOLWINDOW = 0x00000080;
+        private const uint WS_EX_NOACTIVATE = 0x08000000;
+        private static int _count;
 
-        private readonly Action _onChanged;
+        private readonly Action _displayChanged, _taskbarCreated;
+        private readonly uint _taskbarCreatedMessage = RegisterWindowMessage("TaskbarCreated");
         private readonly Thread _thread;
         private readonly WndProc _wndProc; // kept alive for the window's lifetime
         private IntPtr _hwnd;
         private uint _threadId;
         private volatile bool _disposed;
 
-        public MessageOnlyMonitorWatcher(Action onChanged)
+        public IntPtr Window => Volatile.Read(ref _hwnd);
+
+        public MonitorWatcher(Action displayChanged, Action taskbarCreated)
         {
-            _onChanged = onChanged;
+            _displayChanged = displayChanged;
+            _taskbarCreated = taskbarCreated;
             _wndProc = WindowProc;
             _thread = new Thread(PumpThread)
             {
@@ -317,7 +345,8 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
         {
             _threadId = GetCurrentThreadId();
 
-            const string className = "BevelMonitorWatcher";
+            // A class keeps the first window procedure it was registered with, so each watcher has its own.
+            string className = $"BevelMonitorWatcher{Interlocked.Increment(ref _count)}";
             var wc = new WNDCLASS
             {
                 lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProc),
@@ -327,34 +356,33 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
             RegisterClass(ref wc);
 
             _hwnd = CreateWindowEx(
-                0, className, "Bevel Monitor Watcher", 0,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, className, "Bevel Monitor Watcher", WS_POPUP,
                 0, 0, 0, 0,
-                HWND_MESSAGE, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
+                IntPtr.Zero, IntPtr.Zero, wc.hInstance, IntPtr.Zero);
 
             if (_hwnd == IntPtr.Zero)
+            {
+                System.Diagnostics.Trace.TraceWarning(
+                    $"[Bevel.Pal.Windows] no monitor change notifications: {Marshal.GetLastWin32Error()}");
                 return;
+            }
 
             while (!_disposed && GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
             {
                 TranslateMessage(ref msg);
                 DispatchMessage(ref msg);
             }
+            DestroyWindow(_hwnd);
+            UnregisterClass(className, wc.hInstance);
         }
 
         private IntPtr WindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
-            switch (msg)
-            {
-                case WM_DISPLAYCHANGE:
-                case WM_DEVICECHANGE:
-                    // Debounce is the shell's concern; here we just forward the edge. Marshal off the pump
-                    // thread so a slow handler can't stall message delivery.
-                    try { ThreadPool.QueueUserWorkItem(_ => _onChanged()); } catch { /* shutdown races */ }
-                    break;
-                case WM_DESTROY:
-                    PostQuitMessage(0);
-                    break;
-            }
+            // Debounce is the shell's concern; here we just forward the edge. Marshal off the pump
+            // thread so a slow handler can't stall message delivery.
+            var handler = msg == WM_DISPLAYCHANGE ? _displayChanged
+                : msg == _taskbarCreatedMessage ? _taskbarCreated : null;
+            if (handler is not null) ThreadPool.QueueUserWorkItem(_ => handler());
             return DefWindowProc(hwnd, msg, wParam, lParam);
         }
 
@@ -368,7 +396,16 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
                 PostThreadMessage(_threadId, 0x0012 /* WM_QUIT */, IntPtr.Zero, IntPtr.Zero);
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string name);
+
+        [DllImport("user32.dll")]
+        private static extern bool DestroyWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool UnregisterClass(string className, IntPtr hInstance);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         private static extern ushort RegisterClass(ref WNDCLASS lpWndClass);
 
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -377,7 +414,7 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
             int x, int y, int nWidth, int nHeight,
             IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -389,8 +426,6 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
         [DllImport("user32.dll")]
         private static extern IntPtr DispatchMessage(ref MSG lpMsg);
 
-        [DllImport("user32.dll")]
-        private static extern void PostQuitMessage(int nExitCode);
 
         [DllImport("user32.dll")]
         private static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
@@ -401,7 +436,6 @@ public sealed class WindowsDesktopEnvironment : IDesktopEnvironment, IDisposable
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
-        private static readonly IntPtr HWND_MESSAGE = new(-3);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MSG
@@ -561,44 +595,70 @@ public sealed class WindowsDockController : IDockController, IDisposable
                     _priorAppBarState = null;
                     return;
                 }
+                if (!_claimed && _desktop is not null) _desktop.NativeTaskbarsChanged += HideReturningTaskbars;
                 _claimed = true;
-                foreach (var hwnd in trays)
-                    ShowWindow(hwnd, SW_HIDE);
-
-                // Release Explorer's work-area reservation BEFORE resetting the work area.
-                //
-                // Hiding Shell_TrayWnd does NOT drop the taskbar's AppBar registration: Explorer keeps
-                // reserving its strip, and it re-asserts that reservation instantly, so SPI_SETWORKAREA
-                // never takes — measured on a 2560x1440 desktop, the work area stayed 0..1392 with no
-                // transient change at all, while our bar sat at 1410. Everything that clamps to the work
-                // area (notably popups: the Start menu's bottom landed on 1392) therefore floated 18px
-                // above our bar — the "menus open too far up" report, and the Windows half of bevel-h0sr.
-                //
-                // Putting the native taskbar into AUTO-HIDE is the supported way to make Explorer give
-                // the space back (measured: work area immediately becomes the full 0..1440). It is a
-                // global, user-visible setting, so the PRIOR state is captured and restored on release
-                // and on crash-heal, exactly like the bar's visibility. It is also invisible to the user
-                // while we hold the claim, since Shell_TrayWnd is hidden anyway.
-                SetAppBarState(ABS_AUTOHIDE);
-
-                // Now that nothing is re-asserting it, drop any leftover AppBar inset so our bar can sit
-                // on the physical bottom.
-                _desktop?.ResetWorkAreasToFull();
-                // ...and again once Explorer has actually let go. Explorer releases its reservation
-                // ASYNCHRONOUSLY after ABM_SETSTATE, so the SPIF_SENDCHANGE broadcast above still
-                // carries the OLD inset — and whoever cached that (Avalonia caches the work area and
-                // clamps every popup to it) keeps clamping to a rect that no longer exists. Measured:
-                // the Start menu's bottom stuck on the stale 1392 while the bar sat at 1410, an 18px
-                // gap. The taskbar's WndProc hook (WindowsScreenRefresh, bevel-897a) is what turns
-                // the later, truthful broadcast into a screen refresh; without it this second
-                // reassertion is invisible to Avalonia as well.
-                ReassertWorkAreaWhenExplorerReleases();
+                HideLocked(trays);
             }
             else
             {
                 RestoreIfClaimedLocked();
             }
         }
+    }
+
+    private int _returning;
+
+    /// <summary>Explorer builds its new taskbars some time after it says so, so look for a while.</summary>
+    private async void HideReturningTaskbars()
+    {
+        int turn = Interlocked.Increment(ref _returning);
+        for (var attempt = 0; attempt < 10; attempt++)   // ~5s
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            lock (_gate)
+            {
+                if (_disposed || !_claimed || turn != _returning) return;
+                var trays = FindTrayWindows();
+                if (trays.Exists(IsWindowVisible)) HideLocked(trays);
+            }
+            await Task.Delay(500).ConfigureAwait(false);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void HideLocked(List<IntPtr> trays)
+    {
+        foreach (var hwnd in trays)
+            ShowWindow(hwnd, SW_HIDE);
+
+        // Release Explorer's work-area reservation BEFORE resetting the work area.
+        //
+        // Hiding Shell_TrayWnd does NOT drop the taskbar's AppBar registration: Explorer keeps
+        // reserving its strip, and it re-asserts that reservation instantly, so SPI_SETWORKAREA
+        // never takes — measured on a 2560x1440 desktop, the work area stayed 0..1392 with no
+        // transient change at all, while our bar sat at 1410. Everything that clamps to the work
+        // area (notably popups: the Start menu's bottom landed on 1392) therefore floated 18px
+        // above our bar — the "menus open too far up" report, and the Windows half of bevel-h0sr.
+        //
+        // Putting the native taskbar into AUTO-HIDE is the supported way to make Explorer give
+        // the space back (measured: work area immediately becomes the full 0..1440). It is a
+        // global, user-visible setting, so the PRIOR state is captured and restored on release
+        // and on crash-heal, exactly like the bar's visibility. It is also invisible to the user
+        // while we hold the claim, since Shell_TrayWnd is hidden anyway.
+        SetAppBarState(ABS_AUTOHIDE);
+
+        // Now that nothing is re-asserting it, drop any leftover AppBar inset so our bar can sit
+        // on the physical bottom.
+        _desktop?.ResetWorkAreasToFull();
+        // ...and again once Explorer has actually let go. Explorer releases its reservation
+        // ASYNCHRONOUSLY after ABM_SETSTATE, so the SPIF_SENDCHANGE broadcast above still
+        // carries the OLD inset — and whoever cached that (Avalonia caches the work area and
+        // clamps every popup to it) keeps clamping to a rect that no longer exists. Measured:
+        // the Start menu's bottom stuck on the stale 1392 while the bar sat at 1410, an 18px
+        // gap. The taskbar's WndProc hook (WindowsScreenRefresh, bevel-897a) is what turns
+        // the later, truthful broadcast into a screen refresh; without it this second
+        // reassertion is invisible to Avalonia as well.
+        ReassertWorkAreaWhenExplorerReleases();
     }
 
     public void Dispose()
@@ -633,6 +693,7 @@ public sealed class WindowsDockController : IDockController, IDisposable
             foreach (var hwnd in FindTrayWindows())
                 ShowWindow(hwnd, showAgain ? SW_SHOW : SW_HIDE);
         }
+        if (_desktop is not null) _desktop.NativeTaskbarsChanged -= HideReturningTaskbars;
         _claimed = false;
         _priorVisible = null;
         _priorAppBarState = null;

@@ -31,6 +31,7 @@ public sealed class FileManagerShellSurface : IShellSurface
         Dispatcher.UIThread.InvokeAsync(() =>
         {
             var window = _factory.Create(container);
+            if (view is { } v) window.SetViewMode(ToFiler(v));
             window.Activate();
             return RefFor(window);
         }).GetTask();
@@ -78,6 +79,13 @@ public sealed class FileManagerShellSurface : IShellSurface
 
     public Task SetAsync(AutomationTarget target, AutomationProperty prop, string value, CancellationToken ct) =>
         Task.FromException(new AutomationException($"'set {prop}' is not supported in v1."));
+
+    internal static FileManager.Components.ViewMode ToFiler(ViewMode view) => view switch
+    {
+        ViewMode.List => FileManager.Components.ViewMode.List,
+        ViewMode.Details => FileManager.Components.ViewMode.Details,
+        _ => FileManager.Components.ViewMode.LargeIcons,
+    };
 
     private WindowRef RefFor(FileManagerWindow window) => new(_registry.IdOf(window) ?? _registry.Register(window));
 }

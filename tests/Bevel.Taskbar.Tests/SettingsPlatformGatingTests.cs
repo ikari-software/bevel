@@ -10,9 +10,7 @@ namespace Bevel.Taskbar.Tests;
 
 /// <summary>
 /// bevel-platsettings: the settings dialog must not offer controls the running platform cannot act on.
-/// On Windows it was showing "Accessibility Permission", "Screen Recording Permission", a Work-Area
-/// Strategy described as handling "the macOS Dock", and a tray page about mirroring "the macOS menu-bar
-/// icons" — all inert there. An inert control is worse than a missing one: it asks for a permission that
+/// An inert control is worse than a missing one: it asks for a permission that
 /// does not exist and reads as broken.
 ///
 /// Gating is on PAL CAPABILITY rather than OperatingSystem.Is*, so these tests drive it by capability
@@ -23,10 +21,10 @@ public class SettingsPlatformGatingTests
 {
 
 
-    private sealed class Dock(bool available) : IDockController
+    private sealed class Dock(bool available, TrayCapability mode) : IDockController
     {
         public Capabilities Capabilities { get; } =
-            new(Available: available, TrayMode: TrayCapability.Authoritative, Notes: Array.Empty<string>());
+            new(Available: available, TrayMode: mode, Notes: Array.Empty<string>());
         public Task SetAutoHideAsync(bool enabled, CancellationToken ct = default) => Task.CompletedTask;
     }
 
@@ -36,14 +34,16 @@ public class SettingsPlatformGatingTests
         => new(Directory.CreateDirectory(Path.Combine(
                Path.GetTempPath(), "bevel-tests", Guid.NewGuid().ToString("n"))).FullName);
 
-    private static OnboardingWindow Build(PermissionState perms, bool dockAvailable, TrayCapability trayMode)
+    private static OnboardingWindow Build(PermissionState perms, bool dockAvailable, TrayCapability trayMode, bool attention = true)
     {
         var platform = new TestPlatform
         {
             Capabilities = new(Available: true, TrayMode: trayMode, Notes: [],
-                SupportsWorkspaceFilter: dockAvailable)
+                SupportsWorkspaceFilter: trayMode == TrayCapability.Mirrored,
+                SupportsAttention: attention,
+                SupportsAppPresence: trayMode == TrayCapability.Mirrored)
         };
-        return new(ScratchSettings(), new TestPermissionBroker(perms), null, new Dock(dockAvailable), platform, platform);
+        return new(ScratchSettings(), new TestPermissionBroker(perms), null, new Dock(dockAvailable, trayMode), platform, platform);
     }
 
     /// The permission probe is async and fire-and-forget, so settle the dispatcher before asserting.
@@ -60,15 +60,34 @@ public class SettingsPlatformGatingTests
     [AvaloniaFact]
     public async Task Windows_shaped_platform_hides_every_macOS_only_section()
     {
-        var w = Build(PermissionState.NotApplicable, dockAvailable: false, TrayCapability.Authoritative);
+        // WindowsDockController reports Available, because it hides the native taskbar.
+        var w = Build(PermissionState.NotApplicable, dockAvailable: true, TrayCapability.Authoritative);
         await Settle();
 
         Assert.False(w.PermRowAccessibility.IsVisible);
         Assert.False(w.PermRowScreenRecording.IsVisible);
-        Assert.False(w.WorkAreaSection.IsVisible);   // no Dock to have a strategy about
+        Assert.False(w.PermissionsSection.IsVisible);   // not an empty box
+        Assert.True(w.WorkAreaSection.IsVisible);       // the only switch for moving windows
+        Assert.False(w.ZoomNote.IsVisible);
+        Assert.True(w.AttentionSection.IsVisible);    // Windows reports flashing windows
         Assert.False(w.TrayTab.IsVisible);
         Assert.False(w.OtherSpacesCheck.IsVisible);
         Assert.False(w.TraySection.IsVisible);       // nothing to consolidate when the tray is ours
+    }
+
+    [AvaloniaFact]
+    public void Linux_shaped_platform_has_no_window_moving_to_configure() =>
+        Assert.False(Build(PermissionState.NotApplicable, dockAvailable: false, TrayCapability.Authoritative)
+            .WorkAreaSection.IsVisible);
+
+    [AvaloniaFact]
+    public void Without_windowless_apps_the_sort_option_names_unopened_pins_and_yields_to_pins_first()
+    {
+        var w = Build(PermissionState.NotApplicable, dockAvailable: true, TrayCapability.Authoritative);
+        Assert.Contains("pinned apps", w.WindowlessLastCheck.Content as string);
+        Assert.True(w.WindowlessLastCheck.IsEnabled);
+        w.AnchorPinsCheck.IsChecked = true;
+        Assert.False(w.WindowlessLastCheck.IsEnabled);
     }
 
     [AvaloniaFact]
@@ -79,7 +98,12 @@ public class SettingsPlatformGatingTests
 
         Assert.True(w.PermRowAccessibility.IsVisible);
         Assert.True(w.PermRowScreenRecording.IsVisible);
+        Assert.True(w.PermissionsSection.IsVisible);
         Assert.True(w.WorkAreaSection.IsVisible);
+        Assert.True(w.ZoomNote.IsVisible);
+        Assert.True(w.AttentionSection.IsVisible);
+        Assert.DoesNotContain("pinned", w.WindowlessLastCheck.Content as string);
+        Assert.True(w.WindowlessLastCheck.IsEnabled);
         Assert.True(w.TraySection.IsVisible);
         Assert.True(w.TrayTab.IsVisible);
         Assert.True(w.OtherSpacesCheck.IsVisible);

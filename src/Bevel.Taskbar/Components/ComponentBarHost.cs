@@ -245,9 +245,7 @@ public sealed class ComponentBarHost : IAsyncDisposable
     /// <c>channelDisposals=0 slots=1 panelChildren=1</c>: a channel created by the in-flight apply
     /// was added to <see cref="_channels"/> AFTER this method had already snapshot-and-cleared it, so
     /// it was never disposed — and for a <see cref="RemoteComponentChannel"/> that disposal is the
-    /// only thing that runs <c>_bus.MessageReceived -=</c> and <c>_bus.Revoke(peerIdentity)</c>,
-    /// leaving the peer identity AUTHENTICATED for the life of the bus (that method's own comment
-    /// names this as the whole threat model on loopback TCP). The apply also went on to rebuild
+    /// only thing that runs <c>_bus.MessageReceived -=</c>. The apply also went on to rebuild
     /// <see cref="_slots"/> and <c>_panel.Children</c> after teardown. The production trigger is
     /// ordinary: a settings push landing inside the window of a window close.</para>
     ///

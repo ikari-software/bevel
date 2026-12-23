@@ -29,7 +29,9 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
         TrayMode: TrayCapability.Mirrored,
         Notes: new[] { "macos-window-manager" },
         SupportsReposition: true,
-        SupportsWorkspaceFilter: true);
+        SupportsWorkspaceFilter: true,
+        SupportsAttention: true,
+        SupportsAppPresence: true);
 
     public Capabilities Capabilities => MacOSCapabilities;
 
@@ -365,7 +367,12 @@ public sealed class MacOSWindowManager : IWindowManager, IDisposable
     /// the core's projection (upsert on every kind that carries a window, forget on Closed).</summary>
     internal void Apply(WindowChange.Types.Kind kind, ForeignWindow? w)
     {
-        if (w is null) return;
+        if (w is null)
+        {
+            // A focus change without a window: the user went to the desktop.
+            if (kind == WindowChange.Types.Kind.Focused) ForegroundChanged?.Invoke(this, ForeignWindow.None);
+            return;
+        }
         switch (kind)
         {
             case WindowChange.Types.Kind.Opened:

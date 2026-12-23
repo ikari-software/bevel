@@ -5,7 +5,7 @@
 
     <Menu x:Name="MainMenu">
         <!-- File -->
-        <MenuItem Header="_File">
+        <MenuItem Header="_File" x:Name="FileMenuItem">
             <MenuItem Header="_New Window" x:Name="NewWindowItem" InputGesture="Ctrl+N" />
             <MenuItem Header="New _Tab" x:Name="NewTabItem" InputGesture="Ctrl+T" />
             <Separator />
@@ -42,22 +42,20 @@
             <MenuItem Header="In_vert Selection" x:Name="InvertSelectionItem" />
             <Separator />
             <MenuItem Header="_Find Files..." x:Name="FindFilesItem" InputGesture="Ctrl+F" />
-            <MenuItem Header="Find _Computer..." x:Name="FindComputerItem" />
         </MenuItem>
 
         <!-- View -->
-        <MenuItem Header="_View">
-            <MenuItem Header="T_oolbar" x:Name="ToolbarMenuItem" InputGesture="Ctrl+T" />
-            <MenuItem Header="Status _Bar" x:Name="StatusBarMenuItem" InputGesture="Ctrl+Shift+S" />
+        <MenuItem Header="_View" x:Name="ViewMenuItem">
+            <MenuItem Header="T_oolbar" x:Name="ToolbarMenuItem" ToggleType="CheckBox" IsChecked="True" />
+            <MenuItem Header="Status _Bar" x:Name="StatusBarMenuItem" ToggleType="CheckBox" IsChecked="True" />
             <MenuItem Header="_Filer Bar" x:Name="FilerBarMenuItem" />
             <Separator />
-            <MenuItem Header="_Large Icons" x:Name="LargeIconsItem" InputGesture="Ctrl+Shift+1" />
-            <MenuItem Header="_Small Icons" x:Name="SmallIconsItem" InputGesture="Ctrl+Shift+2" />
-            <MenuItem Header="_List" x:Name="ListItem" InputGesture="Ctrl+Shift+3" />
-            <MenuItem Header="_Details" x:Name="DetailsItem" InputGesture="Ctrl+Shift+4" />
-            <MenuItem Header="Th_umbnails" x:Name="ThumbnailsItem" InputGesture="Ctrl+Shift+5" />
+            <MenuItem Header="_Large Icons" x:Name="LargeIconsItem" ToggleType="Radio" InputGesture="Ctrl+Shift+1" />
+            <MenuItem Header="_Small Icons" x:Name="SmallIconsItem" ToggleType="Radio" InputGesture="Ctrl+Shift+2" />
+            <MenuItem Header="_List" x:Name="ListItem" ToggleType="Radio" InputGesture="Ctrl+Shift+3" />
+            <MenuItem Header="_Details" x:Name="DetailsItem" ToggleType="Radio" InputGesture="Ctrl+Shift+4" />
+            <MenuItem Header="Th_umbnails" x:Name="ThumbnailsItem" ToggleType="Radio" InputGesture="Ctrl+Shift+5" />
             <Separator />
-            <MenuItem Header="S_ort Icons" x:Name="SortIconsItem" />
             <MenuItem Header="Arrange _Icons" x:Name="ArrangeIconsItem" />
             <Separator />
             <MenuItem Header="R_efresh" x:Name="RefreshItem" InputGesture="F5" />
@@ -66,7 +64,7 @@
         </MenuItem>
 
         <!-- Go -->
-        <MenuItem Header="_Go">
+        <MenuItem Header="_Go" x:Name="GoMenuItem">
             <MenuItem Header="_Back" x:Name="BackItem" InputGesture="Alt+Left" />
             <MenuItem Header="_Forward" x:Name="ForwardItem" InputGesture="Alt+Right" />
             <MenuItem Header="_Up" x:Name="UpItem" InputGesture="Alt+Up" />
@@ -89,18 +87,12 @@
 
         <!-- Tools -->
         <MenuItem Header="_Tools">
-            <MenuItem Header="_Map Network Drive..." x:Name="MapNetworkDriveItem" />
-            <MenuItem Header="Disconnect Network D_rive..." x:Name="DisconnectNetworkDriveItem" />
-            <Separator />
-            <MenuItem Header="_Synchronize..." x:Name="SynchronizeItem" />
             <MenuItem Header="_Folder Options..." x:Name="FolderOptionsItem" />
         </MenuItem>
 
         <!-- Help -->
         <MenuItem Header="_Help">
-            <MenuItem Header="_Help Topics" x:Name="HelpTopicsItem" />
-            <Separator />
-            <MenuItem Header="_About Bevel" x:Name="AboutItem" />
+            <MenuItem Header="_Help and About Bevel" x:Name="AboutItem" />
         </MenuItem>
     </Menu>
 </UserControl>

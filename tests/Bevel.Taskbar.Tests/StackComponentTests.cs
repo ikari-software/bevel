@@ -674,6 +674,66 @@ public class StackComponentTests : IDisposable
         Assert.Equal(seeded[StackGridPainter.Columns], Assert.Single(rig.AppEnv.Launched));
     }
 
+    /// <summary>What a screen reader hears for the focused cell, as last published.</summary>
+    private static Func<string> SpokenCell(Rig rig)
+    {
+        var name = "";
+        rig.Component().StateChanged += s => Volatile.Write(ref name, s.Values[StackComponentManifest.PreviewsKey]);
+        return () => Volatile.Read(ref name);
+    }
+
+    [AvaloniaFact]
+    public async Task Up_and_down_stop_at_the_edges_and_reach_a_short_last_row()
+    {
+        SeedSix();   // one full row of four, then two
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var spoken = SpokenCell(rig);
+        async Task Press(string kind, string expected)
+        {
+            await Send(rig.Component(), rig, StackComponentManifest.PreviewsKey, kind);
+            Pump(() => spoken().StartsWith(expected));
+            Assert.StartsWith(expected, spoken());
+        }
+        await Press("focus-right", "a.png");
+        await Press("focus-right", "b.png");
+        await Press("focus-right", "c.png");
+        await Press("focus-up", "c.png");
+        await Press("focus-down", "f.zip");
+        await Press("focus-down", "f.zip");
+        await Press("focus-up", "b.png");
+    }
+
+    [AvaloniaFact]
+    public async Task Focus_follows_its_file_when_a_newer_one_arrives()
+    {
+        SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        rig.PumpUntilPainted(2000);
+        var spoken = SpokenCell(rig);
+        await Send(rig.Component(), rig, StackComponentManifest.PreviewsKey, "focus-right");
+        Pump(() => spoken().StartsWith("a.png"));
+
+        Seed("newest.png", -5);
+        await Send(rig.Component(), rig, StackComponentManifest.FlyoutKey, "tapped");
+        Pump(() => spoken() == "a.png (2 of 7)");
+        Assert.Equal("a.png (2 of 7)", spoken());
+    }
+
+    [AvaloniaFact]
+    public async Task Open_folder_closes_the_flyout()
+    {
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        var dismissed = 0;
+        rig.Component().RequestReceived += r => { if (r is DismissFlyoutRequest) Interlocked.Increment(ref dismissed); };
+        await Send(rig.Component(), rig, StackComponentManifest.OpenFolderKey, "tapped");
+        Pump(() => dismissed > 0);
+        Assert.Equal(1, dismissed);
+    }
+
     [AvaloniaFact]
     public async Task A_keyboard_activation_with_nothing_focused_opens_nothing()
     {

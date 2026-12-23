@@ -77,10 +77,37 @@ public sealed class XdgFileOpener : IFileOpener
         return found;
     }
 
+    /// <summary>The programs for a menu. A user's own file hides the system's file of the same name.</summary>
+    internal IReadOnlyList<InstalledApp> InstalledApps() => _dataFolders
+        .SelectMany(f => Files(Path.Combine(f, "applications")))
+        .DistinctBy(Path.GetFileName)
+        .Select(file => (Id: Path.GetFileName(file), App: Read(file)))
+        .Where(e => e.App is { InMenu: true })
+        .Select(e => new InstalledApp(e.Id, e.App!.Value.Name, null))
+        .OrderBy(a => a.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+        .ToList();
+
+    internal Task LaunchAppAsync(string id, CancellationToken ct)
+    {
+        // Only a plain name: an id with folders in it could reach outside the application folders.
+        var file = Path.GetFileName(id) == id
+            ? _dataFolders.Select(f => Path.Combine(f, "applications", id)).FirstOrDefault(File.Exists) : null;
+        var command = file is not null && Read(file) is { } app ? Command(app.Exec, null) : [];
+        if (command.Count == 0) throw new InvalidOperationException($"'{id}' cannot be started.");
+        return RunAsync(command[0], command.Skip(1), _ => $"'{id}' could not be started.", ct);
+    }
+
+    private static string[] Files(string folder)
+    {
+        try { return Directory.GetFiles(folder, "*.desktop"); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+    }
+
     /// <summary>The name and command of an application. Null when it is hidden or needs a terminal.</summary>
-    private static (string Name, string Exec)? Read(string file)
+    private static (string Name, string Exec, bool InMenu)? Read(string file)
     {
         string? name = null, exec = null;
+        var inMenu = true;
         var inEntry = false;
         foreach (var line in Lines(file))
         {
@@ -91,14 +118,15 @@ public sealed class XdgFileOpener : IFileOpener
             {
                 case "Name": name = value; break;
                 case "Exec": exec = value; break;
+                case "NoDisplay" when value == "true": inMenu = false; break;
                 case "Hidden" or "Terminal" when value == "true": return null;
             }
         }
-        return name is { Length: > 0 } && exec is { Length: > 0 } ? (name, exec) : null;
+        return name is { Length: > 0 } && exec is { Length: > 0 } ? (name, exec, inMenu) : null;
     }
 
-    /// <summary>Splits an <c>Exec</c> value into program and arguments, with the file in its place.</summary>
-    internal static List<string> Command(string exec, string path)
+    /// <summary>Splits an <c>Exec</c> value into program and arguments, with the file, if any, in its place.</summary>
+    internal static List<string> Command(string exec, string? path)
     {
         var parts = new List<string>();
         var part = new StringBuilder();
@@ -119,6 +147,7 @@ public sealed class XdgFileOpener : IFileOpener
             {
                 var code = exec[++i];
                 if (code is '%') part.Append('%');
+                else if (path is null) continue;
                 else if (code is 'f' or 'F') part.Append(path);
                 else if (code is 'u' or 'U') part.Append(FileUri.FromPath(path).AbsoluteUri);
                 else continue;   // an icon, a caption or something obsolete: left out
@@ -128,7 +157,7 @@ public sealed class XdgFileOpener : IFileOpener
             else { part.Append(c); any = true; }
         }
         End();
-        if (parts.Count > 0 && !placed) parts.Add(path);
+        if (parts.Count > 0 && !placed && path is not null) parts.Add(path);
         return parts;
     }
 
@@ -148,7 +177,7 @@ public sealed class XdgFileOpener : IFileOpener
 
     /// <summary>Starts a program and waits a moment for it to fail. One that keeps running is the
     /// application itself, so it is left alone.</summary>
-    private static async Task RunAsync(string program, IEnumerable<string> arguments, Func<int, string> problem, CancellationToken ct)
+    internal static async Task RunAsync(string program, IEnumerable<string> arguments, Func<int, string> problem, CancellationToken ct)
     {
         using var process = await Task.Run(() => Start(program, arguments, output: false), ct).ConfigureAwait(false);
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);

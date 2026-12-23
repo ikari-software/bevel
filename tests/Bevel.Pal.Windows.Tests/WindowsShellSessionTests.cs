@@ -8,9 +8,8 @@ namespace Bevel.Pal.Windows.Tests;
 /// <list type="bullet">
 /// <item><b>Portable</b> facts assert the off-Windows contract (CI runs on macOS/Linux): reads are false,
 /// actions are guarded no-ops that never throw and never touch the registry.</item>
-/// <item><b>Windows-gated</b> tests (early-return off Windows) exercise the real registry round-trip for
-/// run-at-login and the shutdown-privilege helper in isolation. They deliberately NEVER set Bevel as the
-/// shell and NEVER call <see cref="WindowsShellSession.LogOutAsync"/> — those have machine-wide effects.</item>
+/// <item><b>Windows-gated</b> tests (early-return off Windows) exercise read-only probes and the
+/// shutdown-privilege helper in isolation. They deliberately NEVER write the registry and NEVER call <see cref="WindowsShellSession.LogOutAsync"/> — those have machine-wide effects.</item>
 /// </list>
 /// </summary>
 public class WindowsShellSessionTests
@@ -54,35 +53,35 @@ public class WindowsShellSessionTests
     [Fact]
     public async Task Unregister_is_idempotent()
     {
+        if (OperatingSystem.IsWindows())
+            return; // it would clear the developer's own shell registration
+
         var s = new WindowsShellSession();
-        // Off Windows: guarded no-op. On Windows: DeleteValue(throwOnMissingValue:false) — safe when absent.
+
         await s.UnregisterAsync();
         await s.UnregisterAsync();
     }
 
     // ── Windows-gated runtime behavior ───────────────────────────────────────────────────────────
 
+    // No round trip through the real Run key: it would replace the developer's own login entry.
+    [Theory]
+    [InlineData(@"C:\Bevel\current\Bevel.App.exe", null, true)]
+    [InlineData(@"""c:\bevel\current\bevel.app.exe""", null, true)]
+    [InlineData(@"C:\Bevel\current\Bevel.App.exe", (byte)2, true)]     // Task Manager: enabled
+    [InlineData(@"C:\Bevel\current\Bevel.App.exe", (byte)3, false)]    // Task Manager: disabled
+    [InlineData(@"C:\Downloads\Bevel-portable\current\Bevel.App.exe", null, false)]
+    [InlineData(null, null, false)]
+    public void Run_at_login_is_on_only_when_this_copy_will_start(string? runValue, byte? mark, bool expected) =>
+        Assert.Equal(expected, WindowsShellSession.StartsAtLogin(runValue,
+            mark is { } m ? new byte[] { m, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8 } : null, @"C:\Bevel\current\Bevel.App.exe"));
+
     [Fact]
-    public async Task RunAtLogin_round_trips_through_the_Run_key()
+    public void Shut_down_also_powers_off()
     {
-        if (!OperatingSystem.IsWindows())
-            return;
-
-        var s = new WindowsShellSession();
-        var wasEnabled = await s.IsRunAtLoginEnabledAsync();
-        try
-        {
-            await s.SetRunAtLoginAsync(true);
-            Assert.True(await s.IsRunAtLoginEnabledAsync());
-
-            await s.SetRunAtLoginAsync(false);
-            Assert.False(await s.IsRunAtLoginEnabledAsync());
-        }
-        finally
-        {
-            // Leave the machine as we found it.
-            await s.SetRunAtLoginAsync(wasEnabled);
-        }
+        Assert.Equal(0x8u, WindowsShellSession.ExitFlags(LogoutKind.Shutdown));
+        Assert.Equal(0x2u, WindowsShellSession.ExitFlags(LogoutKind.Restart));
+        Assert.Equal(0x0u, WindowsShellSession.ExitFlags(LogoutKind.LogOut));
     }
 
     [Fact]

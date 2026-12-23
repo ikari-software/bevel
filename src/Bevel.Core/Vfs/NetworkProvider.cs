@@ -23,8 +23,9 @@ public sealed class NetworkProvider : IVfsProvider
         DriveInfo[] drives;
         try { drives = DriveInfo.GetDrives(); }
         catch { drives = Array.Empty<DriveInfo>(); }
+        // Not asking whether a share is ready: one that is offline takes many seconds to say no.
         foreach (var d in drives)
-            if (d.DriveType == DriveType.Network && d.IsReady)
+            if (DriveScan.IsUserMount(d.RootDirectory.FullName) && d.DriveType == DriveType.Network)
                 yield return (d.Name, d.RootDirectory.FullName);
     }
 
@@ -61,7 +62,9 @@ public sealed class NetworkProvider : IVfsProvider
     public ValueTask<IVfsMutator?> GetMutatorAsync(VfsPath folder, CancellationToken ct)
         => ValueTask.FromResult<IVfsMutator?>(null);   // read-only
 
-    public IDirectoryWatcher? CreateWatcher(VfsPath folder) => null;
+    public IDirectoryWatcher? CreateWatcher(VfsPath folder) => folder.IsRoot
+        ? new PollingWatcher(() => _mounts().Aggregate(0L, (sum, m) => HashCode.Combine(sum, m)), TimeSpan.FromSeconds(3))
+        : null;
 
     public NameValidationResult ValidateName(VfsPath folder, string proposedName)
         => NameValidationResult.Fail("Network locations are read-only.");

@@ -27,10 +27,18 @@ internal static class IncumbentProbe
 
     /// <summary>The launcher's go/no-go, decided with NO side effects (no spawn, no quit-marker or
     /// heartbeat write, no alert): null = proceed with boot, otherwise the message to show.</summary>
-    internal static string? Decide(string controlSocket, string coreSocket, string recoverScript) =>
+    internal static string? Decide(string controlSocket, string coreSocket, string recoveryStep) =>
         FirstLiveSocket(controlSocket, coreSocket) is { } live
-            ? $"another Bevel is still serving {live}; to recover, run {recoverScript}"
+            ? $"another Bevel is still serving {live}; to recover, {recoveryStep}"
             : null;
+
+    /// <summary>What the user can do about it. The recovery script ships only with the Mac app.
+    /// <paramref name="corePid"/> is the leftover core's process, or 0 when unknown.</summary>
+    internal static string RecoveryStep(bool mac, bool windows, string baseDirectory, int corePid) =>
+        mac ? $"run {RecoverScriptPath(baseDirectory)}"
+        : windows ? "end Bevel.App.exe in Task Manager, or sign out and in again, then start Bevel"
+        : corePid > 0 ? $"run \"kill {corePid}\" in a terminal, then start Bevel"
+        : "sign out and in again, then start Bevel";
 
     /// <summary>Stand-down side effects, kept apart from <see cref="Decide"/>: log + a native alert (the
     /// launcher has no window, and a Finder/login-item launch has no terminal — the same dialog the
@@ -68,10 +76,10 @@ internal static class IncumbentProbe
     /// <paramref name="clearQuitMarker"/> NOR <paramref name="spawnChildren"/> called), or null after
     /// running clear then spawn. Clearing the incumbent's quit marker / heartbeats before knowing it is
     /// gone would be its own trample, so clear sits strictly behind the probe.</summary>
-    internal static int? Gate(string controlSocket, string coreSocket, string recoverScript,
+    internal static int? Gate(string controlSocket, string coreSocket, string recoveryStep,
         Action<string> log, Action<string, string> alert, Action clearQuitMarker, Action spawnChildren)
     {
-        if (Decide(controlSocket, coreSocket, recoverScript) is { } standDown)
+        if (Decide(controlSocket, coreSocket, recoveryStep) is { } standDown)
         {
             Announce($"launcher: {standDown} — standing down before spawning anything", log, alert);
             return StandDownExitCode;

@@ -12,23 +12,24 @@ namespace Bevel.UI;
 /// under trimming/AOT. <see cref="Attach"/> runs <paramref name="apply"/> on attach and on every
 /// matching <see cref="INotifyPropertyChanged.PropertyChanged"/>, and unsubscribes on detach — so a
 /// recycled/virtualized row never leaks a handler onto a long-lived view-model.
-/// <see cref="Attach"/> is re-entrant per host: calling it again on the same host disposes the
+/// <see cref="Attach"/> is re-entrant per host and property: calling it again for both disposes the
 /// previous subscription first (recycled containers stay attached in the virtualizing panel, so
 /// <c>PrepareContainerForItemOverride</c> re-attaches without stacking handlers), and returns an
 /// <see cref="IDisposable"/> handle that tears the subscription down explicitly.
 /// </summary>
 public static class InpcBind
 {
-    // One live subscription per host; a re-Attach on the same host replaces (disposes) the prior one.
-    private static readonly ConditionalWeakTable<Control, Subscription> s_hosts = new();
+    // One live subscription per host and property; a re-Attach replaces (disposes) the prior one.
+    private static readonly ConditionalWeakTable<Control, Dictionary<string, Subscription>> s_hosts = new();
 
     public static IDisposable Attach(Control host, INotifyPropertyChanged source, string propertyName, Action apply)
     {
-        if (s_hosts.TryGetValue(host, out var previous))
-            previous.Dispose();   // re-entrant: never stack two subscriptions on one host
+        var bound = s_hosts.GetOrCreateValue(host);
+        if (bound.TryGetValue(propertyName, out var previous))
+            previous.Dispose();   // re-entrant: never stack two subscriptions for one property
 
         var subscription = new Subscription(host, source, propertyName, apply);
-        s_hosts.AddOrUpdate(host, subscription);
+        bound[propertyName] = subscription;
         subscription.Start();
         return subscription;
     }

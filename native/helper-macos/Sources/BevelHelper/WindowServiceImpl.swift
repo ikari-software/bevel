@@ -30,7 +30,23 @@ private func axObserverCallback(
 ) {
     guard let refcon else { return }
     let svc = Unmanaged<WindowServiceImpl>.fromOpaque(refcon).takeUnretainedValue()
+    if notification as String == kAXWindowCreatedNotification {
+        observeWindow(element, observer: observer, refcon: refcon)
+    }
     svc.enqueueAXEvent(observer: observer, element: element, notification: notification)
+}
+
+/// Ask for the notifications that exist per window, not per app.
+private func observeWindow(_ window: AXUIElement, observer: AXObserver, refcon: UnsafeMutableRawPointer) {
+    for notif in [
+        kAXTitleChangedNotification,
+        kAXWindowMiniaturizedNotification,
+        kAXWindowDeminiaturizedNotification,
+        kAXMovedNotification,
+        kAXResizedNotification,
+    ] {
+        AXObserverAddNotification(observer, window, notif as CFString, refcon)
+    }
 }
 
 // MARK: - AXNotification → WindowChange.Kind helper
@@ -624,7 +640,9 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         // init after a Screen-Recording grant can never hang the RPC (bevel-1275). On timeout the caller
         // keeps the limited-mode app icon — identical to any other capture failure. The .NET side carries
         // its own deadline too; this is the belt-and-suspenders leg inside the helper.
-        let result = await Self.withTimeout(seconds: 2.5) {
+        guard let capture = captures.begin(limit: 2.5) else { return Data() }
+        let result = await Self.withTimeout(seconds: 2.5) { [captures] in
+            defer { captures.end(capture) }
             // onScreenWindowsOnly:false so MINIMIZED windows are still capturable — the rest of the helper
             // deliberately supports minimized windows (bevel-m2.3), and the taskbar hovers them too. Otherwise
             // hovering a minimized item silently falls back to title-only (review: swift-ios).
@@ -652,19 +670,57 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
 
     /// Runs `operation` but returns nil if it hasn't finished within `seconds` — a bound around a
     /// cold/wedged ScreenCaptureKit init so a slow first capture can't hang the RPC (bevel-1275). The
-    /// losing branch is cancelled; the caller treats nil as "capture unavailable" (limited-mode icon).
+    /// caller treats nil as "capture unavailable" (limited-mode icon). Not a task group: a group waits for
+    /// all its children, also for one that ignores cancellation.
     static func withTimeout<T: Sendable>(seconds: Double, _ operation: @escaping @Sendable () async -> T?) async -> T? {
-        await withTaskGroup(of: T?.self) { group in
-            group.addTask { await operation() }
-            group.addTask {
+        await withCheckedContinuation { continuation in
+            let answer = FirstAnswer<T>(continuation)
+            let work = Task { answer.give(await operation()) }
+            Task {
                 try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-                return nil
+                answer.give(nil)
+                work.cancel()
             }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
         }
     }
+
+    /// Resumes a continuation with the first answer and ignores the second.
+    private final class FirstAnswer<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T?, Never>?
+
+        init(_ continuation: CheckedContinuation<T?, Never>) { self.continuation = continuation }
+
+        func give(_ value: T?) {
+            let waiting: CheckedContinuation<T?, Never>? = lock.withLock {
+                defer { continuation = nil }
+                return continuation
+            }
+            waiting?.resume(returning: value)
+        }
+    }
+
+    /// The ScreenCaptureKit captures that have not come back. While one is overdue, a new one would only
+    /// get stuck behind it.
+    final class RunningCaptures: @unchecked Sendable {
+        private let lock = NSLock()
+        private var started: [UUID: Date] = [:]
+
+        func begin(limit: TimeInterval, now: Date = Date()) -> UUID? {
+            lock.withLock {
+                if started.values.contains(where: { now.timeIntervalSince($0) > limit }) { return nil }
+                let id = UUID()
+                started[id] = now
+                return id
+            }
+        }
+
+        func end(_ id: UUID) {
+            lock.withLock { _ = started.removeValue(forKey: id) }
+        }
+    }
+
+    private let captures = RunningCaptures()
 
     private func layer0Entries(options: CGWindowListOption) -> [[String: Any]] {
         let ownPID = getpid()
@@ -1312,14 +1368,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     ///
     /// `entries` are the CGWindowList records the caller already fetched — passed in so
     /// the fallback has the CGWindowID↔frame candidates without a second CG query.
-    private func correlateAXElements(
-        forPIDs pids: Set<pid_t>,
-        entries: [[String: Any]]
-    ) -> [CGWindowID: AXUIElement] {
-        correlateAXElementsReportingAnswered(forPIDs: pids, entries: entries).map
-    }
-
-    /// As `correlateAXElements`, plus the PIDs whose AX tree ANSWERED the window query (bevel-rozb).
+    /// Also returns the PIDs whose AX tree ANSWERED the window query (bevel-rozb).
     /// An answering app lists every window it owns on the current Space — including minimized and
     /// Cmd-H hidden ones — so an off-screen window of that app missing from its list is closed, not
     /// hidden. Only apps whose AX cannot answer (Electron with the AX API off, a wedged app) leave
@@ -1339,14 +1388,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         for entry in entries {
             guard let cgID = entry[kCGWindowNumber as String] as? CGWindowID,
                   let pid = entry[kCGWindowOwnerPID as String] as? pid_t else { continue }
-            let bounds = entry[kCGWindowBounds as String] as? NSDictionary
-            let rect = CGRect(
-                x: (bounds?["X"] as? CGFloat) ?? 0,
-                y: (bounds?["Y"] as? CGFloat) ?? 0,
-                width: (bounds?["Width"] as? CGFloat) ?? 0,
-                height: (bounds?["Height"] as? CGFloat) ?? 0
-            )
-            cgByPID[pid, default: []].append((cgID: cgID, frame: rect))
+            cgByPID[pid, default: []].append((cgID: cgID, frame: cgWindowFrame(entry)))
         }
 
         for pid in pids {
@@ -1406,6 +1448,16 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return (map, answered)
     }
 
+    private func cgWindowFrame(_ entry: [String: Any]) -> CGRect {
+        let bounds = entry[kCGWindowBounds as String] as? NSDictionary
+        return CGRect(
+            x: (bounds?["X"] as? CGFloat) ?? 0,
+            y: (bounds?["Y"] as? CGFloat) ?? 0,
+            width: (bounds?["Width"] as? CGFloat) ?? 0,
+            height: (bounds?["Height"] as? CGFloat) ?? 0
+        )
+    }
+
     /// Read an AX window's on-screen frame (top-left origin, global screen coordinates —
     /// the SAME coordinate space as `kCGWindowBounds`, so the two are directly comparable).
     /// Returns nil if either attribute is missing or is not a well-formed `AXValue`.
@@ -1448,6 +1500,59 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         return nil
     }
 
+    /// The AX element of ONE window that the user acts on. Stricter than the correlation for the list:
+    /// a wrong guess here closes the wrong window, so an ambiguous match gives nil.
+    private func axElement(of cgID: CGWindowID, pid: pid_t, entries: [[String: Any]]) -> AXUIElement? {
+        let axApp = AXUIElementCreateApplication(pid)
+        _ = _AXUIElementSetMessagingTimeout(axApp, 1.0)
+        var axWindows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &axWindows) == .success,
+              let windowList = axWindows as? [AXUIElement] else { return nil }
+
+        var identified = Set<CGWindowID>()
+        var unidentified: [AXUIElement] = []
+        for axWin in windowList {
+            var id: CGWindowID = 0
+            if _AXUIElementGetWindow(axWin, &id) == .success, id != 0 {
+                if id == cgID { return axWin }
+                identified.insert(id)
+            } else {
+                unidentified.append(axWin)
+            }
+        }
+
+        let frames: [(cgID: CGWindowID, frame: CGRect)] = entries.compactMap { entry in
+            guard let id = entry[kCGWindowNumber as String] as? CGWindowID, !identified.contains(id) else { return nil }
+            return (cgID: id, frame: cgWindowFrame(entry))
+        }
+        guard let target = frames.first(where: { $0.cgID == cgID }) else { return nil }
+        let sameFrameCount = frames.filter {
+            frameMatchedCGID(axFrame: target.frame, candidates: [$0], claimed: []) != nil
+        }.count
+        let matches = unidentified.filter { axWin in
+            guard let frame = axWindowFrame(axWin) else { return false }
+            return frameMatchedCGID(axFrame: frame, candidates: [target], claimed: []) != nil
+        }
+        let titles = matches.map { axWin -> String in
+            var title: CFTypeRef?
+            _ = AXUIElementCopyAttributeValue(axWin, kAXTitleAttribute as CFString, &title)
+            return title as? String ?? ""
+        }
+        // The title that the taskbar shows, so the one that the user chose by.
+        let wanted = stateLock.withLock { windowStore[cgID]?.title } ?? ""
+        return Self.pickSameFrameWindow(titles: titles, sameFrameCount: sameFrameCount, wanted: wanted).map { matches[$0] }
+    }
+
+    /// Which of the AX windows at the wanted window's frame is the wanted one. `sameFrameCount` is how many
+    /// CG windows are at that frame. The frame is enough only when there is one of each; else the title must
+    /// single one out.
+    static func pickSameFrameWindow(titles: [String], sameFrameCount: Int, wanted: String) -> Int? {
+        if titles.count == 1 && sameFrameCount == 1 { return 0 }
+        guard !wanted.isEmpty else { return nil }
+        let hits = titles.indices.filter { titles[$0] == wanted }
+        return hits.count == 1 ? hits[0] : nil
+    }
+
     // MARK: - Window control actions
 
     /// Resolve a CGWindowID to a `WindowTarget`: owning PID (always), window-level AXUIElement (best-effort),
@@ -1460,14 +1565,15 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         }
         // `.optionAll` (not just on-screen) so a MINIMIZED window can still be resolved — otherwise
         // Restore/Activate on a minimized window would fail with "not found" (bevel-m2.3).
-        guard let entry = layer0Entries(options: .optionAll).first(where: {
+        let entries = layer0Entries(options: .optionAll)
+        guard let entry = entries.first(where: {
             ($0[kCGWindowNumber as String] as? CGWindowID) == cgID
         }), let pid = entry[kCGWindowOwnerPID as String] as? pid_t else {
             throw RPCError(code: .notFound, message: "Window \(windowID) not found")
         }
-        let axMap = correlateAXElements(forPIDs: [pid], entries: [entry])
+        let siblings = entries.filter { ($0[kCGWindowOwnerPID as String] as? pid_t) == pid }
         return WindowTarget(
-            pid: pid, cgID: cgID, axWin: axMap[cgID],
+            pid: pid, cgID: cgID, axWin: axElement(of: cgID, pid: pid, entries: siblings),
             isOnOtherSpace: SpaceContext.capture().isOnOtherSpace(cgID)
         )
     }
@@ -1706,7 +1812,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
     func zoomWindow(windowID: String) throws {
         let axWin = try axWindow(for: windowID)
         // R18: bound the AX round-trips on BOTH elements — a hung/slow target must not stall
-        // the caller (same 1.0s cap as correlateAXElements / activateWindow / broadcastFocusForApp).
+        // the caller (same 1.0s cap as axElement / activateWindow / broadcastFocusForApp).
         _ = _AXUIElementSetMessagingTimeout(axWin, 1.0)
         // Best-effort de-miniaturize first: a non-minimized window no-ops here.
         AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute as CFString, false as CFTypeRef)
@@ -1943,7 +2049,16 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         _ = _AXUIElementSetMessagingTimeout(axApp, 1.0)
 
         var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focused) == .success,
+        let answer = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focused)
+        if answer == .noValue, app.bundleIdentifier == "com.apple.finder" {
+            // Finder in front without a window is the desktop. A focus change without a window says so.
+            // Only Finder: other apps can briefly have no focused window while they come forward.
+            var change = Bevel_Helper_V1_WindowChange()
+            change.kind = .focused
+            broadcast(change)
+            return
+        }
+        guard answer == .success,
               let focusedElem = focused,
               CFGetTypeID(focusedElem) == AXUIElementGetTypeID() else { return }
         let focusedAX = focusedElem as! AXUIElement
@@ -2178,12 +2293,15 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         guard AXObserverCreate(pid, axObserverCallback, &observer) == .success, let observer else { return }
 
         let appElement = AXUIElementCreateApplication(pid)
+        _ = _AXUIElementSetMessagingTimeout(appElement, 1.0)
         for notif in [
             kAXFocusedWindowChangedNotification,
             kAXWindowCreatedNotification,
             kAXUIElementDestroyedNotification,
         ] {
-            AXObserverAddNotification(observer, appElement, notif as CFString, refcon)
+            let result = AXObserverAddNotification(observer, appElement, notif as CFString, refcon)
+            // Not granted yet, or the app is still starting. Without a stored observer the next poll tries again.
+            if result == .apiDisabled || result == .cannotComplete { return }
         }
 
         // Register per-window notifications on existing windows.
@@ -2191,15 +2309,7 @@ final class WindowServiceImpl: RegistrableRPCService, @unchecked Sendable {
         if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windows) == .success,
            let windowList = windows as? [AXUIElement] {
             for axWin in windowList {
-                for notif in [
-                    kAXTitleChangedNotification,
-                    kAXWindowMiniaturizedNotification,
-                    kAXWindowDeminiaturizedNotification,
-                    kAXMovedNotification,
-                    kAXResizedNotification,
-                ] {
-                    AXObserverAddNotification(observer, axWin, notif as CFString, refcon)
-                }
+                observeWindow(axWin, observer: observer, refcon: refcon)
             }
         }
 

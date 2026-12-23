@@ -116,6 +116,7 @@ public sealed class StackComponent : IComponentChannel
     private double _scale = 1.0;
     private IReadOnlyDictionary<string, string> _tokens = NoTokens;
     private int _focusedIndex = -1;
+    private string? _focusedPath;   // UI thread. The focus follows the file when a refresh moves it.
 
     /// <summary>The cell under the pointer, or -1, and the name last sent for it. UI thread only.</summary>
     private int _hoveredIndex = -1;
@@ -411,7 +412,12 @@ public sealed class StackComponent : IComponentChannel
                 RewatchItems();
                 break;
         }
+        var focused = -1;
+        for (var i = 0; _focusedPath != null && i < _viewModel.Items.Count && focused < 0; i++)
+            if (_viewModel.Items[i].FullPath == _focusedPath) focused = i;
+        Volatile.Write(ref _focusedIndex, focused);
         RequestRepaint();
+        RequestPublishState();   // the spoken name carries the file's position, which may have changed
     }
 
     private void Watch(System.Collections.IList? items)
@@ -527,11 +533,13 @@ public sealed class StackComponent : IComponentChannel
                 // Opening the flyout is the stack's "seen + refresh" signal — exactly what the legacy
                 // flyout's own open did (RefreshAsync clears HasNew), which is why a watcher-driven
                 // change sets the cue but does NOT silently re-enumerate behind the user's back.
+                _viewModel.MarkSeen();
                 RequestSync();
                 break;
 
             case StackComponentManifest.OpenFolderKey when input.Kind == "tapped":
                 _viewModel.OpenFolderCommand.Execute(null);
+                RequestDismissFlyout();
                 break;
 
             case StackComponentManifest.PreviewsKey:
@@ -582,8 +590,8 @@ public sealed class StackComponent : IComponentChannel
 
             case "focus-left": MoveFocus(-1, count); break;
             case "focus-right": MoveFocus(+1, count); break;
-            case "focus-up": MoveFocus(-StackGridPainter.Columns, count); break;
-            case "focus-down": MoveFocus(+StackGridPainter.Columns, count); break;
+            case "focus-up": MoveFocusRow(-1, count); break;
+            case "focus-down": MoveFocusRow(+1, count); break;
         }
     }
 
@@ -695,10 +703,22 @@ public sealed class StackComponent : IComponentChannel
         SetFocus(Math.Clamp(next, 0, count - 1));
     }
 
+    /// <summary>Up and Down stay in their column. Past the first or last row they do nothing, except that
+    /// Down into a last row too short for this column lands on its last cell.</summary>
+    private void MoveFocusRow(int rows, int count)
+    {
+        var focused = Volatile.Read(ref _focusedIndex);
+        if (focused < 0) { MoveFocus(rows, count); return; }
+        var next = focused + rows * StackGridPainter.Columns;
+        if (next >= count && focused / StackGridPainter.Columns < (count - 1) / StackGridPainter.Columns) next = count - 1;
+        if (next >= 0 && next < count) SetFocus(next);
+    }
+
     private void SetFocus(int index)
     {
         if (Volatile.Read(ref _focusedIndex) == index) return;
         Volatile.Write(ref _focusedIndex, index);
+        _focusedPath = _viewModel.Items[index].FullPath;
         RequestRepaint();
         // The SIGHTED cue and the SPOKEN one move together (bevel-km83). The repaint redraws the
         // dotted focus rectangle; this republishes the focused cell's name as the surface's

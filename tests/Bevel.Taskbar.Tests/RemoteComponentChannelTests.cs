@@ -21,6 +21,35 @@ public class RemoteComponentChannelTests
     private static readonly byte[] Nonce = Encoding.UTF8.GetBytes("remote-nonce-01234567");
     private const string Cap = "components";
 
+    private static string IdOf(string instance) =>
+        ComponentBusServer.PeerIdentity(ComponentBusServer.InstanceKey(Nonce, instance));
+
+    // A settings change replaces the channel while the component keeps running and says nothing new.
+    [Fact]
+    public async Task A_new_channel_for_a_running_component_connects_at_once_and_still_hears_it()
+    {
+        using var bus = new ComponentBusServer(Nonce, Cap);
+        var port = bus.BindLoopback();
+        var inst = new ComponentInstance("inst-1", TaskbarComponentTypes.Stack, new Dictionary<string, string>(), true);
+        using var peer = new FakePeer(port, IdOf("inst-1"), inst.InstanceId);
+        Assert.True(bus.WaitForPeer(IdOf("inst-1"), TimeSpan.FromSeconds(5)));
+        await using (var first = new RemoteComponentChannel(bus, IdOf("inst-1")))
+        {
+            peer.PublishFolder(inst.InstanceId, "/Downloads");
+            Assert.False((await first.ConnectAsync(inst, CancellationToken.None)).Inert);
+        }
+
+        await using var second = new RemoteComponentChannel(bus, IdOf("inst-1"));
+        var state = await second.ConnectAsync(inst, CancellationToken.None);
+        Assert.False(state.Inert);
+        Assert.Equal("/Downloads", state.Values["folder"]);
+
+        var next = new TaskCompletionSource<ComponentState>();
+        second.StateChanged += s => next.TrySetResult(s);
+        peer.PublishFolder(inst.InstanceId, "/Desktop");
+        Assert.Equal("/Desktop", (await next.Task.WaitAsync(TimeSpan.FromSeconds(5))).Values["folder"]);
+    }
+
     /// <summary>A stand-in for the component PROCESS: connects, says Hello, then answers with state.</summary>
     private sealed class FakePeer : IDisposable
     {
@@ -29,7 +58,7 @@ public class RemoteComponentChannelTests
         {
             _sock.Options.Identity = Encoding.UTF8.GetBytes(identity);
             _sock.Connect($"tcp://127.0.0.1:{port}");
-            _sock.SendFrame(ComponentBusServer.BuildHello(instanceId, Nonce, Cap, 1));
+            _sock.SendFrame(ComponentBusServer.BuildHello(instanceId, ComponentBusServer.InstanceKey(Nonce, instanceId), Cap, 1));
         }
         public void PublishFolder(string instanceId, string folder)
         {
@@ -72,10 +101,10 @@ public class RemoteComponentChannelTests
         var inst = new ComponentInstance("inst-1", TaskbarComponentTypes.Stack,
             new Dictionary<string, string> { ["folder"] = "/Downloads" }, true);
 
-        using var peer = new FakePeer(port, "peer-1", inst.InstanceId);
-        Assert.True(bus.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-1"), inst.InstanceId);
+        Assert.True(bus.WaitForPeer(IdOf("inst-1"), TimeSpan.FromSeconds(5)));
 
-        await using var channel = new RemoteComponentChannel(bus, "peer-1");
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-1"));
         var connect = channel.ConnectAsync(inst, CancellationToken.None);
         peer.PublishFolder(inst.InstanceId, "/Downloads");
 
@@ -93,10 +122,10 @@ public class RemoteComponentChannelTests
         var inst = new ComponentInstance("inst-2", TaskbarComponentTypes.Stack,
             new Dictionary<string, string>(), true);
 
-        using var peer = new FakePeer(port, "peer-2", inst.InstanceId);   // says Hello, never publishes
-        Assert.True(bus.WaitForPeer("peer-2", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-2"), inst.InstanceId);   // says Hello, never publishes
+        Assert.True(bus.WaitForPeer(IdOf("inst-2"), TimeSpan.FromSeconds(5)));
 
-        await using var channel = new RemoteComponentChannel(bus, "peer-2", connectTimeoutMs: 500);
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-2"), connectTimeoutMs: 500);
         var state = await channel.ConnectAsync(inst, CancellationToken.None);
         Assert.True(state.Inert);   // a hang is a failure: the slot goes inert, it does not freeze
     }
@@ -109,10 +138,10 @@ public class RemoteComponentChannelTests
         var mine = new ComponentInstance("inst-mine", TaskbarComponentTypes.Stack,
             new Dictionary<string, string>(), true);
 
-        using var peer = new FakePeer(port, "peer-3", mine.InstanceId);
-        Assert.True(bus.WaitForPeer("peer-3", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-mine"), mine.InstanceId);
+        Assert.True(bus.WaitForPeer(IdOf("inst-mine"), TimeSpan.FromSeconds(5)));
 
-        await using var channel = new RemoteComponentChannel(bus, "peer-3", connectTimeoutMs: 600);
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-mine"), connectTimeoutMs: 600);
         var connect = channel.ConnectAsync(mine, CancellationToken.None);
         peer.PublishFolder("someone-else", "/Elsewhere");
 
@@ -135,12 +164,12 @@ public class RemoteComponentChannelTests
         var inst = new ComponentInstance("inst-4", TaskbarComponentTypes.Stack,
             new Dictionary<string, string>(), true);
 
-        using var peer = new FakePeer(port, "peer-4", inst.InstanceId);   // says Hello, never publishes
-        Assert.True(bus.WaitForPeer("peer-4", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-4"), inst.InstanceId);   // says Hello, never publishes
+        Assert.True(bus.WaitForPeer(IdOf("inst-4"), TimeSpan.FromSeconds(5)));
 
         // A long connect timeout, so only the caller's own cancellation can end the wait — a passing
         // test here must be because of the cancel, not a race against the timeout.
-        await using var channel = new RemoteComponentChannel(bus, "peer-4", connectTimeoutMs: 10_000);
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-4"), connectTimeoutMs: 10_000);
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
@@ -190,10 +219,10 @@ public class RemoteComponentChannelTests
         var inst = new ComponentInstance("inst-5", TaskbarComponentTypes.Stack,
             new Dictionary<string, string>(), true);
 
-        using var peer = new FakePeer(port, "peer-5", inst.InstanceId);
-        Assert.True(bus.WaitForPeer("peer-5", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-5"), inst.InstanceId);
+        Assert.True(bus.WaitForPeer(IdOf("inst-5"), TimeSpan.FromSeconds(5)));
 
-        await using var channel = new RemoteComponentChannel(bus, "peer-5");
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-5"));
         var connect = channel.ConnectAsync(inst, CancellationToken.None);
         peer.PublishFolder(inst.InstanceId, "/Downloads");
         await connect.WaitAsync(TimeSpan.FromSeconds(5));
@@ -363,10 +392,10 @@ public class RemoteComponentChannelTests
         var inst = new ComponentInstance("inst-6", TaskbarComponentTypes.Stack,
             new Dictionary<string, string>(), true);
 
-        using var peer = new FakePeer(port, "peer-6", inst.InstanceId);
-        Assert.True(bus.WaitForPeer("peer-6", TimeSpan.FromSeconds(5)));
+        using var peer = new FakePeer(port, IdOf("inst-6"), inst.InstanceId);
+        Assert.True(bus.WaitForPeer(IdOf("inst-6"), TimeSpan.FromSeconds(5)));
 
-        await using var channel = new RemoteComponentChannel(bus, "peer-6");
+        await using var channel = new RemoteComponentChannel(bus, IdOf("inst-6"));
 
         var argb = new Dictionary<string, string> { ["Bevel.Brush.TaskbarBackground"] = "#FFD4D0C8" };
         await channel.PushThemeAsync(argb, revision: 9, scale: 2.0, CancellationToken.None);

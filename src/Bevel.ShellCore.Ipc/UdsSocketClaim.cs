@@ -68,6 +68,24 @@ public static class UdsSocketClaim
         }
     }
 
+    /// <summary>The next connection, or null once the server stops. One failed accept (a client that left
+    /// early, no free handles) must not end the loop: later clients would still connect, and wait forever.</summary>
+    public static async Task<Socket?> AcceptAsync(Func<CancellationToken, ValueTask<Socket>> accept, CancellationToken ct)
+    {
+        for (var failures = 0; !ct.IsCancellationRequested; failures++)
+        {
+            try { return await accept(ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException) { break; }
+            catch (SocketException ex)
+            {
+                if (ct.IsCancellationRequested) break;
+                if (failures == 0) Console.Error.WriteLine($"[ipc] accept failed, trying again: {ex.Message}");
+                await Task.Delay(200, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        return null;
+    }
+
     /// <summary>
     /// Probe-then-bind: returns a bound, listening socket on <paramref name="socketPath"/>, reclaiming a
     /// stale file; throws <see cref="UdsSocketBusyException"/> when a live listener already answers.

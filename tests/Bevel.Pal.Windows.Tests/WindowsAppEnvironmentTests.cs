@@ -274,7 +274,92 @@ public class WindowsAppEnvironmentTests
     }
 
     [Fact]
-    public async Task Adding_a_shortcut_raises_InstalledAppsChanged_on_windows()
+    public async Task Shortcut_icon_paths_are_expanded_on_windows()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("bevel-appenv-icon");
+        try
+        {
+            ShellLinkInterop.Create(Path.Combine(dir.FullName, "Map.lnk"),
+                Path.Combine(Environment.SystemDirectory, "charmap.exe"), "", "", @"%windir%\system32\charmap.exe");
+            using var env = new WindowsAppEnvironment(new[] { dir.FullName });
+            var hit = Assert.Single(await env.EnumerateInstalledAppsAsync(), a => a.DisplayName == "Map");
+            Assert.Equal(Path.Combine(Environment.SystemDirectory, "charmap.exe"), hit.IconPath, ignoreCase: true);
+        }
+        finally { TryDelete(dir.FullName); }
+    }
+
+    [Fact]
+    public async Task Web_and_ClickOnce_shortcuts_are_listed_with_their_icon_on_windows()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("bevel-appenv-url");
+        try
+        {
+            var game = Path.Combine(dir.FullName, "Game.url");
+            File.WriteAllText(game, "[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconIndex=0\r\nIconFile=%windir%\\notepad.exe\r\n");
+            var bare = Path.Combine(dir.FullName, "Bare.url");
+            File.WriteAllText(bare, "[InternetShortcut]\r\nURL=steam://rungameid/2\r\nIconFile=C:\\gone.ico\r\n");
+            File.WriteAllText(Path.Combine(dir.FullName, "Office Tool.appref-ms"), "x");
+            File.WriteAllText(Path.Combine(dir.FullName, "desktop.ini"), "x");
+
+            using var env = new WindowsAppEnvironment(new[] { dir.FullName });
+            var installed = (await env.EnumerateInstalledAppsAsync()).Where(a => a.AppId.StartsWith(dir.FullName)).ToList();
+            Assert.Equal(new[] { "Bare", "Game", "Office Tool" }, installed.Select(a => a.DisplayName));
+            Assert.Equal((bare, bare), (installed[0].AppId, installed[0].IconPath));
+            Assert.Equal(game, installed[1].AppId);
+            Assert.Equal(Environment.ExpandEnvironmentVariables(@"%windir%\notepad.exe"), installed[1].IconPath);
+        }
+        finally { TryDelete(dir.FullName); }
+    }
+
+    [Fact]
+    public void Restore_shortcut_is_repaired_but_never_made_by_a_portable_copy_on_windows()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        var dir = Directory.CreateTempSubdirectory("bevel-restore");
+        try
+        {
+            string Copy(string name, bool portable)
+            {
+                var root = Path.Combine(dir.FullName, name);
+                Directory.CreateDirectory(Path.Combine(root, "current"));
+                File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+                if (portable) File.WriteAllText(Path.Combine(root, ".portable"), "");
+                return Path.Combine(root, "current") + Path.DirectorySeparatorChar;
+            }
+            var menu = Path.Combine(dir.FullName, "menu");
+            var lnk = Path.Combine(menu, "Restore Windows Explorer shell.lnk");
+            var portable = Copy("portable", true);
+            var installed = Copy("installed", false);
+            var exe = Path.Combine(installed, "Bevel.App.exe");
+
+            WindowsRestoreShortcut.Ensure(portable, Path.Combine(portable, "Bevel.App.exe"), menu);
+            Assert.False(File.Exists(lnk));
+
+            Directory.CreateDirectory(menu);
+            ShellLinkInterop.Create(lnk, Path.Combine(dir.FullName, "deleted", "Bevel.App.exe"), "--restore-shell", "", "");
+            WindowsRestoreShortcut.Ensure(installed, exe, menu);
+            Assert.Equal((exe, "--restore-shell"), ShellLinkInterop.Read(lnk), StringTupleComparer);
+
+            ShellLinkInterop.Create(lnk, Path.Combine(Environment.SystemDirectory, "notepad.exe"), "", "", "");
+            WindowsRestoreShortcut.Ensure(installed, exe, menu);   // the user's own change stays
+            Assert.EndsWith("notepad.exe", ShellLinkInterop.Read(lnk).Target, StringComparison.OrdinalIgnoreCase);
+        }
+        finally { TryDelete(dir.FullName); }
+    }
+
+    private static readonly IEqualityComparer<(string, string)> StringTupleComparer =
+        EqualityComparer<(string, string)>.Create((a, b) =>
+            string.Equals(a.Item1, b.Item1, StringComparison.OrdinalIgnoreCase) && a.Item2 == b.Item2);
+
+    [Theory]
+    [InlineData("New App.lnk")]
+    [InlineData("New App.url")]
+    public async Task Adding_a_shortcut_raises_InstalledAppsChanged_on_windows(string file)
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -289,7 +374,7 @@ public class WindowsAppEnvironmentTests
                 TaskCreationOptions.RunContinuationsAsynchronously);
             env.InstalledAppsChanged += (_, apps) => fired.TrySetResult(apps);
 
-            File.WriteAllText(Path.Combine(dir.FullName, "New App.lnk"), "x");
+            File.WriteAllText(Path.Combine(dir.FullName, file), "x");
 
             var done = await Task.WhenAny(fired.Task, Task.Delay(TimeSpan.FromSeconds(10)));
             Assert.True(done == fired.Task, "InstalledAppsChanged should fire after a .lnk is added");

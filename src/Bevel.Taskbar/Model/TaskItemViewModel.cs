@@ -117,7 +117,27 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
     public string? AppId { get; }
     internal string? GroupKey => !string.IsNullOrEmpty(BundleId) ? BundleId : AppId;
     internal bool IsLauncher => _launchApp != null;
-    internal void RefreshLauncher(string title) { if (IsLauncher) Title = title; }
+    private string? _launchHint;
+    internal void RefreshLauncher(string title, string? hint)
+    {
+        if (!IsLauncher) return;
+        _launchHint = hint;
+        Title = title;
+        OnPropertyChanged(nameof(AppName));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
+    /// <summary>The app's name as the user knows it, for the menu header, group label and name sort.
+    /// <see cref="ShellModel"/> supplies it from the installed apps. Until then it is derived from the id.</summary>
+    public string AppName => IsLauncher ? Title : _appName ?? TaskbarGrouping.DisplayName(AppId);
+    private string? _appName;
+    internal void SetAppName(string? name) => SetProperty(ref _appName, name, nameof(AppName));
+
+    /// <summary>When an event last reported this window, in <see cref="ShellModel"/>'s revisions.</summary>
+    internal long TouchedAt { get; set; }
+
+    /// <summary>Content hash of the icon last asked for, 0 before the first.</summary>
+    internal long IconKey { get; set; }
 
     /// <summary>A picker selection always activates. It never uses the re-click-to-minimize policy.</summary>
     internal async Task SelectWindowAsync(CancellationToken ct = default)
@@ -254,7 +274,10 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
         get
         {
             if (Progress.Visible) return $"{Title} — {Progress.Description} (click to show)";
-            var state = IsMinimized
+            if (IsLauncher) return _launchHint is { } launch ? $"{Title} — {launch}" : Title;
+            var state = IsAppPresence
+                ? $"{Title} — Running, no open windows (click to open)"
+                : IsMinimized
                 ? $"{Title} — Minimized (click to restore)"
                 : IsFocused
                     ? _clicks.MinimizeGestureHint is { } hint ? $"{Title} — Active ({hint})" : $"{Title} — Active"
@@ -348,7 +371,8 @@ public sealed class TaskItemViewModel : ObservableObject, ITaskbarItem
             IsOnOtherSpace != w.IsOnOtherSpace || IsFullscreen != w.IsFullscreen)
             ObservationRevision++;
         ObservedMinimized = w.IsMinimized;
-        Bounds = w.Bounds;
+        // Windows parks a minimized window far off screen. Keep where it was, or it changes display.
+        if (!w.IsMinimized || _bounds == default) Bounds = w.Bounds;
         Title = string.IsNullOrEmpty(w.Title) ? w.AppId ?? "" : w.Title;
         IsMinimized = w.IsMinimized;
         IsFullscreen = w.IsFullscreen;

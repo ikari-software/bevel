@@ -92,6 +92,7 @@ public sealed class RenderTaskbarFeaturesTest
 
             var session = Guid.NewGuid();
             model.Activity.Now = () => Stamp;
+            model.Activity.Apply([]);
             model.Activity.Apply([
                 new FileActivity(new(session, 1), 1, 1, FileActivityKind.Copy, FileActivityState.Running, 42, 100),
                 new FileActivity(new(session, 2), 2, 2, FileActivityKind.Move, FileActivityState.Completed)

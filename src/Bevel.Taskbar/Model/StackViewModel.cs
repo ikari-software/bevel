@@ -52,7 +52,13 @@ public sealed class StackViewModel : ObservableObject, IDisposable
         // during surface bring-up, so a sync StartWatching hung ReportReady past ShellHealthMonitor's
         // 15s Starting budget → kill ×3 → Hold StartupStuck (bevel-llfm). Arm off-thread instead.
         _ = Task.Run(StartWatching);
+        Seen += OnSeen;
     }
+
+    /// <summary>Each display's bar has its own view model for the same folder. Opening one clears them all.</summary>
+    private static event Action<string>? Seen;
+    internal void MarkSeen() => Seen?.Invoke(FolderPath);
+    private void OnSeen(string folder) { if (folder == FolderPath) HasNew = false; }
 
     public string FolderPath { get; }
 
@@ -84,7 +90,11 @@ public sealed class StackViewModel : ObservableObject, IDisposable
         HasNew = false;
         var folder = FolderPath;
         var max = MaxItems;
-        var recent = await Task.Run(() => RecentEntries(folder, max)).ConfigureAwait(false);
+        var recent = await Task.Run(() =>
+        {
+            StartWatching();   // the folder may be back since the last look, e.g. a drive that was plugged in
+            return RecentEntries(folder, max);
+        }).ConfigureAwait(false);
         _previews.Trim(recent.Select(e => e.Path));   // forget cell images for files that dropped off the list
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
@@ -110,7 +120,7 @@ public sealed class StackViewModel : ObservableObject, IDisposable
             var dir = new DirectoryInfo(folder);
             if (!dir.Exists) return Array.Empty<StackEntry>();
             return dir.EnumerateFileSystemInfos()
-                .Where(e => !e.Name.StartsWith('.') && !e.Attributes.HasFlag(FileAttributes.Hidden))
+                .Where(Listed)
                 .OrderByDescending(e => e.LastWriteTimeUtc)
                 .Take(max)
                 .Select(e => new StackEntry(e.FullName, e.LastWriteTimeUtc.Ticks))
@@ -121,6 +131,10 @@ public sealed class StackViewModel : ObservableObject, IDisposable
             return Array.Empty<StackEntry>();
         }
     }
+
+    // A missing file reports every attribute, Hidden included, so it is not listed either.
+    private static bool Listed(FileSystemInfo entry) =>
+        !entry.Name.StartsWith('.') && !entry.Attributes.HasFlag(FileAttributes.Hidden);
 
     private async Task LoadFolderIconAsync()
     {
@@ -146,11 +160,14 @@ public sealed class StackViewModel : ObservableObject, IDisposable
         }
     }
 
+    /// <summary>Off the UI thread. Watches the folder if it is there and not watched yet, and drops a
+    /// watcher whose folder is gone, since that one never reports again.</summary>
     private void StartWatching()
     {
         try
         {
-            if (_disposed || !Directory.Exists(FolderPath)) return;
+            if (!Directory.Exists(FolderPath)) { StopWatching(); return; }
+            if (_disposed || IsWatching) return;
             var watcher = new FileSystemWatcher(FolderPath)
             {
                 NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
@@ -160,9 +177,10 @@ public sealed class StackViewModel : ObservableObject, IDisposable
             watcher.Created += OnFolderChanged;
             watcher.Renamed += OnFolderChanged;
             watcher.Changed += OnFolderChanged;
+            watcher.Error += OnWatchFailed;
             lock (_watcherGate)
             {
-                if (_disposed)
+                if (_disposed || _watcher is not null)
                 {
                     watcher.Dispose();
                     return;
@@ -181,7 +199,17 @@ public sealed class StackViewModel : ObservableObject, IDisposable
         // Coalesce a change storm: once the "new items" cue is set, further events add nothing, so
         // don't flood the dispatcher with a Post per filesystem event (ce-review). The read is a
         // cheap racy check — a redundant Post at worst, never a missed cue (Post re-sets true).
-        if (!HasNew) Dispatcher.UIThread.Post(() => HasNew = true);
+        if (HasNew) return;
+        // Office lock files and .DS_Store never show in the stack, so they are not news.
+        try { if (!Listed(new FileInfo(e.FullPath))) return; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return; }
+        Dispatcher.UIThread.Post(() => HasNew = true);
+    }
+
+    // The next refresh starts a new watcher. An overflow only lost events, so that one keeps going.
+    private void OnWatchFailed(object? sender, ErrorEventArgs e)
+    {
+        if (e.GetException() is not InternalBufferOverflowException) StopWatching();
     }
 
     private static string FriendlyName(string folderPath)
@@ -193,6 +221,12 @@ public sealed class StackViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         _disposed = true;
+        Seen -= OnSeen;
+        StopWatching();
+    }
+
+    private void StopWatching()
+    {
         FileSystemWatcher? watcher;
         lock (_watcherGate)
         {
@@ -203,6 +237,7 @@ public sealed class StackViewModel : ObservableObject, IDisposable
         watcher.Created -= OnFolderChanged;
         watcher.Renamed -= OnFolderChanged;
         watcher.Changed -= OnFolderChanged;
+        watcher.Error -= OnWatchFailed;
         watcher.Dispose();
     }
 }

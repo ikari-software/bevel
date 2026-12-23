@@ -19,6 +19,9 @@ public class ComponentBusAuthTests
 {
     private static readonly byte[] Nonce = Encoding.UTF8.GetBytes("test-nonce-0123456789");
     private const string Cap = "components";
+    private static byte[] Key(string instance) => ComponentBusServer.InstanceKey(Nonce, instance);
+    private static readonly string Peer1 = ComponentBusServer.PeerIdentity(Key("inst-1"));
+    private static readonly string Peer2 = ComponentBusServer.PeerIdentity(Key("inst-2"));
 
     private static DealerSocket Peer(int port, string identity)
     {
@@ -33,12 +36,12 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
 
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
-        Assert.True(server.TryGetInstance("peer-1", out var instance));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
+        Assert.True(server.TryGetInstance(Peer1, out var instance));
         Assert.Equal("inst-1", instance);
     }
 
@@ -47,7 +50,7 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "attacker");
+        using var client = Peer(port, Peer1);
 
         var forged = new ComponentEnvelope
         {
@@ -60,8 +63,8 @@ public class ComponentBusAuthTests
         }.ToByteArray();
         client.SendFrame(forged);
 
-        Assert.False(server.WaitForPeer("attacker", TimeSpan.FromSeconds(1)));
-        Assert.DoesNotContain("attacker", server.AuthenticatedPeers);
+        Assert.False(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(1)));
+        Assert.DoesNotContain(Peer1, server.AuthenticatedPeers);
         Assert.False(client.TryReceiveFrameBytes(TimeSpan.FromMilliseconds(300), out _));
     }
 
@@ -70,12 +73,12 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "wrong-cap");
+        using var client = Peer(port, Peer1);
 
         // Correctly HMAC'd, but for a capability this bus does not serve.
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, "some.other.capability", 1));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), "some.other.capability", 1));
 
-        Assert.False(server.WaitForPeer("wrong-cap", TimeSpan.FromSeconds(1)));
+        Assert.False(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(1)));
     }
 
     [Fact]
@@ -83,11 +86,11 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "rude");
+        using var client = Peer(port, Peer1);
 
         client.SendFrame(ComponentBusServer.BuildState("inst-1"));
 
-        Assert.False(server.WaitForPeer("rude", TimeSpan.FromSeconds(1)));
+        Assert.False(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(1)));
     }
 
     // A Dealer chooses its own identity. If authentication is never revoked, then after the
@@ -99,20 +102,20 @@ public class ComponentBusAuthTests
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
 
-        using (var first = Peer(port, "peer-1"))
+        using (var first = Peer(port, Peer1))
         {
-            first.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-            Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+            first.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+            Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
         }
 
-        server.Revoke("peer-1");
-        Assert.DoesNotContain("peer-1", server.AuthenticatedPeers);
-        Assert.False(server.TryGetInstance("peer-1", out _));
+        server.Revoke(Peer1);
+        Assert.DoesNotContain(Peer1, server.AuthenticatedPeers);
+        Assert.False(server.TryGetInstance(Peer1, out _));
 
         // An impostor reusing the identity with no handshake stays unauthenticated.
-        using var impostor = Peer(port, "peer-1");
+        using var impostor = Peer(port, Peer1);
         impostor.SendFrame(ComponentBusServer.BuildState("inst-1"));
-        Assert.False(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(1)));
+        Assert.False(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(1)));
     }
 
     [Fact]
@@ -120,11 +123,11 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "v0");
+        using var client = Peer(port, Peer1);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 0));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 0));
 
-        Assert.False(server.WaitForPeer("v0", TimeSpan.FromSeconds(1)));
+        Assert.False(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(1)));
     }
 
     [Fact]
@@ -136,9 +139,9 @@ public class ComponentBusAuthTests
         noise.SendFrame(new byte[] { 0xff, 0xfe, 0xfd, 0xfc });
 
         // The bus must still accept a legitimate peer afterwards.
-        using var good = Peer(port, "peer-2");
-        good.SendFrame(ComponentBusServer.BuildHello("inst-2", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-2", TimeSpan.FromSeconds(5)));
+        using var good = Peer(port, Peer2);
+        good.SendFrame(ComponentBusServer.BuildHello("inst-2", Key("inst-2"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer2, TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
@@ -154,12 +157,83 @@ public class ComponentBusAuthTests
         var path = Path.Combine(Path.GetTempPath(), $"bevel-bus-{Guid.NewGuid():n}.json");
         try
         {
-            ComponentBusEndpointFile.Write(path, 54321, Nonce);
-            var (port, nonce) = ComponentBusEndpointFile.Read(path);
+            File.WriteAllText(path, "left over from an earlier session");
+            ComponentBusEndpointFile.Write(path, 54321, Key("inst-1"));
+            var (port, key, identity) = ComponentBusEndpointFile.Read(path);
             Assert.Equal(54321, port);
-            Assert.Equal(Nonce, nonce);
+            Assert.Equal(Key("inst-1"), key);
+            Assert.Equal(Peer1, identity);
+            Assert.Single(Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(path) + "*"));
+            if (!OperatingSystem.IsWindows())
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
         }
         finally { File.Delete(path); }
+    }
+
+    // Component A holds its own key only. It must not get in as B, whichever half of the claim it forges.
+    [Fact]
+    public void A_component_cannot_authenticate_as_another_instance()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+
+        using var wrongKey = Peer(port, Peer2);
+        wrongKey.SendFrame(ComponentBusServer.BuildHello("inst-2", Key("inst-1"), Cap, 1));
+        using var wrongIdentity = Peer(port, "anything-else");
+        wrongIdentity.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.False(server.WaitForPeer(Peer2, TimeSpan.FromMilliseconds(500)));
+        Assert.Empty(server.AuthenticatedPeers);
+
+        using var honest = Peer(port, Peer1);
+        honest.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void Nothing_is_sent_to_a_peer_that_is_not_authenticated()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        using var client = Peer(port, Peer1);
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
+
+        server.SendTo(Peer1, [1]);
+        Assert.True(client.TryReceiveFrameBytes(TimeSpan.FromSeconds(5), out _));
+        server.Revoke(Peer1);
+        server.SendTo(Peer1, [2]);
+        Assert.False(client.TryReceiveFrameBytes(TimeSpan.FromMilliseconds(500), out _));
+    }
+
+    [Fact]
+    public void Oversized_messages_are_refused_before_and_after_the_handshake()
+    {
+        using var server = new ComponentBusServer(Nonce, Cap);
+        var port = server.BindLoopback();
+        var states = new ConcurrentBag<int>();
+        server.MessageReceived += (_, env) => states.Add(env.State.Values.Count);
+
+        // A valid Hello padded past the limit. Unknown fields are legal protobuf, so only its size is wrong.
+        using var padded = Peer(port, Peer2);
+        padded.SendFrame([.. ComponentBusServer.BuildHello("inst-2", Key("inst-2"), Cap, 1),
+            .. State("inst-2", ComponentBusServer.MaxHelloBytes)]);
+        Assert.False(server.WaitForPeer(Peer2, TimeSpan.FromMilliseconds(500)));
+
+        using var client = Peer(port, Peer1);
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
+        client.SendFrame(State("inst-1", ComponentBusServer.MaxMessageBytes / 2));
+        Assert.True(SpinWait.SpinUntil(() => states.Count == 1, TimeSpan.FromSeconds(5)));
+        client.SendFrame(State("inst-1", ComponentBusServer.MaxMessageBytes + 1));
+        Thread.Sleep(500);
+        Assert.Single(states);
+
+        static byte[] State(string instance, int size)
+        {
+            var env = new ComponentEnvelope { State = new StatePublish { InstanceId = instance } };
+            env.State.Values.Add("text", new string('x', size));
+            return env.ToByteArray();
+        }
     }
 
     // Fix round 1, Finding 1 + 2: InstanceOf omitted InputEvent, so an authenticated peer could
@@ -171,13 +245,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // (a) A StatePublish claiming a different instance must never reach the handler.
         client.SendFrame(new ComponentEnvelope
@@ -235,13 +309,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // A component trying to push a theme UPSTREAM — the direction the contract forbids.
         var theme = new ComponentEnvelope { Theme = new ThemePush { Revision = 7 } };
@@ -267,16 +341,16 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // The attempted rebind: same identity, correct HMAC, different instance.
-        client.SendFrame(ComponentBusServer.BuildHello("inst-2", Nonce, Cap, 1));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-2", Key("inst-2"), Cap, 1));
 
         // Then speak for the instance the rebind tried to claim, and for the one actually bound.
         client.SendFrame(ComponentBusServer.BuildState("inst-2"));
@@ -288,7 +362,7 @@ public class ComponentBusAuthTests
         // Positive control: inst-1 — the original binding — still gets through.
         WaitFor(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Heartbeat);
 
-        Assert.True(server.TryGetInstance("peer-1", out var bound));
+        Assert.True(server.TryGetInstance(Peer1, out var bound));
         Assert.Equal("inst-1", bound);                       // the binding never moved
         Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.Hello);
         Assert.DoesNotContain(received, e => e.PayloadCase == ComponentEnvelope.PayloadOneofCase.State);
@@ -305,13 +379,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // (a) An InputEvent — with a position, same as a real surface click — claiming an instance
         // this peer never authenticated as must never reach the handler.
@@ -357,13 +431,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         Frame("inst-2", frame: 1);   // another instance's surface — must never reach the handler
         Frame("inst-1", frame: 2);   // positive control: its OWN surface must
@@ -403,13 +477,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // (a) "Close inst-2's flyout" — an instance this peer never authenticated as.
         client.SendFrame(new ComponentEnvelope
@@ -464,13 +538,13 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         var received = new ConcurrentBag<ComponentEnvelope>();
         server.MessageReceived += (_, env) => received.Add(env);
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // A component assigning itself a slot — including one it legitimately claims to own, which
         // is what makes this a DIRECTION test rather than a binding test.
@@ -498,12 +572,12 @@ public class ComponentBusAuthTests
     {
         using var server = new ComponentBusServer(Nonce, Cap);
         var port = server.BindLoopback();
-        using var client = Peer(port, "peer-1");
+        using var client = Peer(port, Peer1);
 
         server.MessageReceived += (_, _) => throw new InvalidOperationException("boom");
 
-        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-1", TimeSpan.FromSeconds(5)));
+        client.SendFrame(ComponentBusServer.BuildHello("inst-1", Key("inst-1"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer1, TimeSpan.FromSeconds(5)));
 
         // Trigger the throwing handler.
         client.SendFrame(new ComponentEnvelope
@@ -514,8 +588,8 @@ public class ComponentBusAuthTests
         // The poller must still be alive afterwards: an unrelated second peer can still
         // authenticate. One bad component must not take the whole bus — and therefore the bar —
         // down.
-        using var good = Peer(port, "peer-2");
-        good.SendFrame(ComponentBusServer.BuildHello("inst-2", Nonce, Cap, 1));
-        Assert.True(server.WaitForPeer("peer-2", TimeSpan.FromSeconds(5)));
+        using var good = Peer(port, Peer2);
+        good.SendFrame(ComponentBusServer.BuildHello("inst-2", Key("inst-2"), Cap, 1));
+        Assert.True(server.WaitForPeer(Peer2, TimeSpan.FromSeconds(5)));
     }
 }

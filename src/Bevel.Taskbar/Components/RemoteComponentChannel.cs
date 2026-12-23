@@ -56,9 +56,10 @@ public sealed class RemoteComponentChannel : IComponentChannel
         StateChanged += Capture;
 
         // A component may publish before the bar finishes connecting — the bus pump runs on its own
-        // thread — so an already-received state must satisfy this connect rather than being missed.
+        // thread — or long before, when this channel replaces another after a settings change. Either
+        // way an already-received state must satisfy this connect rather than being missed.
         lock (_gate)
-            if (_last is { } cached && cached.InstanceId == instance.InstanceId)
+            if ((_last ??= _bus.LastState(_peerIdentity) is { } sent ? StateOf(sent) : null) is { } cached && cached.InstanceId == instance.InstanceId)
                 first.TrySetResult(cached);
         try
         {
@@ -245,15 +246,7 @@ public sealed class RemoteComponentChannel : IComponentChannel
     /// ConnectAsync has run there is no instance yet, so cache it and let the connect validate.</summary>
     private void HandleState(StatePublish statePublish)
     {
-        var state = new ComponentState(
-            statePublish.InstanceId,
-            new Dictionary<string, string>(statePublish.Values),
-            statePublish.Inert,
-            // proto3 `optional` gives these HasX presence: a peer that never sets the field maps to
-            // null (not published), not empty string — which is what lets ComponentSlot.Live and the
-            // bar's live-update path fall back to the manifest DisplayName (Review Focus 4).
-            statePublish.HasAccessibleName ? statePublish.AccessibleName : null,
-            statePublish.HasTooltip ? statePublish.Tooltip : null);
+        var state = StateOf(statePublish);
 
         lock (_gate)
         {
@@ -263,6 +256,16 @@ public sealed class RemoteComponentChannel : IComponentChannel
 
         StateChanged?.Invoke(state);
     }
+
+    private static ComponentState StateOf(StatePublish statePublish) => new(
+        statePublish.InstanceId,
+        new Dictionary<string, string>(statePublish.Values),
+        statePublish.Inert,
+        // proto3 `optional` gives these HasX presence: a peer that never sets the field maps to
+        // null (not published), not empty string — which is what lets ComponentSlot.Live and the
+        // bar's live-update path fall back to the manifest DisplayName (Review Focus 4).
+        statePublish.HasAccessibleName ? statePublish.AccessibleName : null,
+        statePublish.HasTooltip ? statePublish.Tooltip : null);
 
     /// <summary>
     /// Re-checks the SAME per-instance binding <see cref="HandleState"/> does — the bus already
@@ -339,11 +342,9 @@ public sealed class RemoteComponentChannel : IComponentChannel
 
     public ValueTask DisposeAsync()
     {
+        // Not a Revoke: the component may still be running, and the next channel for it would then hear
+        // nothing. Whoever ends the process revokes it (see ComponentBusServer.Revoke).
         _bus.MessageReceived -= OnBusMessage;
-        // Revoke the peer's authentication. A Dealer picks its own identity, so leaving it
-        // authenticated after the component exits would let any later local process reuse that
-        // identity and skip the handshake entirely — on loopback TCP that is the whole threat model.
-        _bus.Revoke(_peerIdentity);
         return ValueTask.CompletedTask;
     }
 }

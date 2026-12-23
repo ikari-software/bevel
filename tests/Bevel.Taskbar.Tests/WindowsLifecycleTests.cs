@@ -29,6 +29,7 @@ public class WindowsLifecycleTests
         // Regression guard: the shared helper must not move the socket dir on macOS/Linux (only Windows
         // relocates to %LOCALAPPDATA%). If this ever changes, running peers stop finding each other.
         if (OperatingSystem.IsWindows()) return;
+        if (OperatingSystem.IsLinux()) return;   // see Linux_runtime_root_belongs_to_one_user
         Assert.Equal(Path.Combine(Path.GetTempPath(), "bevel-core"), BevelRuntimeDir.CoreDir);
         Assert.Equal(Path.Combine(Path.GetTempPath(), "bevel-filers"), BevelRuntimeDir.FilersDir);
     }
@@ -64,6 +65,15 @@ public class WindowsLifecycleTests
         using var reg = WindowsShutdownSignal.Register(() => fired = true);
         Assert.NotNull(reg);
         Assert.False(fired);
+    }
+
+    [Fact]
+    public void Linux_runtime_root_belongs_to_one_user()
+    {
+        Assert.Equal("/run/user/1000", Bevel.Core.UserRuntimeDir.LinuxRoot("/run/user/1000", "/home/a", _ => true));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot("/run/user/1000", "/home/a", _ => false));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot(null, "/home/a", _ => true));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot("relative", "/home/a", _ => true));
     }
 
     [Fact]

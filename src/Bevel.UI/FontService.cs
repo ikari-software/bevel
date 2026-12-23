@@ -1,16 +1,19 @@
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Media;
 
 namespace Bevel.UI;
 
 /// <summary>
 /// Runtime UI font-family override (FNT-01 / bevel-9js). The shell's semantic font key
-/// <c>Bevel.Font.UI</c> (Tokens.axaml) is consumed via <c>DynamicResource</c>, so shadowing it at
+/// <c>Bevel.Font.UI</c> (Tokens.axaml) is consumed via <c>DynamicResource</c>, and windows, popups and
+/// captions take theirs from the Classic theme's keys, so shadowing them all at
 /// Application level — where Application.Resources' own keys win over the theme's — reskins every
 /// bound control live, the same mechanism as <see cref="ThemeOptions"/> and <see cref="ColorSchemeService"/>.
 ///
 /// <para>An empty family means "theme default": the override is <b>removed</b> so the theme's bundled
-/// face (Noto Sans) shows through again, rather than pinned to a copy of it.</para>
+/// face (Noto Sans) shows through again, rather than pinned to a copy of it. A key App.axaml itself sets
+/// gets its own value back.</para>
 /// </summary>
 public static class FontService
 {
@@ -30,8 +33,16 @@ public static class FontService
     }
     private static IReadOnlyList<string>? _families;
 
-    private static readonly string[] _keys = { "Bevel.Font.UI", "Bevel.Font.Caption" };
+    private static readonly object[] _keys =
+    {
+        "Bevel.Font.UI", "Bevel.Font.Caption", "ContentControlThemeFontFamily",
+        Classic.CommonControls.NonClientMetrics.CaptionFontKey,
+    };
     private static string _applied = "";
+    // Whose resources _applied went into, and what they held before. The statics outlive an Application
+    // (every headless test gets a fresh one).
+    private static IResourceDictionary? _owner;
+    private static readonly Dictionary<object, object?> _original = new();
 
     private static IReadOnlyList<string> BuildFamilies()
     {
@@ -57,17 +68,22 @@ public static class FontService
     public static void Apply(string? family)
     {
         var fam = string.IsNullOrWhiteSpace(family) ? "" : family!.Trim();
-        if (fam == _applied) return;
         if (Application.Current?.Resources is not { } res) return;
-
-        if (fam.Length == 0)
+        if (!ReferenceEquals(_owner, res))
         {
-            foreach (var key in _keys) res.Remove(key);
+            (_owner, _applied) = (res, "");
+            _original.Clear();
+            foreach (var key in _keys)
+                if (res.ContainsKey(key)) _original[key] = res[key];
         }
-        else
+        if (fam == _applied) return;
+
+        var chosen = fam.Length == 0 ? null : new FontFamily(fam);
+        foreach (var key in _keys)
         {
-            var ff = new FontFamily(fam);
-            foreach (var key in _keys) res[key] = ff;
+            if (chosen is not null) res[key] = chosen;
+            else if (_original.TryGetValue(key, out var original)) res[key] = original;
+            else res.Remove(key);
         }
         _applied = fam;
     }

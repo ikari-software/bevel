@@ -8,7 +8,7 @@ namespace Bevel.Taskbar;
 /// caller's thread.</summary>
 internal static class SystemOpen
 {
-    internal enum Place { Settings, Network, Printers }
+    internal enum Place { Settings, Network, Printers, DateTime, TaskManager }
 
     /// <summary>What opens an OS settings page, or null where no single command does it.</summary>
     internal static ProcessStartInfo? For(Place place)
@@ -18,6 +18,8 @@ internal static class SystemOpen
             {
                 Place.Settings => "control.exe",
                 Place.Network => "ms-settings:network",
+                Place.DateTime => "ms-settings:dateandtime",
+                Place.TaskManager => "taskmgr.exe",
                 _ => "ms-settings:printers",
             });
         if (OperatingSystem.IsMacOS())
@@ -25,6 +27,8 @@ internal static class SystemOpen
             {
                 Place.Settings => Direct("/usr/bin/open", "-b", "com.apple.systempreferences"),
                 Place.Network => Direct("/usr/bin/open", "x-apple.systempreferences:com.apple.Network-Settings.extension"),
+                Place.DateTime => Direct("/usr/bin/open", "x-apple.systempreferences:com.apple.preference.datetime"),
+                Place.TaskManager => Direct("/usr/bin/open", "-a", "Activity Monitor"),
                 _ => Direct("/usr/bin/open", "x-apple.systempreferences:com.apple.Print-Scan-Settings.extension"),
             };
         return null;   // every Linux desktop has its own

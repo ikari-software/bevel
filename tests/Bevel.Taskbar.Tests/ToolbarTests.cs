@@ -27,11 +27,42 @@ public sealed class ToolbarTests
             foreach (var invalid in new[] { "program --args", script, "javascript:alert(1)", "file:///tmp/other",
                 "https://name:password@example.com", "data:text/html,test", "custom://app", @"\\host\share\x" })
                 Assert.Null(await ToolbarTarget.ResolveAsync(invalid));
-            Assert.Equal(file, Assert.Single((await ToolbarTarget.ListAsync(dir, default))!).Path);
+            // A listing shows everything, and a click on a row opens it, whatever it is.
+            Assert.Equal([script, file], (await ToolbarTarget.ListAsync(dir, default))!.Value.Items.Select(i => i.Path));
+            Assert.Equal(new(ToolbarTargetKind.Document, script), await ToolbarTarget.ResolveListedAsync(script));
+            Assert.Null(await ToolbarTarget.ResolveListedAsync(@"\\?\C:\Windows"));
             File.Delete(file);
             Assert.Null(await ToolbarTarget.ResolveAsync(file));
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public async Task A_folder_listing_says_when_it_leaves_items_out()
+    {
+        var dir = Directory.CreateTempSubdirectory("bevel-many-");
+        try
+        {
+            for (int i = 0; i < ToolbarTarget.RowLimit; i++) File.WriteAllText(Path.Join(dir.FullName, i + ".dat"), "");
+            Assert.False((await ToolbarTarget.ListAsync(dir.FullName, default))!.Value.More);
+            dir.CreateSubdirectory("zz");
+            var (items, more) = (await ToolbarTarget.ListAsync(dir.FullName, default))!.Value;
+            Assert.True(more);
+            Assert.Equal(ToolbarTarget.RowLimit, items.Length);
+            Assert.True(items[0].Folder);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void A_picked_folder_may_be_a_network_share_on_Windows()
+    {
+        var settings = new BevelSettings { TaskbarLocked = false };
+        Assert.Equal(OperatingSystem.IsWindows(),
+            ToolbarEditor.Add(settings, TaskbarComponentTypes.Folder, @"\\nas\media"));
+        foreach (var device in new[] { @"\\?\C:\x", @"\\.\pipe\x", @"\\", "relative" })
+            Assert.False(ToolbarEditor.FolderPath(device));
+        Assert.False(ToolbarEditor.LocalPath(@"\\nas\media"));
     }
 
     [Fact]
@@ -47,9 +78,11 @@ public sealed class ToolbarTests
             var first = new Bevel.Pal.Abstractions.OpenWithHandler("Reader", Path.Join(dir.FullName, "Reader"));
             var preferred = new Bevel.Pal.Abstractions.OpenWithHandler("Editor", Path.Join(dir.FullName, "Editor"),
                 "org.editor", IsDefault: true);
-            files.Handlers.AddRange([first, preferred, first, new("Invalid", "run-me")]);
+            // A packaged Windows app has a name but no path, and says so with its id.
+            var packaged = new Bevel.Pal.Abstractions.OpenWithHandler("Media Player", "Media Player", "Media Player");
+            files.Handlers.AddRange([first, preferred, first, new("Invalid", "run-me"), packaged]);
             var handlers = await target.HandlersAsync(files, default);
-            Assert.Equal([preferred, first], handlers);
+            Assert.Equal([preferred, first, packaged], handlers);
             Assert.Empty(files.OpenedWith);
             int activated = 0;
             Assert.True(await target.OpenWithAsync(files, handlers[1], () => activated++, default));

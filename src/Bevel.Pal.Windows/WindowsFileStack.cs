@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Bevel.Pal.Abstractions;
@@ -243,7 +244,7 @@ public sealed class WindowsFileOpener : IFileOpener
     public Task OpenPathAsync(string path, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(path)) return Task.CompletedTask;
-        return WindowsShellStaThread.Instance.Run(() => ShellExecute("open", path, null), ct);
+        return WindowsShellStaThread.RunAlone(() => ShellExecute(Native(path), null), ct);
     }
 
     /// <summary>No-op: Windows has no Quick Look / spacebar-preview analogue. Documented and intentional
@@ -253,18 +254,37 @@ public sealed class WindowsFileOpener : IFileOpener
     public Task OpenWithAsync(string path, string appPath, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(appPath)) return Task.CompletedTask;
+        // Some packaged apps (Photos, Media Player) are listed by name only and have no file to start:
+        // Windows has to pass them the document itself.
+        if (!Path.IsPathFullyQualified(appPath))
+            return WindowsShellStaThread.Instance.Run(() => InvokeHandler(Native(path), appPath), ct);
         // Launch the chosen app with the file as its (quoted) argument.
-        return WindowsShellStaThread.Instance.Run(() => ShellExecute("open", appPath, $"\"{path}\""), ct);
+        return WindowsShellStaThread.RunAlone(() => ShellExecute(appPath, $"\"{Native(path)}\""), ct);
     }
 
+    /// <summary>Filer's paths use '/', which Explorer's command line and the shell namespace reject.
+    /// Web addresses pass through.</summary>
+    internal static string Native(string path) =>
+        Path.IsPathFullyQualified(path) ? path.Replace('/', '\\') : path;
+
     public string FileBrowserName => "File Explorer";
+
+    public string ShortcutExtension => ".lnk";
+
+    public Task CreateShortcutAsync(string target, string shortcutPath, CancellationToken ct = default)
+    {
+        if (!OperatingSystem.IsWindows()) return Task.CompletedTask;
+        return WindowsShellStaThread.Instance.Run(() => ShellLinkInterop.Create(shortcutPath, target, "", "", ""), ct);
+    }
 
     public Task RevealAsync(string path, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(path)) return Task.CompletedTask;
         // explorer.exe /select,"<path>" opens the containing folder with the item selected.
-        return WindowsShellStaThread.Instance.Run(() => ShellExecute("open", "explorer.exe", $"/select,\"{path}\""), ct);
+        return WindowsShellStaThread.RunAlone(() => ShellExecute("explorer.exe", RevealArguments(path)), ct);
     }
+
+    internal static string RevealArguments(string path) => $"/select,\"{Native(path)}\"";
 
     public ValueTask<IReadOnlyList<OpenWithHandler>> GetHandlersAsync(string path, CancellationToken ct = default)
     {
@@ -275,62 +295,124 @@ public sealed class WindowsFileOpener : IFileOpener
     }
 
     [SupportedOSPlatform("windows")]
-    private static void ShellExecute(string verb, string file, string? parameters)
+    private static void ShellExecute(string file, string? parameters)
     {
         var info = new SHELLEXECUTEINFO
         {
             cbSize = Marshal.SizeOf<SHELLEXECUTEINFO>(),
             fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-            lpVerb = verb,
+            lpVerb = "open",
             lpFile = file,
             lpParameters = parameters,
             lpDirectory = LaunchDirectory.For(file),
             nShow = SW_SHOWNORMAL,
         };
-        if (!ShellExecuteExW(ref info))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), $"ShellExecuteEx('{verb}', '{file}') failed");
+        if (ShellExecuteExW(ref info)) return;
+
+        int error = Marshal.GetLastWin32Error();
+        Trace.TraceWarning($"[Bevel.Pal.Windows] ShellExecuteEx('{file}') failed: {error}");
+        switch (AfterFailure(error, File.Exists(file)))
+        {
+            case OpenFailure.Ignore: return;
+            case OpenFailure.ChooseApp: ChooseApp(file); return;
+            default: throw new Win32Exception(error);   // carries Windows' own text for the code
+        }
+    }
+
+    internal enum OpenFailure { Report, Ignore, ChooseApp }
+
+    internal static OpenFailure AfterFailure(int error, bool isFile) => error switch
+    {
+        ERROR_CANCELLED => OpenFailure.Ignore,   // the user said No to the UAC prompt
+        ERROR_NO_ASSOCIATION when isFile => OpenFailure.ChooseApp,
+        _ => OpenFailure.Report,
+    };
+
+    /// <summary>Windows' own "How do you want to open this file?" dialog, which also opens the file.</summary>
+    [SupportedOSPlatform("windows")]
+    private static void ChooseApp(string file)
+    {
+        var info = new OPENASINFO { pcszFile = file, oaifInFlags = OAIF_ALLOW_REGISTRATION | OAIF_EXEC };
+        int hr = SHOpenWithDialog(IntPtr.Zero, ref info);
+        if (hr < 0 && hr != HRESULT_CANCELLED) throw new Win32Exception(ERROR_NO_ASSOCIATION);
     }
 
     [SupportedOSPlatform("windows")]
     private static List<OpenWithHandler> EnumHandlersOnSta(string path)
     {
         var result = new List<OpenWithHandler>();
-        string ext = Path.GetExtension(path);
-        if (string.IsNullOrEmpty(ext)) return result;   // no extension → nothing to enumerate
-
         try
         {
-            SHAssocEnumHandlers(ext, ASSOC_FILTER_RECOMMENDED, out IEnumAssocHandlers en);
-            if (en is null) return result;
-            try
+            VisitHandlers(path, (name, h) =>
             {
-                var buf = new IAssocHandler[1];
-                bool first = true;
-                while (en.Next(1, buf, out uint fetched) == 0 && fetched == 1)
-                {
-                    var h = buf[0];
-                    try
-                    {
-                        string exe = h.GetName(out var namePtr) == 0 ? TakeCoStr(ref namePtr) : "";
-                        string ui = h.GetUIName(out var uiPtr) == 0 ? TakeCoStr(ref uiPtr) : "";
-                        if (!string.IsNullOrEmpty(exe))
-                        {
-                            result.Add(new OpenWithHandler(
-                                AppName: string.IsNullOrEmpty(ui) ? Path.GetFileNameWithoutExtension(exe) : ui,
-                                AppPath: exe,
-                                BundleId: null,
-                                IsDefault: first));
-                            first = false;
-                        }
-                    }
-                    finally { if (Marshal.IsComObject(h)) Marshal.ReleaseComObject(h); }
-                }
-            }
-            finally { if (Marshal.IsComObject(en)) Marshal.ReleaseComObject(en); }
+                string ui = h.GetUIName(out var uiPtr) == 0 ? TakeCoStr(ref uiPtr) : "";
+                result.Add(new OpenWithHandler(
+                    AppName: string.IsNullOrEmpty(ui) ? Path.GetFileNameWithoutExtension(name) : ui,
+                    AppPath: name,
+                    // Set for an app that has only a name, so a caller can tell it from a path.
+                    BundleId: Path.IsPathFullyQualified(name) ? null : name,
+                    IsDefault: result.Count == 0));
+                return false;
+            });
         }
         catch { /* best-effort: an unregistered ext or COM failure yields an empty list, never throws */ }
 
         return result;
+    }
+
+    /// <summary>Hands each recommended handler for the file's type to <paramref name="visit"/>, with its
+    /// GetName, until one returns true.</summary>
+    [SupportedOSPlatform("windows")]
+    private static bool VisitHandlers(string path, Func<string, IAssocHandler, bool> visit)
+    {
+        string ext = Path.GetExtension(path);
+        if (string.IsNullOrEmpty(ext)) return false;   // no extension → nothing to enumerate
+
+        SHAssocEnumHandlers(ext, ASSOC_FILTER_RECOMMENDED, out IEnumAssocHandlers en);
+        if (en is null) return false;
+        try
+        {
+            var buf = new IAssocHandler[1];
+            while (en.Next(1, buf, out uint fetched) == 0 && fetched == 1)
+            {
+                var h = buf[0];
+                try
+                {
+                    string name = h.GetName(out var namePtr) == 0 ? TakeCoStr(ref namePtr) : "";
+                    if (name.Length > 0 && visit(name, h)) return true;
+                }
+                finally { if (Marshal.IsComObject(h)) Marshal.ReleaseComObject(h); }
+            }
+            return false;
+        }
+        finally { if (Marshal.IsComObject(en)) Marshal.ReleaseComObject(en); }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void InvokeHandler(string path, string name)
+    {
+        bool found = VisitHandlers(path, (candidate, h) =>
+        {
+            if (candidate != name) return false;
+            WithDataObject(path, data => Marshal.ThrowExceptionForHR(h.Invoke(data)));
+            return true;
+        });
+        if (!found) throw new InvalidOperationException($"{name} can no longer open this file.");
+    }
+
+    /// <summary>Lends <paramref name="use"/> the shell's IDataObject for one file.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static void WithDataObject(string path, Action<IntPtr> use)
+    {
+        var item = WindowsFileOperations.ShellItem(path);
+        try
+        {
+            Guid bhid = BHID_DataObject, iid = IID_IDataObject;
+            Marshal.ThrowExceptionForHR(item.BindToHandler(IntPtr.Zero, ref bhid, ref iid, out IntPtr data));
+            try { use(data); }
+            finally { Marshal.Release(data); }
+        }
+        finally { WindowsFileOperations.SafeRelease(item); }
     }
 
     // IAssocHandler::GetName/GetUIName hand back a CoTaskMem LPWSTR we own. Copy to managed and free.
@@ -346,6 +428,25 @@ public sealed class WindowsFileOpener : IFileOpener
     private const uint SEE_MASK_FLAG_NO_UI = 0x00000400;
     private const int SW_SHOWNORMAL = 1;
     private const int ASSOC_FILTER_RECOMMENDED = 0x1;
+    private const int ERROR_NO_ASSOCIATION = 1155;
+    private const int ERROR_CANCELLED = 1223;
+    private const int HRESULT_CANCELLED = unchecked((int)0x800704C7);
+    private const int OAIF_ALLOW_REGISTRATION = 0x1;
+    private const int OAIF_EXEC = 0x4;
+
+    private static readonly Guid BHID_DataObject = new("b8c0bd9f-ed24-455c-83e6-d5390c4fe8c4");
+    private static readonly Guid IID_IDataObject = new("0000010e-0000-0000-c000-000000000046");
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct OPENASINFO
+    {
+        [MarshalAs(UnmanagedType.LPWStr)] public string pcszFile;
+        [MarshalAs(UnmanagedType.LPWStr)] public string? pcszClass;
+        public int oaifInFlags;
+    }
+
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenWithDialog(IntPtr hwndParent, ref OPENASINFO info);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct SHELLEXECUTEINFO
@@ -484,28 +585,52 @@ internal sealed class WindowsShellStaThread
     // Replaceable so a hung COM call (PR #1 #6) can be isolated: the waiter times out, this
     // instance is retired, and later work runs on a fresh STA instead of queuing behind the stall.
     // The hung call is NOT aborted or retried — COM mutation in flight stays on the retired thread.
-    private static WindowsShellStaThread? _instance;
+    private sealed class Lane { public WindowsShellStaThread? Current; }
 
-    public static WindowsShellStaThread Instance
+    private static readonly Lane Shared = new(), Previews = new();
+    private static readonly Lock Gate = new();   // guards every lane's Current, _retired and the queue hand-over
+
+    public static WindowsShellStaThread Instance => For(Shared);
+
+    /// <summary>Decoding a folder of photos must not hold up icons, opens and deletes, so previews
+    /// have a thread of their own.</summary>
+    public static WindowsShellStaThread Thumbnails => For(Previews);
+
+    private static WindowsShellStaThread For(Lane lane)
     {
-        get
+        lock (Gate) return lane.Current ??= new WindowsShellStaThread(lane);
+    }
+
+    /// <summary>Runs <paramref name="work"/> on an STA thread of its own, with no time limit. For calls
+    /// that wait on the user: a UAC prompt can stay open for as long as they like.</summary>
+    public static Task RunAlone(Action work, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested) return Task.FromCanceled(ct);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
         {
-            var existing = Volatile.Read(ref _instance);
-            if (existing is not null) return existing;
-            var created = new WindowsShellStaThread();
-            var raced = Interlocked.CompareExchange(ref _instance, created, null);
-            return raced ?? created;
-        }
+            try { work(); done.TrySetResult(); }
+            catch (Exception ex) { done.TrySetException(ex); }
+        })
+        { IsBackground = true, Name = "Bevel.Shell.Open" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return done.Task.WaitAsync(ct);
     }
 
     internal static TimeSpan CallTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-    private readonly ConcurrentQueue<Action> _queue = new();
+    private readonly ConcurrentQueue<Action<WindowsShellStaThread>> _queue = new();
     private readonly AutoResetEvent _wake = new(false);
+    private readonly Lane _lane;
     private readonly Thread _thread;
+    private volatile bool _retired;
 
-    private WindowsShellStaThread()
+    internal bool IsRunning => _thread.IsAlive;
+
+    private WindowsShellStaThread(Lane lane)
     {
+        _lane = lane;
         _thread = new Thread(Loop)
         {
             IsBackground = true,
@@ -521,21 +646,34 @@ internal sealed class WindowsShellStaThread
             return Task.FromCanceled<T>(ct);
 
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _queue.Enqueue(() =>
+        var started = new TaskCompletionSource<WindowsShellStaThread>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Enqueue(thread =>
         {
-            if (ct.IsCancellationRequested) { tcs.TrySetCanceled(ct); return; }
+            if (ct.IsCancellationRequested) { started.TrySetCanceled(ct); return; }
+            started.TrySetResult(thread);
             try { tcs.TrySetResult(work()); }
             catch (Exception ex) { tcs.TrySetException(ex); }
         });
-        _wake.Set();
-        return AwaitBounded(tcs.Task, ct);
+        return AwaitBounded(started.Task, tcs.Task, ct);
+    }
+
+    private void Enqueue(Action<WindowsShellStaThread> item)
+    {
+        lock (Gate)
+        {
+            var target = _retired ? For(_lane) : this;
+            target._queue.Enqueue(item);
+            target._wake.Set();
+        }
     }
 
     public Task Run(Action work, CancellationToken ct = default) =>
         Run<bool>(() => { work(); return true; }, ct);
 
-    private async Task<T> AwaitBounded<T>(Task<T> inner, CancellationToken ct)
+    private static async Task<T> AwaitBounded<T>(Task<WindowsShellStaThread> started, Task<T> inner, CancellationToken ct)
     {
+        // The limit covers the call itself, not its wait behind others in the queue.
+        var thread = await started.WaitAsync(ct).ConfigureAwait(false);
         using var timeout = new CancellationTokenSource(CallTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         try
@@ -544,16 +682,25 @@ internal sealed class WindowsShellStaThread
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            Retire();
+            thread.Retire();
             throw new TimeoutException(
                 "Windows shell STA call exceeded 30s; the hung COM call was isolated onto a retired thread.");
         }
     }
 
+    /// <summary>Gives the queue to one new thread. This one exits as soon as its hung call returns.</summary>
     private void Retire()
     {
-        var replacement = new WindowsShellStaThread();
-        Interlocked.CompareExchange(ref _instance, replacement, this);
+        lock (Gate)
+        {
+            if (_retired) return;
+            _retired = true;
+            if (_lane.Current == this) _lane.Current = null;
+            var replacement = For(_lane);
+            while (_queue.TryDequeue(out var waiting)) replacement._queue.Enqueue(waiting);
+            replacement._wake.Set();
+            _wake.Set();
+        }
     }
 
     private void Loop()
@@ -564,9 +711,10 @@ internal sealed class WindowsShellStaThread
         var handles = new[] { _wake.SafeWaitHandle.DangerousGetHandle() };
         try
         {
-            while (true)
+            while (!_retired)
             {
-                while (_queue.TryDequeue(out var work)) work();
+                while (!_retired && _queue.TryDequeue(out var work)) work(this);
+                if (_retired) break;
 
                 uint r = MsgWaitForMultipleObjectsEx(1, handles, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 if (r == WAIT_OBJECT_0 + 1)
@@ -623,9 +771,9 @@ internal sealed class WindowsShellStaThread
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
-// COM interop, private to this file. IShellItem is declared as an empty [ComImport] interface — we
-// only pass the pointer to IFileOperation (its IID drives the QueryInterface at marshal time); no
-// IShellItem method is ever called, so no slots are needed. IFileOperation declares all 20 vtable
+// COM interop, private to this file. IShellItem declares only BindToHandler (slot 1); mostly we just
+// pass the pointer to IFileOperation (its IID drives the QueryInterface at marshal time).
+// IFileOperation declares all 20 vtable
 // slots in order (positional); unused ones are stubs that occupy the slot and are never invoked.
 // IEnumAssocHandlers / IAssocHandler carry only the methods this file calls, in vtable order.
 // ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -633,7 +781,8 @@ internal sealed class WindowsShellStaThread
 [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IShellItem
 {
-    // Intentionally empty: only used as an opaque interface pointer passed to IFileOperation.
+    // Only the first slot is declared: otherwise this is an opaque pointer passed to IFileOperation.
+    [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
 }
 
 [ComImport, Guid("947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
