@@ -573,6 +573,70 @@ public class StackComponentTests : IDisposable
         window.Close();
     }
 
+    /// <summary>bevel-7ad3, end to end with a real pointer: the cell under it is painted in the theme's
+    /// selection colour and named in a tooltip, both follow it to the next cell, and both go when it
+    /// leaves.</summary>
+    [AvaloniaFact]
+    public async Task Hovering_highlights_and_names_the_cell_under_the_pointer()
+    {
+        SeedSix();
+        await using var rig = new Rig(_folder, _regions);
+        await rig.ApplyAsync();
+        await rig.Component().PushThemeAsync(new Dictionary<string, string>(Tokens("#FF000000"))
+        {
+            [Bevel.UI.ThemeTokens.BrushHighlight] = "#FF112233",
+        }, 99, 1.0, CancellationToken.None);
+        rig.PumpUntilPainted(2000);
+        var window = new Window { Width = 600, Height = 700, Content = rig.Host.View };
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        var anchor = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(window)
+            .OfType<Button>().Single(b => b.Flyout is not null);
+        var flyout = Assert.IsType<Avalonia.Controls.Flyout>(anchor.Flyout);
+        flyout.ShowAt(anchor);
+        Dispatcher.UIThread.RunJobs();
+
+        var image = Avalonia.LogicalTree.LogicalExtensions.GetLogicalDescendants((Control)flyout.Content!)
+            .Prepend((Control)flyout.Content!).OfType<Image>().Single(i => PrimitiveRenderer.GestureOf(i) is not null);
+        var top = TopLevel.GetTopLevel(image)!;
+        WriteableBitmap Bitmap() => rig.Host.Surfaces.BitmapFor(rig.Instance.InstanceId, StackComponentManifest.PreviewsKey)!;
+        Point At(int cell)
+        {
+            var c = CellCentre(cell)!.Value;
+            return image.TranslatePoint(new Point(c.X * image.Bounds.Width / Bitmap().PixelSize.Width,
+                c.Y * image.Bounds.Height / Bitmap().PixelSize.Height), top)!.Value;
+        }
+        // Two pixels inside the cell's margin: selection colour there or nothing.
+        bool Lit(int cell)
+        {
+            var bytes = Snapshot(Bitmap());
+            var x = (int)(StackGridPainter.Pad + cell % 4 * StackGridPainter.CellWidth) + 3;
+            var y = (int)(StackGridPainter.Pad + cell / 4 * StackGridPainter.CellHeight) + 3;
+            var i = (y * Bitmap().PixelSize.Width + x) * 4;
+            return bytes.AsSpan(i, 4).SequenceEqual(new byte[] { 0x33, 0x22, 0x11, 0xFF });
+        }
+
+        Assert.False(Lit(1));
+        top.MouseMove(At(1));
+        await ComposedStackRig.PumpAsync(() => Lit(1) && ToolTip.GetIsOpen(image), TimeSpan.FromSeconds(5));
+        Assert.True(Lit(1));
+        Assert.True(ToolTip.GetIsOpen(image));
+        var firstName = Assert.IsType<string>(ToolTip.GetTip(image));
+
+        top.MouseMove(At(2));
+        await ComposedStackRig.PumpAsync(() => Lit(2) && ToolTip.GetIsOpen(image) && !Equals(firstName, ToolTip.GetTip(image)), TimeSpan.FromSeconds(5));
+        Assert.True(Lit(2));
+        Assert.False(Lit(1));
+        Assert.NotEqual(firstName, ToolTip.GetTip(image));
+        Assert.True(ToolTip.GetIsOpen(image));
+
+        top.MouseMove(new Point(-5, -5));
+        await ComposedStackRig.PumpAsync(() => !Lit(2) && !ToolTip.GetIsOpen(image), TimeSpan.FromSeconds(5));
+        Assert.False(Lit(2));
+        Assert.False(ToolTip.GetIsOpen(image));
+        window.Close();
+    }
+
     [AvaloniaFact]
     public async Task A_tap_in_the_gutter_past_the_last_cell_opens_nothing()
     {

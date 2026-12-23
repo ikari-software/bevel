@@ -196,6 +196,16 @@ public class ComponentConformanceTests
             _peer.SendFrame(new ComponentEnvelope { Request = request }.ToByteArray());
         }
 
+        public void PublishTip(string instanceId, string primitiveKey, string text)
+            => _peer.SendFrame(new ComponentEnvelope
+            {
+                Request = new Bevel.Components.V1.ComponentRequest
+                {
+                    InstanceId = instanceId, PrimitiveKey = primitiveKey,
+                    SurfaceTip = new SurfaceTip { Text = text },
+                },
+            }.ToByteArray());
+
         public void PublishDragPayload(string instanceId, string primitiveKey, SurfacePosition? position, params string[] paths)
         {
             var payload = new DragPayload { Position = position };
@@ -793,6 +803,42 @@ public class ComponentConformanceTests
                 Assert.Equal(new SurfacePoint(12, 34), drag.Position);
                 Assert.Equal(["/a", "/b"], drag.Paths);
             }
+        }
+    }
+
+    /// <summary>bevel-7ad3: hover travels both ways on either leg.</summary>
+    [Theory]
+    [MemberData(nameof(Channels))]
+    public async Task Hover_input_reaches_the_component_and_its_tip_comes_back(string kind)
+    {
+        var inst = StackInstance("/Downloads");
+        var (ch, scope) = Make(kind, inst);
+        using (scope)
+        await using (ch)
+        {
+            await ch.ConnectAsync(inst, CancellationToken.None);
+            var arrived = new TaskCompletionSource<Bevel.Taskbar.Components.ComponentRequest>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            ch.RequestReceived += r => arrived.TrySetResult(r);
+
+            await ch.SendAsync(
+                new ComponentInput(inst.InstanceId, "previews", "pointer-moved", new SurfacePoint(3, 4)),
+                CancellationToken.None);
+            if (scope is RemoteScope remote)
+            {
+                var got = remote.TryReceiveDownstream(TimeSpan.FromSeconds(5))?.Input;
+                Assert.Equal(("pointer-moved", 3, 4), (got?.Kind, got?.Position.X, got?.Position.Y));
+                remote.PublishTip(inst.InstanceId, "previews", "a.png");
+            }
+            else
+            {
+                var local = Assert.IsType<LocalComponentChannel>(ch);
+                Assert.Equal(("pointer-moved", new SurfacePoint(3, 4)),
+                    (local.LastInput!.Kind, local.LastInput.Position!.Value));
+                Assert.True(local.Request(new SurfaceTipRequest(inst.InstanceId, "previews", "a.png")));
+            }
+            Assert.Equal(new SurfaceTipRequest(inst.InstanceId, "previews", "a.png"),
+                await arrived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         }
     }
 

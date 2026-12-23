@@ -147,6 +147,7 @@ message ComponentRequest {
     DismissFlyout dismiss_flyout = 3;
     IntrinsicSize intrinsic_size = 4;
     DragPayload drag_payload = 5;
+    SurfaceTip surface_tip = 6;
   }
 }
 
@@ -181,6 +182,11 @@ message DragPayload {
   repeated string paths = 2;
 }
 
+// "What is under the pointer is called this." Empty means nothing. The bar shows it as a tooltip.
+message SurfaceTip {
+  string text = 1;
+}
+
 // First frame on every connection. `handshake` is the EXACT payload produced by
 // Handshake.BuildHelloPayload (UTF-8 "capability:hmacHex"), validated with Handshake.ValidateHello.
 message Hello {
@@ -207,7 +213,8 @@ message InputEvent {
   string instance_id = 1;
   string primitive_key = 2;
   // A surface's pointer gesture is "pressed" on button down, then "tapped" on release. "tapped" is
-  // absent when the pointer moved away or a file drag started (see DragPayload). Ignore unknown kinds.
+  // absent when the pointer moved away or a file drag started (see DragPayload). With no button down it
+  // sends "pointer-moved" (positioned, rate-limited) and one "pointer-left". Ignore unknown kinds.
   string kind = 3;
   // The gesture's position in the surface's own PAINTED pixel space — device pixels, the same space
   // the component rendered into via its SurfaceFrameBuffer (stacks-switchover contract decision 3).

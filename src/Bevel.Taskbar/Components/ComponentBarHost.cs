@@ -1249,6 +1249,11 @@ public sealed class ComponentBarHost : IAsyncDisposable
                     PrimitiveRenderer.GestureOf(surface)?.Arm(drag.Position, drag.Paths);
                 break;
 
+            case SurfaceTipRequest tip:
+                if (_renderTargets.TryGet(tip.InstanceId, tip.PrimitiveKey, out var hovered))
+                    PrimitiveRenderer.GestureOf(hovered)?.SetTip(tip.Text);
+                break;
+
             case IntrinsicSizeRequest resize:
             {
                 // Rebuilds the bitmap AND the Image's logical footprint (SurfaceHost.TryResize), then
@@ -1349,6 +1354,8 @@ public sealed class ComponentBarHost : IAsyncDisposable
             "Bevel.Brush.TrayText",
             "Bevel.Brush.ButtonHighlight",
             "Bevel.Brush.ButtonShadow",
+            Bevel.UI.ThemeTokens.BrushHighlight,
+            Bevel.UI.ThemeTokens.BrushHighlightText,
         };
 
         var tokens = new Dictionary<string, string>(keys.Length, StringComparer.Ordinal);
@@ -1360,6 +1367,8 @@ public sealed class ComponentBarHost : IAsyncDisposable
             var color = val switch
             {
                 ISolidColorBrush b => b.Color,
+                // A token travels as one colour. Flat's highlight is a gradient; its first stop stands in.
+                IGradientBrush { GradientStops.Count: > 0 } g => g.GradientStops[0].Color,
                 Color c => c,
                 _ => (Color?)null,
             };

@@ -28,6 +28,7 @@ internal sealed class SurfaceGesture
     private readonly Action<SurfacePoint?, string> _send;
     private readonly Func<PointerEventArgs, IReadOnlyList<IStorageItem>, Task> _startDrag;
 
+    private readonly SurfaceHover _hover;
     private bool _pressed;
     private bool _moved;
     private Point _start;
@@ -39,6 +40,7 @@ internal sealed class SurfaceGesture
         Func<PointerEventArgs, IReadOnlyList<IStorageItem>, Task> startDrag)
     {
         (_view, _map, _send, _startDrag) = (view, map, send, startDrag);
+        _hover = new SurfaceHover(view, send);
         view.AddHandler(InputElement.PointerPressedEvent, OnPressed);
         view.AddHandler(InputElement.PointerMovedEvent, OnMoved);
         view.AddHandler(InputElement.PointerReleasedEvent, OnReleased);
@@ -47,6 +49,8 @@ internal sealed class SurfaceGesture
 
     /// <summary>True once an accepted payload's files are ready to drag.</summary>
     internal bool IsArmed => _items is { IsCompletedSuccessfully: true, Result.Count: > 0 };
+
+    public void SetTip(string text) => _hover.SetTip(text);
 
     /// <summary>Accepts the component's answer to the press still in progress. Declined silently when
     /// that press is over, or when the answer is for a different one: a late reply must not make the
@@ -67,6 +71,7 @@ internal sealed class SurfaceGesture
     {
         if (!e.GetCurrentPoint(_view).Properties.IsLeftButtonPressed) return;
         Reset();
+        _hover.HideTip();
         _pressed = true;
         _start = e.GetPosition(_view);
         _at = _map(_start);
@@ -76,7 +81,7 @@ internal sealed class SurfaceGesture
 
     private void OnMoved(object? sender, PointerEventArgs e)
     {
-        if (!_pressed) return;
+        if (!_pressed) { _hover.Move(_map(e.GetPosition(_view))); return; }
         if (!e.GetCurrentPoint(_view).Properties.IsLeftButtonPressed) { Reset(); return; }
 
         _moved |= IsAway(e);
@@ -85,6 +90,7 @@ internal sealed class SurfaceGesture
 
         var items = _items!.Result;
         Reset();
+        _hover.Leave();   // the OS owns the pointer from here
         e.Handled = true;
         _ = RunDragAsync(e, items);
     }

@@ -16,13 +16,15 @@ public class SurfaceGestureTests : IDisposable
     private readonly string _dir = Directory.CreateTempSubdirectory("bevel-drag").FullName;
     private readonly List<string> _sent = [];
     private readonly List<string> _dragged = [];
+    private SurfacePoint? _last;
+    private IEnumerable<string> Buttons => _sent.Where(k => !k.StartsWith("pointer-"));
     private readonly Window _window;
     private readonly SurfaceGesture _gesture;
 
     public SurfaceGestureTests()
     {
         var view = new Border { Background = Brushes.White };
-        _gesture = new SurfaceGesture(view, p => new SurfacePoint((int)p.X, (int)p.Y), (_, kind) => _sent.Add(kind),
+        _gesture = new SurfaceGesture(view, p => new SurfacePoint((int)p.X, (int)p.Y), (at, kind) => { _last = at; _sent.Add(kind); },
             (_, items) => { _dragged.AddRange(items.Select(i => i.Path.LocalPath)); return Task.CompletedTask; });
         _window = new Window { Width = 200, Height = 200, SystemDecorations = SystemDecorations.None, Content = view };
         _window.Show();
@@ -59,7 +61,17 @@ public class SurfaceGestureTests : IDisposable
         Assert.Equal([file], _dragged);
         Move(90); Up(90);
         Assert.Single(_dragged);
-        Assert.Equal(["pressed"], _sent);
+        Assert.Equal(["pressed"], Buttons);
+    }
+
+    [AvaloniaFact]
+    public async Task A_burst_of_moves_is_limited_but_ends_on_the_latest_position()
+    {
+        for (var x = 10; x <= 110; x++) _window.MouseMove(new Point(x, 50));
+        await ComposedStackRig.PumpAsync(() => _last == new SurfacePoint(110, 50), TimeSpan.FromSeconds(2));
+        Assert.Equal(new SurfacePoint(110, 50), _last);
+        Assert.InRange(_sent.Count, 2, 50);   // 101 moves
+        Assert.All(_sent, k => Assert.Equal("pointer-moved", k));
     }
 
     [AvaloniaFact]
@@ -94,8 +106,8 @@ public class SurfaceGestureTests : IDisposable
     public void A_press_released_elsewhere_with_nothing_to_drag_is_not_a_tap()
     {
         Down(50); Move(120); Up(120);
-        Assert.Equal(["pressed"], _sent);
+        Assert.Equal(["pressed"], Buttons);
         Down(50); Up(50);
-        Assert.Equal(["pressed", "pressed", "tapped"], _sent);
+        Assert.Equal(["pressed", "pressed", "tapped"], Buttons);
     }
 }

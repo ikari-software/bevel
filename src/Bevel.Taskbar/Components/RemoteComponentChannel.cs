@@ -311,6 +311,8 @@ public sealed class RemoteComponentChannel : IComponentChannel
                 new DragPayloadRequest(
                     request.InstanceId, request.PrimitiveKey,
                     new SurfacePoint(at.X, at.Y), request.DragPayload.Paths.ToArray()),
+            Bevel.Components.V1.ComponentRequest.RequestOneofCase.SurfaceTip =>
+                new SurfaceTipRequest(request.InstanceId, request.PrimitiveKey, request.SurfaceTip.Text),
             _ => null,
         };
         if (mapped is null) return;

@@ -124,6 +124,7 @@ internal static class StackGridPainter
     private static readonly Color FallbackText = Color.FromRgb(0x00, 0x00, 0x00);
     private static readonly Color FallbackShadow = Color.FromRgb(0x80, 0x80, 0x80);
     private static readonly Color FallbackHighlight = Color.FromRgb(0xFF, 0xFF, 0xFF);
+    private static readonly Color FallbackSelection = Color.FromRgb(0x0A, 0x24, 0x6A);
 
     /// <summary>
     /// Per-frame ceiling, expressed in PIXELS. 16 Mpx (64 MiB of BGRA) is far past any real display —
@@ -232,7 +233,7 @@ internal static class StackGridPainter
     /// </summary>
     internal static PalImage? Render(
         IReadOnlyList<StackCell> cells, int focusedIndex, double scale,
-        IReadOnlyDictionary<string, string>? argb)
+        IReadOnlyDictionary<string, string>? argb, int hoveredIndex = -1)
     {
         // Loud rather than corrupting: every AvaloniaObject constructor below asserts this anyway,
         // but it does so with a message that says nothing about surfaces.
@@ -259,7 +260,7 @@ internal static class StackGridPainter
             return null;
         }
 
-        var root = BuildTree(cells, focusedIndex, argb);
+        var root = BuildTree(cells, focusedIndex, hoveredIndex, argb);
         root.Measure(new Size(IntrinsicWidth, logicalHeight));
         root.Arrange(new Rect(0, 0, IntrinsicWidth, logicalHeight));
 
@@ -291,11 +292,14 @@ internal static class StackGridPainter
     }
 
     private static Control BuildTree(
-        IReadOnlyList<StackCell> cells, int focusedIndex, IReadOnlyDictionary<string, string>? argb)
+        IReadOnlyList<StackCell> cells, int focusedIndex, int hoveredIndex,
+        IReadOnlyDictionary<string, string>? argb)
     {
         var text = Brush(argb, "Bevel.Brush.TrayText", FallbackText);
         var shadow = Brush(argb, "Bevel.Brush.ButtonShadow", FallbackShadow);
         var highlight = Brush(argb, "Bevel.Brush.ButtonHighlight", FallbackHighlight);
+        var selection = Brush(argb, Bevel.UI.ThemeTokens.BrushHighlight, FallbackSelection);
+        var selectionText = Brush(argb, Bevel.UI.ThemeTokens.BrushHighlightText, FallbackHighlight);
         var face = Face(argb);
 
         Control content;
@@ -327,7 +331,12 @@ internal static class StackGridPainter
                 Height = RowsFor(cells.Count) * CellHeight,
             };
             for (var i = 0; i < cells.Count && i < Columns * Rows; i++)
-                grid.Children.Add(BuildCell(cells[i], i == focusedIndex, text, shadow, highlight, face));
+            {
+                var hovered = i == hoveredIndex;
+                grid.Children.Add(BuildCell(
+                    cells[i], i == focusedIndex, hovered ? selection : null,
+                    hovered ? selectionText : text, shadow, highlight, face));
+            }
             content = grid;
         }
 
@@ -376,7 +385,8 @@ internal static class StackGridPainter
     }
 
     private static Control BuildCell(
-        StackCell cell, bool focused, IBrush text, IBrush shadow, IBrush highlight, FontFamily face)
+        StackCell cell, bool focused, IBrush? background, IBrush text, IBrush shadow, IBrush highlight,
+        FontFamily face)
     {
         // Only a REAL content preview gets the sunken photo frame — the same rule the legacy flyout's
         // `Border.preview.content` style encodes, so a generic type icon never passes itself off as a
@@ -428,7 +438,7 @@ internal static class StackGridPainter
 
         var body = new StackPanel { Spacing = 3, Children = { frame, label } };
         var cellRoot = new Panel { Margin = new Thickness(1) };
-        cellRoot.Children.Add(new Border { Padding = new Thickness(3), Child = body });
+        cellRoot.Children.Add(new Border { Padding = new Thickness(3), Background = background, Child = body });
 
         if (focused)
         {

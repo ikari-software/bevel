@@ -116,6 +116,10 @@ public sealed class StackComponent : IComponentChannel
     private double _scale = 1.0;
     private IReadOnlyDictionary<string, string> _tokens = NoTokens;
     private int _focusedIndex = -1;
+
+    /// <summary>The cell under the pointer, or -1, and the name last sent for it. UI thread only.</summary>
+    private int _hoveredIndex = -1;
+    private string _announcedTip = "";
     private long _paintSeq;
     private int _repaintPending;
     private int _statePending;
@@ -570,11 +574,35 @@ public sealed class StackComponent : IComponentChannel
                 if (focused >= 0 && focused < count) OpenCell(focused);
                 break;
 
+            case "pointer-moved" when input.Position is { } position:
+                SetHover(CellAt(position, count));
+                break;
+
+            case "pointer-left": SetHover(-1); break;
+
             case "focus-left": MoveFocus(-1, count); break;
             case "focus-right": MoveFocus(+1, count); break;
             case "focus-up": MoveFocus(-StackGridPainter.Columns, count); break;
             case "focus-down": MoveFocus(+StackGridPainter.Columns, count); break;
         }
+    }
+
+    private void SetHover(int index)
+    {
+        if (_hoveredIndex == index) return;
+        _hoveredIndex = index;
+        RequestRepaint();
+    }
+
+    /// <summary>Names the hovered file for the bar's tooltip: labels are cut off at two lines. Called
+    /// from the paint, so a folder change under a still pointer renames it too.</summary>
+    private void AnnounceTip()
+    {
+        var items = _viewModel.Items;
+        var name = _hoveredIndex >= 0 && _hoveredIndex < items.Count ? items[_hoveredIndex].Name : "";
+        if (name == _announcedTip) return;
+        _announcedTip = name;
+        _local.Request(new SurfaceTipRequest(_instanceId, StackComponentManifest.PreviewsKey, name));
     }
 
     /// <summary>The cell at a point in OUR painted space, or -1. The bar knows nothing else about the
@@ -818,7 +846,8 @@ public sealed class StackComponent : IComponentChannel
 
             image = StackGridPainter.Render(
                 cells, Volatile.Read(ref _focusedIndex), Volatile.Read(ref _scale),
-                Volatile.Read(ref _tokens));
+                Volatile.Read(ref _tokens), _hoveredIndex);
+            AnnounceTip();
 
             // Numbered HERE, on the one strictly-ordered thread, not inside the off-thread publish:
             // two pool threads racing would otherwise be free to give an OLDER grid the HIGHER frame

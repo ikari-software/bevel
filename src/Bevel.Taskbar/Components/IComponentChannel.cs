@@ -183,6 +183,14 @@ public sealed record DragPayloadRequest(
     : ComponentRequest(InstanceId, PrimitiveKey);
 
 /// <summary>
+/// "What is under the pointer is called <paramref name="Text"/>" (bevel-7ad3), empty for nothing. Sent
+/// when a surface's <c>pointer-moved</c> lands on something new; the bar shows it as a tooltip after the
+/// usual delay. The bar owns the tooltip, so it is themed like every other one.
+/// </summary>
+public sealed record SurfaceTipRequest(string InstanceId, string PrimitiveKey, string Text)
+    : ComponentRequest(InstanceId, PrimitiveKey);
+
+/// <summary>
 /// The ONE seam both hosts implement: built-ins bind locally, third-party components speak over the
 /// component bus. Because the interface is identical, the conformance suite runs the same assertions
 /// against both paths — which is what keeps the public contract honest.
