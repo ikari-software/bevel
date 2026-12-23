@@ -1412,12 +1412,13 @@ public partial class FileManagerWindow : BevelWindow
             if (LocalPathOfSelected() is { } local && _fileOpener is not null)
                 _ = OpenWithAsync(local, handler.AppPath);
         },
-        RevealInFinder = () =>
+        FileBrowserName = _fileOpener?.FileBrowserName ?? "File Browser",
+        RevealInFileBrowser = () =>
         {
             if (LocalPathOfSelected() is { } local && _fileOpener is not null)
                 _ = RevealAsync(local);
         },
-        OpenLocationInFinder = () =>
+        OpenLocationInFileBrowser = () =>
         {
             if (LocalPathOf(CurrentPath) is { } local && _fileOpener is not null)
                 _ = _fileOpener.OpenPathAsync(local);

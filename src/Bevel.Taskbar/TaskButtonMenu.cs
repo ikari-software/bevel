@@ -61,7 +61,7 @@ public static class TaskButtonMenu
         Control button, object? dc, IReadOnlyList<TabMenuRow>? tabs = null, ITabProvider? tabProvider = null,
         Action? onActivateForeign = null, Action? onActivationFailed = null,
         Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
-        Action<string>? onShowInFinder = null,
+        Action<string>? onShowInFiler = null,
         Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
         IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
         Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
@@ -69,7 +69,7 @@ public static class TaskButtonMenu
         // dc is passed in (not re-read from button.DataContext): the caller captured it before an
         // async tab prefetch and has verified the button still binds it — re-reading here would
         // reopen the race the caller just closed.
-        if (Build(dc, tabs, tabProvider, onActivateForeign, onActivationFailed, appActions, onShowInFinder,
+        if (Build(dc, tabs, tabProvider, onActivateForeign, onActivationFailed, appActions, onShowInFiler,
                 isPinned, onTogglePin, spaces, launchKey, shiftPin, pinOrder) is not { } flyout) return null;
         flyout.ShowAt(button);   // anchored (not showAtPointer) — steadier light-dismiss coverage
         return flyout;
@@ -86,7 +86,7 @@ public static class TaskButtonMenu
     internal static MenuFlyout? Build(object? dc, IReadOnlyList<TabMenuRow>? tabs, ITabProvider? tabProvider,
         Action? onActivateForeign = null, Action? onActivationFailed = null,
         Func<string?, IReadOnlyList<TaskMenuAction>>? appActions = null,
-        Action<string>? onShowInFinder = null,
+        Action<string>? onShowInFiler = null,
         Func<string?, bool>? isPinned = null, Action<string?>? onTogglePin = null,
         IReadOnlyList<SpaceMenuRow>? spaces = null, string? launchKey = null,
         Action<string, int>? shiftPin = null, IReadOnlyList<string>? pinOrder = null)
@@ -270,15 +270,15 @@ public static class TaskButtonMenu
         // only ships on macOS, but this menu is unit-tested headless on CI's Linux/Windows runners, so the
         // Option-key read (and the two monitor calls below) short-circuit there. `&&` never touches the type
         // when IsMacOS() is false, so the cctor never runs.
-        // bevel-4nct: "Show in Finder" reveals the owning app's bundle in a file-manager window.
+        // bevel-4nct: "Show in Filer" reveals the owning app's bundle in a file-manager window.
         // Offered only when the window carried a bundle path AND the caller wired a reveal hook —
         // never guessed when unknown, and never shown as a dead verb when hook-less.
-        if (model.BundlePath is { } bundlePath && onShowInFinder is not null)
+        if (model.BundlePath is { } bundlePath && onShowInFiler is not null)
         {
             items.Add(new MenuItem
             {
-                Header = "Show in _Finder",
-                Command = new AsyncRelayCommand(() => { onShowInFinder(bundlePath); return Task.CompletedTask; })
+                Header = "Show in _Filer",
+                Command = new AsyncRelayCommand(() => { onShowInFiler(bundlePath); return Task.CompletedTask; })
             });
         }
 

@@ -257,6 +257,8 @@ public sealed class WindowsFileOpener : IFileOpener
         return WindowsShellStaThread.Instance.Run(() => ShellExecute("open", appPath, $"\"{path}\""), ct);
     }
 
+    public string FileBrowserName => "File Explorer";
+
     public Task RevealAsync(string path, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsWindows() || string.IsNullOrEmpty(path)) return Task.CompletedTask;

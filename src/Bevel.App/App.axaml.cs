@@ -382,7 +382,7 @@ public partial class App : Application
                 // at that folder — in-process in the single-process shell, or as its own --role=filer
                 // process in a split launch (the taskbar process has no filer surface).
                 openFolder: path => OpenFilerAt(services, path),
-                // Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
+                // Task-button "Show in Filer" (bevel-4nct): reveal the owning app's bundle path in a
                 // Filer window — parent folder open, the bundle selected.
                 revealInFiler: path => RevealInFiler(services, path),
                 // Start ▸ Search → open a Bevel Filer already in Find mode (bevel-x6pv).
@@ -575,7 +575,7 @@ public partial class App : Application
         });
     }
 
-    /// <summary>Task-button "Show in Finder" (bevel-4nct): reveal the owning app's bundle path in a
+    /// <summary>Task-button "Show in Filer" (bevel-4nct): reveal the owning app's bundle path in a
     /// Filer — the parent folder opens with the bundle selected, i.e. a reveal, not a plain open.
     /// Goes through the supervised spawn path (a spawn with <c>selectPath</c>, same as the automation
     /// seam's reveal), off the UI thread like every other filer spawn.</summary>

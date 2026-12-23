@@ -19,10 +19,12 @@ public sealed class ContextMenuActions
     public Func<Task<IReadOnlyList<OpenWithHandler>>>? GetOpenWithHandlers { get; init; }
     /// <summary>Opens the selected item with the chosen handler app.</summary>
     public Action<OpenWithHandler>? OpenWithApp { get; init; }
-    /// <summary>Reveals the selected item in the system file browser (Finder).</summary>
-    public Action? RevealInFinder { get; init; }
-    /// <summary>Opens the CURRENT folder in the system file browser (Finder) — folder-background menu.</summary>
-    public Action? OpenLocationInFinder { get; init; }
+    /// <summary>Reveals the selected item in the system file browser.</summary>
+    public Action? RevealInFileBrowser { get; init; }
+    /// <summary>The system browser those two verbs open, as the user knows it.</summary>
+    public string FileBrowserName { get; init; } = "File Browser";
+    /// <summary>Opens the CURRENT folder in the system file browser — folder-background menu.</summary>
+    public Action? OpenLocationInFileBrowser { get; init; }
     public Action? SendTo { get; init; }
     public Action? Cut { get; init; }
     public Action? Copy { get; init; }
@@ -82,9 +84,9 @@ public static class ContextMenuBuilder
         PopulateOpenWith(openWith, isFolder, actions, repopulateEachOpen: false);
         menu.Items.Add(openWith);
 
-        // Reveal in the system file browser (Finder) — reveals + selects the item (bevel-wxt).
-        var reveal = MakeItem("Reveal in _Finder", actions.RevealInFinder);
-        reveal.IsEnabled = actions.RevealInFinder is not null;
+        // Reveal in the system file browser — reveals + selects the item (bevel-wxt).
+        var reveal = MakeItem($"Reveal in _{actions.FileBrowserName}", actions.RevealInFileBrowser);
+        reveal.IsEnabled = actions.RevealInFileBrowser is not null;
         menu.Items.Add(reveal);
 
         menu.Items.Add(new Separator());
@@ -232,13 +234,13 @@ public static class ContextMenuBuilder
         }
         menu.Items.Add(arrange);
 
-        // 3) Refresh + Open this folder in the system file browser (Finder) — bevel-wxt.
+        // 3) Refresh + Open this folder in the system file browser — bevel-wxt.
         var refresh = MakeItem("_Refresh", actions.Refresh, gesture: "F5");
         menu.Items.Add(refresh);
 
-        var openInFinder = MakeItem("_Open in Finder", actions.OpenLocationInFinder);
-        openInFinder.IsEnabled = actions.OpenLocationInFinder is not null;
-        menu.Items.Add(openInFinder);
+        var openInBrowser = MakeItem($"_Open in {actions.FileBrowserName}", actions.OpenLocationInFileBrowser);
+        openInBrowser.IsEnabled = actions.OpenLocationInFileBrowser is not null;
+        menu.Items.Add(openInBrowser);
 
         menu.Items.Add(new Separator());
 

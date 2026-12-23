@@ -39,7 +39,7 @@ public sealed class CoreProtocolTests
         Assert.True(w.IsFocused);
         Assert.Equal(new PalRect(10, 20, 800, 600), w.Bounds);
         Assert.Equal(SampleWindow.IconPng, w.IconPng); // byte[] survives (base64)
-        // bevel-4nct: the bundle path rides the wire too (the "Show in Finder" verb's data).
+        // bevel-4nct: the bundle path rides the wire too (the "Show in Filer" verb's data).
         Assert.Equal("com.apple.finder", w.BundleId);
         Assert.Equal("/System/Library/CoreServices/Finder.app", w.BundlePath);
     }

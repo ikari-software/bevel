@@ -31,7 +31,7 @@ public partial class TaskbarView : UserControl
     private Action? _restartCore;
     private Action? _openSettings;
     private Action<Bevel.Core.Vfs.VfsPath>? _openFolder;
-    /// <summary>bevel-4nct: "Show in Finder" on a task-button menu — reveals the owning app's bundle
+    /// <summary>bevel-4nct: "Show in Filer" on a task-button menu — reveals the owning app's bundle
     /// path in a Filer window (parent open, the app selected). Wired like openFolder.</summary>
     private Action<string>? _revealInFiler;
     private Action? _openSearch;
@@ -1429,7 +1429,7 @@ public partial class TaskbarView : UserControl
                     onActivateForeign: () => _window?.CancelKeyFocusHandback(),
                     onActivationFailed: () => _tabs?.Invalidate(TabBundleIdOf(dc)),
                     appActions: bundleId => AppActionsFor(bundleId, _vm?.PinKeyForItem(dc)),
-                    onShowInFinder: _revealInFiler,
+                    onShowInFiler: _revealInFiler,
                     // bevel-be86: Pin/Unpin, keyed on the bundle id; the toggle persists through the
                     // settings store (TaskbarViewModel.TogglePinAsync) and the strip re-projects on change.
                     // Fire-and-forget is wrapped so a settings failure can't surface as an unobserved

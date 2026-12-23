@@ -61,6 +61,8 @@ public sealed class MacOSFileOpener : IFileOpener
         return Task.CompletedTask;
     }
 
+    public string FileBrowserName => "Finder";
+
     /// <summary>Reveals + selects a path in Finder: <c>open -R &lt;path&gt;</c>.</summary>
     public Task RevealAsync(string path, CancellationToken ct = default)
     {

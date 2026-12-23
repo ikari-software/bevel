@@ -274,6 +274,10 @@ public interface IFileOpener
     /// <c>open -R</c>. Falls back to opening the path if the backend can't reveal.</summary>
     Task RevealAsync(string path, CancellationToken ct = default) => OpenPathAsync(path, ct);
 
+    /// <summary>What the user calls the browser <see cref="RevealAsync"/> opens, for menu labels.
+    /// Names the system's browser, never Bevel's own Filer.</summary>
+    string FileBrowserName => "File Browser";
+
     /// <summary>Enumerates the applications that can open <paramref name="path"/> (LaunchServices),
     /// default handler first. Empty when the backend can't enumerate (Fake PAL, headless).</summary>
     ValueTask<IReadOnlyList<OpenWithHandler>> GetHandlersAsync(string path, CancellationToken ct = default)

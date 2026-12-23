@@ -156,18 +156,29 @@ public sealed class ContextMenuBuilderTests
         Assert.False(openWith.IsEnabled);
     }
 
-    [AvaloniaFact]
-    public void Reveal_and_open_in_finder_are_enabled_only_when_wired()
+    [AvaloniaTheory]
+    [InlineData("Finder")]
+    [InlineData("File Explorer")]
+    public void Reveal_and_open_name_the_system_browser_and_are_enabled_only_when_wired(string browser)
     {
         var wired = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"),
-            new ContextMenuActions { RevealInFinder = () => { } });
-        Assert.True(Item(wired, "Reveal in _Finder").IsEnabled);
+            new ContextMenuActions { FileBrowserName = browser, RevealInFileBrowser = () => { } });
+        Assert.True(Item(wired, $"Reveal in _{browser}").IsEnabled);
 
-        var bare = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"), new ContextMenuActions());
-        Assert.False(Item(bare, "Reveal in _Finder").IsEnabled);
+        var bare = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"),
+            new ContextMenuActions { FileBrowserName = browser });
+        Assert.False(Item(bare, $"Reveal in _{browser}").IsEnabled);
 
         var folder = ContextMenuBuilder.BuildFolderBackgroundMenu(
-            new ContextMenuActions { OpenLocationInFinder = () => { } });
-        Assert.True(Item(folder, "_Open in Finder").IsEnabled);
+            new ContextMenuActions { FileBrowserName = browser, OpenLocationInFileBrowser = () => { } });
+        Assert.True(Item(folder, $"_Open in {browser}").IsEnabled);
+    }
+
+    [Fact]
+    public void Each_platform_names_the_browser_it_opens()
+    {
+        IFileOpener windows = new Bevel.Pal.Windows.WindowsFileOpener(), mac = new Bevel.Pal.MacOS.MacOSFileOpener();
+        Assert.Equal("File Explorer", windows.FileBrowserName);
+        Assert.Equal("Finder", mac.FileBrowserName);
     }
 }
