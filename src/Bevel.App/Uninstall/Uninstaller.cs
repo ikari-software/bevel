@@ -66,6 +66,9 @@ internal static class Uninstaller
             case UninstallActionKind.DeletePath:
                 DeletePath(action.Target);
                 break;
+            case UninstallActionKind.DeleteIfEmpty:
+                DeleteIfEmpty(action.Target);
+                break;
             case UninstallActionKind.PrintHint:
                 break; // printed by the caller line
         }
@@ -135,6 +138,23 @@ internal static class Uninstaller
         else if (OperatingSystem.IsWindows()
                  && Bevel.Pal.Windows.WindowsUninstall.Cleanup() is { Count: > 0 } failed)
             throw new InvalidOperationException(string.Join("; ", failed));
+    }
+
+    internal static void DeleteIfEmpty(string folder)
+    {
+        if (Directory.Exists(folder) && !Directory.EnumerateFileSystemEntries(folder).Any()) Directory.Delete(folder);
+    }
+
+    /// <summary>For the uninstaller in Windows Settings, which keeps the user's settings but not these.</summary>
+    public static void DeleteTemporaryFiles()
+    {
+        var temp = Path.GetTempPath();
+        foreach (var path in (string[])[.. UninstallEnvironment.UnpackedIn(temp),
+                     Path.Combine(temp, "bevel-restart.log"), Path.Combine(temp, "bevel-filer-*.log")])
+        {
+            try { DeletePath(path); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* a temp file in use */ }
+        }
     }
 
     private static void DeletePath(string target)

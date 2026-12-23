@@ -175,7 +175,7 @@ public sealed class LifecycleTests : IDisposable
         Assert.Contains(plan, a => a.Target == (os == UninstallOs.Linux ? env.LogDir : Path.Combine(env.LogDir, "bevel-restart.log")));
         Assert.Equal(os == UninstallOs.Windows, plan[^1].Description.Contains("Settings > Apps", StringComparison.Ordinal));
         // On Windows the marker sits in the runtime root, which is not Bevel's to delete whole.
-        Assert.Equal(os == UninstallOs.Linux, plan.Any(a => a.Target == env.RuntimeRoot));
+        Assert.Equal(os == UninstallOs.Linux, plan.Any(a => a.Kind == UninstallActionKind.DeletePath && a.Target == env.RuntimeRoot));
     }
 
     [Fact]

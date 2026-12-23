@@ -100,6 +100,7 @@ internal static class Program
             if (OperatingSystem.IsWindows())
                 velopack.OnBeforeUninstallFastCallback(_ =>
                 {
+                    Uninstall.Uninstaller.DeleteTemporaryFiles();
                     foreach (var failed in Bevel.Pal.Windows.WindowsUninstall.Cleanup())
                         RestartDiag.Log($"uninstall: {failed}");
                 });

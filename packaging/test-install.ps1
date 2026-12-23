@@ -61,7 +61,10 @@ function Get-Leftovers {
 }
 
 try {
+    # Packing runs the program once, which leaves files that would hide real leftovers.
+    Get-Leftovers | ForEach-Object { Remove-Item $_ -Recurse -Force }
     $before = @(Get-Leftovers)
+    Check ($before.Count -eq 0) "the machine starts clean $($before -join ', ')"
     Copy-Item $New $feed -Recurse
     New-Item -ItemType Directory -Force $config | Out-Null
     @{ updateFeedUrl = $feed } | ConvertTo-Json | Set-Content (Join-Path $config 'settings.json')
@@ -79,11 +82,12 @@ try {
     & $ctl quit
     Check (Wait-For { -not (Get-Shell) } 40) 'Bevel quits when asked'
     Start-Bevel
-    Check (Wait-For { (Get-Version) -eq '0.9.2' } 90) "restarting installs 0.9.2 (says '$(Get-Version)')"
-    Check (Wait-For { (Test-Role core) -and (Test-Role taskbar) } 60) 'the new version starts by itself'
+    # Asking for the version while the files are swapped would run the program in the updater's way.
+    Check (Wait-For { (Test-Role core) -and (Test-Role taskbar) } 120) 'Bevel starts again'
+    Check ((Get-Version) -eq '0.9.2') "and is now 0.9.2 (says '$(Get-Version)')"
 
     Write-Host '== Uninstall'
-    if ($IsWindows) { New-ItemProperty $runKey -Name BevelShell -Value "`"$app`"" -Force | Out-Null }
+    if ($IsWindows) { New-ItemProperty $runKey -Name Bevel -Value "`"$app`"" -Force | Out-Null }
     # Windows has no console for this program, so its output has to be piped.
     & $app --uninstall --dry-run | Out-Host
     Check ((Test-Role core) -and (Test-Path $config)) 'a dry run changes nothing'
@@ -95,7 +99,7 @@ try {
         $p = Start-Process (Join-Path $root 'Update.exe') -ArgumentList '--uninstall', '--silent' -PassThru -Wait
         Check ($p.ExitCode -eq 0) "the Windows uninstaller succeeds (exit $($p.ExitCode))"
         Start-Sleep 5
-        Check (-not (Get-Item $runKey).GetValue('BevelShell')) 'the sign-in entry is gone'
+        Check (-not (Get-Item $runKey).GetValue('Bevel')) 'the sign-in entry is gone'
         Check (-not (Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' -ErrorAction SilentlyContinue |
             Where-Object PSChildName -Match 'Bevel')) 'Settings > Apps no longer lists it'
     }

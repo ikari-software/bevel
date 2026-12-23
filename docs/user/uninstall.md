@@ -24,6 +24,8 @@ This will, in order:
    (`tccutil reset All`).
 6. **Delete config and runtime data:** `~/.config/bevel`, `~/.bevel`, and the
    runtime dirs and diagnostic logs in `$TMPDIR` (sockets, tokens, icon pool).
+7. **Delete downloaded updates**, the updater's log, unpacked libraries in `~/.net`,
+   and the preferences files that macOS keeps for Bevel and its helper.
 
 The app bundle itself is **never deleted** — drag `/Applications/Bevel.app` to
 the Trash afterwards. Crash logs stay in `~/Library/Logs/Bevel`; delete that

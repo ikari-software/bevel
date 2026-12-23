@@ -102,6 +102,21 @@ public sealed class UninstallPlanTests : IDisposable
     }
 
     [Fact]
+    public void A_folder_that_still_holds_something_stays()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "data")).FullName;
+        var file = Path.Combine(folder, "win-taskbar-claimed.json");
+        File.WriteAllText(file, "{}");
+        Uninstaller.DeleteIfEmpty(folder);
+        Assert.True(File.Exists(file));
+
+        File.Delete(file);
+        Uninstaller.DeleteIfEmpty(folder);
+        Assert.False(Directory.Exists(folder));
+        Uninstaller.DeleteIfEmpty(folder); // already gone is fine
+    }
+
+    [Fact]
     public void Keep_settings_omits_the_config_dir()
     {
         var env = Env(keepSettings: true);

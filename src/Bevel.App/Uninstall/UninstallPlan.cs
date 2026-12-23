@@ -10,6 +10,7 @@ internal enum UninstallActionKind
     UnregisterBundle,
     ResetTcc,
     DeletePath,
+    DeleteIfEmpty,
     PrintHint,
 }
 
@@ -39,9 +40,8 @@ internal sealed class UninstallEnvironment
     public required string LogDir { get; init; }
     /// <summary>Linux: the "launch at login" entry in the autostart folder; empty elsewhere.</summary>
     public string AutostartFile { get; init; } = "";
-    /// <summary>Folders that Bevel fills outside its own: downloaded updates, and the libraries that the single-file
-    /// program unpacks. On Windows the
-    /// installer owns the first and the second is in the temp folder.</summary>
+    /// <summary>What Bevel leaves outside its own folders: downloaded updates, the updater's log, the libraries that
+    /// the single-file programs unpack and, on a Mac, the preferences file that the system keeps for each app.</summary>
     public IReadOnlyList<string> CacheDirs { get; init; } = [];
     /// <summary>The running .app bundle (for <c>lsregister -u</c>); empty when run via dotnet.</summary>
     public required string AppBundlePath { get; init; }
@@ -69,18 +69,26 @@ internal sealed class UninstallEnvironment
             LogDir = Bevel.Core.Diagnostics.CrashLog.TraceDir,
             AppBundlePath = bundle,
             AutostartFile = OperatingSystem.IsLinux() ? Bevel.Core.LogindShellSession.DefaultAutostartFile : "",
-            CacheDirs = OperatingSystem.IsWindows() ? [] : CachesIn(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), OperatingSystem.IsMacOS()),
+            CacheDirs = OperatingSystem.IsWindows() ? UnpackedIn(Path.GetTempPath()) : CachesIn(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), OperatingSystem.IsMacOS()),
             KeepSettings = keepSettings,
         };
     }
 
     /// <summary>The update folder is Velopack's, named after our package id.</summary>
-    internal static string[] CachesIn(string home, bool mac) =>
-    [
-        mac ? Path.Combine(home, "Library", "Caches", "velopack", "BevelDesktop") : "/var/tmp/velopack/BevelDesktop",
-        Path.Combine(home, ".net", mac ? "Bevel" : "Bevel.App"),
-        Path.Combine(home, ".net", "bevelctl"),
-    ];
+    internal static string[] CachesIn(string home, bool mac) => mac
+        ?
+        [
+            Path.Combine(home, "Library", "Caches", "velopack", "BevelDesktop"),
+            Path.Combine(home, "Library", "Logs", "velopack_BevelDesktop.log"),
+            Path.Combine(home, "Library", "Preferences", BundleId + ".plist"),
+            Path.Combine(home, "Library", "Preferences", HelperBundleId + ".plist"),
+            .. UnpackedIn(home, "Bevel"),
+        ]
+        : ["/var/tmp/velopack/BevelDesktop", .. UnpackedIn(home)];
+
+    /// <summary>.NET unpacks into a <c>.net</c> folder: in the temp folder on Windows, in the home folder elsewhere.</summary>
+    internal static string[] UnpackedIn(string folder, string app = "Bevel.App") =>
+        [Path.Combine(folder, ".net", app), Path.Combine(folder, ".net", "bevelctl")];
 }
 
 /// <summary>
@@ -141,7 +149,11 @@ internal static class UninstallPlan
             Delete(Path.Combine(env.LogDir, "bevel-filer-*.log"), "Delete per-filer stderr logs");
         }
         foreach (var cache in env.CacheDirs)
-            Delete(cache, "Delete downloaded updates and unpacked libraries");
+            Delete(cache, "Delete downloaded updates, unpacked libraries and other leftovers");
+        // It can still hold the record of a hidden taskbar that could not be brought back.
+        var parent = windows ? env.RuntimeRoot : env.Os == UninstallOs.Linux ? Path.GetDirectoryName(env.LogDir) : null;
+        if (!string.IsNullOrEmpty(parent))
+            actions.Add(new(UninstallActionKind.DeleteIfEmpty, parent, "Delete Bevel's data folder if nothing is left in it"));
         actions.Add(env.Os switch
         {
             UninstallOs.MacOS => new(UninstallActionKind.PrintHint, "Bevel.app",
