@@ -75,7 +75,7 @@ public static class ContextMenuBuilder
         defaultItem.IsEnabled = actions.Open is not null;
         menu.Items.Add(defaultItem);
 
-        // bevel-j905: trash items get "Restore…" right after the default verb.
+        // bevel-j905: trash items get "Restore" right after the default verb.
         if (node.Path.Scheme == "trash" && actions.Restore is not null)
             menu.Items.Add(MakeItem("_Restore…", actions.Restore));
 
@@ -197,7 +197,7 @@ public static class ContextMenuBuilder
         // bevel-j905: inside the Trash the background menu leads with Empty Trash.
         if (actions.InTrash?.Invoke() == true && actions.EmptyTrash is not null)
         {
-            menu.Items.Add(MakeItem("_Empty Trash…", actions.EmptyTrash));
+            menu.Items.Add(MakeItem($"_Empty {Bevel.Core.Vfs.TrashProvider.DisplayName}…", actions.EmptyTrash));
             menu.Items.Add(new Separator());
         }
 

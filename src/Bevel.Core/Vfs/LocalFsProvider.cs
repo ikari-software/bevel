@@ -11,8 +11,15 @@ public sealed partial class LocalFsProvider : IVfsProvider
 {
     private readonly string _trashDirectory;
 
-    public LocalFsProvider(string? trashDirectory = null)
-        => _trashDirectory = trashDirectory ?? TrashProvider.DefaultTrashDirectory();   // overridable for tests/other roots
+    private readonly Bevel.Pal.Abstractions.ITrashStore? _trashStore;
+
+    /// <param name="trashStore">The system's own trash. Without one, deleted items go to
+    /// <paramref name="trashDirectory"/>.</param>
+    public LocalFsProvider(string? trashDirectory = null, Bevel.Pal.Abstractions.ITrashStore? trashStore = null)
+    {
+        _trashDirectory = trashDirectory ?? TrashProvider.DefaultTrashDirectory();   // overridable for tests/other roots
+        _trashStore = trashStore;
+    }
 
     public string Scheme => "file";
 
@@ -136,7 +143,7 @@ public sealed partial class LocalFsProvider : IVfsProvider
     public ValueTask<IVfsMutator?> GetMutatorAsync(VfsPath folder, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return ValueTask.FromResult<IVfsMutator?>(new LocalFsMutator(GetFullPath(folder), _trashDirectory));
+        return ValueTask.FromResult<IVfsMutator?>(new LocalFsMutator(GetFullPath(folder), _trashDirectory, _trashStore));
     }
 
     public IDirectoryWatcher? CreateWatcher(VfsPath folder)
@@ -328,10 +335,13 @@ file sealed class LocalFsMutator : IVfsMutator
     private readonly string _directoryPath;
     private readonly string _trashDirectory;
 
-    public LocalFsMutator(string directoryPath, string trashDirectory)
+    private readonly Bevel.Pal.Abstractions.ITrashStore? _trashStore;
+
+    public LocalFsMutator(string directoryPath, string trashDirectory, Bevel.Pal.Abstractions.ITrashStore? trashStore)
     {
         _directoryPath = directoryPath;
         _trashDirectory = trashDirectory;
+        _trashStore = trashStore;
     }
 
     public ValueTask<VfsPath> CreateFolderAsync(VfsPath parent, string name, CancellationToken ct)
@@ -362,9 +372,12 @@ file sealed class LocalFsMutator : IVfsMutator
         return ValueTask.FromResult(VfsPath.Combine(destinationParent, path.FileName));
     }
 
-    public ValueTask<VfsPath?> DeleteAsync(VfsPath path, bool toTrash, CancellationToken ct)
+    public async ValueTask<VfsPath?> DeleteAsync(VfsPath path, bool toTrash, CancellationToken ct)
     {
         var fullPath = Path.Combine(_directoryPath, path.FileName);
+
+        if (toTrash && _trashStore is not null)
+            return TrashProvider.PathOf(await _trashStore.AddAsync(fullPath, ct).ConfigureAwait(false));
 
         if (toTrash)
         {
@@ -375,15 +388,11 @@ file sealed class LocalFsMutator : IVfsMutator
 
             LocalTrash.MoveToTrash(fullPath, trashPath);
 
-            return ValueTask.FromResult<VfsPath?>(new VfsPath("file", trashPath));
+            return new VfsPath("file", trashPath);
         }
 
-        if (System.IO.Directory.Exists(fullPath))
-            System.IO.Directory.Delete(fullPath, recursive: true);
-        else
-            System.IO.File.Delete(fullPath);
-
-        return ValueTask.FromResult<VfsPath?>(null);
+        Bevel.Pal.Abstractions.PermanentDelete.Run(fullPath);
+        return null;
     }
 
     /// <summary>Returns a path in the trash for <paramref name="name"/> that does not collide.</summary>

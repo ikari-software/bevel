@@ -117,6 +117,8 @@ public static class CompositionRoot
         {
             PalKind.MacOS => services.AddMacOSPal(role),
             PalKind.Windows => services.AddWindowsPal(role),
+            // There is no Linux PAL yet, but the desktop's trash is plain files and works without one.
+            _ when OperatingSystem.IsLinux() => services.AddFakePal().AddSingleton<ITrashStore, Bevel.Core.Vfs.XdgTrashStore>(),
             _ => services.AddFakePal(),
         };
     }
@@ -270,6 +272,7 @@ public static class CompositionRoot
         services.AddSingleton<IDesktopEnvironment>(sp => sp.GetRequiredService<Pal.Windows.WindowsDesktopEnvironment>());
         services.AddSingleton<IShellSession, Pal.Windows.WindowsShellSession>();
         services.AddSingleton<IFileOperations, Pal.Windows.WindowsFileOperations>();
+        services.AddSingleton<ITrashStore, Pal.Windows.WindowsRecycleBin>();
 
         // Shared memory-mapped BGRA icon pool (bevel-gww.6), identical to macOS: single-writer = the
         // TASKBAR, which owns the pool; other UI roles are readers (miss -> private render), and the

@@ -179,6 +179,11 @@ public sealed class FileManagerController : IDisposable
         return await DeleteAsync(await TrashItemsAsync(ct), toTrash: false, ct);
     }
 
+    /// <summary>Sorts deleted items by the folder they came from. Items nobody kept a record of are
+    /// under null, and the user has to choose where they go.</summary>
+    public Task<ILookup<VfsPath?, VfsPath>> OriginalFoldersAsync(IReadOnlyList<VfsPath> paths) => Task.Run(() =>
+        paths.ToLookup(p => _vfs.GetProvider(p) is TrashProvider trash ? trash.OriginalOf(p)?.Parent : null));
+
     /// <summary>Everything in the Trash, hidden entries included. Listed off the caller's thread.</summary>
     public Task<IReadOnlyList<VfsPath>> TrashItemsAsync(CancellationToken ct = default) => Task.Run(async () =>
     {

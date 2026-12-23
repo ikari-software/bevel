@@ -389,6 +389,7 @@ public partial class FileManagerWindow : BevelWindow
         MenuBar.Delete.Click += (_, _) => _ = DeleteSelectionAsync(toTrash: true);
         MenuBar.Rename.Click += (_, _) => ItemView.BeginRenameSelected();
         MenuBar.EmptyTrash.Click += (_, _) => _ = EmptyTrashAsync();   // bevel-j905
+        MenuBar.EmptyTrash.Header = OperatingSystem.IsWindows() ? "Empty Recycle _Bin…" : "Empty _Trash…";
         MenuBar.Properties.Click += (_, _) => ShowProperties();
         MenuBar.CloseWindow.Click += (_, _) => Close();
 
@@ -1340,28 +1341,33 @@ public partial class FileManagerWindow : BevelWindow
         var count = (await _controller.TrashItemsAsync()).Count;
         if (count == 0)
         {
-            StatusBar.ShowMessage("The Trash is already empty.");
+            StatusBar.ShowMessage($"The {TrashProvider.DisplayName} is already empty.");
             return;
         }
-        var ok = await new Bevel.UI.ConfirmDialog("Empty Trash",
-            $"Permanently delete all {count} item(s) in the Trash?\n\nThis cannot be undone.",
-            confirmLabel: "Empty Trash", destructive: true).ConfirmAsync(this);
+        var empty = $"Empty {TrashProvider.DisplayName}";
+        var ok = await new Bevel.UI.ConfirmDialog(empty,
+            $"Permanently delete all {count} item(s) in the {TrashProvider.DisplayName}?\n\nThis cannot be undone.",
+            confirmLabel: empty, destructive: true).ConfirmAsync(this);
         if (!ok) return;
         await RunOpAsync(() => _controller.EmptyTrashAsync());
     }
 
-    /// <summary>bevel-j905: Restore… — pick a destination folder, then move the selection out of the
-    /// Trash (a same-volume restore is a native rename via TrashProvider.CanFastMoveWithin).</summary>
+    /// <summary>bevel-j905: Restore — put the selection back where it was deleted from. Where nobody
+    /// recorded that (macOS), pick a destination folder. A same-volume restore is a native rename via
+    /// TrashProvider.CanFastMoveWithin.</summary>
     private async System.Threading.Tasks.Task RestoreSelectionAsync()
     {
         if (_controller is null || _vfsRoot is null) return;
         SyncSelection();
         if (_controller.Selection.Count == 0) return;
 
-        var dialog = new FolderPickerDialog(_vfsRoot, _controller.CurrentDirectory, "Restore Items");
-        if (await dialog.PickAsync(this) is not { } destination) return;
-
-        await RunOpAsync(() => _controller.MoveAsync(_controller.Selection, destination));
+        foreach (var from in await _controller.OriginalFoldersAsync(_controller.Selection))
+        {
+            var destination = from.Key
+                ?? await new FolderPickerDialog(_vfsRoot, _controller.CurrentDirectory, "Restore Items").PickAsync(this);
+            if (destination is { } folder)
+                await RunOpAsync(() => _controller.MoveAsync(from.ToArray(), folder));
+        }
     }
 
     async System.Threading.Tasks.Task MoveOrCopyToFolderAsync(bool isCopy)
@@ -1543,7 +1549,7 @@ public partial class FileManagerWindow : BevelWindow
     {
         CopyRequest c => (DescribeSources(c.Sources), c.Destination.FileName),
         MoveRequest m => (DescribeSources(m.Sources), m.Destination.FileName),
-        DeleteRequest d => (DescribeSources(d.Paths), d.ToTrash ? "Trash" : "(permanently removed)"),
+        DeleteRequest d => (DescribeSources(d.Paths), d.ToTrash ? TrashProvider.DisplayName : "(permanently removed)"),
         _ => ("", ""),
     };
 

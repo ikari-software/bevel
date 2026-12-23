@@ -70,7 +70,7 @@ public partial class FolderTreeView : UserControl
         desktop.Items.Add(network);
 
         var trashPath = VfsPath.Root("trash");
-        var trash = MakeNode("Trash", trashPath);
+        var trash = MakeNode(TrashProvider.DisplayName, trashPath);
         _nodes[trashPath] = trash;
         desktop.Items.Add(trash);
 

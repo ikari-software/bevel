@@ -220,6 +220,7 @@ public sealed class FileOperationService : IDisposable
 
                 if (isMove) await MoveFileAsync(job, ct);
                 else await CopyFileAsync(job, ct);
+                if (isMove && _vfs.GetProvider(job.Source) is TrashProvider trash) trash.Forget(job.Source);
 
                 job.Status = FileOpJobStatus.Completed;
                 lock (sync)
@@ -254,7 +255,8 @@ public sealed class FileOperationService : IDisposable
         results.AddRange(scan.Jobs.Where(j => !reached.Contains(j.Source))
             .Select(j => Outcome(j, FileItemResultStatus.Cancelled)));
 
-        if (completed.Count > 0)
+        // Nothing can be put back INTO the trash, so a restore isn't offered for undo.
+        if (completed.Count > 0 && !(isMove && completed.All(j => j.Source.Scheme == "trash")))
         {
             _undoStack.Push(isMove
                 ? new MoveUndoEntry

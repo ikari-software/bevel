@@ -50,7 +50,7 @@ public partial class ProgressDialog : Window
         {
             CopyRequest => "Copying...",
             MoveRequest => "Moving...",
-            DeleteRequest d when d.ToTrash => "Moving to Trash...",
+            DeleteRequest d when d.ToTrash => $"Moving to {Bevel.Core.Vfs.TrashProvider.DisplayName}...",
             DeleteRequest => "Deleting...",
             RenameRequest => "Renaming...",
             _ => "Processing...",

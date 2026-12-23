@@ -173,7 +173,7 @@ public sealed class WindowsFileOperations : IFileOperations
     }
 
     [SupportedOSPlatform("windows")]
-    private static IFileOperation CreateFileOperation()
+    internal static IFileOperation CreateFileOperation()
     {
         Guid clsid = CLSID_FileOperation;
         Guid iid = IID_IFileOperation;
@@ -184,7 +184,7 @@ public sealed class WindowsFileOperations : IFileOperations
     }
 
     [SupportedOSPlatform("windows")]
-    private static IShellItem ShellItem(string path)
+    internal static IShellItem ShellItem(string path)
     {
         Guid iid = IID_IShellItem;
         int hr = SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out IShellItem item);
@@ -192,7 +192,7 @@ public sealed class WindowsFileOperations : IFileOperations
         return item;
     }
 
-    private static void SafeRelease(object? comObj)
+    internal static void SafeRelease(object? comObj)
     {
         if (comObj is not null && Marshal.IsComObject(comObj))
         {

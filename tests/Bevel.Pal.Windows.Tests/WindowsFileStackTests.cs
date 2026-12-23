@@ -128,7 +128,14 @@ public class WindowsFileStackTests
             // this volume — the documented network/removable downgrade), it is gone from its path.
             Assert.False(File.Exists(victim), "the file should be gone from its original path after a Trash delete");
         }
-        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        finally
+        {
+            // Don't fill the developer's own Recycle Bin, one file per run.
+            var bin = new WindowsRecycleBin();
+            foreach (var item in bin.List().Where(i => string.Equals(i.OriginalPath, victim, StringComparison.OrdinalIgnoreCase)))
+                bin.Delete(item);
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
     }
 
     [Fact]

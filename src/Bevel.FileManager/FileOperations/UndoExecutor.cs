@@ -222,6 +222,22 @@ internal sealed class UndoExecutor
                     throw new IOException(
                         $"'{original.FileName}' already exists at its original location; not overwriting on undo.");
 
+                // Out of the system's trash, through its own provider: that also clears its record.
+                if (trashPath.Scheme == "trash")
+                {
+                    var trash = _vfs.GetProvider(trashPath);
+                    await trash.ResolveAsync(trashPath, ct);   // says so when it has been emptied since
+                    var mutator = await trash.GetMutatorAsync(trashPath.Parent, ct)
+                        ?? throw new InvalidOperationException($"Cannot restore '{original.FileName}'.");
+                    await Task.Run(() => mutator.MoveAsync(trashPath, original.Parent, ct).AsTask(), ct);
+                    results.Add(new FileItemResult
+                    {
+                        Source = trashPath, Destination = original,
+                        Status = FileItemResultStatus.Success,
+                    });
+                    continue;
+                }
+
                 // A trashed folder is one item with its whole tree inside, so it goes back in one move.
                 // The per-file move below would only recreate the folder and leave the contents behind.
                 if (_vfs.GetProvider(trashPath).ResolveEffectivePath(trashPath) is { } trashed
