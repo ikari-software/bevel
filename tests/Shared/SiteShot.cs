@@ -32,13 +32,16 @@ public static class SiteShot
 
     /// <summary>
     /// Renders <paramref name="window"/> at <paramref name="scale"/> (default <see cref="Scale"/>) and
-    /// writes a PNG. Returns the logical size.
+    /// writes a PNG. Returns the logical size. The pointer keeps its place in device pixels when the scale changes,
+    /// so a test that hovers something passes that point as <paramref name="pointer"/>.
     /// </summary>
-    public static PixelSize Save(Window window, string path, double scale = Scale)
+    public static PixelSize Save(Window window, string path, double scale = Scale, Point? pointer = null)
     {
         var logical = WaitForStableFrame(window, path).PixelSize;
 
+        if (pointer is not null) window.MouseMove(new Point(-1, -1));   // scaling moves it over another row for a moment
         SetScale(window, scale);
+        if (pointer is { } at) window.MouseMove(at);
         try
         {
             WithTransparency(WaitForStableFrame(window, path, new PixelSize((int)(logical.Width * scale), (int)(logical.Height * scale)))).Save(path);
