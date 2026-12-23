@@ -126,7 +126,7 @@ public sealed class FeatureInteractionTests : IDisposable
         Dispatcher.UIThread.RunJobs();
 
         Assert.True(bar.IsVisible);
-        Assert.Same(pane, bar.Content);
+        Assert.Same(pane, bar.Pane);
         Assert.Equal("Search", bar.Title);
     }
 

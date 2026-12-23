@@ -239,7 +239,7 @@ public partial class FileManagerWindow : BevelWindow
         if (kind != FilerBarKind.None)
         {
             FilerPane.Title = kind.ToString();
-            FilerPane.Content = kind switch
+            FilerPane.Pane = kind switch
             {
                 FilerBarKind.Folders => FolderTree,
                 FilerBarKind.Search => SearchPane,
