@@ -47,9 +47,12 @@ public sealed class UninstallPlanTests : IDisposable
         var plan = UninstallPlan.Build(new UninstallEnvironment
         {
             Os = UninstallOs.Linux, AutostartFile = entry, AppBundlePath = "",
-            ConfigDir = _root, DockMarkerFile = Path.Combine(_root, ".bevel", "dock-claimed.json"), RuntimeRoot = _root, LogDir = _root,
+            ConfigDir = _root, DockMarkerFile = Path.Combine(_root, ".bevel", "dock-claimed.json"), RuntimeRoot = _root, LogDir = Path.Combine(_root, "logs"),
+            CacheDirs = UninstallEnvironment.CachesIn(_root, mac: false),
         });
         Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == entry);
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == Path.Combine(_root, "logs"));
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == "/var/tmp/velopack/BevelDesktop");
         Assert.DoesNotContain(UninstallPlan.Build(Env()), a => a.Target.EndsWith("bevel.desktop", StringComparison.Ordinal));
     }
 

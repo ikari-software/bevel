@@ -74,7 +74,7 @@ as in step 1.
 
 1. Run Bevel with `--uninstall`: the AppImage, or `Bevel.App` in the folder of the
    tar.gz. This quits Bevel, stops it from starting at login, and removes your
-   settings and logs. It takes the same [options](#options) as on macOS.
+   settings, logs and downloaded updates. It takes the same [options](#options) as on macOS.
 2. Delete the AppImage, or the folder of the tar.gz.
 
 ---

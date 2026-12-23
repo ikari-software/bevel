@@ -39,6 +39,10 @@ internal sealed class UninstallEnvironment
     public required string LogDir { get; init; }
     /// <summary>Linux: the "launch at login" entry in the autostart folder; empty elsewhere.</summary>
     public string AutostartFile { get; init; } = "";
+    /// <summary>Folders that Bevel fills outside its own: downloaded updates, and the libraries that the single-file
+    /// program unpacks. On Windows the
+    /// installer owns the first and the second is in the temp folder.</summary>
+    public IReadOnlyList<string> CacheDirs { get; init; } = [];
     /// <summary>The running .app bundle (for <c>lsregister -u</c>); empty when run via dotnet.</summary>
     public required string AppBundlePath { get; init; }
     public bool KeepSettings { get; init; }
@@ -65,9 +69,18 @@ internal sealed class UninstallEnvironment
             LogDir = Bevel.Core.Diagnostics.CrashLog.TraceDir,
             AppBundlePath = bundle,
             AutostartFile = OperatingSystem.IsLinux() ? Bevel.Core.LogindShellSession.DefaultAutostartFile : "",
+            CacheDirs = OperatingSystem.IsWindows() ? [] : CachesIn(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), OperatingSystem.IsMacOS()),
             KeepSettings = keepSettings,
         };
     }
+
+    /// <summary>The update folder is Velopack's, named after our package id.</summary>
+    internal static string[] CachesIn(string home, bool mac) =>
+    [
+        mac ? Path.Combine(home, "Library", "Caches", "velopack", "BevelDesktop") : "/var/tmp/velopack/BevelDesktop",
+        Path.Combine(home, ".net", mac ? "Bevel" : "Bevel.App"),
+        Path.Combine(home, ".net", "bevelctl"),
+    ];
 }
 
 /// <summary>
@@ -120,8 +133,15 @@ internal static class UninstallPlan
                 Delete(Path.Combine(env.RuntimeRoot, d), $"Delete the {d} runtime dir (sockets, token, heartbeats, icon pool)");
         if (windows)
             Delete(Path.Combine(env.RuntimeRoot, "logs"), "Delete the logs folder");
-        Delete(Path.Combine(env.LogDir, "bevel-restart.log"), "Delete the restart diag log");
-        Delete(Path.Combine(env.LogDir, "bevel-filer-*.log"), "Delete per-filer stderr logs");
+        if (env.Os == UninstallOs.Linux)
+            Delete(env.LogDir, "Delete the logs folder");
+        else
+        {
+            Delete(Path.Combine(env.LogDir, "bevel-restart.log"), "Delete the restart diag log");
+            Delete(Path.Combine(env.LogDir, "bevel-filer-*.log"), "Delete per-filer stderr logs");
+        }
+        foreach (var cache in env.CacheDirs)
+            Delete(cache, "Delete downloaded updates and unpacked libraries");
         actions.Add(env.Os switch
         {
             UninstallOs.MacOS => new(UninstallActionKind.PrintHint, "Bevel.app",

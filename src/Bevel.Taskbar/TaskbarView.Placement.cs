@@ -42,7 +42,7 @@ public partial class TaskbarView
         TrayDivider.IsVisible = !side;
         TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;
         TrayArea.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-        TrayArea.Margin = side ? new Thickness(0, 3) : new Thickness(0, 1, 2, 1);
+        TrayArea.Margin = side ? new Thickness(0, 3) : new Thickness(7, 1, 2, 1);   // 7 clears the divider
         ShowDesktopButton.Width = side ? 60 : 10;
         ShowDesktopButton.Height = side ? Metrics.ButtonHeight : double.NaN;
         ShowDesktopSideLabel.IsVisible = side;

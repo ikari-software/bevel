@@ -172,7 +172,7 @@ public sealed class LifecycleTests : IDisposable
             || a.Description.Contains("SIGTERM", StringComparison.Ordinal));
         Assert.Equal(os == UninstallOs.Windows, plan.Any(a => a.Kind == UninstallActionKind.RestoreDock));
         Assert.Equal(os == UninstallOs.Windows, plan.Any(a => a.Kind == UninstallActionKind.DisableLoginItem));
-        Assert.Contains(plan, a => a.Target == Path.Combine(env.LogDir, "bevel-restart.log"));
+        Assert.Contains(plan, a => a.Target == (os == UninstallOs.Linux ? env.LogDir : Path.Combine(env.LogDir, "bevel-restart.log")));
         Assert.Equal(os == UninstallOs.Windows, plan[^1].Description.Contains("Settings > Apps", StringComparison.Ordinal));
         // On Windows the marker sits in the runtime root, which is not Bevel's to delete whole.
         Assert.Equal(os == UninstallOs.Linux, plan.Any(a => a.Target == env.RuntimeRoot));
