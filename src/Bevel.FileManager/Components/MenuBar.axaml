@@ -29,8 +29,8 @@
         </MenuItem>
 
         <!-- Edit -->
-        <MenuItem Header="_Edit">
-            <MenuItem Header="Undo _Delete" x:Name="UndoDeleteItem" InputGesture="Ctrl+Z" />
+        <MenuItem Header="_Edit" x:Name="EditMenu">
+            <MenuItem Header="_Undo" x:Name="UndoItem" InputGesture="Ctrl+Z" />
             <Separator />
             <MenuItem Header="Cu_t" x:Name="CutItem" InputGesture="Ctrl+X" />
             <MenuItem Header="_Copy" x:Name="CopyItem" InputGesture="Ctrl+C" />

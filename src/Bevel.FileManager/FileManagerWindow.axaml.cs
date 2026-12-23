@@ -101,6 +101,7 @@ public partial class FileManagerWindow : BevelWindow
         Toolbar.Cut.Click += (_, _) => CutSelection();
         Toolbar.Copy.Click += (_, _) => CopySelection();
         Toolbar.Paste.Click += (_, _) => _ = PasteAsync();
+        Toolbar.Undo.Click += (_, _) => _ = UndoFromUiAsync();
         Toolbar.Delete.Click += (_, _) => _ = DeleteSelectionAsync(toTrash: true);
         Toolbar.Properties.Click += (_, _) => ShowProperties();
         ItemView.DropRequested += OnDropRequested;
@@ -403,6 +404,12 @@ public partial class FileManagerWindow : BevelWindow
 
         // Edit
         MenuBar.Undo.Click += async (_, _) => await UndoFromUiAsync();
+        MenuBar.Edit.SubmenuOpened += (_, _) =>
+        {
+            var kind = _controller?.UndoKind;
+            MenuBar.Undo.Header = kind is { } k ? $"_Undo {k}" : "_Undo";
+            MenuBar.Undo.IsEnabled = kind is not null;
+        };
         MenuBar.Cut.Click += (_, _) => CutSelection();
         MenuBar.Copy.Click += (_, _) => CopySelection();
         MenuBar.Paste.Click += (_, _) => _ = PasteAsync();
@@ -508,16 +515,14 @@ public partial class FileManagerWindow : BevelWindow
     /// Opens a new tab (Ctrl+T / the tab strip's "+" button) at the active tab's current
     /// directory, with its OWN <see cref="FileManagerController"/> — independent navigation
     /// history, selection, clipboard, and undo stack — mirroring FileManagerWindowFactory's
-    /// per-window construction. Uses <see cref="Bevel.FileManager.FileOperations.DefaultConflictHandler"/>
-    /// directly (the same concrete handler the app's DI container registers today) since the
-    /// window has no other seam to obtain one.
+    /// per-window construction, including the "Confirm File Replace" prompt over this window.
     /// </summary>
     public void NewTab()
     {
         if (_vfsRoot is null) return;
         var startDir = _activeTab?.Controller.CurrentDirectory ?? VfsPath.Home;
 
-        var fileOps = new FileOperationService(_vfsRoot, new DefaultConflictHandler());
+        var fileOps = new FileOperationService(_vfsRoot, new PromptingConflictHandler(AskToReplaceAsync));
         var controller = new FileManagerController(_vfsRoot, fileOps);
         controller.NavigateTo(startDir); // seeds this tab's history; no handlers attached yet, so this is silent
 
@@ -1259,9 +1264,38 @@ public partial class FileManagerWindow : BevelWindow
     {
         if (_controller is null) return;
         SyncSelection();
-        if (_controller.Selection.Count == 0) return;
-        await RunOpAsync(() => _controller.DeleteAsync(_controller.Selection, toTrash));
+        var paths = _controller.Selection;
+        if (paths.Count == 0) return;
+        // Deleting inside the Trash is permanent whichever key was used.
+        if (!toTrash || CurrentPath.Scheme == "trash")
+        {
+            var what = paths.Count == 1 ? $"'{paths[0].FileName}'" : $"these {paths.Count} items";
+            if (!await new Bevel.UI.ConfirmDialog("Confirm Delete",
+                    $"Are you sure you want to permanently delete {what}?\n\nThis cannot be undone.",
+                    confirmLabel: "Delete", destructive: true).ConfirmAsync(this))
+                return;
+        }
+        await RunOpAsync(() => _controller.DeleteAsync(paths, toTrash));
     }
+
+    /// <summary>Completes when no replace prompt is open. The progress dialog waits for it, because it
+    /// would otherwise open on top of the question.</summary>
+    private System.Threading.Tasks.Task _replacePrompt = System.Threading.Tasks.Task.CompletedTask;
+
+    /// <summary>Shows "Confirm File Replace" over this window. Called by the engine from pool threads.</summary>
+    public System.Threading.Tasks.Task<ConflictResolution> AskToReplaceAsync(FileConflict conflict, CancellationToken ct)
+        => Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            if (_closed || !IsVisible) return ConflictResolution.Cancel;
+            var dialog = new Components.ReplaceDialog(conflict);
+            using var _ = ct.Register(() => Dispatcher.UIThread.Post(dialog.Close));
+            var owner = OwnedWindows.OfType<ProgressDialog>().FirstOrDefault(d => d.IsVisible) ?? (Window)this;
+            var closed = dialog.ShowDialog(owner);
+            _replacePrompt = closed;
+            await closed;
+            ct.ThrowIfCancellationRequested();
+            return dialog.Choice;
+        });
 
     async System.Threading.Tasks.Task PasteAsync()
     {
@@ -1303,10 +1337,7 @@ public partial class FileManagerWindow : BevelWindow
     private async System.Threading.Tasks.Task EmptyTrashAsync()
     {
         if (_controller is null || _vfsRoot is null) return;
-        var count = 0;
-        await foreach (var _ in _vfsRoot.EnumerateAsync(VfsPath.Root("trash"),
-            new EnumerateOptions { IncludeHidden = true }, System.Threading.CancellationToken.None))
-            count++;
+        var count = (await _controller.TrashItemsAsync()).Count;
         if (count == 0)
         {
             StatusBar.ShowMessage("The Trash is already empty.");
@@ -1497,6 +1528,8 @@ public partial class FileManagerWindow : BevelWindow
         if (await System.Threading.Tasks.Task.WhenAny(
                 op.Completion, System.Threading.Tasks.Task.Delay(ProgressDialogDelayMs)) == op.Completion)
             return await op.Completion; // finished fast — no dialog
+        while (!_replacePrompt.IsCompleted) await _replacePrompt;
+        if (op.Completion.IsCompleted) return await op.Completion;
 
         var (from, to) = DescribeOp(request);
         if (!IsVisible) return await op.Completion;
@@ -1648,7 +1681,7 @@ public partial class FileManagerWindow : BevelWindow
                 e.Handled = true;
                 break;
 
-            case Key.N when ctrl && shift:
+            case Key.N when ctrl && shift && !alt:
                 _ = NewFolderAsync();
                 e.Handled = true;
                 break;
@@ -1668,7 +1701,8 @@ public partial class FileManagerWindow : BevelWindow
                 e.Handled = true;
                 break;
 
-            case Key.Z when ctrl && !shift:
+            // AltGr arrives as Ctrl+Alt, so without the !alt a Polish "ż" would undo something.
+            case Key.Z when ctrl && !shift && !alt:
                 _ = UndoFromUiAsync();
                 e.Handled = true;
                 break;

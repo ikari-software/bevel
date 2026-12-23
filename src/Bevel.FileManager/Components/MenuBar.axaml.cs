@@ -20,7 +20,8 @@ public partial class MenuBar : UserControl
     public MenuItem CloseWindow => CloseWindowItem;
 
     // Edit menu
-    public MenuItem Undo => UndoDeleteItem;
+    public MenuItem Edit => EditMenu;
+    public MenuItem Undo => UndoItem;
     public MenuItem Cut => CutItem;
     public MenuItem Copy => CopyItem;
     public MenuItem Paste => PasteItem;

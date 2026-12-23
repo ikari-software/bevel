@@ -56,6 +56,9 @@ public sealed class FileManagerController : IDisposable
     public bool HasClipboard => _clipboard is { Paths.Count: > 0 };
     public bool CanUndo => _fileOps.Undo.CanUndo;
 
+    /// <summary>What the next undo reverses, for its menu label; null when there is nothing to undo.</summary>
+    public FileOpKind? UndoKind => _fileOps.Undo.Peek()?.OriginalKind;
+
     /// <summary>Live progress of the running operation — the view subscribes for its progress dialog.</summary>
     public IObservable<FileOpProgress> Progress => _fileOps.Progress;
 
@@ -173,12 +176,18 @@ public sealed class FileManagerController : IDisposable
     /// because the items are already in the Trash. Returns the op result; reachable by an agent too.</summary>
     public async Task<FileOpResult> EmptyTrashAsync(CancellationToken ct = default)
     {
+        return await DeleteAsync(await TrashItemsAsync(ct), toTrash: false, ct);
+    }
+
+    /// <summary>Everything in the Trash, hidden entries included. Listed off the caller's thread.</summary>
+    public Task<IReadOnlyList<VfsPath>> TrashItemsAsync(CancellationToken ct = default) => Task.Run(async () =>
+    {
         var paths = new List<VfsPath>();
         await foreach (var node in _vfs.EnumerateAsync(VfsPath.Root("trash"),
             new EnumerateOptions { IncludeHidden = true }, ct))
             paths.Add(node.Path);
-        return await DeleteAsync(paths, toTrash: false, ct);
-    }
+        return (IReadOnlyList<VfsPath>)paths;
+    }, ct);
 
     public Task<FileOpResult> RenameAsync(VfsPath path, string newName, CancellationToken ct = default)
         => RunAsync(new RenameRequest { Timestamp = DateTimeOffset.UtcNow, Path = path, NewName = newName }, ct);

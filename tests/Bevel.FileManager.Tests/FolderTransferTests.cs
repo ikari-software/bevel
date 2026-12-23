@@ -160,6 +160,81 @@ public sealed class FolderTransferTests : IDisposable
     }
 
     [Fact]
+    public async Task Copying_into_the_same_folder_makes_a_named_copy()
+    {
+        Write("1", "A", "a.txt");
+        await Copy(P(), P("A"));
+        await Copy(P(), P("A"));
+        await Copy(P("A"), P("A", "a.txt"));
+
+        Assert.Equal("1", File.ReadAllText(Abs("Copy of A", "a.txt")));
+        Assert.Equal("1", File.ReadAllText(Abs("Copy (2) of A", "a.txt")));
+        Assert.Equal("1", File.ReadAllText(Abs("A", "Copy of a.txt")));
+    }
+
+    [Fact]
+    public async Task No_to_all_keeps_every_existing_file()
+    {
+        foreach (var n in new[] { "1.txt", "2.txt" }) { Write("new", "A", n); Write("old", "dst", "A", n); }
+        Write("new", "A", "3.txt");
+        using var svc = new FileOperationService(_vfs, new StubConflictHandler(ConflictResolution.NoToAll));
+
+        await svc.ExecuteAsync(new CopyRequest { Sources = [P("A")], Destination = P("dst"), Timestamp = DateTimeOffset.UtcNow });
+
+        Assert.Equal("old", File.ReadAllText(Abs("dst", "A", "1.txt")));
+        Assert.Equal("old", File.ReadAllText(Abs("dst", "A", "2.txt")));
+        Assert.Equal("new", File.ReadAllText(Abs("dst", "A", "3.txt")));
+    }
+
+    [Fact]
+    public async Task A_copy_keeps_the_date_and_the_downloaded_mark()
+    {
+        Write("x", "a.txt");
+        var date = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        if (OperatingSystem.IsWindows()) File.WriteAllText(Abs("a.txt") + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3");
+        File.SetLastWriteTimeUtc(Abs("a.txt"), date);
+        Directory.CreateDirectory(Abs("dst"));
+
+        await Copy(P("dst"), P("a.txt"));
+
+        Assert.Equal(date, File.GetLastWriteTimeUtc(Abs("dst", "a.txt")));
+        if (OperatingSystem.IsWindows())
+            Assert.Contains("ZoneId=3", File.ReadAllText(Abs("dst", "a.txt") + ":Zone.Identifier"));
+    }
+
+    [Fact]
+    public async Task A_copy_that_fails_leaves_the_old_file_and_no_debris()
+    {
+        if (!OperatingSystem.IsWindows()) return;   // relies on Windows file locking
+        Write("new", "A", "a.txt");
+        Write("old", "dst", "A", "a.txt");
+        using var svc = new FileOperationService(_vfs, new StubConflictHandler(ConflictResolution.Yes));
+        using (new FileStream(Abs("dst", "A", "a.txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = await svc.ExecuteAsync(new CopyRequest { Sources = [P("A")], Destination = P("dst"), Timestamp = DateTimeOffset.UtcNow });
+            Assert.Contains("a.txt", result.ErrorMessage);
+        }
+        Assert.Equal("old", File.ReadAllText(Abs("dst", "A", "a.txt")));
+        Assert.Single(Directory.GetFiles(Abs("dst", "A")));
+    }
+
+    [Fact]
+    public async Task Cancelling_midway_through_a_large_file_leaves_nothing_behind()
+    {
+        if (!OperatingSystem.IsWindows()) return;   // elsewhere the current file finishes first
+        using (var f = File.Create(Abs("big.bin"))) f.SetLength(2L << 30);
+        Directory.CreateDirectory(Abs("dst"));
+
+        var op = _svc.Begin(new CopyRequest { Sources = [P("big.bin")], Destination = P("dst"), Timestamp = DateTimeOffset.UtcNow });
+        Assert.True(SpinWait.SpinUntil(() => Directory.EnumerateFiles(Abs("dst")).Any(), 10_000));
+        op.Cancel();
+        var result = await op.Completion;
+
+        Assert.Equal(FileOpStatus.Cancelled, result.Status);
+        Assert.Empty(Directory.EnumerateFiles(Abs("dst")));
+    }
+
+    [Fact]
     public async Task A_failed_delete_says_which_item_and_why()
     {
         var result = await _svc.ExecuteAsync(new DeleteRequest

@@ -15,6 +15,9 @@ namespace Bevel.FileManager.FileOperations;
 /// </remarks>
 public interface IConflictHandler
 {
+    /// <summary>True when the answers come from the user, so a Cancel needs no explaining afterwards.</summary>
+    bool AsksUser => false;
+
     /// <summary>
     /// Called when a destination file already exists during copy or move. Implementations that
     /// prompt the user must honor <paramref name="ct"/> (return/throw on cancellation) so a

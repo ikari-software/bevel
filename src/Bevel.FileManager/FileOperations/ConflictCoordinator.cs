@@ -12,6 +12,9 @@ internal sealed class ConflictCoordinator
     private readonly VfsRoot _vfs;
     private readonly IConflictHandler _handler;
 
+    /// <inheritdoc cref="IConflictHandler.AsksUser"/>
+    public bool AsksUser => _handler.AsksUser;
+
     public ConflictCoordinator(VfsRoot vfs, IConflictHandler handler)
     {
         _vfs = vfs;

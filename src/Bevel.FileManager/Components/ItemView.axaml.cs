@@ -1245,6 +1245,8 @@ public partial class ItemView : UserControl
 
     void OnKeyDown(object? _, KeyEventArgs e)
     {
+        // Alt combinations belong to the window (Alt+Enter, Alt+arrows), and AltGr letters are text.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt)) return;
         switch (e.Key)
         {
             case Key.F2: BeginRename(); e.Handled = true; break;
