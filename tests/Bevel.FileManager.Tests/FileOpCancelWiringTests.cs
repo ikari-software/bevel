@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.FileOperations;
@@ -81,6 +83,53 @@ public sealed class FileOpCancelWiringTests : IDisposable
         // The closed tab's service is gone: further mutations on its controller throw.
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => controller.CopyAsync(new[] { P("a.txt") }, P("dst")));
+    }
+
+    // ── what the user sees ─────────────────────────────────────────────────
+
+    [AvaloniaFact]
+    public void Cancel_in_the_progress_dialog_stops_the_operation()
+    {
+        var (win, controller, handler) = BuildWindow();
+        win.ProgressDialogDelayMs = 0;
+        win.Show();
+
+        var task = controller.CopyAsync(new[] { P("a.txt") }, P("dst"));
+        WaitUntil(() => handler.Reached.Task.IsCompleted && win.OwnedWindows.OfType<ProgressDialog>().Any());
+        var cancel = win.OwnedWindows.OfType<ProgressDialog>().Single().FindControl<Button>("CancelButton")!;
+        cancel.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        WaitUntil(() => task.IsCompleted && !win.OwnedWindows.Any());
+
+        Assert.Equal(FileOpStatus.Cancelled, task.Result.Status);
+        Assert.Null(task.Result.ErrorMessage);         // the user asked for this; don't report it as a problem
+        Assert.Empty(win.OwnedWindows);
+        win.Close();
+    }
+
+    [AvaloniaFact]
+    public void A_paste_that_could_not_finish_tells_the_user()
+    {
+        var vfs = new VfsRoot();
+        vfs.Register(new LocalFsProvider());
+        var controller = new FileManagerController(vfs, new FileOperationService(vfs, new DefaultConflictHandler()));
+        var win = new FileManagerWindow();
+        win.SetVfsRoot(vfs);
+        win.SetController(controller);
+        win.SetSearchService(new SearchService(vfs));
+        win.ProgressDialogDelayMs = 600_000;
+        controller.NavigateTo(P("dst"));
+        win.Show();
+        controller.SetSelection(new[] { P("a.txt") });
+        controller.CopySelectionToClipboard();
+
+        win.FindControl<Bevel.FileManager.Components.Toolbar>("Toolbar")!.Paste
+            .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        WaitUntil(() => win.OwnedWindows.Any());
+
+        var dialog = Assert.IsType<Bevel.FileManager.Components.MessageDialog>(Assert.Single(win.OwnedWindows));
+        Assert.Equal("Operation Incomplete", dialog.Title);
+        dialog.Close();
+        win.Close();
     }
 
     // ── window close ───────────────────────────────────────────────────────

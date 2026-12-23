@@ -60,10 +60,12 @@ internal sealed class FileOpScanner
         var provider = _vfs.GetProvider(source);
         var node = await provider.ResolveAsync(source, ct);
 
-        if (node.Kind == VfsNodeKind.Folder)
+        // A link to a folder is one item, handled like a file: never walk through it.
+        if (node.Kind == VfsNodeKind.Folder && !FileOpHelpers.IsFolderLink(_vfs, source))
         {
             folderCount++;
             var destChild = VfsPath.Combine(destination, source.FileName);
+            var destExisted = await FileOpHelpers.TryResolveAsync(_vfs, destChild, ct) is not null;
 
             // A Copy/Move must relocate EVERY child, including hidden/system entries;
             // otherwise the source folder can't be emptied and the operation silently
@@ -88,6 +90,7 @@ internal sealed class FileOpScanner
                 Destination = destChild,
                 VolumeKey = _vfs.GetProvider(destination).GetVolumeKey(destination),
                 Size = 0,
+                MergesIntoExistingFolder = destExisted,
             });
         }
         else

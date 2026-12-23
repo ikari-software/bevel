@@ -673,8 +673,13 @@ public partial class FileManagerWindow : BevelWindow
             _treeCts?.Token ?? CancellationToken.None);
     }
 
+    /// <summary>Set once the window has torn itself down. A finishing file operation or a queued watcher
+    /// event can still arrive after that, and would crash the process by using what was disposed.</summary>
+    private bool _closed;
+
     protected override void OnClosed(EventArgs e)
     {
+        _closed = true;
         // Dispose every tab's controller: cancels this window's transfers (they drain as
         // Cancelled) and tears down each per-tab FileOperationService, without touching other
         // windows' operations (bevel-70g). Covers tab 0's factory-created controller too — the
@@ -830,6 +835,7 @@ public partial class FileManagerWindow : BevelWindow
     /// <summary>The controller reached a new directory — render it, retitle, update the address.</summary>
     private async void OnCurrentDirectoryChanged(VfsPath path)
     {
+        if (_closed) return;
         // A directory change supersedes any in-flight search — otherwise its late results would
         // paint the OLD folder's matches over the NEW folder's listing (ce-review: frontend-races).
         _searchActive = false;
@@ -1260,30 +1266,30 @@ public partial class FileManagerWindow : BevelWindow
     async System.Threading.Tasks.Task PasteAsync()
     {
         if (_controller is null) return;
-        try
-        {
-            var result = await _controller.PasteAsync();
-            if (result is { ErrorMessage.Length: > 0 })
-                System.Diagnostics.Debug.WriteLine($"Paste incomplete: {result.ErrorMessage}");
-        }
-        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Paste failed: {ex.Message}"); }
-        finally { _controller.Refresh(); }
+        await RunOpAsync(() => _controller.PasteAsync());
     }
 
     async System.Threading.Tasks.Task NewFolderAsync()
     {
         if (_controller is null) return;
-        try { await _controller.NewFolderAsync(); }
-        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"New folder failed: {ex.Message}"); }
-        finally { _controller.Refresh(); }
+        await RunNewItemAsync(() => _controller.NewFolderAsync());
     }
 
     async System.Threading.Tasks.Task NewFileAsync()
     {
         if (_controller is null) return;
-        try { await _controller.NewFileAsync(); }
-        catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"New file failed: {ex.Message}"); }
-        finally { _controller.Refresh(); }
+        await RunNewItemAsync(() => _controller.NewFileAsync());
+    }
+
+    async System.Threading.Tasks.Task RunNewItemAsync(Func<System.Threading.Tasks.Task<VfsPath?>> create)
+    {
+        try
+        {
+            if (await create() is null)
+                await ShowProblemAsync("Operation Failed", "You can't create new items in this location.");
+        }
+        catch (Exception ex) { await ShowProblemAsync("Operation Failed", ex.Message); }
+        finally { _controller?.Refresh(); }
     }
 
     // File > Move To / Copy To Folder: pick a destination via the Browse-For-Folder dialog,
@@ -1512,20 +1518,23 @@ public partial class FileManagerWindow : BevelWindow
         => paths.Count == 1 ? paths[0].FileName : $"{paths.Count} items";
 
     /// <summary>Run a mutation, surface any partial-failure message, and reload the view.</summary>
-    async System.Threading.Tasks.Task RunOpAsync(Func<System.Threading.Tasks.Task<FileOpResult>> op)
+    async System.Threading.Tasks.Task RunOpAsync(Func<System.Threading.Tasks.Task<FileOpResult?>> op)
     {
         try
         {
-            var result = await op();
-            if (!string.IsNullOrEmpty(result.ErrorMessage))
-                await new Components.MessageDialog("Operation Incomplete", result.ErrorMessage!).ShowDialog(this);
+            if (await op() is { ErrorMessage: { Length: > 0 } message })
+                await ShowProblemAsync("Operation Incomplete", message);
         }
-        catch (Exception ex)
-        {
-            await new Components.MessageDialog("Operation Failed", ex.Message).ShowDialog(this);
-        }
+        catch (OperationCanceledException) { /* the user cancelled; nothing to report */ }
+        catch (Exception ex) { await ShowProblemAsync("Operation Failed", ex.Message); }
         finally { _controller?.Refresh(); }
     }
+
+    /// <summary>Tells the user about a problem. A window that is gone has nobody to tell, and can't own a dialog.</summary>
+    System.Threading.Tasks.Task ShowProblemAsync(string title, string message)
+        => IsVisible
+            ? new Components.MessageDialog(title, message).ShowDialog(this)
+            : System.Threading.Tasks.Task.CompletedTask;
 
     // ── Keyboard shortcuts (FM-070) ────────────────────────────────────
 
@@ -1689,6 +1698,7 @@ public partial class FileManagerWindow : BevelWindow
         // (review #7). The debounce CTS is only touched on the UI thread to stay race-free.
         _uiDispatcher.Post(() =>
         {
+            if (_closed) return;
             _watcherDebounceCts?.Cancel();
             _watcherDebounceCts?.Dispose();
             var cts = new CancellationTokenSource();
@@ -1779,16 +1789,6 @@ public partial class FileManagerWindow : BevelWindow
         if (_controller is null || !_controller.CanUndo)
             return;
 
-        try
-        {
-            var result = await _controller.UndoAsync();
-            if (!string.IsNullOrEmpty(result.ErrorMessage))
-                System.Diagnostics.Debug.WriteLine($"Undo incomplete: {result.ErrorMessage}");
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"Undo failed: {ex.Message}");
-        }
-        finally { _controller?.Refresh(); }
+        await RunOpAsync(() => _controller.UndoAsync());
     }
 }

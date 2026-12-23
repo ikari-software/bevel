@@ -153,8 +153,19 @@ public sealed class FileOperationService : IDisposable
     {
         var isMove = kind == FileOpKind.Move;
         var ct = opCts.Token;
-        var scan = await _scanner.ScanAsync(opId, sources, destination, kind, ct);
         var results = new List<FileItemResult>();
+        // Refuse items already in the destination up front. Merging a folder into itself would end by
+        // removing the "emptied" source, which for an empty folder is the folder itself.
+        bool IsAlreadyThere(VfsPath s)
+            => VfsPath.Combine(destination, s.FileName) is var d && d.IsAtOrUnder(s) && s.IsAtOrUnder(d);
+        foreach (var s in sources.Where(IsAlreadyThere))
+            results.Add(new FileItemResult
+            {
+                Source = s, Destination = s, Status = FileItemResultStatus.Failed,
+                ErrorMessage = "The source and destination are the same.",
+            });
+        var scan = await _scanner.ScanAsync(
+            opId, sources.Where(s => !IsAlreadyThere(s)).ToList(), destination, kind, ct);
         var completed = new List<FileOpJob>();
 
         // Jobs on different volumes run concurrently, so every mutation of the shared
@@ -187,7 +198,8 @@ public sealed class FileOperationService : IDisposable
                 if (resolved == ConflictResolution.Cancel)
                 {
                     job.Status = FileOpJobStatus.Cancelled;
-                    AddResult(Outcome(job, FileItemResultStatus.Cancelled));
+                    AddResult(Outcome(job, FileItemResultStatus.Cancelled,
+                        $"'{job.Destination.FileName}' already exists in the destination, so the operation stopped here."));
                     opCts.Cancel();
                     return;
                 }
@@ -229,6 +241,11 @@ public sealed class FileOperationService : IDisposable
             }
         });
 
+        // The queues stop at a cancel. Record what they never reached, or it looks like it was done.
+        var reached = results.Select(r => r.Source).ToHashSet();
+        results.AddRange(scan.Jobs.Where(j => !reached.Contains(j.Source))
+            .Select(j => Outcome(j, FileItemResultStatus.Cancelled)));
+
         if (completed.Count > 0)
         {
             _undoStack.Push(isMove
@@ -245,7 +262,7 @@ public sealed class FileOperationService : IDisposable
                     OperationId = opId,
                     Timestamp = DateTimeOffset.UtcNow,
                     OriginalKind = FileOpKind.Copy,
-                    CopiedPaths = completed.Select(j => j.Destination).ToList(),
+                    CopiedPaths = completed.Where(j => !j.MergesIntoExistingFolder).Select(j => j.Destination).ToList(),
                     Description = $"Copied {completed.Count} item(s)",
                 });
         }
@@ -255,6 +272,7 @@ public sealed class FileOperationService : IDisposable
         {
             OperationId = opId, Kind = kind,
             Status = status, ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
         EmitProgress(opId, status, scan.TotalFileCount, scan.TotalFileCount,
             scan.TotalSize, scan.TotalSize, "");
@@ -267,7 +285,18 @@ public sealed class FileOperationService : IDisposable
         var sourceProvider = _vfs.GetProvider(job.Source);
         var sourceNode = await sourceProvider.ResolveAsync(job.Source, ct);
 
-        if (sourceNode.Kind == VfsNodeKind.Folder)
+        if (sourceNode.Kind == VfsNodeKind.Folder && FileOpHelpers.IsFolderLink(_vfs, job.Source))
+        {
+            var link = sourceProvider.ResolveEffectivePath(job.Source)!;
+            if (sourceProvider.CanFastMoveWithin(job.Source, job.Destination))
+            {
+                Directory.Move(link, PrepareLinkDestination(job));   // renames the link, not its target
+                return;
+            }
+            FolderLink.Create(PrepareLinkDestination(job), FolderLink.TargetOf(link)!);
+            Directory.Delete(link, recursive: false);
+        }
+        else if (sourceNode.Kind == VfsNodeKind.Folder)
         {
             var destProvider = _vfs.GetProvider(job.Destination);
             var destMutator = await destProvider.GetMutatorAsync(job.Destination.ParentValue == ""
@@ -321,12 +350,26 @@ public sealed class FileOperationService : IDisposable
         }
     }
 
+    /// <summary>The native path for a link at the job's destination, with its parent folder in place.</summary>
+    private string PrepareLinkDestination(FileOpJob job)
+    {
+        var native = _vfs.GetProvider(job.Destination).ResolveEffectivePath(job.Destination)
+            ?? throw new InvalidOperationException("This location can't hold a link to a folder.");
+        if (Path.GetDirectoryName(native) is { } parent) Directory.CreateDirectory(parent);
+        return native;
+    }
+
     private async Task CopyFileAsync(FileOpJob job, CancellationToken ct)
     {
         var sourceProvider = _vfs.GetProvider(job.Source);
         var sourceNode = await sourceProvider.ResolveAsync(job.Source, ct);
 
-        if (sourceNode.Kind == VfsNodeKind.Folder)
+        if (sourceNode.Kind == VfsNodeKind.Folder && FileOpHelpers.IsFolderLink(_vfs, job.Source))
+        {
+            var target = FolderLink.TargetOf(sourceProvider.ResolveEffectivePath(job.Source)!)!;
+            FolderLink.Create(PrepareLinkDestination(job), target);
+        }
+        else if (sourceNode.Kind == VfsNodeKind.Folder)
         {
             var destProvider = _vfs.GetProvider(job.Destination);
             var parentPath = job.Destination.ParentValue == ""
@@ -509,6 +552,7 @@ public sealed class FileOperationService : IDisposable
         {
             OperationId = opId, Kind = FileOpKind.Delete,
             Status = status, ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
         EmitProgress(opId, status, request.Paths.Count, request.Paths.Count, 0, 0, "");
 

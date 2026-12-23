@@ -454,7 +454,7 @@ file sealed class LocalFsMutator : IVfsMutator
 /// (bevel-bb0). <see cref="System.IO.File.Move"/> already copies across volumes internally, so a
 /// single file needs no special handling.
 /// </summary>
-internal static class LocalTrash
+public static class LocalTrash
 {
     public static void MoveToTrash(string source, string destination)
     {
@@ -528,7 +528,7 @@ internal static class LocalTrash
             var dest = Path.Combine(destination, Path.GetFileName(dir));
             var linkTarget = new System.IO.DirectoryInfo(dir).LinkTarget;
             if (linkTarget is not null)
-                System.IO.Directory.CreateSymbolicLink(dest, linkTarget);   // recreate the dir symlink; do NOT recurse into it
+                FolderLink.Create(dest, linkTarget);   // recreate the link; do NOT recurse into it
             else
                 CopyDirectory(dir, dest);   // a real subdirectory — recurse
         }

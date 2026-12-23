@@ -56,7 +56,9 @@ internal sealed class UndoExecutor
 
                 // Don't silently overwrite a file recreated at the original location since
                 // the move — fail the undo of this item instead of clobbering (review #11).
-                if (await FileOpHelpers.TryResolveAsync(_vfs, source, ct) is not null)
+                // A real folder may be back already: its children were moved first and recreated it.
+                if (await FileOpHelpers.TryResolveAsync(_vfs, source, ct) is { } existing
+                    && !(existing.Kind == VfsNodeKind.Folder && await IsRealFolderAsync(destination, ct)))
                     throw new IOException(
                         $"'{source.FileName}' already exists at its original location; not overwriting on undo.");
 
@@ -94,8 +96,13 @@ internal sealed class UndoExecutor
         {
             OperationId = entry.OperationId, Kind = FileOpKind.Undo,
             Status = FileOpHelpers.BuildFinalStatus(results), ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
     }
+
+    private async Task<bool> IsRealFolderAsync(VfsPath path, CancellationToken ct)
+        => await FileOpHelpers.TryResolveAsync(_vfs, path, ct) is { Kind: VfsNodeKind.Folder }
+           && !FileOpHelpers.IsFolderLink(_vfs, path);
 
     private async Task<FileOpResult> UndoCopyAsync(CopyUndoEntry entry, CancellationToken ct)
     {
@@ -110,13 +117,23 @@ internal sealed class UndoExecutor
             try
             {
                 var provider = _vfs.GetProvider(copiedPath);
-                var parentPath = new VfsPath(copiedPath.Scheme, copiedPath.ParentValue);
-                var mutator = await provider.GetMutatorAsync(parentPath, ct);
+                if (provider.ResolveEffectivePath(copiedPath) is { } native && Directory.Exists(native))
+                {
+                    // The copied files inside are already gone. Anything left was added since, so keep it.
+                    if (FolderLink.TargetOf(native) is not null || !Directory.EnumerateFileSystemEntries(native).Any())
+                        Directory.Delete(native, recursive: false);
+                }
+                else
+                {
+                    var parentPath = new VfsPath(copiedPath.Scheme, copiedPath.ParentValue);
+                    var mutator = await provider.GetMutatorAsync(parentPath, ct);
 
-                if (mutator is null)
-                    throw new InvalidOperationException($"Cannot undo copy: {copiedPath}");
+                    if (mutator is null)
+                        throw new InvalidOperationException($"Cannot undo copy: {copiedPath}");
 
-                await mutator.DeleteAsync(copiedPath, toTrash: false, ct);
+                    // To the trash, because the copy may have been edited since.
+                    await mutator.DeleteAsync(copiedPath, toTrash: true, ct);
+                }
 
                 results.Add(new FileItemResult
                 {
@@ -141,6 +158,7 @@ internal sealed class UndoExecutor
         {
             OperationId = entry.OperationId, Kind = FileOpKind.Undo,
             Status = FileOpHelpers.BuildFinalStatus(results), ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
     }
 
@@ -184,6 +202,7 @@ internal sealed class UndoExecutor
         {
             OperationId = entry.OperationId, Kind = FileOpKind.Undo,
             Status = FileOpHelpers.BuildFinalStatus(results), ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
     }
 
@@ -202,6 +221,25 @@ internal sealed class UndoExecutor
                 if (await FileOpHelpers.TryResolveAsync(_vfs, original, ct) is not null)
                     throw new IOException(
                         $"'{original.FileName}' already exists at its original location; not overwriting on undo.");
+
+                // A trashed folder is one item with its whole tree inside, so it goes back in one move.
+                // The per-file move below would only recreate the folder and leave the contents behind.
+                if (_vfs.GetProvider(trashPath).ResolveEffectivePath(trashPath) is { } trashed
+                    && Directory.Exists(trashed)
+                    && _vfs.GetProvider(original).ResolveEffectivePath(original) is { } restored)
+                {
+                    await Task.Run(() =>
+                    {
+                        if (Path.GetDirectoryName(restored) is { } parent) Directory.CreateDirectory(parent);
+                        LocalTrash.MoveToTrash(trashed, restored);
+                    }, ct);
+                    results.Add(new FileItemResult
+                    {
+                        Source = trashPath, Destination = original,
+                        Status = FileItemResultStatus.Success,
+                    });
+                    continue;
+                }
 
                 // Restore from trash: move trashPath back to original location
                 var reverseJob = new FileOpJob
@@ -235,6 +273,7 @@ internal sealed class UndoExecutor
         {
             OperationId = entry.OperationId, Kind = FileOpKind.Undo,
             Status = FileOpHelpers.BuildFinalStatus(results), ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
     }
 }

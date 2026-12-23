@@ -47,6 +47,16 @@ internal sealed class ConflictCoordinator
         var sourceProvider = _vfs.GetProvider(job.Source);
         var sourceNode = await sourceProvider.ResolveAsync(job.Source, ct);
 
+        // A folder landing on a folder merges; only the files inside can clash. This is also the normal
+        // case for a brand-new folder: its children are copied first and create it.
+        var sourceIsFolder = sourceNode.Kind == VfsNodeKind.Folder;
+        var destIsFolder = destNode.Kind == VfsNodeKind.Folder;
+        if (sourceIsFolder && destIsFolder && !FileOpHelpers.IsFolderLink(_vfs, job.Source))
+            return ConflictResolution.Yes;
+        // A folder, or a link to one, can't replace a file or the reverse, so there is nothing to ask.
+        if (sourceIsFolder || destIsFolder)
+            throw new IOException($"A {(destIsFolder ? "folder" : "file")} with that name already exists in the destination.");
+
         var scope = new ConflictScope
         {
             FileIndex = fileIndex,
