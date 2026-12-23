@@ -683,7 +683,7 @@ internal static class Program
             childArgs.AddRange(extraChildArgs);
 
         var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-        UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
+        SetChildWorkingDirectory(startInfo, processPath, entryAssemblyPath);
 
         foreach (var (key, value) in env)
             startInfo.Environment[key] = value;
@@ -736,7 +736,7 @@ internal static class Program
 
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, args);
-            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
+            SetChildWorkingDirectory(startInfo, processPath, entryAssemblyPath);
 
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
                 startInfo = CreateDetachedMacOSStartInfo(startInfo);
@@ -753,9 +753,13 @@ internal static class Program
     }
 
     /// <summary>A child runs from the entry assembly's directory (a dotnet-hosted DLL) or else from the
-    /// executable's; the working directory is left as is when neither yields one.</summary>
-    private static void UseInstallDirectory(ProcessStartInfo startInfo, string? processPath, string? entryAssemblyPath)
-        => startInfo.WorkingDirectory = !string.IsNullOrEmpty(entryAssemblyPath)
+    /// executable's; the working directory is left as is when neither yields one. On Windows it runs from
+    /// the user's home instead: a working directory is locked while in use and passes to whatever the
+    /// child starts, so an app left open would keep an update from replacing the install folder.</summary>
+    private static void SetChildWorkingDirectory(ProcessStartInfo startInfo, string? processPath, string? entryAssemblyPath)
+        => startInfo.WorkingDirectory = OperatingSystem.IsWindows()
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : !string.IsNullOrEmpty(entryAssemblyPath)
             ? Path.GetDirectoryName(entryAssemblyPath) ?? startInfo.WorkingDirectory
             : Path.GetDirectoryName(processPath) ?? startInfo.WorkingDirectory;
 
@@ -809,7 +813,7 @@ internal static class Program
         {
             var entryAssemblyPath = EntryAssemblyLocation();
             var startInfo = CreateRestartStartInfo(processPath, entryAssemblyPath, childArgs);
-            UseInstallDirectory(startInfo, processPath, entryAssemblyPath);
+            SetChildWorkingDirectory(startInfo, processPath, entryAssemblyPath);
 
             // DIRECT start — never the /bin/sh + nohup detach (bevel-t48y): a detached child loses
             // the spawning app's TCC identity (Accessibility grants stop applying to its windows)

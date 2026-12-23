@@ -652,6 +652,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 FileName = "explorer.exe",
                 Arguments = WindowsAppsFolder.ParsingPrefix + appIdOrPath,
                 UseShellExecute = true,
+                WorkingDirectory = LaunchDirectory.For(appIdOrPath),
             });
             return;
         }
@@ -661,7 +662,11 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             return;
 
         // ShellExecute semantics: resolves .lnk, .exe, documents, and registered verbs alike.
-        Process.Start(new ProcessStartInfo(appIdOrPath) { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(appIdOrPath)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = LaunchDirectory.For(appIdOrPath),
+        });
     }
 
     [SupportedOSPlatform("windows")]

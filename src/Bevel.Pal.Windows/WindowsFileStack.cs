@@ -284,6 +284,7 @@ public sealed class WindowsFileOpener : IFileOpener
             lpVerb = verb,
             lpFile = file,
             lpParameters = parameters,
+            lpDirectory = LaunchDirectory.For(file),
             nShow = SW_SHOWNORMAL,
         };
         if (!ShellExecuteExW(ref info))
