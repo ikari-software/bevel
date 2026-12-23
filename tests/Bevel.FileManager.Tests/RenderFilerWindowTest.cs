@@ -21,8 +21,16 @@ namespace Bevel.FileManager.Tests;
 [Collection("TaskbarTheme")]
 public sealed class RenderFilerWindowTest : IDisposable
 {
-    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"bevel-filer-shot-{Guid.NewGuid():N}");
+    private readonly string _dir = ShotFolder();
     private readonly string _cfg = Path.Combine(Path.GetTempPath(), $"bevel-filer-cfg-{Guid.NewGuid():N}");
+
+    /// <summary>The window shows its path, so the website's picture gets a tidy one, unless that folder exists.</summary>
+    private static string ShotFolder()
+    {
+        const string tidy = "/Users/Shared/Projects";
+        return OperatingSystem.IsMacOS() && Environment.GetEnvironmentVariable("BEVEL_FILER_WINDOW_OUT") is not null && !Directory.Exists(tidy)
+            ? tidy : Path.Combine(Path.GetTempPath(), $"bevel-filer-shot-{Guid.NewGuid():N}");
+    }
 
     public RenderFilerWindowTest()
     {

@@ -2,7 +2,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace Bevel.TestSupport;
 
@@ -39,10 +41,26 @@ public static class SiteShot
         SetScale(window, scale);
         try
         {
-            WaitForStableFrame(window, path, new PixelSize((int)(logical.Width * scale), (int)(logical.Height * scale))).Save(path);
+            WithTransparency(WaitForStableFrame(window, path, new PixelSize((int)(logical.Width * scale), (int)(logical.Height * scale)))).Save(path);
         }
         finally { SetScale(window, 1); }
         return logical;
+    }
+
+    /// <summary>A headless frame holds the right transparency but is marked opaque, so the outside of a rounded
+    /// corner would be saved black.</summary>
+    private static WriteableBitmap WithTransparency(WriteableBitmap frame)
+    {
+        using var from = frame.Lock();
+        var copy = new WriteableBitmap(from.Size, from.Dpi, from.Format, AlphaFormat.Premul);
+        using var to = copy.Lock();
+        var row = new byte[Math.Min(from.RowBytes, to.RowBytes)];
+        for (int y = 0; y < from.Size.Height; y++)
+        {
+            Marshal.Copy(from.Address + y * from.RowBytes, row, 0, row.Length);
+            Marshal.Copy(row, 0, to.Address + y * to.RowBytes, row.Length);
+        }
+        return copy;
     }
 
     private static void SetScale(Window window, double scale)
