@@ -226,8 +226,11 @@ public sealed class FakeThumbnailProvider : IThumbnailProvider
     }
 }
 
-public sealed class FakeAppEnvironment : IAppEnvironment
+/// <param name="open">Opens a real file or folder. Without it, launching does nothing.</param>
+public sealed class FakeAppEnvironment(Func<string, CancellationToken, Task>? open) : IAppEnvironment
 {
+    public FakeAppEnvironment() : this(null) { }
+
     private static readonly IReadOnlyList<RunningApp> Running = new[]
     {
         new RunningApp("fake.notepad", "Notepad", 1001),
@@ -245,7 +248,8 @@ public sealed class FakeAppEnvironment : IAppEnvironment
     public ValueTask<IReadOnlyList<InstalledApp>> EnumerateInstalledAppsAsync(CancellationToken ct = default)
         => ValueTask.FromResult(Installed);
 
-    public Task LaunchAsync(string appIdOrPath, CancellationToken ct = default) => Task.CompletedTask;
+    public Task LaunchAsync(string appIdOrPath, CancellationToken ct = default) =>
+        open is not null && Path.IsPathRooted(appIdOrPath) ? open(appIdOrPath, ct) : Task.CompletedTask;
 
     public event EventHandler<RunningApp>? AppLaunched;
     public event EventHandler<RunningApp>? AppTerminated;

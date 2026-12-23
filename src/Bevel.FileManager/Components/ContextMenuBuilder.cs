@@ -14,6 +14,8 @@ namespace Bevel.FileManager.Components;
 public sealed class ContextMenuActions
 {
     public Action? Open { get; init; }
+    /// <summary>Browses inside a package (a macOS app), whose Open starts it.</summary>
+    public Action? ShowPackageContents { get; init; }
     /// <summary>Lazily enumerates the apps that can open the selected item (populated when the
     /// "Open With" submenu is first opened, so the LaunchServices query never delays the menu).</summary>
     public Func<Task<IReadOnlyList<OpenWithHandler>>>? GetOpenWithHandlers { get; init; }
@@ -67,13 +69,16 @@ public static class ContextMenuBuilder
     {
         var menu = new ContextMenu();
         var caps = node.Caps;
-        var isFolder = node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
+        var isFolder = !node.IsPackage && node.Kind is (VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot);
 
         // 1) Default verb – bold "Open" for files, "Explore" for folders
         var defaultVerb = isFolder ? "E_xplore" : "_Open";
         var defaultItem = MakeItem(defaultVerb, actions.Open, bold: true);
         defaultItem.IsEnabled = actions.Open is not null;
         menu.Items.Add(defaultItem);
+
+        if (node.IsPackage && actions.ShowPackageContents is not null)
+            menu.Items.Add(MakeItem("Show Package _Contents", actions.ShowPackageContents));
 
         // bevel-j905: trash items get "Restore" right after the default verb.
         if (node.Path.Scheme == "trash" && actions.Restore is not null)
@@ -299,7 +304,7 @@ public static class ContextMenuBuilder
             item.FontWeight = BoldWeight;
 
         if (gesture is not null)
-            item.InputGesture = KeyGesture.Parse(gesture); // display-only; the real key binding is wired in the window
+            item.InputGesture = Bevel.UI.CommandKey.Gesture(KeyGesture.Parse(gesture)); // display-only; the real key binding is wired in the window
 
         if (action is not null)
             item.Click += (_, _) => action();

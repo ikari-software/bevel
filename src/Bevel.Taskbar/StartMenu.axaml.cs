@@ -611,7 +611,27 @@ public partial class StartMenu : UserControl
     /// <summary>Fires an OS session action (bevel-4vce); a no-op without a session seam (tests, no PAL).</summary>
     private void RunSession(LogoutKind kind)
     {
-        if (_session is not null) _ = _session(kind);
+        if (_session is not null) _ = RunSessionAsync(_session, kind);
+    }
+
+    /// <summary>Tells the user that an action failed. Tests replace it.</summary>
+    internal Action<string, string> ReportFailure { get; set; } = (title, message) =>
+        _ = new ConfirmDialog(title, message, "OK", notice: true).ConfirmAsync(null);
+
+    private async Task RunSessionAsync(Func<LogoutKind, Task> session, LogoutKind kind)
+    {
+        try { await session(kind); }
+        catch (Exception ex)
+        {
+            var (title, what) = kind switch
+            {
+                LogoutKind.Lock => ("Lock", "The computer is not locked."),
+                LogoutKind.LogOut => ("Log Off", "You could not be logged off."),
+                LogoutKind.Restart => ("Restart", "The computer could not be restarted."),
+                _ => ("Shut Down", "The computer could not be shut down."),
+            };
+            ReportFailure(title, $"{what}\n\n{ex.Message}");
+        }
     }
 
     private void OnShutDownClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }

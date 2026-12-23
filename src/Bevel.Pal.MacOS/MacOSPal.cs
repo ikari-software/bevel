@@ -47,37 +47,33 @@ public sealed class MacOSShellSession : IShellSession
     }
 
     /// <summary>bevel-4vce: OS session actions via the loginwindow Apple Events — the system shows its
-    /// own confirmation, and Cancel leaves everything (including Bevel) running. Lock uses the public
-    /// CGSession suspend (the same mechanism the User menu's Lock Screen item invokes). All run off the
-    /// UI thread on a pool thread, bounded like MacOSDockController's process helpers.</summary>
+    /// own confirmation, and Cancel leaves everything (including Bevel) running. Lock calls the login
+    /// framework, since the CGSession tool went away with macOS 11. All run on a pool thread, and throw
+    /// when the system refuses, so the caller can say so.</summary>
     public Task LogOutAsync(LogoutKind kind, CancellationToken ct = default)
     {
         if (!OperatingSystem.IsMacOS()) return Task.CompletedTask;
         return Task.Run(() =>
         {
             ct.ThrowIfCancellationRequested();
-            switch (kind)
-            {
-                case LogoutKind.LogOut:
-                    RunOsascript("tell application \"loginwindow\" to «event logo»", ct);
-                    break;
-                case LogoutKind.Restart:
-                    RunOsascript("tell application \"loginwindow\" to «event rest»", ct);
-                    break;
-                case LogoutKind.Shutdown:
-                    RunOsascript("tell application \"loginwindow\" to «event shut»", ct);
-                    break;
-                case LogoutKind.Lock:
-                    RunProcess(
-                        "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession",
-                        new[] { "-suspend" }, ct);
-                    break;
-            }
+            if (SessionScript(kind) is { } script) RunProcess("/usr/bin/osascript", new[] { "-e", script }, ct);
+            else if (SACLockScreenImmediate() is var error and not 0)
+                throw new InvalidOperationException($"macOS did not lock the screen (error {error}).");
         }, ct);
     }
 
-    private static void RunOsascript(string script, CancellationToken ct)
-        => RunProcess("/usr/bin/osascript", new[] { "-e", script }, ct);
+    /// <summary>The Apple Event for an action, as class and id: the variants that ask the user first
+    /// (kAELogOut, kAEShowRestartDialog, kAEShowShutdownDialog). Null for Lock, which has none.</summary>
+    internal static string? SessionScript(LogoutKind kind) => kind switch
+    {
+        LogoutKind.LogOut => "tell application \"loginwindow\" to «event aevtlogo»",
+        LogoutKind.Restart => "tell application \"loginwindow\" to «event aevtrrst»",
+        LogoutKind.Shutdown => "tell application \"loginwindow\" to «event aevtrsdn»",
+        _ => null,
+    };
+
+    [System.Runtime.InteropServices.DllImport(Frameworks.Login)]
+    private static extern int SACLockScreenImmediate();
 
     private static void RunProcess(string fileName, IReadOnlyList<string> arguments, CancellationToken ct)
     {
@@ -90,11 +86,16 @@ public sealed class MacOSShellSession : IShellSession
             psi.ArgumentList.Add(arg);
         using var proc = System.Diagnostics.Process.Start(psi)
             ?? throw new InvalidOperationException($"failed to start {fileName}");
-        if (!proc.WaitForExit(5000))   // bounded — never hang on a wedged helper
+        var error = proc.StandardError.ReadToEndAsync(CancellationToken.None);
+        if (!proc.WaitForExit(60_000))   // bounded, with time to answer macOS's own permission question
         {
             try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
             ct.ThrowIfCancellationRequested();
+            throw new TimeoutException("macOS did not answer.");
         }
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException(error.GetAwaiter().GetResult().Trim() is { Length: > 0 } text
+                ? text : $"{Path.GetFileName(fileName)} failed ({proc.ExitCode}).");
     }
 
     public event EventHandler? SessionChanged;

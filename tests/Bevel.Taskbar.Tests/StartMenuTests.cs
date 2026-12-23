@@ -317,6 +317,17 @@ public class StartMenuTests
     }
 
     [AvaloniaFact]
+    public void A_lock_that_fails_is_reported()
+    {
+        var menu = new StartMenu(session: _ => Task.FromException(new InvalidOperationException("no permission")));
+        var said = "";
+        menu.ReportFailure = (title, message) => said = $"{title}: {message}";
+        menu.HandleShutDownChoice(ShutDownAction.Lock);
+        Assert.StartsWith("Lock: The computer is not locked.", said);
+        Assert.Contains("no permission", said);
+    }
+
+    [AvaloniaFact]
     public void Without_a_session_log_off_is_disabled_and_os_choices_are_noops()
     {
         var restarts = 0;

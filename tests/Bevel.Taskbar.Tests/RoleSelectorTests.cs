@@ -131,6 +131,27 @@ public sealed class RoleSelectorTests
         Assert.True(clients[0].ServiceKey is null, "the process's single core client must be non-keyed (shared)");
     }
 
+    [Theory]
+    [InlineData(ShellRole.Core, "SettingsService")]
+    [InlineData(ShellRole.Taskbar, "RemoteSettingsService")]
+    [InlineData(ShellRole.Filer, "RemoteSettingsService")]
+    [InlineData(ShellRole.Desktop, "RemoteSettingsService")]
+    public void Without_a_real_platform_the_core_still_owns_the_settings(ShellRole role, string expected)
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Fake, role);
+        Assert.Equal(expected, services.Single(d => d.ServiceType == typeof(ISettingsService)).ImplementationType?.Name);
+    }
+
+    [Fact]
+    public void On_linux_files_are_opened_for_real()
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Fake, ShellRole.Filer).AddLinuxFiles();
+        using var provider = services.BuildServiceProvider();
+        Assert.IsType<Bevel.Core.XdgFileOpener>(provider.GetRequiredService<IFileOpener>());
+    }
+
     // ── Windows PAL wiring (bevel-ncfp.1 / U1) ───────────────────────────────────────────────────
 
     [Theory]

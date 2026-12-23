@@ -60,7 +60,7 @@ public sealed class FavoritesBar : UserControl
         {
             _items.Children.Add(new TextBlock
             {
-                Text = "Drag a folder here, or press Ctrl+D.",
+                Text = Bevel.UI.CommandKey.Text("Drag a folder here, or press Ctrl+D."),
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap,
                 Margin = new Thickness(6, 4),
                 Opacity = 0.7,

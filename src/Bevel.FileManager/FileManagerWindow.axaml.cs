@@ -721,7 +721,8 @@ public partial class FileManagerWindow : BevelWindow
         // Volumes under My Computer (and virtual roots like My Computer itself on the desktop
         // listing) open like folders — previously only Folder kinds navigated, so double-
         // clicking a drive in the list did nothing (bevel-d3b).
-        if (e.Item.Node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot)
+        // A macOS app is a folder too, but opening it means starting it.
+        if (e.Item.Node is { IsPackage: false, Kind: VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot })
         {
             NavigateTo(ToNavigablePath(e.Item.Path));
             return;
@@ -1194,7 +1195,7 @@ public partial class FileManagerWindow : BevelWindow
         {
             var vm = sel[0];
             InfoPane.Title = vm.DisplayName;
-            var lines = new List<string> { vm.IsFolder ? "File Folder" : vm.TypeDescription };
+            var lines = new List<string> { vm is { IsFolder: true, IsPackage: false } ? "File Folder" : vm.TypeDescription };
             if (!vm.IsFolder && vm.Size is not null) lines.Add($"Size: {vm.SizeDisplay}");
             if (!string.IsNullOrEmpty(vm.ModifiedDisplay)) lines.Add($"Modified: {vm.ModifiedDisplay}");
             InfoPane.Description = string.Join("\n", lines);
@@ -1471,6 +1472,7 @@ public partial class FileManagerWindow : BevelWindow
     ContextMenuActions BuildContextActions() => new()
     {
         Open = () => { if (ItemView.SelectedItem is { } i) OnItemActivated(this, new ItemActivatedEventArgs(i)); },
+        ShowPackageContents = () => { if (ItemView.SelectedItem is { } i) NavigateTo(ToNavigablePath(i.Path)); },
         GetOpenWithHandlers = GetOpenWithHandlersAsync,
         OpenWithApp = handler =>
         {
@@ -1602,7 +1604,7 @@ public partial class FileManagerWindow : BevelWindow
     private void OnWindowKeyDown(object? sender, KeyEventArgs e)
     {
         var mods = e.KeyModifiers;
-        bool ctrl = mods.HasFlag(KeyModifiers.Control);
+        bool ctrl = CommandKey.IsDown(mods);
         bool alt = mods.HasFlag(KeyModifiers.Alt);
         bool shift = mods.HasFlag(KeyModifiers.Shift);
 
@@ -1659,6 +1661,11 @@ public partial class FileManagerWindow : BevelWindow
                 }
                 break;
 
+            case Key.Back when OperatingSystem.IsMacOS() && mods == KeyModifiers.Meta:   // Finder's Move to Trash
+                _ = DeleteSelectionAsync(toTrash: true);
+                e.Handled = true;
+                break;
+
             case Key.Back when !ctrl:
                 _controller?.GoUp();
                 e.Handled = true;
@@ -1679,7 +1686,7 @@ public partial class FileManagerWindow : BevelWindow
                 e.Handled = true;
                 break;
 
-            case Key.W when mods.HasFlag(KeyModifiers.Meta):
+            case Key.W when mods.HasFlag(KeyModifiers.Meta) && (shift || _tabs.Count <= 1):
                 Close();
                 e.Handled = true;
                 break;

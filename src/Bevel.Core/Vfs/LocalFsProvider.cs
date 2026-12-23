@@ -120,7 +120,8 @@ public sealed partial class LocalFsProvider : IVfsProvider
             Path = childPath, FullPath = entry,
             DisplayName = name, Kind = kind,
             MightHaveChildren = isDir,
-            TypeDescription = isDir ? "File folder" : FileTypeDescription.ForExtension(ext),
+            IsPackage = isDir && IsPackageName(name, OperatingSystem.IsMacOS()),
+            TypeDescription = isDir && !IsPackageName(name, OperatingSystem.IsMacOS()) ? "File folder" : FileTypeDescription.ForExtension(ext),
             IconKey = iconKey, Caps = caps,
             // Hand over the FileSystemInfo the directory read already produced, so Size/Modified/
             // Created/Accessed/Attributes read from it instead of paying Directory.Exists + a fresh
@@ -224,6 +225,10 @@ public sealed partial class LocalFsProvider : IVfsProvider
         return new LocalFsNode(vfsPath, info, kind, caps, iconKey);
     }
 
+    /// <summary>Whether macOS shows a folder of this name as an application.</summary>
+    internal static bool IsPackageName(string name, bool mac)
+        => mac && name.Length > 4 && name.EndsWith(".app", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Kinds whose icon is the file's identity rather than its type: macOS app bundles (a
     /// directory with a .app name) and, for the Windows PAL, executables and shortcuts (bevel-ioxx).</summary>
     private static bool IsNativeIcon(string extension)
@@ -241,6 +246,7 @@ file sealed class LazyFsNode : IVfsNode
     public required VfsNodeKind Kind { get; init; }
     public required bool MightHaveChildren { get; init; }
     public required string TypeDescription { get; init; }
+    public bool IsPackage { get; init; }
     public required IconKey IconKey { get; init; }
     public required VfsCapabilities Caps { get; init; }
 
@@ -296,8 +302,11 @@ file sealed class LocalFsNode : IVfsNode
         IconKey = iconKey;
         DisplayName = info.Name;
         MightHaveChildren = kind == VfsNodeKind.Folder;
-        TypeDescription = kind == VfsNodeKind.Folder ? "File folder" : FileTypeDescription.ForExtension(info.Extension);
+        IsPackage = kind == VfsNodeKind.Folder && LocalFsProvider.IsPackageName(info.Name, OperatingSystem.IsMacOS());
+        TypeDescription = kind == VfsNodeKind.Folder && !IsPackage ? "File folder" : FileTypeDescription.ForExtension(info.Extension);
     }
+
+    public bool IsPackage { get; }
 
     public VfsPath Path { get; }
     public string DisplayName { get; }

@@ -4,7 +4,11 @@ namespace Bevel.FileManager.Components;
 
 public partial class MenuBar : UserControl
 {
-    public MenuBar() => InitializeComponent();
+    public MenuBar()
+    {
+        InitializeComponent();
+        Bevel.UI.CommandKey.Localize(this);
+    }
 
     // File menu
     public MenuItem NewWindow => NewWindowItem;

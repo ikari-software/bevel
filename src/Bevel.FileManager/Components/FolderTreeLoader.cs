@@ -73,7 +73,7 @@ internal static class FolderTreeLoader
                 if (ct.IsCancellationRequested) return;
                 foreach (var child in batch)
                 {
-                    if (child.Kind is not (VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot))
+                    if (child.IsPackage || child.Kind is not (VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot))
                         continue;
                     node.Items.Add(createChild(child));
                 }

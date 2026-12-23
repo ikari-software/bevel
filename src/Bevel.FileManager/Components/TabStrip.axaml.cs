@@ -43,6 +43,7 @@ public partial class TabStrip : UserControl
     public TabStrip()
     {
         InitializeComponent();
+        Bevel.UI.CommandKey.Localize(this);
         NewTabButton.Click += (_, _) => NewTabRequested?.Invoke();
     }
 

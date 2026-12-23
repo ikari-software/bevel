@@ -117,13 +117,19 @@ public static class CompositionRoot
         {
             PalKind.MacOS => services.AddMacOSPal(role),
             PalKind.Windows => services.AddWindowsPal(role),
-            // There is no Linux PAL yet, but the desktop's trash is plain files and works without one.
-            _ when OperatingSystem.IsLinux() => services.AddFakePal().AddSingleton<ITrashStore, Bevel.Core.Vfs.XdgTrashStore>(),
-            _ => services.AddFakePal(),
+            _ when OperatingSystem.IsLinux() => services.AddFakePal(role).AddLinuxFiles(),
+            _ => services.AddFakePal(role),
         };
     }
 
-    private static IServiceCollection AddFakePal(this IServiceCollection services)
+    /// <summary>There is no Linux PAL yet, but Filer shows the user's real files, so the trash and
+    /// opening a file have to be real too. Registered after the fakes, which they replace.</summary>
+    internal static IServiceCollection AddLinuxFiles(this IServiceCollection services) => services
+        .AddSingleton<ITrashStore, Bevel.Core.Vfs.XdgTrashStore>()
+        .AddSingleton<IFileOpener, Bevel.Core.XdgFileOpener>()
+        .AddSingleton<IAppEnvironment>(sp => new Pal.Fake.FakeAppEnvironment(sp.GetRequiredService<IFileOpener>().OpenPathAsync));
+
+    private static IServiceCollection AddFakePal(this IServiceCollection services, ShellRole role)
     {
         services.AddSingleton<IWindowManager, Pal.Fake.FakeWindowManager>();
         services.AddSingleton<ISystemTrayHost, Pal.Fake.FakeSystemTrayHost>();
@@ -142,9 +148,10 @@ public static class CompositionRoot
         // Unread badges (bevel-ijln): starts empty — the scripted fake desktop invents no counts.
         services.AddSingleton<Pal.Fake.FakeAppBadgeSource>();
         services.AddSingleton<IAppBadgeSource>(sp => sp.GetRequiredService<Pal.Fake.FakeAppBadgeSource>());
-        // The Fake PAL is the single-process dev/test shell, so it owns settings.db directly through the
-        // real service — never a shell-core peer (core-owns-settings, bevel-6nve).
-        services.AddSingleton<Bevel.Core.ISettingsService, Bevel.Core.SettingsService>();
+        // Only the core opens settings.db, as with the real PALs: a second owner would write its old copy
+        // over what another process just changed (bevel-6nve).
+        if (role is ShellRole.Core) services.AddSingleton<ISettingsService, Bevel.Core.SettingsService>();
+        else AddSettingsPeer(services);
         return services;
     }
 

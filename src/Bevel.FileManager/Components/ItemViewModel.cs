@@ -82,13 +82,14 @@ public sealed class ItemViewModel : INotifyPropertyChanged
 
     static int VisibleLength(string name, IVfsNode node, bool hideExtensions)
     {
-        if (!hideExtensions || IsFolderNode(node)) return name.Length;
+        if (!hideExtensions || (IsFolderNode(node) && !node.IsPackage)) return name.Length;
         var ext = System.IO.Path.GetExtension(name.AsSpan());
         // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
         return ext.Length <= 1 || ext.Length >= name.Length ? name.Length : name.Length - ext.Length;
     }
     public VfsNodeKind Kind => _node.Kind;
     public bool IsFolder => IsFolderNode(_node);
+    public bool IsPackage => _node.IsPackage;
     internal static bool IsFolderNode(IVfsNode node)
         => node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
     public long? Size => _node.Size;

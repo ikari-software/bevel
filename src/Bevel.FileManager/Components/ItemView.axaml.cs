@@ -995,7 +995,7 @@ public partial class ItemView : UserControl
         bool leftButton = e.GetCurrentPoint(this).Properties.IsLeftButtonPressed;
         var pt = e.GetPosition(ItemsPresenter);
         var vm = Hit(pt);
-        bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control), shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+        bool ctrl = Bevel.UI.CommandKey.IsDown(e.KeyModifiers), shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
         if (e.ClickCount == 2 && !ctrl && vm is not null) { ItemActivated?.Invoke(this, new(vm)); e.Handled = true; return; }
 
         // A non-left press (right-click for the context menu) must NEVER arm a drag or start a marquee —
@@ -1195,7 +1195,7 @@ public partial class ItemView : UserControl
     /// which is often the thing being dragged, so the drop belongs to the cell underneath. A click on it
     /// still selects the revealed item (Hit's default).</remarks>
     internal ItemViewModel? DropTargetAt(Point pt)
-        => Hit(pt, revealedFirst: false) is { IsFolder: true } over ? over : null;
+        => Hit(pt, revealedFirst: false) is { IsFolder: true, IsPackage: false } over ? over : null;
 
     /// <summary>The paths in a drop from outside this view: the OS file list
     /// (<see cref="DataFormat.File"/>), or null when the payload carries no files. Text is never read
@@ -1266,7 +1266,7 @@ public partial class ItemView : UserControl
             case Key.Enter: case Key.Down when e.KeyModifiers.HasFlag(KeyModifiers.Meta):
                 if (_selectedOrder.Count > 0) { SelectedItem = _selectedOrder[^1]; ItemActivated?.Invoke(this, new(SelectedItem)); }
                 e.Handled = true; break;
-            case Key.A when e.KeyModifiers.HasFlag(KeyModifiers.Control):
+            case Key.A when Bevel.UI.CommandKey.IsDown(e.KeyModifiers):
                 SelectAll(); e.Handled = true; break;
             case Key.Down or Key.Up or Key.Left or Key.Right:
                 Navigate(e.Key, e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
