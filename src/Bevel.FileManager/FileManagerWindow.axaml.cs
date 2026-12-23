@@ -1364,7 +1364,7 @@ public partial class FileManagerWindow : BevelWindow
         foreach (var from in await _controller.OriginalFoldersAsync(_controller.Selection))
         {
             var destination = from.Key
-                ?? await new FolderPickerDialog(_vfsRoot, _controller.CurrentDirectory, "Restore Items").PickAsync(this);
+                ?? await FolderPickerDialog.ForDestination(_vfsRoot, VfsPath.Home, "Restore Items").PickAsync(this);
             if (destination is { } folder)
                 await RunOpAsync(() => _controller.MoveAsync(from.ToArray(), folder));
         }
@@ -1376,7 +1376,7 @@ public partial class FileManagerWindow : BevelWindow
         SyncSelection();
         if (_controller.Selection.Count == 0) return;
 
-        var dialog = new FolderPickerDialog(_vfsRoot, _controller.CurrentDirectory, isCopy ? "Copy Items" : "Move Items");
+        var dialog = FolderPickerDialog.ForDestination(_vfsRoot, _controller.CurrentDirectory, isCopy ? "Copy Items" : "Move Items");
         if (await dialog.PickAsync(this) is not { } destination) return;
 
         var paths = _controller.Selection;

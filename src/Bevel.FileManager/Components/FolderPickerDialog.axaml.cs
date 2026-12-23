@@ -61,6 +61,79 @@ public partial class FolderPickerDialog : BevelWindow
     /// chosen folder, or null if the user cancelled.</summary>
     public Task<VfsPath?> PickAsync(Window owner) => ShowDialog<VfsPath?>(owner);
 
+    /// <summary>A picker for where files should go: Home, every drive and the network, opened at
+    /// <paramref name="current"/> when that is a real folder. The Trash is left out, since nothing can be
+    /// put there by hand.</summary>
+    public static FolderPickerDialog ForDestination(VfsRoot vfsRoot, VfsPath current, string title)
+    {
+        var dialog = new FolderPickerDialog(vfsRoot, null, title);
+        dialog.TreeView.Items.Clear();
+        dialog.TreeView.Items.Add(dialog.CreateTreeNode("Home", VfsPath.Home, mightHaveChildren: true));
+        dialog.TreeView.Items.Add(dialog.CreateTreeNode("My Computer", VfsPath.Root("computer"), mightHaveChildren: true));
+        dialog.TreeView.Items.Add(dialog.CreateTreeNode("Network", VfsPath.Root("net"), mightHaveChildren: true));
+        dialog.Revealed = dialog.RevealAsync(current.Scheme == "file" ? current : VfsPath.Home);
+        return dialog;
+    }
+
+    /// <summary>Completes when the starting folder is on show. Exposed for tests.</summary>
+    internal Task Revealed { get; private set; } = Task.CompletedTask;
+
+    /// <summary>Opens the tree down to a folder and selects it. If the folder is gone nothing is selected,
+    /// so that OK never means a folder the user didn't choose.</summary>
+    private async Task RevealAsync(VfsPath target)
+    {
+        var roots = TreeView.Items.OfType<TreeViewItem>().ToList();
+        var node = roots[0];
+        if (!target.IsAtOrUnder(VfsPath.Home))
+        {
+            node = roots[1];   // My Computer: its drives are the next step down
+            await OpenAsync(node);
+            if (Below(node, target) is not { } drive) return;
+            node = drive;
+        }
+        while (node.Tag is VfsPath path && !path.Equals(target))
+        {
+            await OpenAsync(node);
+            if (_cts.IsCancellationRequested) return;
+            var next = Below(node, target) ?? await UnlistedAsync(node, path, target);
+            if (next is null) return;
+            node = next;
+        }
+        if (_selectedPath is not null) return;   // the user was quicker
+        TreeView.SelectedItem = node;
+        SelectNode(node);
+        node.BringIntoView();
+    }
+
+    /// <summary>Adds the next folder on the way to the target when the listing left it out because it is
+    /// hidden: the user is already working inside it.</summary>
+    private async Task<TreeViewItem?> UnlistedAsync(TreeViewItem node, VfsPath parent, VfsPath target)
+    {
+        var step = VfsPath.Combine(parent, target.Value[parent.Value.Length..].TrimStart('/').Split('/')[0]);
+        try
+        {
+            var found = await Task.Run(async () => await _vfsRoot.ResolveAsync(step, _cts.Token), _cts.Token);
+            if (_cts.IsCancellationRequested || found.Kind != VfsNodeKind.Folder) return null;
+            var item = CreateTreeNode(found.DisplayName, step, mightHaveChildren: true);
+            node.Items.Add(item);
+            return item;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or OperationCanceledException) { return null; }
+    }
+
+    private async Task OpenAsync(TreeViewItem node)
+    {
+        if (_cts.IsCancellationRequested) return;   // closed while an earlier step was loading
+        var load = ExpandTreeNodeAsync(node);
+        node.IsExpanded = true;
+        await load;
+    }
+
+    /// <summary>The child that is the target or leads to it; the deepest one when mounts nest.</summary>
+    private static TreeViewItem? Below(TreeViewItem node, VfsPath target) => node.Items.OfType<TreeViewItem>()
+        .Where(c => c.Tag is VfsPath p && target.IsAtOrUnder(p))
+        .MaxBy(c => ((VfsPath)c.Tag!).Value.Length);
+
     private void BuildTree(VfsPath rootPath)
     {
         TreeView.Items.Clear();
@@ -97,7 +170,11 @@ public partial class FolderPickerDialog : BevelWindow
     /// </summary>
     internal Task ExpandTreeNodeAsync(TreeViewItem node)
         => FolderTreeLoader.PopulateAsync(node, _vfsRoot, new EnumerateOptions(),
-            child => CreateTreeNode(child.DisplayName, child.Path, child.MightHaveChildren), _cts.Token);
+            child => CreateTreeNode(child.DisplayName, Target(child.Path), child.MightHaveChildren), _cts.Token);
+
+    /// <summary>Drives and network places stand for a real folder. That is what gets listed and chosen.</summary>
+    private VfsPath Target(VfsPath path) =>
+        path.Scheme is "computer" or "net" ? _vfsRoot.GetProvider(path).ResolveNavigationTarget(path) ?? path : path;
 
     /// <summary>
     /// The selection logic behind TreeView.SelectionChanged — internal so tests can drive it
@@ -106,6 +183,8 @@ public partial class FolderPickerDialog : BevelWindow
     internal void SelectNode(TreeViewItem? node)
     {
         _selectedPath = node?.Tag is VfsPath p ? p : (VfsPath?)null;
+        // My Computer and Network only hold folders; nothing can be put in them directly.
+        if (_selectedPath is { Scheme: "computer" or "net" }) _selectedPath = null;
         OkButton.IsEnabled = _selectedPath is not null;
     }
 
