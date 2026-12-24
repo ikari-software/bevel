@@ -88,13 +88,14 @@ public static class ThemeService
     }
 
     /// <summary>Applies the named theme to the running app by swapping its control-template Styles set.
-    /// Unknown/empty ids fall back to <see cref="DefaultTheme"/>. No-op if already applied. Must run on
+    /// Unknown/empty ids fall back to <see cref="DefaultTheme"/>, and so does every id while the
+    /// system asks for high contrast (<see cref="SystemContrast"/>). No-op if already applied. Must run on
     /// the UI thread. Returns TRUE when the template engine is now on the requested theme (including the
     /// already-applied no-op), FALSE when the live re-template FAILED — the caller must then NOT apply
     /// the colour variant / font for that theme, or the two engines end up disagreeing (ce-review).</summary>
     public static bool Apply(string? id)
     {
-        var theme = string.IsNullOrWhiteSpace(id) || !IsKnown(id!) ? DefaultTheme : id!;
+        var theme = string.IsNullOrWhiteSpace(id) || !IsKnown(id!) || SystemContrast.Current is not null ? DefaultTheme : id!;
         if (Application.Current is not { } app || app.Resources is null) return false;
         // Already in place — safe to apply the variant/font. Checked against THIS Application, not just the
         // id: a stale "blue2001" left by another Application must not turn this Apply into a no-op.

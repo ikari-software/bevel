@@ -1,5 +1,4 @@
 using System.Reactive.Subjects;
-using System.Runtime.InteropServices;
 
 namespace Bevel.Core.Vfs;
 
@@ -11,8 +10,15 @@ public sealed partial class LocalFsProvider : IVfsProvider
 {
     private readonly string _trashDirectory;
 
-    public LocalFsProvider(string? trashDirectory = null)
-        => _trashDirectory = trashDirectory ?? TrashProvider.DefaultTrashDirectory();   // overridable for tests/other roots
+    private readonly Bevel.Pal.Abstractions.ITrashStore? _trashStore;
+
+    /// <param name="trashStore">The system's own trash. Without one, deleted items go to
+    /// <paramref name="trashDirectory"/>.</param>
+    public LocalFsProvider(string? trashDirectory = null, Bevel.Pal.Abstractions.ITrashStore? trashStore = null)
+    {
+        _trashDirectory = trashDirectory ?? TrashProvider.DefaultTrashDirectory();   // overridable for tests/other roots
+        _trashStore = trashStore;
+    }
 
     public string Scheme => "file";
 
@@ -59,6 +65,10 @@ public sealed partial class LocalFsProvider : IVfsProvider
         }
     }
 
+    /// <summary>Outside Windows a name with a leading dot is hidden too (.git, .DS_Store).</summary>
+    internal static bool IsHidden(FileAttributes attributes, string name)
+        => attributes.HasFlag(FileAttributes.Hidden) || (!OperatingSystem.IsWindows() && name.StartsWith('.'));
+
     /// <summary>Builds a node from an already-stat'd entry, or null when it is filtered out or
     /// unreadable. Pure CPU plus at most the attribute read, so it is safe to run on the pool.</summary>
     private static IVfsNode? BuildNode(FileSystemInfo info, VfsPath folder, EnumerateOptions options)
@@ -88,14 +98,12 @@ public sealed partial class LocalFsProvider : IVfsProvider
             return null;
         }
 
-        // On macOS/Unix a leading-dot name is hidden by convention even without the Hidden
-        // attribute (.git, .DS_Store, dotfiles) — honour that too, gated by the same flag.
-        var isHidden = attrs.HasFlag(System.IO.FileAttributes.Hidden) || name.StartsWith('.');
-        var isSystem = attrs.HasFlag(System.IO.FileAttributes.System);
+        var isHidden = IsHidden(attrs, name);
         var isDir = attrs.HasFlag(System.IO.FileAttributes.Directory);
 
         if (isHidden && !options.IncludeHidden) return null;
-        if (isSystem && !options.IncludeSystem) return null;
+        // Like File Explorer: only what is both hidden and system is protected. C:\Windows\Fonts is just system.
+        if (isHidden && attrs.HasFlag(System.IO.FileAttributes.System) && !options.IncludeSystem) return null;
 
         var kind = isDir ? VfsNodeKind.Folder : VfsNodeKind.File;
         var caps = VfsCapabilities.CopySource | VfsCapabilities.Properties | VfsCapabilities.Rename | VfsCapabilities.Delete;
@@ -113,7 +121,8 @@ public sealed partial class LocalFsProvider : IVfsProvider
             Path = childPath, FullPath = entry,
             DisplayName = name, Kind = kind,
             MightHaveChildren = isDir,
-            TypeDescription = isDir ? "File folder" : FileTypeDescription.ForExtension(ext),
+            IsPackage = isDir && IsPackageName(name, OperatingSystem.IsMacOS()),
+            TypeDescription = isDir && !IsPackageName(name, OperatingSystem.IsMacOS()) ? "File folder" : FileTypeDescription.ForExtension(ext),
             IconKey = iconKey, Caps = caps,
             // Hand over the FileSystemInfo the directory read already produced, so Size/Modified/
             // Created/Accessed/Attributes read from it instead of paying Directory.Exists + a fresh
@@ -129,35 +138,32 @@ public sealed partial class LocalFsProvider : IVfsProvider
         var fullPath = GetFullPath(file);
         ct.ThrowIfCancellationRequested();
 
-        Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 81920, useAsync: true);
+        // Shared for everything, so that a file another program is still writing can be read.
+        Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 81920, useAsync: true);
         return ValueTask.FromResult(stream);
     }
 
     public ValueTask<IVfsMutator?> GetMutatorAsync(VfsPath folder, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return ValueTask.FromResult<IVfsMutator?>(new LocalFsMutator(GetFullPath(folder), _trashDirectory));
+        return ValueTask.FromResult<IVfsMutator?>(new LocalFsMutator(GetFullPath(folder), _trashDirectory, _trashStore));
     }
 
     public IDirectoryWatcher? CreateWatcher(VfsPath folder)
     {
         var fullPath = GetFullPath(folder);
+        // On Windows a FileSystemWatcher keeps the folder open, and then nobody can rename or move the folders
+        // above it or eject the disk. It also goes silent for good when the folder disappears.
+        if (OperatingSystem.IsWindows())
+            return new PollingWatcher(() => PollingWatcher.OfFolder(fullPath), TimeSpan.FromSeconds(1));
         if (!System.IO.Directory.Exists(fullPath)) return null;
         return new LocalDirectoryWatcher(fullPath);
     }
 
     public NameValidationResult ValidateName(VfsPath folder, string proposedName)
     {
-        if (string.IsNullOrWhiteSpace(proposedName))
-            return NameValidationResult.Fail("Name cannot be empty.");
-
-        if (proposedName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            return NameValidationResult.Fail("Name contains invalid characters.");
-
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && proposedName.StartsWith('.'))
-        {
-            // Allow dot-files but warn (macOS convention)
-        }
+        if (NameProblem(proposedName, OperatingSystem.IsWindows()) is { } problem)
+            return NameValidationResult.Fail(problem);
 
         var fullPath = Path.Combine(GetFullPath(folder), proposedName);
         if (System.IO.File.Exists(fullPath) || System.IO.Directory.Exists(fullPath))
@@ -165,6 +171,23 @@ public sealed partial class LocalFsProvider : IVfsProvider
 
         return NameValidationResult.Ok;
     }
+
+    /// <summary>Why a file or folder can't have this name, or null when it can. A name with a separator would
+    /// move the item to another folder, and on Windows "a:b" and "NUL" don't mean a file called that.</summary>
+    internal static string? NameProblem(string name, bool windows)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Type a name.";
+        if (name is "." or "..") return $"'{name}' can't be used as a name.";
+        // VfsPath reads a backslash as a separator on every system.
+        if (name.IndexOfAny(['/', '\\', '\0']) >= 0 || (windows && name.Any(c => c < ' ' || ":*?\"<>|".Contains(c))))
+            return windows ? "A name can't contain any of these characters: \\ / : * ? \" < > |" : "A name can't contain / or \\.";
+        if (windows && ReservedName().IsMatch(name)) return $"Windows reserves the name '{name}'.";
+        return null;
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(con|prn|aux|nul|com[1-9]|lpt[1-9])\s*(\.|$)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex ReservedName();
 
     private static string GetFullPath(VfsPath path)
     {
@@ -217,6 +240,10 @@ public sealed partial class LocalFsProvider : IVfsProvider
         return new LocalFsNode(vfsPath, info, kind, caps, iconKey);
     }
 
+    /// <summary>Whether macOS shows a folder of this name as an application.</summary>
+    internal static bool IsPackageName(string name, bool mac)
+        => mac && name.Length > 4 && name.EndsWith(".app", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Kinds whose icon is the file's identity rather than its type: macOS app bundles (a
     /// directory with a .app name) and, for the Windows PAL, executables and shortcuts (bevel-ioxx).</summary>
     private static bool IsNativeIcon(string extension)
@@ -234,6 +261,7 @@ file sealed class LazyFsNode : IVfsNode
     public required VfsNodeKind Kind { get; init; }
     public required bool MightHaveChildren { get; init; }
     public required string TypeDescription { get; init; }
+    public bool IsPackage { get; init; }
     public required IconKey IconKey { get; init; }
     public required VfsCapabilities Caps { get; init; }
 
@@ -289,8 +317,11 @@ file sealed class LocalFsNode : IVfsNode
         IconKey = iconKey;
         DisplayName = info.Name;
         MightHaveChildren = kind == VfsNodeKind.Folder;
-        TypeDescription = kind == VfsNodeKind.Folder ? "File folder" : FileTypeDescription.ForExtension(info.Extension);
+        IsPackage = kind == VfsNodeKind.Folder && LocalFsProvider.IsPackageName(info.Name, OperatingSystem.IsMacOS());
+        TypeDescription = kind == VfsNodeKind.Folder && !IsPackage ? "File folder" : FileTypeDescription.ForExtension(info.Extension);
     }
+
+    public bool IsPackage { get; }
 
     public VfsPath Path { get; }
     public string DisplayName { get; }
@@ -328,10 +359,13 @@ file sealed class LocalFsMutator : IVfsMutator
     private readonly string _directoryPath;
     private readonly string _trashDirectory;
 
-    public LocalFsMutator(string directoryPath, string trashDirectory)
+    private readonly Bevel.Pal.Abstractions.ITrashStore? _trashStore;
+
+    public LocalFsMutator(string directoryPath, string trashDirectory, Bevel.Pal.Abstractions.ITrashStore? trashStore)
     {
         _directoryPath = directoryPath;
         _trashDirectory = trashDirectory;
+        _trashStore = trashStore;
     }
 
     public ValueTask<VfsPath> CreateFolderAsync(VfsPath parent, string name, CancellationToken ct)
@@ -343,13 +377,20 @@ file sealed class LocalFsMutator : IVfsMutator
 
     public ValueTask RenameAsync(VfsPath path, string newName, CancellationToken ct)
     {
+        if (LocalFsProvider.NameProblem(newName, OperatingSystem.IsWindows()) is { } problem)
+            throw new IOException(problem);
         var fullPath = Path.Combine(_directoryPath, path.FileName);
         var newPath = Path.Combine(_directoryPath, newName);
 
-        if (System.IO.File.Exists(fullPath))
-            System.IO.File.Move(fullPath, newPath);
-        else if (System.IO.Directory.Exists(fullPath))
+        // A change of case only finds the item itself here; the move below sorts that out.
+        if (!string.Equals(newName, path.FileName, StringComparison.OrdinalIgnoreCase)
+            && (System.IO.File.Exists(newPath) || System.IO.Directory.Exists(newPath)))
+            throw new IOException($"There is already an item named '{newName}' in this folder.");
+
+        if (System.IO.Directory.Exists(fullPath))
             System.IO.Directory.Move(fullPath, newPath);
+        else
+            System.IO.File.Move(fullPath, newPath);   // says so when the item is gone
 
         return ValueTask.CompletedTask;
     }
@@ -362,9 +403,12 @@ file sealed class LocalFsMutator : IVfsMutator
         return ValueTask.FromResult(VfsPath.Combine(destinationParent, path.FileName));
     }
 
-    public ValueTask<VfsPath?> DeleteAsync(VfsPath path, bool toTrash, CancellationToken ct)
+    public async ValueTask<VfsPath?> DeleteAsync(VfsPath path, bool toTrash, CancellationToken ct)
     {
         var fullPath = Path.Combine(_directoryPath, path.FileName);
+
+        if (toTrash && _trashStore is not null)
+            return TrashProvider.PathOf(await _trashStore.AddAsync(fullPath, ct).ConfigureAwait(false));
 
         if (toTrash)
         {
@@ -375,15 +419,11 @@ file sealed class LocalFsMutator : IVfsMutator
 
             LocalTrash.MoveToTrash(fullPath, trashPath);
 
-            return ValueTask.FromResult<VfsPath?>(new VfsPath("file", trashPath));
+            return new VfsPath("file", trashPath);
         }
 
-        if (System.IO.Directory.Exists(fullPath))
-            System.IO.Directory.Delete(fullPath, recursive: true);
-        else
-            System.IO.File.Delete(fullPath);
-
-        return ValueTask.FromResult<VfsPath?>(null);
+        Bevel.Pal.Abstractions.PermanentDelete.Run(fullPath);
+        return null;
     }
 
     /// <summary>Returns a path in the trash for <paramref name="name"/> that does not collide.</summary>
@@ -454,7 +494,7 @@ file sealed class LocalFsMutator : IVfsMutator
 /// (bevel-bb0). <see cref="System.IO.File.Move"/> already copies across volumes internally, so a
 /// single file needs no special handling.
 /// </summary>
-internal static class LocalTrash
+public static class LocalTrash
 {
     public static void MoveToTrash(string source, string destination)
     {
@@ -528,7 +568,7 @@ internal static class LocalTrash
             var dest = Path.Combine(destination, Path.GetFileName(dir));
             var linkTarget = new System.IO.DirectoryInfo(dir).LinkTarget;
             if (linkTarget is not null)
-                System.IO.Directory.CreateSymbolicLink(dest, linkTarget);   // recreate the dir symlink; do NOT recurse into it
+                FolderLink.Create(dest, linkTarget);   // recreate the link; do NOT recurse into it
             else
                 CopyDirectory(dir, dest);   // a real subdirectory — recurse
         }

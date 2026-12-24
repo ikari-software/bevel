@@ -179,6 +179,9 @@ public class VfsPathTests
     [InlineData("/x/y", "/a/b", false)]         // unrelated
     [InlineData("/a/B/c", "/a/b", true)]        // case-insensitive (case-insensitive FS)
     [InlineData("/anything", "", true)]         // scheme root contains everything
+    [InlineData("/tmp", "/", true)]
+    [InlineData("/", "/", true)]
+    [InlineData("/", "/tmp", false)]
     public void IsAtOrUnder_detects_self_and_subtree(string child, string ancestor, bool expected)
         => Assert.Equal(expected, new VfsPath("file", child).IsAtOrUnder(new VfsPath("file", ancestor)));
 

@@ -55,6 +55,8 @@ public class RtlSupportTests
     {
         var (view, _) = BuildItemView(FlowDirection.LeftToRight);
 
+        Press(view, Key.Right);   // nothing was selected: this selects the first item
+        Assert.Equal("a.txt", view.SelectedItem!.DisplayName);
         Press(view, Key.Right);
         Press(view, Key.Right);
 

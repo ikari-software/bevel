@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -12,7 +13,7 @@ namespace Bevel.Taskbar.Tests;
 /// <summary>
 /// Type-to-search in the Start menu (bevel-cezo): typing with the menu open filters the program index in
 /// BOTH layouts, Enter launches the top hit, Backspace widens, Escape clears before it closes, and the
-/// arrow keys are left alone. Theme-mutating (the Luna case), so it shares the taskbar theme collection.
+/// up and down keys pick a result. Theme-mutating (the Luna case), so it shares the taskbar theme collection.
 /// </summary>
 [Collection("TaskbarTheme")]
 public class StartMenuSearchTests
@@ -164,24 +165,60 @@ public class StartMenuSearchTests
     }
 
     [AvaloniaFact]
-    public async Task Enter_on_an_arrowed_to_result_row_leaves_the_rows_own_activation_alone()
+    public async Task Arrows_move_the_selection_over_the_headers_and_Enter_launches_it()
+    {
+        using var h = await Harness.OpenAsync();
+        h.Model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new("31"), "Team calendar",
+            "Notes", false, false, default), new TestWindowManager()));
+        var launched = new List<string>();
+        foreach (var p in h.Model.Programs)
+            p.Launched += () => launched.Add(p.DisplayName);
+        Type(h.Menu, "cal");
+
+        var list = h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!.FindControl<ListBox>("ResultsList")!;
+        string? Selected() => (list.SelectedItem as Bevel.Core.Search.SearchHit)?.Title;
+
+        Assert.Equal("Calculator", Selected());      // the top match shows what Enter would run
+        Press(h.Menu, Key.Up);
+        Assert.Equal("Calculator", Selected());
+        Press(h.Menu, Key.Down);
+        Assert.Equal("Calendar", Selected());
+        Press(h.Menu, Key.Down);                     // over the "Windows" header
+        Assert.Equal("Team calendar", Selected());
+        Press(h.Menu, Key.Down);
+        Assert.Equal("Team calendar", Selected());
+        Press(h.Menu, Key.Up);
+        Press(h.Menu, Key.Enter);
+
+        Assert.Equal(["Calendar"], launched);
+        Assert.False(h.Menu.IsOpen);
+    }
+
+    [AvaloniaFact]
+    public async Task Typing_on_moves_the_selection_back_to_the_top_match()
+    {
+        using var h = await Harness.OpenAsync();
+        Type(h.Menu, "ca");
+        Press(h.Menu, Key.Down);
+        Assert.Equal("Calendar", h.Menu.SelectedHit!.Title);
+
+        Type(h.Menu, "l");
+        Assert.Equal("Calculator", h.Menu.SelectedHit!.Title);
+    }
+
+    [AvaloniaFact]
+    public async Task Enter_on_a_focused_button_presses_that_button()
     {
         using var h = await Harness.OpenAsync();
         Type(h.Menu, "cal");
-        Assert.Equal(2, h.Menu.SearchResults.Count);
-
-        // Enter pressed with focus on the menu at large → the search launches the top hit.
-        Assert.True(h.Menu.EnterShouldLaunchTopMatch(PopupRoot(h.Menu)));
-
-        // …but with focus arrowed onto the SECOND match, the row's own activation must win, or Enter would
-        // silently launch a different app than the highlighted one. (Rows carry SearchHit as DataContext.)
-        var hits = h.Menu.FindControl<StartSearchResultsView>("ClassicResultsView")!.Rows.OfType<Bevel.Core.Search.SearchHit>().ToList();
-        var secondRow = new MenuItem { DataContext = hits[1] };
-        Assert.False(h.Menu.EnterShouldLaunchTopMatch(secondRow));
-
-        // A row that is NOT part of the result set (a leaf like Run…) is no reason to skip the top hit.
-        var leaf = new MenuItem { Header = "Run…" };
-        Assert.True(h.Menu.EnterShouldLaunchTopMatch(leaf));
+        var launched = 0;
+        foreach (var p in h.Model.Programs) p.Launched += () => launched++;
+        var turnOff = 0;
+        h.Menu.ShutDownDialogRequested = () => turnOff++;
+        h.Menu.FindControl<Button>("Blue2001TurnOffButton")!
+            .RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter });
+        Assert.Equal(1, turnOff);
+        Assert.Equal(0, launched);
     }
 
     [AvaloniaFact]
@@ -201,16 +238,16 @@ public class StartMenuSearchTests
     }
 
     [AvaloniaFact]
-    public async Task Arrow_keys_are_never_swallowed_by_the_search()
+    public async Task Caret_keys_are_never_swallowed_by_the_search()
     {
         using var h = await Harness.OpenAsync();
         Type(h.Menu, "cal");
 
-        foreach (var key in new[] { Key.Down, Key.Up, Key.Left, Key.Right, Key.Home, Key.End })
+        foreach (var key in new[] { Key.Left, Key.Right, Key.Home, Key.End })
         {
             var args = new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, Source = PopupRoot(h.Menu) };
             PopupRoot(h.Menu).RaiseEvent(args);
-            Assert.False(args.Handled);   // menu navigation still owns them
+            Assert.False(args.Handled);   // the field owns them
         }
         Assert.True(h.Menu.IsSearchActive);
     }

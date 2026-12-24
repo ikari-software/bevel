@@ -15,7 +15,8 @@ internal sealed class FileOpScanner
     public FileOpScanner(VfsRoot vfs) => _vfs = vfs;
 
     public async Task<PreScanResult> ScanAsync(
-        string opId, IReadOnlyList<VfsPath> sources, VfsPath destination, FileOpKind kind, CancellationToken ct)
+        string opId, IReadOnlyList<VfsPath> sources, VfsPath destination, FileOpKind kind, CancellationToken ct,
+        IReadOnlyDictionary<VfsPath, string>? newNames = null)
     {
         var jobs = new List<FileOpJob>();
         long totalSize = 0;
@@ -24,7 +25,8 @@ internal sealed class FileOpScanner
 
         foreach (var source in sources)
         {
-            var (size, files, folders) = await ScanPathAsync(source, destination, kind, opId, jobs, ct);
+            var (size, files, folders) = await ScanPathAsync(source, destination, kind, opId, jobs, ct,
+                newNames?.GetValueOrDefault(source));
             totalSize += size;
             fileCount += files;
             folderCount += folders;
@@ -49,7 +51,8 @@ internal sealed class FileOpScanner
         FileOpKind kind,
         string opId,
         List<FileOpJob> jobs,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? newName = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -60,10 +63,12 @@ internal sealed class FileOpScanner
         var provider = _vfs.GetProvider(source);
         var node = await provider.ResolveAsync(source, ct);
 
-        if (node.Kind == VfsNodeKind.Folder)
+        // A link to a folder is one item, handled like a file: never walk through it.
+        if (node.Kind == VfsNodeKind.Folder && !FileOpHelpers.IsFolderLink(_vfs, source))
         {
             folderCount++;
-            var destChild = VfsPath.Combine(destination, source.FileName);
+            var destChild = VfsPath.Combine(destination, newName ?? source.FileName);
+            var destExisted = await FileOpHelpers.TryResolveAsync(_vfs, destChild, ct) is not null;
 
             // A Copy/Move must relocate EVERY child, including hidden/system entries;
             // otherwise the source folder can't be emptied and the operation silently
@@ -88,6 +93,7 @@ internal sealed class FileOpScanner
                 Destination = destChild,
                 VolumeKey = _vfs.GetProvider(destination).GetVolumeKey(destination),
                 Size = 0,
+                MergesIntoExistingFolder = destExisted,
             });
         }
         else
@@ -95,7 +101,7 @@ internal sealed class FileOpScanner
             fileCount++;
             var size = node.Size ?? 0;
             totalSize += size;
-            var destChild = VfsPath.Combine(destination, source.FileName);
+            var destChild = VfsPath.Combine(destination, newName ?? source.FileName);
 
             jobs.Add(new FileOpJob
             {

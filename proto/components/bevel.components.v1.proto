@@ -11,11 +11,190 @@ message ComponentEnvelope {
     FrameReady frame_ready = 4;
     ThemePush theme = 5;
     Heartbeat heartbeat = 6;
+    SurfaceAssignment surface = 7;
+    ComponentRequest request = 8;
   }
+}
+
+// ── The per-instance metadata channel (stacks-switchover Task 6b) ───────────────────────────────
+//
+// Building the Downloads stack as a real component found three things this contract could not say:
+// (A) the bar telling a component which shared-memory slot and region its surface owns, (B) a
+// component asking the bar to dismiss the flyout the bar opened for it, and (C) a component telling
+// the bar its intrinsic size changed. All three are the SAME class of fact — "something about THIS
+// instance that is not state, not input, and not pixels" — so they are deliberately not three
+// ad-hoc messages.
+//
+// TWO messages, split by DIRECTION, not one envelope and not three features. The reason is the bus's
+// own security gate, which is STRUCTURAL: direction is decided by PayloadCase alone (ThemePush is
+// dropped travelling upward that way) and ComponentBusServer.InstanceOf names payload TYPES, never
+// payload contents. One bidirectional envelope would force both decisions to peer inside an inner
+// oneof — and an inner case nobody updated would default to ALLOWED, which is exactly the silent
+// failure mode InstanceOf's InputEvent omission already shipped once. So:
+//   * SurfaceAssignment is bar→component, and the bus drops it travelling upward, like ThemePush.
+//   * ComponentRequest is component→bar, appears in InstanceOf ONCE, and carries a discriminated
+//     payload — so every future request kind (B, C, and whatever comes next) is instance-bound by
+//     construction rather than by remembering to add an arm.
+// Within the component→bar direction B and C genuinely are one envelope with a discriminated
+// payload, which is the "one missing channel, not three features" the task asked for; the direction
+// split is where one envelope would have bought a weaker gate rather than a smaller contract.
+
+// Bar→component. Everything a surface-painting component must be TOLD because the bar decided it:
+// which slot its frames may name, which file its pixels go in, and the exact device size the bar
+// built its bitmap at. Sent after SurfaceHost.CreateView has assigned the slot — NOT at connect
+// time, which is strictly earlier and is why a component's first frame used to be silently lost —
+// and re-sent whenever any of it changes (a scale change, or an accepted IntrinsicSize request).
+// Receiving one is also a REPAINT signal: it is the first moment a component can publish at all.
+//
+// THE REGION PATH IS THE BAR'S, deliberately, which also settles the question SurfaceFrameBuffer's
+// own doc deferred ("how does a remote component learn which region to write"). Its recorded
+// intention was to derive the name on both sides from the bus session secret; this is strictly
+// better and needs no derivation: the bar names the file, so there is nothing to guess, and the bar
+// never maps a path a component chose for it (a component-supplied path would be an arbitrary-file
+// map, which is a far worse hole than a guessable name). The component is still the only WRITER —
+// it creates the FILE at this path — and the bar maps it read-only.
+//
+// THE DIRECTORY IS THE BAR'S, FILE PERMISSIONS INCLUDED (fix round 1, finding 6). A component
+// receiving a `region_path` may assume its parent directory ALREADY EXISTS and is restricted to the
+// user, because the bar creates it — and re-hardens it if it was already there — before sending
+// this message (ComponentBarHost.EnsureRegionDirectory). A component must NOT create it, and must
+// NOT re-mode it: these files hold rendered previews of the user's own files, so the permissions are
+// the shell's business, and an obligation a third-party writer has to read about and then remember
+// to honour is one that will be missed.
+//
+// A WRITER MUST NOT DELETE ITS REGION FILE EITHER — not when it stops using one, not at exit (fix
+// round 3, finding G; this instruction previously said the opposite, and every third-party component
+// would have inherited the bug). The bar keeps a long-lived READ-ONLY mapping of the file, and a
+// mapping does not follow an unlink: on macOS and Linux the delete succeeds, a replacement writer
+// creates a fresh inode, and the bar goes on reading the dead one — the surface freezes on its last
+// frame, permanently, with nothing logged. (On Windows the delete merely fails, which is why this
+// hid.) Nor is "only at exit" safe: the bar re-creates every component on a settings re-apply while
+// its region cache survives, so a writer's own teardown is inside the window. THE BAR RECLAIMS THE
+// DIRECTORY AT STARTUP, when it holds no mappings at all; that is also what cleans up after a crash.
+// So: create the file, write frames, and leave it. That is the whole of a writer's filesystem
+// contract — and because a region's name is derived from the instance and the device size, a later
+// run re-attaches to the same file rather than accumulating new ones.
+//
+// "Restricted to the user" is deliberately stated at the strength the bar actually delivers (fix
+// round 2, finding C): mode 0700 off Windows, set unconditionally including on a pre-existing
+// directory; on Windows, the ACL inherited from the user profile, which the bar does not set
+// itself. An earlier wording promised "owner-only" flatly while the implementation skipped
+// re-hardening an existing directory under the temp root — a contract overstating what it keeps is
+// worse than one that is modest about it.
+message SurfaceAssignment {
+  string instance_id = 1;
+  string primitive_key = 2;
+  // What FrameReady.slot must carry. Bar-ASSIGNED: SurfaceOwnership.Assign hands out a monotonic
+  // counter, and TryAcceptFrame refuses any frame naming a different one — which is what made this
+  // message the difference between "the surface primitive works off-process" and "it does not".
+  //
+  // It is NOT a secret, and an earlier wording here called it "unguessable", which a monotonic
+  // counter is the opposite of. What protects a surface is OWNERSHIP, checked on every frame: the
+  // bar binds this slot to one (instance_id, primitive_key) pair and to the peer identity that owns
+  // that instance, so naming another component's slot number fails the ownership check rather than
+  // succeeding by knowing the number. Do not build anything on this value being hard to guess.
+  uint32 slot = 3;
+  string region_path = 4;
+  // The region's geometry parameter, as SurfaceFrameBuffer.CreateOrOpen takes it. Computed ONCE by
+  // the bar and used verbatim by both sides, rather than each side evaluating width*height*4 — the
+  // shape that has produced four overflow defects in this codebase.
+  int32 max_bgra_bytes = 5;
+  // The device size the bar's WriteableBitmap really is. AUTHORITATIVE: a component may publish a
+  // frame only at exactly this size (SurfaceFrameReader's size-checked read refuses any other, by
+  // design), so this replaces replicating the bar's Math.Round banker's rounding by hand — see
+  // ThemePush.scale's own doc, whose cross-process rounding contract is now a description of how
+  // these numbers were reached rather than something a third party must reproduce exactly.
+  uint32 device_width = 6;
+  uint32 device_height = 7;
+  // INVARIANT, NORMATIVE (fix round 2, finding D): A REVISION IDENTIFIES ONE IMMUTABLE ASSIGNMENT.
+  // The bar issues each revision exactly once and never reuses or rewrites one, so two messages
+  // carrying the same revision for the same (instance_id, primitive_key) carry identical values in
+  // every other field — the bar legitimately sends one twice (the apply's fan-out and a resize can
+  // both be holding it), and that re-send is the only way equal revisions occur. Both ends rely on
+  // this and now rely on it the SAME way: "equal revision" means "no new information", so each end
+  // does nothing. The component ignores it (it is already acting on that assignment); the bar's
+  // region cache treats it as idempotent rather than re-registering. A same-revision message whose
+  // contents DIFFER is a contract violation, not a race: the bar's cache refuses it and logs rather
+  // than quietly preferring one of two readings, because silently picking one is how a surface ends
+  // up reading a path nothing is writing.
+  //
+  // Monotonic per bar, bumped every time ANY of the fields above is recomputed for ANY surface.
+  // A component MUST ignore an assignment whose revision is not greater than the one it is already
+  // acting on, and that is not defensive tidiness — it is the fix for a REAL permanent stall (fix
+  // round 1, finding 1), measured: the bar pushes assignments from two places, the apply's
+  // post-hop fan-out (a pool thread) and an accepted resize (the UI thread), and nothing orders
+  // those against each other. A stale assignment winning the race left the component painting at a
+  // size the bar's bitmap no longer had, every frame refused by design, and — because the component
+  // only reports an intrinsic size it has not already reported — nothing ever re-triggered the
+  // round trip. The surface stopped FOREVER, silently. Comparing revisions makes the staleness
+  // DETECTABLE rather than merely survivable: the component drops the older message and keeps the
+  // newer geometry, and can say so.
+  uint32 revision = 8;
+}
+
+// Component→bar. One envelope for every "ask the bar to do something about MY instance" request,
+// with the kind in a oneof. Instance-bound: it appears in ComponentBusServer.InstanceOf, so a peer
+// cannot dismiss another instance's flyout or resize another instance's surface — and both channel
+// implementations re-check the same binding, so the local (built-in) leg is not privileged either.
+// A request the bar cannot honour (a flyout that is not open, an instance that is gone, a size it
+// refuses) is a NO-OP, never an error: the bar stays free to decline.
+message ComponentRequest {
+  string instance_id = 1;
+  // Which of the instance's primitives the request is about. A component may declare more than one
+  // flyout or surface, so "my flyout" is not unambiguous without it.
+  string primitive_key = 2;
+  oneof request {
+    DismissFlyout dismiss_flyout = 3;
+    IntrinsicSize intrinsic_size = 4;
+    DragPayload drag_payload = 5;
+    SurfaceTip surface_tip = 6;
+  }
+}
+
+// "Close the flyout you opened for me." A COMMAND, modelled as one — not a reserved value in
+// StatePublish.values, which would abuse a description of what IS to carry a do-this-once (a
+// re-publish or a late subscriber could re-trigger it) and would need validator rules to stop an
+// author-keyed dictionary colliding with it; and not an implicit "a surface tap dismisses the
+// enclosing flyout" rule in the bar, which would be a policy the BAR invents on the component's
+// behalf — wrong for a palette, a scrubber, or anything you interact with repeatedly, with no way
+// to opt out. The bar does not know which taps are terminal; only the component does.
+message DismissFlyout {}
+
+// "My intrinsic size is now WxH." LOGICAL units, the same space SurfacePrimitive.IntrinsicWidth/
+// Height declares and the bar lays out in — the manifest's declared size is the INITIAL (and
+// maximum sensible) value, this narrows it to the content. Not a §3.3 violation: "never positions
+// itself" governs layout and PLACEMENT, and reporting content size is neither. The bar must rebuild
+// BOTH the WriteableBitmap and the Image's logical footprint on accepting one, or every subsequent
+// frame is refused silently forever — the identical failure a scale change already had.
+message IntrinsicSize {
+  int32 width = 1;
+  int32 height = 2;
+}
+
+// "If the press at `position` turns into a drag, drag these files." Answers a surface's positioned
+// "pressed" input. Send it at once: the OS drag must start synchronously when the pointer moves, so
+// the bar cannot ask at that point. `position` repeats the press's own position; the bar drops an
+// answer that does not match the press in progress, so a late one cannot drag the wrong file.
+message DragPayload {
+  SurfacePosition position = 1;
+  // Absolute local paths of files or folders, at most 64. No other kind of payload: any extra format
+  // hangs the native drag on macOS.
+  repeated string paths = 2;
+}
+
+// "What is under the pointer is called this." Empty means nothing. The bar shows it as a tooltip.
+message SurfaceTip {
+  string text = 1;
 }
 
 // First frame on every connection. `handshake` is the EXACT payload produced by
 // Handshake.BuildHelloPayload (UTF-8 "capability:hmacHex"), validated with Handshake.ValidateHello.
+//
+// The HMAC key is the INSTANCE's own key, not the bus nonce, which never leaves the bar. A component
+// reads `port`, `keyBase64` and `identity` from the endpoint file the launcher wrote for it, sets
+// `identity` as its Dealer socket identity, connects, and sends this message. A Hello whose key or
+// socket identity does not belong to `instance_id` is dropped without an answer. So is any message
+// over 256 KiB, or over 1 KiB before the Hello is accepted. The bar sends nothing before that either.
 message Hello {
   string instance_id = 1;
   bytes handshake = 2;
@@ -26,15 +205,52 @@ message StatePublish {
   string instance_id = 1;
   map<string, string> values = 2;
   bool inert = 3;
+  // Per-instance accessible name and tooltip (stacks-switchover contract decision 2): explicit,
+  // optional, additive fields — not reserved keys inside `values` — so a folder stack can announce
+  // its own folder's name instead of the generic manifest DisplayName, and can republish either one
+  // when it changes. `optional` (proto3 presence) lets the bar tell "not published" from "published
+  // empty", which is what lets ComponentSlot.Live and the bar's live-update path fall back to the
+  // manifest's DisplayName instead of announcing nothing.
+  optional string accessible_name = 4;
+  optional string tooltip = 5;
 }
 
 message InputEvent {
   string instance_id = 1;
   string primitive_key = 2;
+  // A surface's pointer gesture is "pressed" on button down, then "tapped" on release. "tapped" is
+  // absent when the pointer moved away or a file drag started (see DragPayload). With no button down it
+  // sends "pointer-moved" (positioned, rate-limited) and one "pointer-left". Ignore unknown kinds.
   string kind = 3;
+  // The gesture's position in the surface's own PAINTED pixel space — device pixels, the same space
+  // the component rendered into via its SurfaceFrameBuffer (stacks-switchover contract decision 3).
+  // Populated ONLY when primitive_key names a SurfacePrimitive; absent for every other primitive, so
+  // a label's or a badge's activation never grows a meaningless coordinate. The bar computes this,
+  // never the component: a surface "declares intrinsic size and never positions itself, and must
+  // never learn where it sits on the bar" (spec §3.3), so the bar maps the pointer from its own
+  // layout space into the component's painted space before sending — see PrimitiveRenderer's own
+  // doc on the exact formula (divide by the Image's logical LAYOUT size, multiply by the bitmap's
+  // actual DEVICE PixelSize; never just `* scale` directly, which disagrees with
+  // Math.Round(intrinsic*scale) by up to one device pixel at a non-integral product). A message
+  // type, not two bare optional int32 fields, because proto3 presence on a message field is
+  // automatic (null means "not sent") with no `optional` keyword needed, and because "a position" is
+  // one coherent unit, not two independently-optional numbers.
+  SurfacePosition position = 4;
+}
+
+// See InputEvent.position's own doc. A keyboard activation of a surface carries NO position at all
+// (Kind="tapped"/"focus-left"/"focus-right"/"focus-up"/"focus-down" with this field simply absent) —
+// the bar has no notion of a surface's internal cell geometry, so it cannot synthesize one.
+message SurfacePosition {
+  int32 x = 1;
+  int32 y = 2;
 }
 
 // Pixels NEVER travel on the bus: this only names the shared-memory slot that now holds frame n.
+// `slot`, `width` and `height` must be exactly the values the bar last sent in a SurfaceAssignment
+// for this (instance_id, primitive_key) — the bar refuses anything else (SurfaceHost.TryAcceptFrame
+// on the slot, SurfaceFrameReader's size-checked read on the dimensions), so a component that has
+// not yet received an assignment has nothing it could legally publish and must simply wait for one.
 message FrameReady {
   string instance_id = 1;
   string primitive_key = 2;
@@ -44,12 +260,41 @@ message FrameReady {
   uint32 height = 6;
 }
 
-// Pushed by the bar so a surface can paint in-skin, and re-pushed on theme or colourway change.
+// Pushed by the bar so a surface can paint in-skin, and re-pushed on theme, colourway, OR SCALE
+// change (stacks-switchover Task 4) — spec §3.3 rule 3: a surface "declares intrinsic size, honours
+// the scale it is handed, never positions itself." All three are the identical class of event from
+// a component's point of view ("repaint, the world changed under you"), so they share one push
+// rather than three.
+//
 // Named ThemePush, not ThemeTokens: Bevel.UI already has a public static ThemeTokens class, and a
-// Taskbar file importing both namespaces would hit CS0104.
+// Taskbar file importing both namespaces would hit CS0104. NOT renamed to something like
+// PresentationPush now that it also carries `scale`, even though a message literally named
+// ThemePush that also carries scale is, on its face, a small lie: the type is already documented
+// (this comment) as the bar's general "something about how you must render changed" signal rather
+// than literally "only colours", and the cost side is real — ComponentBusServer's own
+// ThemePush-is-bar-only security gate (see its doc on this message), every channel implementation,
+// and every conformance/unit test that names the type would all need touching for a purely
+// cosmetic gain. Documented here, deliberately, rather than silently kept.
 message ThemePush {
   map<string, string> argb = 1;
   uint32 revision = 2;
+  // The bar's current composite scale, in Avalonia's RenderScaling convention: 1.0 == 96 dpi,
+  // 1.5 == 144 dpi, 2.0 == 192 dpi, etc. A surface primitive's declared intrinsic size
+  // (SurfacePrimitive.IntrinsicWidth/Height) stays LOGICAL — the bar lays out in logical units
+  // (spec §3.3 rule 3: "the bar owns layout... never positions itself") — so the component must
+  // paint intrinsic * scale DEVICE pixels into its SurfaceFrameBuffer region and publish a
+  // FrameReady naming that exact device size, or SurfaceFrameReader's size-checked read refuses the
+  // frame rather than let it tear or blit at the wrong size (SurfaceHost.CreateView builds its
+  // WriteableBitmap at that same intrinsic * scale device size, which is what makes the two sides
+  // agree). CROSS-PROCESS ROUNDING CONTRACT: intrinsic * scale is not always an integer (e.g.
+  // 98 * 1.25 = 122.5) — the bar rounds with Math.Round's default (banker's/to-even) rounding.
+  // STACKS-SWITCHOVER TASK 6b SOFTENS THIS: a component no longer has to replicate that rule from
+  // this field, because SurfaceAssignment.device_width/device_height now carry the size the bar
+  // actually built its bitmap at, and that is authoritative. Replicating the rounding still yields
+  // the same answer (both sides evaluate one expression on one input), so a component may compute
+  // it — but the assignment is what it must AGREE with, and a component that paints the assigned
+  // size cannot be caught out by a rounding rule changing under it.
+  double scale = 3;
 }
 
 message Heartbeat {

@@ -135,17 +135,8 @@ public sealed class UdsMessageServer : IAsyncDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        while (await UdsSocketClaim.AcceptAsync(_listener!.AcceptAsync, ct).ConfigureAwait(false) is { } socket)
         {
-            Socket socket;
-            try
-            {
-                socket = await _listener!.AcceptAsync(ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) { break; }
-            catch (ObjectDisposedException) { break; }
-            catch (SocketException) { break; }
-
             // Fire-and-forget per client; HandleClientAsync owns the socket's whole lifecycle.
             _ = HandleClientAsync(socket, ct);
         }

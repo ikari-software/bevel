@@ -1,7 +1,7 @@
 namespace Bevel.Core.Vfs;
 
 /// <summary>
-/// Watches a VFS folder for changes. Events are batched (100 ms window) and coalesced.
+/// Watches a VFS folder for changes. A batch with empty lists means "read the folder again".
 /// Null from CreateWatcher means the folder is not watchable (zip, unmounted net).
 /// </summary>
 public interface IDirectoryWatcher : IDisposable

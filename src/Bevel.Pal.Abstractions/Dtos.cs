@@ -76,7 +76,11 @@ public sealed record Capabilities(
     IReadOnlyList<string> Notes,
     bool SupportsReposition = false,
     // True when the feed can distinguish windows on another workspace from the current one.
-    bool SupportsWorkspaceFilter = false)
+    bool SupportsWorkspaceFilter = false,
+    // True when the feed reports windows that ask for attention (ForeignWindow.AttentionAt).
+    bool SupportsAttention = false,
+    // True when the feed lists running apps that have no window (ForeignWindow.IsAppPresence).
+    bool SupportsAppPresence = false)
 {
     public static Capabilities None { get; } =
         new(Available: false, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>());
@@ -124,7 +128,12 @@ public sealed record ForeignWindow(
     /// <summary>Owning process id, carried from the window manager (bevel-44vg review): lets a
     /// move-to-Space request prove the window id has not been recycled since enumeration.
     /// <b>0 when unknown</b> — the check is then skipped, never guessed.</summary>
-    int Pid = 0);
+    int Pid = 0)
+{
+    /// <summary>What <see cref="IWindowManager.ForegroundChanged"/> carries when the user went to the desktop
+    /// itself, so that no window has focus. Recognised by its empty id.</summary>
+    public static ForeignWindow None { get; } = new(new(""), "", null, false, false, default);
+}
 
 /// <summary>One Mission Control Space (macOS; bevel-44vg). <see cref="Id"/> is the WindowServer
 /// Space id (id64); <see cref="Type"/> is the CGSSpaceType (0 = user "Desktop", 2 = system/dashboard,

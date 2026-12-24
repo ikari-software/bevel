@@ -116,10 +116,12 @@ public sealed class NavigationStack
         return _history[++_position];
     }
 
-    public VfsPath? GoUp()
+    public VfsPath? GoUp() => FilerPaths.Parent(Current);
+
+    /// <summary>Points every entry at or under a renamed folder to its new place.</summary>
+    public void Repoint(VfsPath from, VfsPath to)
     {
-        if (Current.IsRoot) return null;
-        return new VfsPath(Current.Scheme, Current.ParentValue);
+        for (var i = 0; i < _history.Count; i++) _history[i] = FilerPaths.Rebase(_history[i], from, to);
     }
 
     public void Clear()

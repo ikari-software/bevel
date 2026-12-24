@@ -21,6 +21,12 @@ internal sealed class TaskbarShortcuts
         (BarAction.Numbers, "Show pin numbers", new(Key.P, KeyModifiers.Control))
     ];
 
+    /// <summary>Held with an arrow to move a pin or cycle a group. macOS keeps Ctrl with an arrow for
+    /// Mission Control and Spaces.</summary>
+    internal static readonly (KeyModifiers Keys, string Name) Move = MoveFor(OperatingSystem.IsMacOS());
+    internal static (KeyModifiers Keys, string Name) MoveFor(bool mac) =>
+        mac ? (KeyModifiers.Alt, "Option") : (KeyModifiers.Control, "Ctrl");
+
     private Dictionary<BarAction, KeyGesture> _actions = Defaults.ToDictionary(d => d.Action, d => d.Gesture);
     internal KeyGesture this[BarAction action] => _actions[action];
 

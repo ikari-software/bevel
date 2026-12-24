@@ -73,9 +73,11 @@ internal sealed class RoleProcess : IRoleProcess
                 // Graceful first: let the child run its own teardown — the taskbar restores the Dock,
                 // the core stops the helper — instead of being torn down mid-state. macOS uses SIGTERM;
                 // Windows Set()s the named shutdown event (WindowsShutdownSignal). Give it a short grace,
-                // then hard-kill the whole tree if it hasn't exited (a wedged child must not block quit).
+                // then hard-kill it if it hasn't exited (a wedged child must not block quit). The whole
+                // tree goes only off Windows, where core owns the helper: on Windows the tree holds the
+                // apps the user started from this process, which are not ours to close.
                 if (!TryRequestGracefulStop() || !_process.WaitForExit(GraceMs))
-                    _process.Kill(entireProcessTree: true);
+                    _process.Kill(entireProcessTree: !OperatingSystem.IsWindows());
             }
         }
         catch (InvalidOperationException) { /* already exited / never started */ }

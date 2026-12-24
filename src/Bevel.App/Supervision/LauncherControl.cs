@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Bevel.Interop;
 using Bevel.ShellCore.Ipc;
 
 namespace Bevel.App.Supervision;
@@ -26,42 +27,35 @@ internal static class LauncherControl
         SpawnDesktop = 4, // launch the --role=desktop child on demand (Start ▸ Show Desktop, bevel-gdie)
         CloseDesktop = 5, // terminate + de-supervise the desktop child (Start ▸ Hide Desktop)
         QueryDesktop = 6, // ask whether the desktop child is running; reply byte is 1 (up) / 0 (down)
-        SpawnFiler = 7,   // open a Filer window (bevel-t48y): payload = [flags][openPath][NUL][selectPath?]
+        SpawnFiler = 7,   // open a Filer window (bevel-t48y): payload = [flags][openPath]([NUL][selectPath])([NUL][view])
         ApplyUpdate = 8,  // apply the pending update, then restart the whole shell (bevel-ym0):
                           // payload = [verb][utf8 feedUrl]
     }
 
     /// <summary>Encodes a <see cref="Command.SpawnFiler"/> request (bevel-t48y). Wire layout:
-    /// <c>[verb][flags][utf8 openPath][0x00][utf8 selectPath?]</c> — flags bit0 = search,
-    /// bit1 = has-select. NUL is safe as a separator: no filesystem path can contain one.</summary>
-    internal static byte[] EncodeSpawnFiler(string openPath, bool search, string? selectPath)
+    /// <c>[verb][flags][utf8 openPath]</c>, then <c>[0x00][utf8 selectPath]</c> and <c>[0x00][view]</c> when
+    /// given — flags bit0 = search, bit1 = has-select, bit2 = has-view. NUL is safe as a separator: no
+    /// filesystem path can contain one.</summary>
+    internal static byte[] EncodeSpawnFiler(string openPath, bool search, string? selectPath, ViewMode? view = null)
     {
-        var flags = (byte)((search ? 1 : 0) | (string.IsNullOrEmpty(selectPath) ? 0 : 2));
-        var body = string.IsNullOrEmpty(selectPath)
-            ? System.Text.Encoding.UTF8.GetBytes(openPath)
-            : System.Text.Encoding.UTF8.GetBytes(openPath)
-                .Concat(System.Text.Encoding.UTF8.GetBytes(selectPath!).Prepend((byte)0)).ToArray();
+        var hasSelect = !string.IsNullOrEmpty(selectPath);
+        var flags = (byte)((search ? 1 : 0) | (hasSelect ? 2 : 0) | (view is null ? 0 : 4));
+        var body = System.Text.Encoding.UTF8.GetBytes(
+            openPath + (hasSelect ? "\0" + selectPath : "") + (view is null ? "" : "\0" + view));
         return body.Prepend(flags).Prepend((byte)Command.SpawnFiler).ToArray();
     }
 
     /// <summary>Decodes a full <see cref="Command.SpawnFiler"/> payload (verb byte included). Null when
     /// the payload is not a SpawnFiler verb or does not parse — the caller must IGNORE, never crash.</summary>
-    internal static (string OpenPath, bool Search, string? SelectPath)? DecodeSpawnFiler(ReadOnlySpan<byte> payload)
+    internal static (string OpenPath, bool Search, string? SelectPath, ViewMode? View)? DecodeSpawnFiler(ReadOnlySpan<byte> payload)
     {
         if (payload.Length < 3 || payload[0] != (byte)Command.SpawnFiler) return null;
         var flags = payload[1];
-        var body = payload[2..];
-        int sep = -1;
-        if ((flags & 2) != 0)
-        {
-            sep = body.IndexOf((byte)0);
-            if (sep < 0) return null;
-        }
-        var openPath = System.Text.Encoding.UTF8.GetString(body[..(sep < 0 ? body.Length : sep)]);
-        string? selectPath = null;
-        if (sep >= 0) selectPath = System.Text.Encoding.UTF8.GetString(body[(sep + 1)..]);
-        if (openPath.Length == 0) return null;
-        return (openPath, (flags & 1) != 0, selectPath is { Length: > 0 } ? selectPath : null);
+        bool hasSelect = (flags & 2) != 0, hasView = (flags & 4) != 0;
+        var parts = System.Text.Encoding.UTF8.GetString(payload[2..]).Split('\0');
+        if (parts.Length != 1 + (hasSelect ? 1 : 0) + (hasView ? 1 : 0) || parts[0].Length == 0) return null;
+        return (parts[0], (flags & 1) != 0, hasSelect && parts[1].Length > 0 ? parts[1] : null,
+            hasView && Enum.TryParse<ViewMode>(parts[^1], out var view) ? view : null);
     }
 
     /// <summary>
@@ -70,8 +64,8 @@ internal static class LauncherControl
     /// False when unsupervised or the launcher is unreachable: callers fall back to spawning in-process.
     /// Bounded off-thread like <see cref="TrySend"/>, so it is UI-thread-safe but must not be on the
     /// open hot path either way.</summary>
-    public static bool TrySpawnFiler(string openPath, bool search = false, string? selectPath = null)
-        => TrySendPayload(EncodeSpawnFiler(openPath, search, selectPath));
+    public static bool TrySpawnFiler(string openPath, bool search = false, string? selectPath = null, ViewMode? view = null)
+        => TrySendPayload(EncodeSpawnFiler(openPath, search, selectPath, view));
 
     private static string DefaultSocketPath =>
         BevelRuntimeDir.GuardSocketPath(Path.Combine(BevelRuntimeDir.CoreDir, "launcher.sock"));

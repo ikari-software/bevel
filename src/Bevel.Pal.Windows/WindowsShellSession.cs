@@ -43,6 +43,10 @@ public sealed class WindowsShellSession : IShellSession
     private const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "Bevel";
 
+    // Where Task Manager and Settings > Startup record that the user disabled a Run entry.
+    private const string StartupApprovedSubKey =
+        @"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
     private static readonly Capabilities Caps = new(
         Available: true,
         TrayMode: TrayCapability.Authoritative,
@@ -126,6 +130,18 @@ public sealed class WindowsShellSession : IShellSession
         winlogon?.DeleteValue(ShellValueName, throwOnMissingValue: false);
     }
 
+    /// <summary>Removes the shell and run-at-login values that start <paramref name="exe"/>, and no others.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static void ForgetRegistrationsOf(string exe)
+    {
+        foreach (var (key, name) in new[] { (WinlogonSubKey, ShellValueName), (RunSubKey, RunValueName) })
+        {
+            using var sub = Registry.CurrentUser.OpenSubKey(key, writable: true);
+            if (WindowsUninstall.PointsAt(sub?.GetValue(name) as string, exe))
+                sub!.DeleteValue(name, throwOnMissingValue: false);
+        }
+    }
+
     // ── Run at login ─────────────────────────────────────────────────────────────────────────────
 
     public Task SetRunAtLoginAsync(bool enabled, CancellationToken ct = default)
@@ -152,6 +168,10 @@ public sealed class WindowsShellSession : IShellSession
             using var run = Registry.CurrentUser.OpenSubKey(RunSubKey, writable: true);
             run?.DeleteValue(RunValueName, throwOnMissingValue: false);
         }
+
+        // Task Manager's own "disabled" mark outlives the Run value and would still block the next sign-in.
+        using var approved = Registry.CurrentUser.OpenSubKey(StartupApprovedSubKey, writable: true);
+        approved?.DeleteValue(RunValueName, throwOnMissingValue: false);
     }
 
     public ValueTask<bool> IsRunAtLoginEnabledAsync(CancellationToken ct = default)
@@ -164,10 +184,19 @@ public sealed class WindowsShellSession : IShellSession
     [SupportedOSPlatform("windows")]
     private static bool IsRunAtLoginEnabled()
     {
-        // Presence of the value is the login-item state (reflects reality, not a persisted preference).
+        // The registry is the login-item state (reflects reality, not a persisted preference).
         using var run = Registry.CurrentUser.OpenSubKey(RunSubKey);
-        return run?.GetValue(RunValueName) is not null;
+        using var approved = Registry.CurrentUser.OpenSubKey(StartupApprovedSubKey);
+        return StartsAtLogin(run?.GetValue(RunValueName) as string,
+            approved?.GetValue(RunValueName) as byte[], Environment.ProcessPath);
     }
+
+    /// <summary>Whether THIS copy starts at sign-in: the Run value names it, not another or a deleted
+    /// copy, and Task Manager has not disabled it (an odd first byte in StartupApproved).</summary>
+    internal static bool StartsAtLogin(string? runValue, byte[]? approved, string? exe) =>
+        !string.IsNullOrEmpty(exe)
+        && string.Equals(runValue?.Trim().Trim('"'), exe, StringComparison.OrdinalIgnoreCase)
+        && !(approved is { Length: > 0 } && (approved[0] & 1) == 1);
 
     // ── Power (logout / restart / shutdown / lock) ─────────────────────────────────────────────────
 
@@ -175,8 +204,8 @@ public sealed class WindowsShellSession : IShellSession
     {
         if (!OperatingSystem.IsWindows())
             return Task.CompletedTask;
-        LogOut(kind);
-        return Task.CompletedTask; // advisory: the OS drives the actual sequence asynchronously
+        // Advisory: the OS drives the actual sequence. Asking it can take a moment, so not on the caller's UI thread.
+        return Task.Run(() => { if (OperatingSystem.IsWindows()) LogOut(kind); }, ct);
     }
 
     [SupportedOSPlatform("windows")]
@@ -189,26 +218,26 @@ public sealed class WindowsShellSession : IShellSession
             return;
         }
 
-        uint flags = kind switch
-        {
-            LogoutKind.LogOut => EWX_LOGOFF,
-            LogoutKind.Restart => EWX_REBOOT,
-            LogoutKind.Shutdown => EWX_SHUTDOWN,
-            _ => EWX_LOGOFF,
-        };
-
         if (kind is LogoutKind.Restart or LogoutKind.Shutdown)
         {
             if (!EnableShutdownPrivilege())
                 throw new InvalidOperationException("SE_SHUTDOWN_NAME could not be enabled; restart/shutdown refused.");
         }
 
-        if (!ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
+        if (!ExitWindowsEx(ExitFlags(kind), SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED))
             throw new Win32Exception(Marshal.GetLastWin32Error(), $"ExitWindowsEx({kind}) failed");
     }
 
+    /// <summary>EWX_SHUTDOWN alone only promises "safe to turn off"; EWX_POWEROFF also cuts the power.</summary>
+    internal static uint ExitFlags(LogoutKind kind) => kind switch
+    {
+        LogoutKind.Restart => EWX_REBOOT,
+        LogoutKind.Shutdown => EWX_POWEROFF,
+        _ => EWX_LOGOFF,
+    };
+
     /// <summary>Enables <c>SE_SHUTDOWN_NAME</c> on the current process token (required before
-    /// <see cref="ExitWindowsEx"/> with EWX_SHUTDOWN/EWX_REBOOT). Returns true only when the privilege was
+    /// <see cref="ExitWindowsEx"/> with EWX_POWEROFF/EWX_REBOOT). Returns true only when the privilege was
     /// actually assigned — <see cref="AdjustTokenPrivileges"/> can return TRUE yet leave
     /// <c>ERROR_NOT_ALL_ASSIGNED</c> in the last error, so we re-check GetLastError. Exposed internally so a
     /// Windows-gated test can exercise it in isolation without triggering a real shutdown.</summary>
@@ -246,8 +275,8 @@ public sealed class WindowsShellSession : IShellSession
     // ── Win32 interop (private to this class; no shared Interop files) ─────────────────────────────
 
     private const uint EWX_LOGOFF = 0x00000000;
-    private const uint EWX_SHUTDOWN = 0x00000001;
     private const uint EWX_REBOOT = 0x00000002;
+    private const uint EWX_POWEROFF = 0x00000008;
 
     // SHTDN_REASON_* — a planned "other" reason (major/minor both 0, planned flag set).
     private const uint SHTDN_REASON_MAJOR_OTHER = 0x00000000;

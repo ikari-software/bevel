@@ -64,8 +64,11 @@ public sealed partial class ShellCoreIntegrationTests
         Assert.Contains("2 file operations", group.StatusText);
         FileActivityId? opened = null;
         model.Activity.ShowOperation = id => { opened = id; return Task.FromResult(true); };
+        var allowed = new List<(int Pid, bool Sent)>();
+        model.Activity.AllowForeground = pid => allowed.Add((pid, opened != null));
         await first.SelectWindowAsync();
         Assert.Equal(op1.Id, opened);
+        Assert.Equal([(op1.Pid, false)], allowed); // before the request, while the taskbar may still grant it
         model.Activity.Apply([op1, op2 with { Total = 20, Done = 10 }]);
         Assert.Equal(46, group.Progress.Percent);
         model.Windows.Remove(first);

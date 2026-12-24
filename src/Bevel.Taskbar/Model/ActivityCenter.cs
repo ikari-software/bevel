@@ -14,6 +14,8 @@ public sealed partial class ActivityCenter : IDisposable
     private readonly HashSet<TaskItemViewModel> _marked = new();
     private bool _disposed;
     public Func<FileActivityId, Task<bool>>? ShowOperation { get; set; }
+    /// <summary>Lets the Filer that owns the operation come forward; Windows only accepts this from us.</summary>
+    internal Action<int> AllowForeground { get; set; } = WindowsTaskbarNative.AllowForeground;
     internal FileActivity[] Running { get; private set; } = [];
     internal event Action? Changed;
 
@@ -29,9 +31,19 @@ public sealed partial class ActivityCenter : IDisposable
         OnWindowsChanged();
     }
 
+    private bool _synced;
+
     public void Apply(FileActivity[] snapshot)
     {
         if (_disposed) return;
+        // The core replays recent results to a taskbar that just started. The user already had those.
+        if (!_synced) MarkSeen(snapshot);
+        _synced = true;
+        Show(snapshot);
+    }
+
+    private void Show(FileActivity[] snapshot)
+    {
         Running = snapshot.Where(x => x.Active).ToArray();
         RefreshTargets();
         RecordOutcomes(snapshot);
@@ -40,7 +52,7 @@ public sealed partial class ActivityCenter : IDisposable
 
     public void Disconnected()
     {
-        if (!_disposed) Apply([]);
+        if (!_disposed) Show([]);
     }
 
     internal void RefreshTargets()
@@ -77,11 +89,14 @@ public sealed partial class ActivityCenter : IDisposable
 
     internal async Task<bool> ShowAsync(FileActivityId id)
     {
-        if (_disposed || !Running.Any(op => op.Id == id) || ShowOperation is not { } show) return false;
+        if (_disposed || Running.FirstOrDefault(op => op.Id == id) is not { } running
+            || ShowOperation is not { } show) return false;
+        AllowForeground(running.Pid);
         try { return await show(id); }
         catch (Exception ex) { TaskbarLog.Swallowed("Show file operation", ex); return false; }
     }
 
+    partial void MarkSeen(FileActivity[] snapshot);
     partial void RecordOutcomes(FileActivity[] snapshot);
     partial void OnWindowsChanged();
     partial void StopNotifications();

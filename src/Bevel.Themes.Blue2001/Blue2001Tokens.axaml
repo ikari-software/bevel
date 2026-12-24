@@ -15,9 +15,10 @@
         <ResourceInclude Source="avares://Bevel.Themes.Blue2001/Blue2001Tokens.g.axaml" />
     </ResourceDictionary.MergedDictionaries>
 
-    <!-- HighlightText (in theme.json) is white on every Luna variant, so Blue2001VariantService
-         deliberately does NOT re-hue it (a re-hued one would wash out on the blue); anything
-         token-driven on the selection colour (the taskbar unread pill, bevel-ijln) resolves under Luna. -->
+    <!-- HighlightText (in theme.json) is white; Blue2001VariantService swaps it for dark ink only on Silver's mid
+         grey selection. The Classic list, combo box and tree rows paint their selection with these two. -->
+    <SolidColorBrush x:Key="{x:Static common:SystemColors.HighlightBrushKey}" Color="{StaticResource Bevel.Color.Highlight}" />
+    <SolidColorBrush x:Key="{x:Static common:SystemColors.HighlightTextBrushKey}" Color="{StaticResource Bevel.Color.HighlightText}" />
 
     <!-- Window caption: the Classic AutoAttachTitleBar (internal, can't re-template from here) builds
          its title-bar brush from these SystemColors; override them to the Luna blues so framed windows

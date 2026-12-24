@@ -2,10 +2,10 @@
 
 **Bevel Desktop** is a cross-platform desktop **shell replacement** — a themable desktop,
 taskbar (window list, start menu, system tray, clock) and an integrated classic-style
-file manager — all fully owner-drawn in C# / [Avalonia](https://avaloniaui.net/). It targets
-**macOS today** (Windows and Linux PALs are planned). The default skin is **Bevel 1999
-Industrial**, with switchable **Bevel 2001 Blue** and a **Bevel Flat (preview)** theme in
-design. Identifiers are frozen: reverse-DNS `pl.ikari.bevel`, URL scheme `bevel://`.
+file manager — all fully owner-drawn in C# / [Avalonia](https://avaloniaui.net/). It runs on
+**macOS 15+** (Apple Silicon) and **Windows** (x64). A **Linux** (x64) preview has the file manager
+and the Start menu, but no window list or tray icons yet. The default skin is **Bevel 1999
+Industrial**, with switchable **Bevel 2001 Blue**, **Flat** and **Pastel**. Identifiers are frozen: reverse-DNS `pl.ikari.bevel`, URL scheme `bevel://`.
 
 The full design lives in [`docs/spec/`](docs/spec/) — start with
 [`00-master-plan.md`](docs/spec/00-master-plan.md) and
@@ -13,13 +13,17 @@ The full design lives in [`docs/spec/`](docs/spec/) — start with
 
 ## Status
 
-Working macOS shell, well past the bootstrap. The taskbar (window list with grouping,
+Working shell on macOS and Windows. The taskbar (window list with grouping,
 Start menu, adaptive system tray, clock), the Bevel 1999 Industrial + Bevel 2001 Blue theme
 engines, a multi-process split (`--role` launcher/core/taskbar + per-window Filer processes),
-a real macOS platform layer with a Swift helper (window/tray enumeration over gRPC/UDS), and
-a classic-style file manager (navigation, tabs, streaming enumeration, drag-drop, rename,
+a macOS platform layer with a Swift helper (window/tray enumeration over gRPC/UDS), a Windows
+platform layer (`Bevel.Pal.Windows`), and a classic-style file manager (navigation, tabs, streaming enumeration, drag-drop, rename,
 Folder Options, selectable info panel) are all implemented. Code-signing + notarization + a
-DMG release lane exist. `Bevel.Pal.Windows` / `Bevel.Pal.Linux` and Flat are still to come.
+DMG release lane exist; the Windows and Linux builds are not signed yet. A `Bevel.Pal.Linux` for
+windows and tray icons is still to come.
+
+**Download:** [bevel.run](https://bevel.run/#download) or
+[GitHub releases](https://github.com/ikari-software/bevel/releases).
 
 See open work with `bd ready`; the design spec is in [`docs/spec/`](docs/spec/).
 
@@ -27,8 +31,7 @@ See open work with `bd ready`; the design spec is in [`docs/spec/`](docs/spec/).
 
 **Site:** [bevel.run](https://bevel.run/) (canonical). Alias:
 [ikari.software/bevel-desktop](https://ikari.software/bevel-desktop) → 301 to the former.
-Static Velopack feed directory (empty until first release):
-`https://bevel.run/updates` — set `updateFeedUrl` to that when you want checks on.
+Updates are on by default and come from the GitHub releases. You do not need to set `updateFeedUrl`.
 
 ## Trademarks
 
@@ -54,6 +57,7 @@ src/
   Bevel.Core                  # domain / services / settings / VFS (no Avalonia — ARCH-02)
   Bevel.Pal.Fake              # deterministic in-memory PAL (--pal=fake)
   Bevel.Pal.MacOS             # macOS PAL: AppKit interop, helper client, window/tray/icons
+  Bevel.Pal.Windows           # Windows PAL: windows, taskbar, icons, session
   Bevel.Ipc                   # gRPC-over-UDS helper transport (nonce auth)
   Bevel.ShellCore.Ipc         # taskbar <-> core UDS transport
   Bevel.Interop               # ObjC interop + automation control socket (bevel:// / CLI)
@@ -80,7 +84,8 @@ dotnet build Bevel.sln
 dotnet test  Bevel.sln
 ```
 
-Requires the .NET 10 SDK (pinned in `global.json`). Run the app with the Fake PAL:
+Requires the .NET 10 SDK (pinned in `global.json`). Run the app with the Fake PAL. Its windows, tray and
+programs are made up, but Filer works on your real files:
 
 ```sh
 dotnet run --project src/Bevel.App -- --pal=fake

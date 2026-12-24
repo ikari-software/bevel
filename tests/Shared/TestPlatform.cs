@@ -124,9 +124,12 @@ public class TestFilerSpawner : IFilerSpawner
     public string? SelectPath { get; private set; }
     public bool Search { get; private set; }
 
-    public void Spawn(string path, string? selectPath = null, bool search = false)
+    public Bevel.Interop.ViewMode? View { get; private set; }
+
+    public void Spawn(string path, string? selectPath = null, bool search = false, Bevel.Interop.ViewMode? view = null)
     {
         Calls.Add((path, selectPath, search));
+        View = view;
         Path = path;
         SelectPath = selectPath;
         Search = search;

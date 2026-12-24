@@ -17,6 +17,10 @@ public sealed class FileOpJob
     public required string VolumeKey { get; init; }
 
     public long Size { get; init; }
+
+    /// <summary>The destination folder was there before the operation, so undo must not remove it.</summary>
+    public bool MergesIntoExistingFolder { get; init; }
+
     public FileOpJobStatus Status { get; set; } = FileOpJobStatus.Pending;
     public string? ErrorMessage { get; set; }
 

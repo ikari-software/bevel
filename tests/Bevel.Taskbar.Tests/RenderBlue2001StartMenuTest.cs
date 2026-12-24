@@ -46,6 +46,9 @@ public class RenderBlue2001StartMenuTest
             Dispatcher.UIThread.RunJobs();
             menu.Close();
 
+            // The website should not show the account of whoever took the picture.
+            menu.FindControl<TextBlock>("Blue2001UserName")!.Text = "Administrator";
+
             var content = (Control)menu.MenuPopupControl.Child!;
             menu.MenuPopupControl.Child = null;
 

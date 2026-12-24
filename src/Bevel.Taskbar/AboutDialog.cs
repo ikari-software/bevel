@@ -13,6 +13,12 @@ namespace Bevel.Taskbar;
 /// until a fuller guide (bevel-cp2) ships.</summary>
 public sealed class AboutDialog : BevelWindow
 {
+    /// <summary>The keys that open Start on this system. Linux has none that work from other apps.</summary>
+    private static string StartKeys =>
+        OperatingSystem.IsMacOS() ? " or press Ctrl+Esc or Option+Esc"
+        : OperatingSystem.IsWindows() ? " or press Ctrl+Esc"
+        : "";
+
     public AboutDialog()
     {
         Title = "Help and About";
@@ -62,11 +68,13 @@ public sealed class AboutDialog : BevelWindow
             TextWrapping = TextWrapping.Wrap,
             Text =
                 "Getting around:\n" +
-                "  •  Start menu — click Start (or press the menu key) for programs, places, and settings.\n" +
+                $"  •  Start menu — click Start{StartKeys} for programs, places, and settings.\n" +
                 "  •  Taskbar — every open window gets a button; middle-click a button to close it.\n" +
-                "  •  Right-click the desktop for view and arrangement options.\n" +
+                "  •  Right-click the taskbar to arrange windows, show the desktop, or change settings.\n" +
                 "  •  Run… (Start ▸ Run) opens any program, folder, document, or web address.\n" +
-                "  •  In a folder, press Space to Quick Look the selection, Enter to open it.",
+                (OperatingSystem.IsMacOS()
+                    ? "  •  In a folder, press Space to Quick Look the selection, Enter to open it."
+                    : "  •  In a folder, press Enter to open the selection."),
             Margin = new Thickness(0, 0, 0, 12),
         };
 

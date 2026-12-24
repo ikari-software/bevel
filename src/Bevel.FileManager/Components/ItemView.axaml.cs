@@ -51,7 +51,9 @@ public partial class ItemView : UserControl
     public void SelectPath(VfsPath path)
     {
         var vm = _viewModels.FirstOrDefault(v => v.Path == path);
-        if (vm is not null) SelectOne(vm);
+        if (vm is null) return;
+        SelectOne(vm);
+        ShowAfterLayout(vm);
     }
 
     /// <summary>Select every listed path (controller/agent-driven, e.g. reveal). Paths not present
@@ -66,8 +68,19 @@ public partial class ItemView : UserControl
             if (vm is not null) { AddSel(vm); last = vm; }
         }
         SelectedItem = last;
-        _anchor = last;
+        _anchor = _cursor = last;
         RaiseSelection();
+        ShowAfterLayout(last);
+    }
+
+    /// <summary>Scrolls a row into view once the current changes have been laid out.</summary>
+    void ShowAfterLayout(ItemViewModel? vm)
+    {
+        if (vm is null) return;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (Idx(vm) is var i and >= 0) ScrollToIndex(i);
+        }, Avalonia.Threading.DispatcherPriority.Loaded);
     }
 
     /// <summary>Edit → Select All (also Ctrl+A). Clears first so the order list can't gather dupes.</summary>
@@ -98,6 +111,7 @@ public partial class ItemView : UserControl
     private ItemViewModel? _anchor;
     private ItemViewModel? _cursor;   // bevel-onyp item 6: the cursor is the ROW, not an index — streamed
     // inserts above it can't shift what the next key targets. Index computed on demand via Idx(_cursor).
+    private bool _cursorUnvisited;   // the cursor row took the place of a removed one: the next key goes to it, not past it
 
     private readonly Stopwatch _typeClock = Stopwatch.StartNew();
     private const int TypeResetMs = 700;
@@ -136,11 +150,15 @@ public partial class ItemView : UserControl
         WantPreview = preview,
     };
 
-    private Point _marqueeOrigin;
+    private Point _marqueeOrigin;    // where the band started, in ItemsPresenter (scrolled content) coordinates
+    private Point _marqueePointer;   // the pointer, in ItemsScroller coordinates
+    private Rect _marqueeBand;       // in ItemsPresenter coordinates
     private bool _marqueeDragging;
+    private readonly Avalonia.Threading.DispatcherTimer _marqueeScroll = new() { Interval = TimeSpan.FromMilliseconds(30) };
 
     private Point _dragStart;
     private bool _dragArmed;
+    private ItemViewModel? _narrowTo;   // the item a click on a multi-selection ends up selecting
     /// <summary>The selection's IStorageItems, resolved from the PRESS so the OS file list is ready
     /// before the drag threshold is crossed (bevel-u2x6).</summary>
     private System.Threading.Tasks.Task<IStorageItem[]>? _dragStorageTask;
@@ -149,6 +167,8 @@ public partial class ItemView : UserControl
     private List<VfsPath>? _ownDragPaths;
 
     private TextBox? _renameBox;
+    private ItemViewModel? _renaming;
+    private ScrollViewer? _renameScroller;
     private readonly FuncDataTemplate<ItemViewModel> _detailsTpl;
 
     private SortColumn _sortCol = SortColumn.Name;
@@ -176,7 +196,12 @@ public partial class ItemView : UserControl
         PointerPressed += OnBgPointerPressed;
         PointerMoved += OnBgPointerMoved;
         PointerReleased += OnBgPointerReleased;
+        PointerCaptureLost += (_, _) => FinishMarquee();
+        DetachedFromVisualTree += (_, _) => EndMarquee();
+        _marqueeScroll.Tick += (_, _) => ScrollMarquee();
         KeyDown += OnKeyDown;
+        // A focused row sits inside the scroller, which would take PageUp and PageDown for itself.
+        ItemsPresenter.KeyDown += (s, e) => { if (e.Source is ItemRow) OnKeyDown(s, e); };
         TextInput += OnTextInput;   // type-ahead reads real characters (digits/accents), not Key decoding
         // Focus-visible cue: a low-vision keyboard user needs to see WHERE focus is even before they
         // move the selection. Show a subtle dotted rectangle whenever the list holds focus with nothing
@@ -238,6 +263,8 @@ public partial class ItemView : UserControl
 
     private void ApplyViewMode(ViewMode mode)
     {
+        // Keep the user's place: the selected item, or else what was at the top.
+        ShowAfterLayout(_selectedOrder.Count > 0 ? _selectedOrder[^1] : FirstVisible());
         ColumnHeaders.IsVisible = mode == ViewMode.Details;
         RefreshSortIndicators();
 
@@ -281,6 +308,21 @@ public partial class ItemView : UserControl
         _pinnedToReadingStart = true;
         UpdateFullNameReveal();
     }
+
+    ItemViewModel? FirstVisible()
+    {
+        if (ItemsPresenter.ItemsPanelRoot is null || ItemsScroller.Offset == default) return null;
+        var layout = CurrentLayout();
+        var (line, last) = layout.LinesIn(InReadingOrder(new Rect((Point)ItemsScroller.Offset, ItemsScroller.Viewport), layout));
+        int i = line * layout.PerLine;
+        return line <= last && i < _viewModels.Count ? _viewModels[i] : null;
+    }
+
+    /// <summary>Mirrors a content rectangle under RTL when lines are columns, so that <see cref="WrapLayout.LinesIn"/>
+    /// counts them from the reading start.</summary>
+    Rect InReadingOrder(Rect r, WrapLayout layout)
+        => layout.Horizontal || FlowDirection != Avalonia.Media.FlowDirection.RightToLeft ? r
+            : r.WithX((ItemsPresenter.ItemsPanelRoot?.Bounds.Width ?? 0) - r.Right);
 
     /// <summary>RTL List view (bevel-2ncr): the panel mirrors columns inside its extent, so the reading
     /// start (index 0) is at the far RIGHT, but a ScrollViewer opens at offset 0, the far left. Keep the
@@ -426,6 +468,7 @@ public partial class ItemView : UserControl
         // — via InpcBind (AOT-safe), not a reflection Binding (bevel-gww.9).
         Bevel.UI.InpcBind.Attach(row, vm, nameof(ItemViewModel.DisplayName),
             () => AutomationProperties.SetName(row, vm.DisplayName));
+        Bevel.UI.InpcBind.Attach(row, vm, nameof(ItemViewModel.IsSelected), () => row.AnnounceSelection(vm.IsSelected));
         return row;
     }
 
@@ -519,6 +562,7 @@ public partial class ItemView : UserControl
     void ResetSelectionState()
     {
         _selected.Clear(); _selectedOrder.Clear(); _marqueeHits.Clear(); _anchor = null; _cursor = null;
+        _cursorUnvisited = false;
     }
 
     /// <summary>Clear all items and reset view. Call before streaming new items.</summary>
@@ -618,6 +662,7 @@ public partial class ItemView : UserControl
         RefreshRealizedImages(refreshed);
 
         // Drop rows whose paths disappeared (in place — a Remove doesn't tear down the list).
+        int cursor = Idx(_cursor), anchor = Idx(_anchor), selected = _selected.Count;
         for (var i = _viewModels.Count - 1; i >= 0; i--)
         {
             var vm = _viewModels[i];
@@ -626,6 +671,24 @@ public partial class ItemView : UserControl
             _viewModels.RemoveAt(i);
             _selected.Remove(vm);
             _selectedOrder.Remove(vm);
+            _marqueeHits.Remove(vm);
+            if (i < cursor) cursor--;
+            else if (i == cursor) { _cursor = null; _cursorUnvisited = true; }
+            if (i < anchor) anchor--;
+            else if (i == anchor) _anchor = null;
+        }
+
+        // The keyboard carries on from the row that took a removed one's place. It isn't selected, so that
+        // pressing Delete twice doesn't delete a file nobody chose.
+        if (_viewModels.Count > 0)
+        {
+            if (cursor >= 0) _cursor ??= _viewModels[Math.Min(cursor, _viewModels.Count - 1)];
+            if (anchor >= 0) _anchor ??= _viewModels[Math.Min(anchor, _viewModels.Count - 1)];
+        }
+        if (_selected.Count != selected)
+        {
+            SelectedItem = _selectedOrder.Count > 0 ? _selectedOrder[^1] : null;
+            RaiseSelection();
         }
     }
 
@@ -880,15 +943,16 @@ public partial class ItemView : UserControl
         return null;
     }
 
-    void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
-    void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = vm; _anchor = vm; RaiseSelection(); }
+    void SelectOne(ItemViewModel vm) { ClearSel(); AddSel(vm); SelectedItem = vm; _anchor = _cursor = vm; _cursorUnvisited = false; RaiseSelection(); FocusRow(vm); }
+    void Toggle(ItemViewModel vm) { if (vm.IsSelected) RemSel(vm); else AddSel(vm); SelectedItem = _selectedOrder.Count > 0 ? _selectedOrder[^1] : null; _anchor = vm; RaiseSelection(); }
     int Idx(ItemViewModel? vm) => vm is null ? -1 : _viewModels.IndexOf(vm);
     int CursorIdx() => Idx(_cursor) is { } i && i >= 0 ? i : 0;
 
     void RangeTo(ItemViewModel vm)
     {
-        int a = Idx(_anchor ?? vm), b = Idx(vm);
-        if (a < 0 || b < 0) return;
+        int a = Idx(_anchor), b = Idx(vm);
+        if (b < 0) return;
+        if (a < 0) { _anchor = vm; a = b; }
         ClearSel();
         for (int i = Math.Min(a, b); i <= Math.Max(a, b); i++) AddSel(_viewModels[i]);
         SelectedItem = vm;
@@ -914,28 +978,26 @@ public partial class ItemView : UserControl
     /// and each write is an observable property change driving template state. It also deselected a
     /// pre-existing selection, which is why an additive marquee now behaves.</para>
     ///
-    /// <para><b>Not throttled, deliberately.</b> One pass measured 0.15 ms — and that figure is the
-    /// whole pointer-move dispatch, so the pass itself is less — against a 16.7 ms frame, because it
-    /// walks the REALIZED containers only: 22 rows in a 2,000-entry folder. A per-frame throttle would
-    /// add a timer and a coalescing rule to save nothing. <c>MarqueeSelectionTests</c> pins the budget
-    /// so an implementation that became O(folder) fails instead of merely feeling bad.</para>
+    /// <para>The rows come from the layout, not from the realized containers, so the band also holds what has
+    /// scrolled out of view. Only the lines it touches are looked at. <b>Not throttled, deliberately</b>:
+    /// <c>MarqueeSelectionTests</c> pins the cost of a pass far below a frame.</para>
     /// </summary>
     void ApplyMarquee(Rect r)
     {
-        foreach (var c in ItemsPresenter.GetRealizedContainers())
-        {
-            if (c is not Control ctl || ctl.DataContext is not ItemViewModel vm) continue;
-            var pos = ctl.TranslatePoint(default, ItemsPresenter) ?? default;
-            var hit = r.Intersects(new(pos.X, pos.Y, ctl.Bounds.Width, ctl.Bounds.Height));
-            if (hit)
-            {
-                if (!vm.IsSelected) { AddSel(vm); _marqueeHits.Add(vm); }
-            }
-            else if (_marqueeHits.Remove(vm))
-            {
-                RemSel(vm);
-            }
-        }
+        var layout = CurrentLayout();
+        bool rtl = FlowDirection == Avalonia.Media.FlowDirection.RightToLeft;
+        double width = ItemsPresenter.ItemsPanelRoot?.Bounds.Width ?? 0;
+        var (first, last) = layout.LinesIn(InReadingOrder(r, layout));
+        var inside = new HashSet<ItemViewModel>();
+        for (int i = first * layout.PerLine; i < Math.Min((last + 1) * layout.PerLine, _viewModels.Count); i++)
+            if (r.Intersects(layout.RectFor(i, width, rtl))) inside.Add(_viewModels[i]);
+
+        foreach (var vm in inside)
+            if (!vm.IsSelected) { AddSel(vm); _marqueeHits.Add(vm); }
+        if (_marqueeHits.RemoveWhere(vm => !inside.Contains(vm) && Drop(vm)) > 0)
+            _selectedOrder.RemoveAll(vm => !vm.IsSelected);
+
+        bool Drop(ItemViewModel vm) { vm.IsSelected = false; return _selected.Remove(vm); }
     }
 
     /// <summary>Final pass for the release: the band's last position, then the one SelectionChanged
@@ -972,6 +1034,19 @@ public partial class ItemView : UserControl
         if (_revealed is not null) _revealed.ShowFullName = false;
         _revealed = target;
         if (target is not null) target.ShowFullName = true;
+        if (target is null) ItemsPresenter.Margin = default;
+        else Avalonia.Threading.Dispatcher.UIThread.Post(MakeRoomForFullName, Avalonia.Threading.DispatcherPriority.Loaded);
+    }
+
+    /// <summary>A whole name on the last row hangs out below the list. Lengthen what can be scrolled by that
+    /// much, so the end of the name can be reached.</summary>
+    void MakeRoomForFullName()
+    {
+        double over = 0;
+        if (_revealed is not null && RealizedContainerOf(_revealed)?.FindDescendantOfType<NameLabel>() is { } label
+            && label.TranslatePoint(new Point(0, label.Bounds.Height), ItemsPresenter) is { } end)
+            over = Math.Max(0, Math.Ceiling(end.Y - ItemsPresenter.Bounds.Height));
+        ItemsPresenter.Margin = new Thickness(0, 0, 0, over);
     }
 
     /// <summary>The dotted focus rectangle is visible only while the list is focused, holds items, and
@@ -979,8 +1054,36 @@ public partial class ItemView : UserControl
     void UpdateFocusCue()
     {
         if (FocusCue is null) return;
-        FocusCue.IsVisible = IsFocused && _selected.Count == 0 && _viewModels.Count > 0;
+        FocusCue.IsVisible = IsKeyboardFocusWithin && _selected.Count == 0 && _viewModels.Count > 0;
     }
+
+    /// <summary>Moves the keyboard focus to the row, which is what makes a screen reader read it out. Keys
+    /// bubble up from there to this view as before.</summary>
+    void FocusRow(ItemViewModel vm)
+    {
+        if (!IsKeyboardFocusWithin || Focus(vm)) return;
+        // Scrolled to, but not laid out yet.
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (IsKeyboardFocusWithin && _cursor == vm) Focus(vm);
+        }, Avalonia.Threading.DispatcherPriority.Loaded);
+
+        bool Focus(ItemViewModel vm)
+        {
+            if (RealizedContainerOf(vm)?.FindDescendantOfType<ItemRow>() is not { } row) return false;
+            row.FocusLost = KeepFocus;
+            return row.Focus();
+        }
+    }
+
+    /// <summary>A row that scrolls away or is rebuilt takes the focus down with it. Take it back, or the
+    /// keyboard would go dead.</summary>
+    void KeepFocus() => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+    {
+        if (TopLevel.GetTopLevel(this) is not { FocusManager: { } focus } || focus.GetFocusedElement() is not null) return;
+        Focus();
+        if (_cursor is { IsSelected: true } vm) FocusRow(vm);
+    }, Avalonia.Threading.DispatcherPriority.Loaded);
 
     // ── Pointer ──────────────────────────────────────────────────────
 
@@ -988,12 +1091,12 @@ public partial class ItemView : UserControl
     {
         // Grab keyboard focus — handling the press (below) suppresses Avalonia's automatic
         // focus-on-click, which would otherwise leave arrows/type-ahead/Enter dead after a click.
-        Focus();
+        if (!IsKeyboardFocusWithin || _renameBox is not null) Focus();
         bool leftButton = e.GetCurrentPoint(this).Properties.IsLeftButtonPressed;
         var pt = e.GetPosition(ItemsPresenter);
         var vm = Hit(pt);
-        bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control), shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
-        if (e.ClickCount == 2 && vm is not null) { ItemActivated?.Invoke(this, new(vm)); e.Handled = true; return; }
+        bool ctrl = Bevel.UI.CommandKey.IsDown(e.KeyModifiers), shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+        if (e.ClickCount == 2 && !ctrl && vm is not null) { ItemActivated?.Invoke(this, new(vm)); e.Handled = true; return; }
 
         // A non-left press (right-click for the context menu) must NEVER arm a drag or start a marquee —
         // it only moves the selection onto the item under the pointer (Filer selects what you
@@ -1009,13 +1112,18 @@ public partial class ItemView : UserControl
         {
             if (!ctrl && !shift) { ClearSel(); RaiseSelection(); }
             _marqueeOrigin = pt; _marqueeDragging = true; MarqueeRect.IsVisible = false;
+            _marqueePointer = e.GetPosition(ItemsScroller);
             _marqueeHits.Clear();   // this gesture owns nothing yet
             e.Handled = true; return;
         }
         if (shift) RangeTo(vm);
         else if (ctrl) Toggle(vm);
         else if (!vm.IsSelected) SelectOne(vm);
+        // A plain press on one of several selected items may begin a drag of them all, so the selection
+        // narrows to it only on release.
+        _narrowTo = !shift && !ctrl && _selected.Count > 1 ? vm : null;
         _cursor = vm;
+        _cursorUnvisited = false;
         _dragArmed = !ctrl;                 // a plain/shift press on an item can begin a drag
         _dragStart = e.GetPosition(this);
         // START resolving the selection's IStorageItems NOW, not at drag time (bevel-u2x6). DoDragDrop
@@ -1045,28 +1153,70 @@ public partial class ItemView : UserControl
             return;
         }
         if (!_marqueeDragging) return;
-        var pt = e.GetPosition(ItemsPresenter);
+        _marqueePointer = e.GetPosition(ItemsScroller);
+        DrawMarquee();
+        _marqueeScroll.IsEnabled = MarqueeRect.IsVisible && MarqueeScrollStep() != default;
+    }
+
+    /// <summary>Stretches the band from its origin to the pointer. The origin sticks to the content, so the
+    /// band grows while the list scrolls under a still pointer.</summary>
+    void DrawMarquee()
+    {
+        if (ItemsScroller.TranslatePoint(_marqueePointer, ItemsPresenter) is not { } pt) return;
         var r = new Rect(Math.Min(_marqueeOrigin.X, pt.X), Math.Min(_marqueeOrigin.Y, pt.Y), Math.Abs(pt.X - _marqueeOrigin.X), Math.Abs(pt.Y - _marqueeOrigin.Y));
-        if (r.Width > 4 || r.Height > 4)
-        {
-            Canvas.SetLeft(MarqueeRect, r.X); Canvas.SetTop(MarqueeRect, r.Y);
-            MarqueeRect.Width = r.Width; MarqueeRect.Height = r.Height; MarqueeRect.IsVisible = true;
-            // Highlight as the band moves, not on release (bevel-oovi). Same 4px gate as the band
-            // itself, so a click's jitter never selects anything.
-            ApplyMarquee(r);
-        }
+        // The gate keeps a click's jitter from selecting anything; once drawn, the band may shrink below it.
+        if (!MarqueeRect.IsVisible && r.Width <= 4 && r.Height <= 4) return;
+        _marqueeBand = r;
+        var at = ItemsPresenter.TranslatePoint(r.Position, MarqueeCanvas) ?? r.Position;
+        Canvas.SetLeft(MarqueeRect, at.X); Canvas.SetTop(MarqueeRect, at.Y);
+        MarqueeRect.Width = r.Width; MarqueeRect.Height = r.Height; MarqueeRect.IsVisible = true;
+        // Highlight as the band moves, not on release (bevel-oovi).
+        ApplyMarquee(r);
+    }
+
+    /// <summary>How far to scroll per tick: the further the pointer is past the edge, the faster.</summary>
+    Vector MarqueeScrollStep()
+    {
+        const double edge = 4;
+        var view = ItemsScroller.Viewport;
+        static double Past(double at, double length)
+            => at < edge ? Math.Max(at - edge, -60) : at > length - edge ? Math.Min(at - length + edge, 60) : 0;
+        return CurrentLayout().Horizontal
+            ? new Vector(0, Past(_marqueePointer.Y, view.Height))
+            : new Vector(Past(_marqueePointer.X, view.Width), 0);
+    }
+
+    void ScrollMarquee()
+    {
+        var before = ItemsScroller.Offset;
+        ItemsScroller.Offset = before + MarqueeScrollStep();
+        if (ItemsScroller.Offset == before) return;   // at the end
+        UpdateLayout();
+        DrawMarquee();
+    }
+
+    /// <summary>Ends the band and keeps what it selected.</summary>
+    void FinishMarquee()
+    {
+        bool drawn = MarqueeRect.IsVisible;
+        EndMarquee();
+        if (drawn) Marquee(_marqueeBand);
+    }
+
+    void EndMarquee()
+    {
+        _marqueeDragging = false;
+        _marqueeScroll.Stop();
+        MarqueeRect.IsVisible = false;
     }
 
     void OnBgPointerReleased(object? _, PointerReleasedEventArgs e)
     {
+        if (_dragArmed && _narrowTo is { IsSelected: true } vm) SelectOne(vm);
+        _narrowTo = null;
         _dragArmed = false;
         if (!_marqueeDragging) return;
-        _marqueeDragging = false;
-        if (MarqueeRect.IsVisible)
-        {
-            var r = new Rect(Canvas.GetLeft(MarqueeRect), Canvas.GetTop(MarqueeRect), MarqueeRect.Width, MarqueeRect.Height);
-            MarqueeRect.IsVisible = false; Marquee(r);
-        }
+        FinishMarquee();
         e.Handled = true;
     }
 
@@ -1187,7 +1337,7 @@ public partial class ItemView : UserControl
     /// which is often the thing being dragged, so the drop belongs to the cell underneath. A click on it
     /// still selects the revealed item (Hit's default).</remarks>
     internal ItemViewModel? DropTargetAt(Point pt)
-        => Hit(pt, revealedFirst: false) is { IsFolder: true } over ? over : null;
+        => Hit(pt, revealedFirst: false) is { IsFolder: true, IsPackage: false } over ? over : null;
 
     /// <summary>The paths in a drop from outside this view: the OS file list
     /// (<see cref="DataFormat.File"/>), or null when the payload carries no files. Text is never read
@@ -1224,20 +1374,28 @@ public partial class ItemView : UserControl
         // Opening a context menu cancels any pending drag/marquee gesture, so dismissing the menu can't
         // resume one (a right-click used to leave _dragArmed set → the next move looked like a drag).
         _dragArmed = false;
-        _marqueeDragging = false;
-        MarqueeRect.IsVisible = false;
+        FinishMarquee();
 
-        // Locate the item under the pointer; a background (empty-space) request has none.
+        // Locate the item under the pointer; a background (empty-space) request has none. The menu key and
+        // Shift+F10 have no pointer: they mean the selected item, and the menu opens below its icon.
         ItemViewModel? vm = null;
-        if (e.TryGetPosition(ItemsPresenter, out var pos))
-            vm = Hit(pos);
-        else
-            pos = default;
+        bool atPointer = e.TryGetPosition(ItemsPresenter, out var pos);
+        if (atPointer) vm = Hit(pos);
+        else if (_selectedOrder.Count > 0)
+        {
+            vm = _selectedOrder[^1];
+            ScrollToIndex(Idx(vm));
+            UpdateLayout();
+            pos = RealizedContainerOf(vm) is { } row
+                ? row.TranslatePoint(new Point(Math.Min(16, row.Bounds.Width / 2), row.Bounds.Height), this) ?? default : default;
+        }
 
         // Right-clicking an unselected item selects it first (Filer behaviour).
         if (vm is not null && !vm.IsSelected) SelectOne(vm);
+        // Open, Open With and Reveal act on SelectedItem: the one clicked, not the last one selected.
+        else if (vm is not null) SelectedItem = vm;
 
-        ItemContextRequested?.Invoke(this, new FileContextRequestedEventArgs(vm, pos));
+        ItemContextRequested?.Invoke(this, new FileContextRequestedEventArgs(vm, pos, atPointer));
         e.Handled = true;
     }
 
@@ -1245,16 +1403,18 @@ public partial class ItemView : UserControl
 
     void OnKeyDown(object? _, KeyEventArgs e)
     {
+        // Alt combinations belong to the window (Alt+Enter, Alt+arrows), and AltGr letters are text.
+        if (e.KeyModifiers.HasFlag(KeyModifiers.Alt)) return;
         switch (e.Key)
         {
             case Key.F2: BeginRename(); e.Handled = true; break;
-            case Key.Space:   // macOS Quick Look — preview, don't open
-                if (_selectedOrder.Count > 0) { SelectedItem = _selectedOrder[^1]; PreviewRequested?.Invoke(this, new(SelectedItem)); }
-                e.Handled = true; break;
+            case Key.Space:
+                if (SpaceContinuesName()) break;   // OnTextInput gets it
+                OnSpace(toggle: e.KeyModifiers.HasFlag(KeyModifiers.Control)); e.Handled = true; break;
             case Key.Enter: case Key.Down when e.KeyModifiers.HasFlag(KeyModifiers.Meta):
                 if (_selectedOrder.Count > 0) { SelectedItem = _selectedOrder[^1]; ItemActivated?.Invoke(this, new(SelectedItem)); }
                 e.Handled = true; break;
-            case Key.A when e.KeyModifiers.HasFlag(KeyModifiers.Control):
+            case Key.A when Bevel.UI.CommandKey.IsDown(e.KeyModifiers):
                 SelectAll(); e.Handled = true; break;
             case Key.Down or Key.Up or Key.Left or Key.Right:
                 Navigate(e.Key, e.KeyModifiers.HasFlag(KeyModifiers.Shift)); e.Handled = true; break;
@@ -1273,6 +1433,27 @@ public partial class ItemView : UserControl
         }
     }
 
+    /// <summary>Space previews the selection (macOS Quick Look). Elsewhere it selects the current item, and
+    /// Ctrl+Space also deselects it, as in File Explorer.</summary>
+    internal bool SpacePreviews { get; set; } = OperatingSystem.IsMacOS();
+
+    void OnSpace(bool toggle)
+    {
+        if (SpacePreviews)
+        {
+            if (_selectedOrder.Count == 0) return;
+            SelectedItem = _selectedOrder[^1];
+            PreviewRequested?.Invoke(this, new(SelectedItem));
+        }
+        else if (toggle && _viewModels.Count > 0) { _cursorUnvisited = false; Toggle(_cursor ??= _viewModels[0]); }
+        else if (_selected.Count == 0) MoveTo(CursorIdx(), shift: false);
+    }
+
+    /// <summary>True while the user is typing a name that has a space at this point ("new" of "New folder").</summary>
+    bool SpaceContinuesName()
+        => _typeToFind.Pending is { Length: > 0 } typed
+           && _viewModels.Any(vm => vm.DisplayName.StartsWith(typed + " ", StringComparison.OrdinalIgnoreCase));
+
     /// <summary>Type-ahead: jump the selection to the item matching what the user types. Fed from real text
     /// input through the shared <see cref="Bevel.Core.Input.TypeToFind"/> (prefix accumulation, single-char
     /// cycling, forward wrap), so digits and accented characters work — the old Key-enum decode dropped both.
@@ -1283,6 +1464,7 @@ public partial class ItemView : UserControl
         var text = e.Text;
         if (string.IsNullOrEmpty(text)) return;
         if (text.Length == 1 && char.IsControl(text[0])) return;   // ignore Esc/Enter/Tab and friends
+        if (text == " " && !SpaceContinuesName()) return;          // that was OnSpace
         int idx = _typeToFind.Match(text, _viewModels, static vm => vm.DisplayName, Idx(_cursor));
         if (idx >= 0) { MoveTo(idx, shift: false, smooth: true); e.Handled = true; }   // type-ahead glides (bevel-rzz)
     }
@@ -1306,7 +1488,10 @@ public partial class ItemView : UserControl
             _         => (0, 0),
         };
         if (dx == 0 && dy == 0) return;
-        MoveTo(CurrentLayout().Move(cur, dx, dy, rtl), shift);
+        int to = CurrentLayout().Move(cur, dx, dy, rtl);
+        // Nothing is current yet, or a new row took the current one's place: go to it before going past it.
+        if (Idx(_cursor) < 0 || (_cursorUnvisited && to > cur)) to = cur;
+        MoveTo(to, shift);
     }
 
     /// <summary>Move the selection cursor to <paramref name="index"/> (clamped), extending the
@@ -1318,7 +1503,9 @@ public partial class ItemView : UserControl
         index = Math.Clamp(index, 0, _viewModels.Count - 1);
         if (shift) RangeTo(_viewModels[index]); else SelectOne(_viewModels[index]);
         _cursor = _viewModels[index];   // advance the cursor — the old code never did, so arrows stuck
+        _cursorUnvisited = false;
         ScrollToIndex(index, smooth);
+        FocusRow(_viewModels[index]);
     }
 
     /// <summary>The geometry of what is on screen: the wrap panel's last layout, or one row per item for
@@ -1333,7 +1520,7 @@ public partial class ItemView : UserControl
     /// (bevel-rzz, type-ahead) animates the move as an ease-out over 120 ms via the render loop,
     /// cancelled by the next scroll request; a target more than three viewports away jumps instead
     /// of animating across the whole folder.</summary>
-    void ScrollToIndex(int index, bool smooth = false)
+    internal void ScrollToIndex(int index, bool smooth = false)
     {
         var layout = CurrentLayout();
         if (layout.PerLine <= 0 || ItemsPresenter.ItemsPanelRoot is not { } panel) return;
@@ -1413,8 +1600,9 @@ public partial class ItemView : UserControl
 
     void BeginRename()
     {
-        if (SelectedItem is null || _selected.Count != 1) return;
-        var vm = SelectedItem;
+        if (_selectedOrder.Count != 1) return;
+        var vm = _selectedOrder[0];
+        if (_renameBox is not null) FinishRename(true);
         var host = RealizedContainerOf(vm);
         if (host is null)
         {
@@ -1427,29 +1615,48 @@ public partial class ItemView : UserControl
             host = RealizedContainerOf(vm);
             if (host is null) return;
         }
-        var tb = host.FindDescendantOfType<TextBlock>();
-        if (tb is null) return;
+        var tb = host.FindDescendantOfType<NameLabel>();
+        if (tb is null || AdornerLayer.GetAdornerLayer(host) is not { } layer) return;
         // Rename edits the REAL on-disk name, not the possibly extension-hidden DisplayName, so hiding
         // extensions never truncates a file on rename.
         vm.IsEditing = true; vm.EditName = vm.RealName;
-        _renameBox = new TextBox { Text = vm.RealName, MinWidth = Math.Max(tb.Bounds.Width, 60), FontSize = tb.FontSize };
-        var layer = AdornerLayer.GetAdornerLayer(host);
-        if (layer is null) return;
-        layer.Children.Add(_renameBox);
+        _renaming = vm;
+        // Placed by hand rather than as the name's adorner: that would clip the box to the old name's size.
+        const double Edge = 4;   // the box reaches past the name by this much, so the text stays put
+        var at = tb.TranslatePoint(new Point(-Edge, -Edge), layer) ?? default;
+        // The room up to the view's right edge. The layer has no size of its own until it holds something.
+        var room = Math.Max(40, (this.TranslatePoint(new Point(Bounds.Width, 0), layer)?.X ?? Bounds.Width) - at.X);
+        var width = Math.Min(Math.Max(tb.Bounds.Width + 6 * Edge, 100), room);
+        _renameBox = new TextBox
+        {
+            Text = vm.RealName, FontSize = tb.FontSize,
+            MinHeight = 0, Padding = new(Edge - 2, 1),
+        };
+        _renameBox[!TextBox.BackgroundProperty] = new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension(Bevel.UI.ThemeTokens.BrushWindow);
+        _renameScroller = tb.FindAncestorOfType<ScrollViewer>();
+        if (_renameScroller is not null) _renameScroller.ScrollChanged += OnRenameScrolled;
+        // The host holds the place and size: a text box that isn't stretched draws its frame round the text only.
+        layer.Children.Add(new Border
+        {
+            Child = _renameBox, MinWidth = width, MaxWidth = room, Margin = new(at.X, at.Y, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
+        });
         _renameBox.Focus(); _renameBox.SelectAll();
         _renameBox.KeyDown += OnRenameKey; _renameBox.LostFocus += OnRenameLost;
     }
 
     void FinishRename(bool commit)
     {
-        if (_renameBox is null || SelectedItem is null) return;
-        var vm = SelectedItem;
-        var box = _renameBox; _renameBox = null;
+        if (_renameBox is null || _renaming is not { } vm) return;
+        var box = _renameBox; _renameBox = null; _renaming = null;
+        if (_renameScroller is not null) _renameScroller.ScrollChanged -= OnRenameScrolled;
+        _renameScroller = null;
         box.KeyDown -= OnRenameKey; box.LostFocus -= OnRenameLost;
 
-        var newName = box.Text?.Trim();
+        // An untouched name is left alone, even one with spaces around it.
+        var newName = box.Text == vm.RealName ? vm.RealName : box.Text?.Trim();
         vm.IsEditing = false;
-        AdornerLayer.GetAdornerLayer(this)?.Children.Remove(box);
+        if (box.Parent is Border { Parent: AdornerLayer layer } host) layer.Children.Remove(host);
 
         // Commit through the controller (which drives FileOperationService); the optimistic
         // EditName is only a visual echo until the directory reloads with the real name.
@@ -1466,9 +1673,14 @@ public partial class ItemView : UserControl
 
     void OnRenameKey(object? s, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter) FinishRename(true);
-        else if (e.Key == Key.Escape) FinishRename(false);
+        if (e.Key is not (Key.Enter or Key.Escape)) return;
+        FinishRename(e.Key == Key.Enter);
+        e.Handled = true;
+        Focus();   // the arrow keys go on working from the renamed item
     }
+
+    // The name has moved from under the box, so the edit ends as if the user had clicked elsewhere.
+    void OnRenameScrolled(object? s, ScrollChangedEventArgs e) { if (e.OffsetDelta != default) FinishRename(true); }
 
     void OnRenameLost(object? s, RoutedEventArgs e) => FinishRename(true);
 }
@@ -1495,9 +1707,12 @@ public sealed class RenameCommittedEventArgs(VfsPath path, string newName) : Eve
     public string NewName { get; } = newName;
 }
 
-public sealed class FileContextRequestedEventArgs(ItemViewModel? item, Point position) : EventArgs
+public sealed class FileContextRequestedEventArgs(ItemViewModel? item, Point position, bool atPointer = true) : EventArgs
 {
     /// <summary>The item under the pointer, or null for a folder-background request.</summary>
     public ItemViewModel? Item { get; } = item;
     public Point Position { get; } = position;
+    /// <summary>False when asked for with the keyboard: open the menu at <see cref="Position"/>, which is then
+    /// in the view's own coordinates, not at the mouse.</summary>
+    public bool AtPointer { get; } = atPointer;
 }

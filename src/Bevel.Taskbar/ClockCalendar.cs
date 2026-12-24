@@ -37,12 +37,27 @@ internal sealed class ClockCalendar : StackPanel
         bool use24Hour, CultureInfo culture) => string.Join(Environment.NewLine, zones.Select(zone =>
     {
         var local = TimeZoneInfo.ConvertTime(instant, zone);
-        var place = zone.Id.Split('/')[^1].Replace('_', ' ');
-        return place + "   " + local.ToString("ddd d MMM  " + ClockWidget.TimeFormat(use24Hour, false), culture);
+        return PlaceName(zone) + "   " + local.ToString("ddd d MMM  " + ClockWidget.TimeFormat(use24Hour, false), culture);
     }));
+
+    /// <summary>"Paris" for Europe/Paris, and also for Windows' own "Romance Standard Time".</summary>
+    internal static string PlaceName(TimeZoneInfo zone)
+    {
+        var id = zone.Id;
+        if (id == TimeZoneInfo.Utc.Id) return id;
+        if (!id.Contains('/') && OperatingSystem.IsWindows())
+        {
+            // The Etc zones carry an inverted sign, so "UTC-11" would read "GMT+11".
+            if (!TimeZoneInfo.TryConvertWindowsIdToIanaId(id, out var iana) || iana.StartsWith("Etc/"))
+                return zone.DisplayName[(zone.DisplayName.IndexOf(')') + 1)..].Trim();
+            id = iana;
+        }
+        return id.Split('/')[^1].Replace('_', ' ');
+    }
+
     internal DateTime Selected { get; private set; }
 
-    internal ClockCalendar(Func<DateTime> today, Action adjust, CultureInfo? culture = null)
+    internal ClockCalendar(Func<DateTime> today, Action? adjust, CultureInfo? culture = null)
     {
         _today = today;
         _culture = culture ?? CultureInfo.CurrentCulture;
@@ -69,7 +84,7 @@ internal sealed class ClockCalendar : StackPanel
         Children.Add(_zones);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         actions.Children.Add(ActionButton("Today", "Go to today", () => Select(_today(), true)));
-        actions.Children.Add(ActionButton("Date and time…", "Adjust date and time", adjust));
+        if (adjust != null) actions.Children.Add(ActionButton("Date and time…", "Adjust date and time", adjust));
         Children.Add(actions);
         AddHandler(KeyDownEvent, OnNavigate, RoutingStrategies.Tunnel);
         Select(today(), false);

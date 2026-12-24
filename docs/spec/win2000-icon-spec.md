@@ -222,7 +222,7 @@ Assets/
 ## 5. Validation Checklist
 
 - [ ] All `Color.Parse("#...")` replaced with `ThemeTokens.Color*` lookups
-- [ ] Glyphs render correctly under all 14 schemes (`schemes.json`)
+- [ ] Glyphs render correctly under all 16 schemes (`schemes.json`)
 - [ ] SVG exports match C# geometry 1:1
 - [ ] PNG exports at 16/32/48 crisp (no anti-alias artifacts at 16px)
 - [ ] `dotnet run --project tools/ThemeGen` passes (no CI drift)
@@ -250,8 +250,8 @@ Per `docs/spec/05-theming.md` §6: "Asset pipeline — clean-room, CC0/OFL only.
 - `docs/spec/05-theming.md` §8.1 — Canonical palette table
 - `docs/spec/win2000-explorer-chrome.md` — Measured chrome metrics
 - `docs/reference/win2000/icons-pixel-art-style.md` — Icon design rules (sizes, light source, overlay badges)
-- `docs/reference/win2000/color-schemes-accessibility.md` — 14 named schemes + WinDaisy hex sources
+- `docs/reference/win2000/color-schemes-accessibility.md` — 16 named schemes + WinDaisy hex sources
 - `refs/win2000/icons-pixel-art-style/` — Pixel-sampling working material (git-ignored)
 - `src/Bevel.Themes.Industrial1999/theme.json` — Single source of truth for active theme
-- `src/Bevel.Themes.Industrial1999/schemes.json` — 14 scheme definitions
+- `src/Bevel.Themes.Industrial1999/schemes.json` — 16 scheme definitions
 - `tools/ThemeGen/Program.cs` — Generator (Tokens.axaml + ThemeTokens.cs + per-scheme .axaml)

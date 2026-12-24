@@ -35,13 +35,22 @@ public sealed class MacOSDockController : IDockController, IDisposable
 
     public Capabilities Capabilities => MacOSDockCapabilities;
 
-    private static readonly string MarkerDir =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".bevel");
-    private static readonly string MarkerFile = Path.Combine(MarkerDir, "dock-claimed.json");
+    private readonly string _markerFile;
+    private readonly Func<bool> _readAutoHide;
+    private readonly Action<bool> _writeAutoHide;
 
     public MacOSDockController(ILogger<MacOSDockController> logger)
+        : this(logger, Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".bevel", "dock-claimed.json"),
+            () => RunDefaults("read", "com.apple.dock", "autohide").Trim() == "1",
+            on =>
+            {
+                RunDefaults("write", "com.apple.dock", $"autohide -bool {(on ? "true" : "false")}");
+                RestartDock();
+            }) { }
+
+    internal MacOSDockController(ILogger<MacOSDockController> logger, string markerFile, Func<bool> readAutoHide, Action<bool> writeAutoHide)
     {
-        _logger = logger;
+        (_logger, _markerFile, _readAutoHide, _writeAutoHide) = (logger, markerFile, readAutoHide, writeAutoHide);
 
         // Heal a hard-crash from a previous session: if we left a marker, the Dock
         // is (probably) hidden because we hid it — restore the captured original now.
@@ -62,7 +71,7 @@ public sealed class MacOSDockController : IDockController, IDisposable
         return Task.Run(() => SetAutoHideCore(enabled), ct);
     }
 
-    private void SetAutoHideCore(bool enabled)
+    internal void SetAutoHideCore(bool enabled)
     {
         lock (_gate)
         {
@@ -83,15 +92,15 @@ public sealed class MacOSDockController : IDockController, IDisposable
                     return;
                 }
 
-                SetAutoHide(true);
+                WriteMarker(_originalAutoHide);   // first: a crash after hiding must find it
                 _claimed = true;
-                WriteMarker(_originalAutoHide);
+                SetAutoHide(true);
             }
             else
             {
                 if (_claimed)
                 {
-                    SetAutoHide(_originalAutoHide);
+                    if (!SetAutoHide(_originalAutoHide)) return;   // still claimed: Dispose tries again
                     _claimed = false;
                     DeleteMarker();
                 }
@@ -104,11 +113,9 @@ public sealed class MacOSDockController : IDockController, IDisposable
     {
         lock (_gate)
         {
-            if (_claimed && !_disposed)
-            {
-                try { SetAutoHide(_originalAutoHide); } catch { /* exit — ignore */ }
-                _claimed = false;
-            }
+            // On failure the marker stays, so that the next launch can restore the Dock.
+            if (_claimed && !SetAutoHide(_originalAutoHide)) return;
+            _claimed = false;
             DeleteMarker();
         }
     }
@@ -117,22 +124,21 @@ public sealed class MacOSDockController : IDockController, IDisposable
     {
         try
         {
-            if (!File.Exists(MarkerFile)) return;
+            if (!File.Exists(_markerFile)) return;
 
-            var json = JsonDocument.Parse(File.ReadAllText(MarkerFile));
-            var original = json.RootElement.GetProperty("autohide").GetBoolean();
+            using var json = JsonDocument.Parse(File.ReadAllText(_markerFile));
+            _originalAutoHide = json.RootElement.GetProperty("autohide").GetBoolean();
 
-            // Previous session crashed while Dock was auto-hidden by us. Restore now.
+            // Previous session crashed while Dock was auto-hidden by us. Take its claim over and restore now;
+            // if that fails, the claim is still there to restore on exit.
             _logger.LogInformation("Dock: healing unclaimed auto-hide from previous session");
-            RunDefaults("write", "com.apple.dock", $"autohide -bool {(original ? "true" : "false")}");
-            RestartDock();
+            _claimed = _hasOriginal = true;
+            RestoreIfClaimed();
+            _hasOriginal = _claimed;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Dock: failed to heal previous session; removing marker");
-        }
-        finally
-        {
+            _logger.LogWarning(ex, "Dock: the marker of the previous session is unreadable; removing it");
             DeleteMarker();
         }
     }
@@ -141,8 +147,7 @@ public sealed class MacOSDockController : IDockController, IDisposable
     {
         try
         {
-            var value = RunDefaults("read", "com.apple.dock", "autohide");
-            return value.Trim() == "1";
+            return _readAutoHide();
         }
         catch (Exception ex)
         {
@@ -151,17 +156,18 @@ public sealed class MacOSDockController : IDockController, IDisposable
         }
     }
 
-    private void SetAutoHide(bool on)
+    private bool SetAutoHide(bool on)
     {
         try
         {
-            RunDefaults("write", "com.apple.dock", $"autohide -bool {(on ? "true" : "false")}");
-            RestartDock();
+            _writeAutoHide(on);
             _logger.LogInformation("Dock auto-hide {State}", on ? "enabled" : "disabled");
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Dock: failed to set autohide={On}", on);
+            return false;
         }
     }
 
@@ -169,11 +175,11 @@ public sealed class MacOSDockController : IDockController, IDisposable
     {
         try
         {
-            Directory.CreateDirectory(MarkerDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(_markerFile)!);
             // Hand-write the one-field marker instead of serializing an anonymous type: anonymous types
             // need reflection-based serialization, which trims away under NativeAOT (bevel-gww.7). The
             // reader parses this back via JsonDocument (reflection-free).
-            File.WriteAllText(MarkerFile, $"{{\"autohide\":{(originalAutoHide ? "true" : "false")}}}");
+            File.WriteAllText(_markerFile, $"{{\"autohide\":{(originalAutoHide ? "true" : "false")}}}");
         }
         catch (Exception ex)
         {
@@ -183,7 +189,7 @@ public sealed class MacOSDockController : IDockController, IDisposable
 
     private void DeleteMarker()
     {
-        try { if (File.Exists(MarkerFile)) File.Delete(MarkerFile); }
+        try { File.Delete(_markerFile); }
         catch { /* best-effort */ }
     }
 
@@ -201,7 +207,10 @@ public sealed class MacOSDockController : IDockController, IDisposable
         if (!proc.WaitForExit(5000))   // bound like RestartDock — never hang on a wedged `defaults`
         {
             try { proc.Kill(entireProcessTree: true); } catch { /* already gone */ }
+            throw new TimeoutException("`defaults` did not finish");
         }
+        // Reading a key that was never set fails too; the caller takes that as "not hidden".
+        if (proc.ExitCode != 0) throw new InvalidOperationException($"`defaults {verb}` failed ({proc.ExitCode})");
         return stdout;
     }
 
@@ -219,7 +228,7 @@ public sealed class MacOSDockController : IDockController, IDisposable
     public void Dispose()
     {
         if (_disposed) return;
-        _disposed = true;
         RestoreIfClaimed();
+        _disposed = true;
     }
 }

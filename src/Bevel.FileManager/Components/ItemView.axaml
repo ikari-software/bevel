@@ -82,8 +82,10 @@
             <ScrollViewer x:Name="ItemsScroller"
                          HorizontalScrollBarVisibility="Auto"
                          VerticalScrollBarVisibility="Auto"
+                         BringIntoViewOnFocusChange="False"
                          Background="{DynamicResource Bevel.Brush.Window}">
                 <local:ItemList x:Name="ItemsPresenter"
+                              ClipToBounds="False"
                               Focusable="False"
                               VerticalAlignment="Top"
                               HorizontalAlignment="Stretch" />
@@ -99,6 +101,7 @@
                        StrokeDashArray="1,2"
                        Opacity="0.5" />
             <Canvas x:Name="MarqueeCanvas"
+                    ClipToBounds="True"
                     IsHitTestVisible="False"
                     Background="Transparent">
                 <Rectangle x:Name="MarqueeRect"

@@ -40,7 +40,7 @@ public sealed class SettingsServiceSqliteTests : IDisposable
                 s.ThemeId = ThemeIds.Blue2001;
                 s.ShowHiddenFiles = true;
                 s.TaskbarRows = 3;
-                s.WorkAreaStrategy = WorkAreaStrategy.DockShim;
+                s.WorkAreaStrategy = WorkAreaStrategy.None;
             });
             await writer.UpdateThemeOverridesAsync(ThemeIds.Blue2001, o => o.CrispBevels = true);
         }
@@ -52,16 +52,18 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         Assert.Equal(ThemeIds.Blue2001, reader.Current.ThemeId);
         Assert.True(reader.Current.ShowHiddenFiles);
         Assert.Equal(3, reader.Current.TaskbarRows);
-        Assert.Equal(WorkAreaStrategy.DockShim, reader.Current.WorkAreaStrategy);
+        Assert.Equal(WorkAreaStrategy.None, reader.Current.WorkAreaStrategy);
         Assert.True(reader.ThemeOverridesFor(ThemeIds.Blue2001).CrispBevels);
     }
 
-    [Fact]
-    public async Task Corrupt_blob_degrades_to_defaults_instead_of_crashing()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]   // Windows cannot rename it then
+    public async Task Corrupt_blob_is_recovered_from_the_export_instead_of_crashing(bool heldOpen)
     {
         // A torn write or a hand-edited settings.db must NOT throw JsonException out of LoadAsync
         // (called via GetResult() before the UI starts) and hard-crash every process at boot
-        // (ce-review). It should degrade to defaults, the same as a missing file.
+        // (ce-review).
         using (var writer = new SettingsService(_dir))
         {
             await writer.LoadAsync();
@@ -69,17 +71,144 @@ public sealed class SettingsServiceSqliteTests : IDisposable
         }
 
         // Corrupt the single JSON blob directly.
-        await using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={System.IO.Path.Combine(_dir, "settings.db")}"))
+        await using var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={System.IO.Path.Combine(_dir, "settings.db")};Pooling=False");
         {
             await conn.OpenAsync();
             var cmd = conn.CreateCommand();
             cmd.CommandText = "UPDATE settings SET json = '{ this is not valid json ' WHERE id = 1;";
             await cmd.ExecuteNonQueryAsync();
         }
+        if (!heldOpen) await conn.CloseAsync();
 
         using var reader = new SettingsService(_dir);
         await reader.LoadAsync();   // must not throw
-        Assert.Equal(new BevelSettings().TaskbarRows, reader.Current.TaskbarRows);   // fell back to defaults
+        Assert.Equal(4, reader.Current.TaskbarRows);
+        if (!heldOpen) Assert.Single(Directory.GetFiles(_dir, "settings.db.damaged-*"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Damaged_database_is_kept_aside_and_replaced(bool goodExport)
+    {
+        using (var writer = new SettingsService(_dir))
+        {
+            await writer.LoadAsync();
+            await writer.UpdateAsync(s => s.TaskbarRows = 4);
+        }
+        var db = Path.Combine(_dir, "settings.db");
+        var damaged = "this is not a database, but it is the user's file"u8.ToArray();
+        File.WriteAllBytes(db, damaged);
+        if (!goodExport) File.WriteAllText(Path.Combine(_dir, "settings.json"), "{ torn");
+        // A peer that is still running has seen version 7 and would ignore anything lower.
+        Assert.True(new SettingsSnapshotCache(_dir).TryWrite(7, "{}"));
+
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        Assert.Equal(goodExport ? 4 : new BevelSettings().TaskbarRows, service.Current.TaskbarRows);
+        Assert.Equal(8, service.Version);
+        await service.UpdateAsync(s => s.TaskbarOpacity = 70);
+
+        Assert.Equal(damaged, File.ReadAllBytes(Assert.Single(Directory.GetFiles(_dir, "settings.db.damaged-*"))));
+        using var again = new SettingsService(_dir);
+        await again.LoadAsync();
+        Assert.Equal(70, again.Current.TaskbarOpacity);
+    }
+
+    [Fact]
+    public async Task A_change_that_could_not_be_saved_does_not_return_with_the_next_one()
+    {
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        await using (var other = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(_dir, "settings.db")};Pooling=False"))
+        {
+            await other.OpenAsync();
+            var cmd = other.CreateCommand();
+            cmd.CommandText = "BEGIN IMMEDIATE;";   // as a backup tool would
+            await cmd.ExecuteNonQueryAsync();
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() =>
+                service.ApplyPatchJsonAsync("""{"taskbarRows":3,"theme:blue2001":{"CrispBevels":true},"later":1}"""));
+        }
+
+        Assert.Equal(1, service.Current.TaskbarRows);
+        await service.UpdateAsync(s => s.TaskbarOpacity = 70);
+        Assert.Equal(1, service.Current.TaskbarRows);
+        Assert.Null(service.ThemeOverridesFor(ThemeIds.Blue2001).CrispBevels);
+        Assert.DoesNotContain("later", service.SnapshotJson());
+    }
+
+    [Fact]
+    public async Task A_snapshot_during_a_save_sees_the_last_saved_state_and_does_not_undo_the_change()
+    {
+        using var service = new SettingsService(_dir);
+        await service.LoadAsync();
+        var before = service.Snapshot;
+        await service.UpdateAsync(s =>
+        {
+            s.TaskbarRows = 3;
+            Assert.Equal(before, service.Snapshot);
+        });
+        Assert.Contains("taskbarRows", service.Snapshot.Json);
+        Assert.Equal(before.Version + 1, service.Snapshot.Version);
+    }
+
+    [Fact]
+    public async Task Filers_that_start_from_the_same_copy_keep_each_others_entries()
+    {
+        using var core = new SettingsService(_dir);
+        await core.LoadAsync();
+        await core.UpdateAsync(s =>
+        {
+            s.FilerHistory = ["100|file:///old"];
+            s.FilerFavorites = ["file:///a", "file:///b"];
+            s.FilerFolderViews = ["List|Name|A|/a", "List|Name|A|/b"];
+        });
+        var start = core.Current.Clone();
+        string Patch(Action<BevelSettings> edit)
+        {
+            var after = start.Clone();
+            edit(after);
+            var none = new Dictionary<string, ThemeOverrides>();
+            return SettingsService.ComputeMergePatch(SettingsService.SerializeBlob(start, none), SettingsService.SerializeBlob(after, none));
+        }
+
+        await core.ApplyPatchJsonAsync(Patch(s =>
+        {
+            s.FilerHistory = [.. s.FilerHistory, "300|file:///second"];
+            s.FilerFavorites = ["file:///b", "file:///new"];
+            s.FilerFolderViews = ["List|Name|A|/a", "Details|Name|A|/b"];
+        }));
+        await core.ApplyPatchJsonAsync(Patch(s =>
+        {
+            s.FilerHistory = [.. s.FilerHistory, "200|file:///first"];
+            s.FilerFavorites = ["file:///b", "file:///a", "file:///other"];
+            s.FilerFolderViews = ["List|Name|A|/b", "Icons|Name|D|/a"];
+        }));
+
+        Assert.Equal(["100|file:///old", "200|file:///first", "300|file:///second"], core.Current.FilerHistory);
+        Assert.Equal(["file:///b", "file:///other", "file:///new"], core.Current.FilerFavorites);
+        Assert.Equal(["Details|Name|A|/b", "Icons|Name|D|/a"], core.Current.FilerFolderViews);
+        Assert.DoesNotContain("$base", core.SnapshotJson());
+
+        // Clearing removes what the user saw, and still works when nobody else saved.
+        start = core.Current.Clone();
+        await core.ApplyPatchJsonAsync(Patch(s => s.FilerHistory = []));
+        Assert.Empty(core.Current.FilerHistory);
+    }
+
+    [Fact]
+    public void Downloads_folder_is_read_from_user_dirs_and_old_stacks_follow_it()
+    {
+        Assert.Equal("/home/a/Pobrane", DownloadsFolder.FromUserDirs("# x\nXDG_DOWNLOAD_DIR=\"$HOME/Pobrane\"\n", "/home/a"));
+        Assert.Equal("/data/dl", DownloadsFolder.FromUserDirs("XDG_DOWNLOAD_DIR=\"/data/dl\"", "/home/a"));
+        Assert.Null(DownloadsFolder.FromUserDirs("XDG_DOWNLOAD_DIR=\"$HOME/\"", "/home/a"));
+        Assert.Null(DownloadsFolder.FromUserDirs("XDG_DESKTOP_DIR=\"$HOME/Pulpit\"", "/home/a"));
+
+        var s = new BevelSettings { TaskbarStacks = ["/home/a/Downloads", "/work"] };
+        Components.TaskbarLayout.Upgrade(s);
+        DownloadsFolder.RepairStacks(s, "/home/a/Downloads", "/home/a/Pobrane");
+        Assert.Equal(["/home/a/Pobrane", "/work"], s.TaskbarStacks);
+        Assert.Equal(["/home/a/Pobrane", "/work"], Components.TaskbarLayout.Folders(s));
     }
 
     [Fact]

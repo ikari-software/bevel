@@ -30,10 +30,11 @@ public partial class FolderContextMenu : UserControl
     /// <paramref name="placement"/>. The menu is rebuilt on each open
     /// so enabled/disabled reflects the current clipboard and undo state.
     /// </summary>
-    public void Show(Control placement, Point position)
+    public void Show(Control placement, Point position, bool atPointer = true)
     {
         var menu = ContextMenuBuilder.BuildFolderBackgroundMenu(_actions);
-        menu.Placement = PlacementMode.Pointer;   // open at the cursor, not the corner of the list
+        menu.Placement = atPointer ? PlacementMode.Pointer : PlacementMode.BottomEdgeAlignedLeft;
+        if (!atPointer) menu.PlacementRect = new Rect(position, new Size(1, 1));   // asked for with the keyboard
         menu.Open(placement);
     }
 }

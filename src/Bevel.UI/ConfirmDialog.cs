@@ -16,7 +16,7 @@ public sealed class ConfirmDialog : BevelWindow
 {
     private readonly TaskCompletionSource<bool> _tcs = new();
 
-    public ConfirmDialog(string title, string message, string confirmLabel = "Allow", bool destructive = false)
+    public ConfirmDialog(string title, string message, string confirmLabel = "Allow", bool destructive = false, bool notice = false)
     {
         Title = title;
         Width = 400;
@@ -36,6 +36,7 @@ public sealed class ConfirmDialog : BevelWindow
             MinWidth = 80,
             IsCancel = true,
             IsDefault = destructive,   // destructive: Cancel is the default button
+            IsVisible = !notice,       // a notice has nothing to cancel
         };
         confirm.Click += (_, _) => Complete(true);
         cancel.Click += (_, _) => Complete(false);

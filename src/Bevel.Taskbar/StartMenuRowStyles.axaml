@@ -1,0 +1,66 @@
+<Styles xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Bevel.Taskbar.StartMenuRowStyles">
+    <!-- The rows of the two-column Start menu. Shared, because the All Programs flyout lives in its own
+         popup and does not see styles that are declared inside the menu. -->
+    <!-- Left-column pinned item + right-column place: flat until hover, then the blue
+         full-row Luna selection with white text. -->
+    <Style Selector="Button.lunarow">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="10,5" />
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Left" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <ControlTemplate TargetType="Button">
+                <Border Name="row" Background="{TemplateBinding Background}"
+                        Padding="{TemplateBinding Padding}" CornerRadius="{DynamicResource Bevel.Metric.StartMenuRowCornerRadius}">
+                    <ContentPresenter Content="{TemplateBinding Content}"
+                                      HorizontalAlignment="Left" VerticalAlignment="Center" />
+                </Border>
+            </ControlTemplate>
+        </Setter>
+    </Style>
+    <Style Selector="Button.lunarow:pointerover /template/ Border#row">
+        <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
+    </Style>
+    <!-- Visible keyboard focus (WCAG 2.4.7, bevel-vk4n): a focused pinned/place row gets
+         the same blue Luna selection as hover, so arrowing the menu is never invisible. -->
+    <Style Selector="Button.lunarow:focus-visible /template/ Border#row">
+        <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
+    </Style>
+    <Style Selector="TextBlock.pintitle">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPinTitle}" />
+        <Setter Property="FontWeight" Value="SemiBold" />
+        <Setter Property="FontSize" Value="13" />
+    </Style>
+    <Style Selector="TextBlock.pinsub">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPinSub}" />
+        <Setter Property="FontSize" Value="11" />
+    </Style>
+    <Style Selector="TextBlock.place">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.StartMenuPlaceText}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <!-- Hover AND focus foregrounds LAST so they beat the per-class foregrounds above:
+         Avalonia styles win by document order, so if these came first the row kept dark
+         text on the blue highlight. Covers pintitle, pinsub and place (all descendant
+         TextBlocks). The focus rule was originally declared up with its background
+         partner, ABOVE TextBlock.pintitle — so a focused row drew the dark highlight and
+         kept its dark caption, unreadable (the symptom on All Programs). The background
+         and foreground halves of one state therefore live apart ON PURPOSE: the
+         background targets /template/ Border#row and is unaffected by order, the
+         foreground must come after every per-class Foreground. -->
+    <Style Selector="Button.lunarow:pointerover TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
+    </Style>
+    <Style Selector="Button.lunarow:focus-visible TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
+    </Style>
+    <!-- A hovered row's selection text must not bleed onto its tooltip. -->
+    <Style Selector="ToolTip TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.InfoText}" />
+    </Style>
+</Styles>

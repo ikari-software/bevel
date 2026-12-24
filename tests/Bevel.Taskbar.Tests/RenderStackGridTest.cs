@@ -11,10 +11,18 @@ using Xunit;
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// The Downloads-stack flyout as a macOS-style preview GRID (bevel-9elh), rendered to real pixels via
-/// Skia: it asserts that content previews actually PAINT (not just that the view-model claims them),
-/// and dumps a PNG that can be harvested for the landing page. The Fake PAL supplies deterministic
-/// previews, so this needs no Quick Look and no fixture images.
+/// The LEGACY stacks flyout (<c>StackFlyoutView</c>) as a macOS-style preview GRID (bevel-9elh),
+/// rendered to real pixels via Skia: it asserts that content previews actually PAINT, not just that
+/// the view-model claims them. The Fake PAL supplies deterministic previews, so this needs no Quick
+/// Look and no fixture images.
+///
+/// <para><b>This is no longer what the bar renders</b> (stacks-switchover Task 7): a stack is a
+/// component now, its grid painted by <see cref="Bevel.Taskbar.Components.StackGridPainter"/> and
+/// asserted by <c>StacksSwitchoverTests</c>; the landing-page shot comes from
+/// <see cref="RenderStackGridRealPalTest"/>, which was repointed at that path. What survives here is
+/// coverage of <c>StackViewModel</c>/<c>PreviewLoader</c> — the enumeration and preview-decode half,
+/// which the component still uses — through the view that is about to be retired with the rest of the
+/// legacy machinery (bevel-3yf7). The PNG it writes is a debugging aid, not a published asset.</para>
 /// </summary>
 [Collection("TaskbarTheme")]   // serialize theme-mutating tests: they share Application.Current (bevel-hd05)
 public class RenderStackGridTest : IDisposable

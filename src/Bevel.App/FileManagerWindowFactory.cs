@@ -25,20 +25,20 @@ public sealed class FileManagerWindowFactory
     private readonly ShellCore.FilerActivityPublisher? _publisher;
     private readonly VfsRoot _vfsRoot;
     private readonly ISettingsService _settings;
-    private readonly IConflictHandler _conflictHandler;
+
     private readonly FileManagerWindowRegistry _registry;
     private readonly IFileOpener _fileOpener;
     private readonly IIconProvider _icons;
     private readonly IThumbnailProvider _thumbnails;
 
-    public FileManagerWindowFactory(VfsRoot vfsRoot, ISettingsService settings, IConflictHandler conflictHandler,
+    public FileManagerWindowFactory(VfsRoot vfsRoot, ISettingsService settings,
         FileManagerWindowRegistry registry, IFileOpener fileOpener, IIconProvider icons,
         IThumbnailProvider thumbnails, ShellCore.FilerActivityPublisher? publisher = null)
     {
         _publisher = publisher;
         _vfsRoot = vfsRoot;
         _settings = settings;
-        _conflictHandler = conflictHandler;
+
         _registry = registry;
         _fileOpener = fileOpener;
         _icons = icons;
@@ -56,13 +56,12 @@ public sealed class FileManagerWindowFactory
     /// </summary>
     public FileManagerWindow Create(VfsPath startDirectory, bool show = true)
     {
-        // Fresh per window (bevel New-Window): the conflict handler is stateless so the
-        // singleton is safe to share, but the operation service owns a per-instance undo
-        // stack, so it — and the controller that wraps it — must be new per window.
-        var fileOps = new FileOperationService(_vfsRoot, _conflictHandler);
+        // Fresh per window (bevel New-Window): the operation service owns a per-instance undo stack
+        // and asks its replace questions over this window, so it and its controller can't be shared.
+        var window = new FileManagerWindow();
+        var fileOps = new FileOperationService(_vfsRoot, new PromptingConflictHandler(window.AskToReplaceAsync));
         var controller = new FileManagerController(_vfsRoot, fileOps);
 
-        var window = new FileManagerWindow();
         window.SetVfsRoot(_vfsRoot);
         window.SetSettingsService(_settings);
         window.SetFileOpener(_fileOpener); // double-click / Open a file -> OS default handler

@@ -29,6 +29,7 @@ public class WindowsLifecycleTests
         // Regression guard: the shared helper must not move the socket dir on macOS/Linux (only Windows
         // relocates to %LOCALAPPDATA%). If this ever changes, running peers stop finding each other.
         if (OperatingSystem.IsWindows()) return;
+        if (OperatingSystem.IsLinux()) return;   // see Linux_runtime_root_belongs_to_one_user
         Assert.Equal(Path.Combine(Path.GetTempPath(), "bevel-core"), BevelRuntimeDir.CoreDir);
         Assert.Equal(Path.Combine(Path.GetTempPath(), "bevel-filers"), BevelRuntimeDir.FilersDir);
     }
@@ -64,6 +65,15 @@ public class WindowsLifecycleTests
         using var reg = WindowsShutdownSignal.Register(() => fired = true);
         Assert.NotNull(reg);
         Assert.False(fired);
+    }
+
+    [Fact]
+    public void Linux_runtime_root_belongs_to_one_user()
+    {
+        Assert.Equal("/run/user/1000", Bevel.Core.UserRuntimeDir.LinuxRoot("/run/user/1000", "/home/a", _ => true));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot("/run/user/1000", "/home/a", _ => false));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot(null, "/home/a", _ => true));
+        Assert.Equal("/home/a/.cache/bevel", Bevel.Core.UserRuntimeDir.LinuxRoot("relative", "/home/a", _ => true));
     }
 
     [Fact]
@@ -139,6 +149,52 @@ public class WindowsLifecycleTests
         Assert.True(rp.IsAlive);
         rp.Kill();
         Assert.False(rp.IsAlive);
+    }
+
+    /// <summary>An app the user starts from Bevel is theirs: quitting the shell must not close it. The
+    /// child here stands in for the taskbar and never answers the shutdown event, so this covers the
+    /// hard-kill fallback as well as the launcher's kill-on-close job.</summary>
+    [Fact]
+    public void An_app_started_from_a_bevel_process_outlives_it_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var pidFile = Path.Combine(Path.GetTempPath(), "bevel-app-pid-" + Guid.NewGuid().ToString("N"));
+        Process? app = null;
+        try
+        {
+            var psi = new ProcessStartInfo("powershell.exe")
+            {
+                Arguments =
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"" +
+                    "Start-Sleep -Milliseconds 500; " +   // joined to the job before it launches anything
+                    "$p=Start-Process ping.exe '127.0.0.1 -n 60' -WindowStyle Hidden -PassThru; " +
+                    "[IO.File]::WriteAllText('" + pidFile.Replace("'", "''") + "', $p.Id); " +
+                    "Start-Sleep 60\"",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using var bevel = new RoleProcess(ShellRole.Taskbar, psi);
+            bevel.Start();
+            var text = "";
+            Assert.True(SpinWait.SpinUntil(() =>
+            {
+                Thread.Sleep(50);
+                try { text = File.ReadAllText(pidFile); } catch (IOException) { }
+                return text.Length > 0;
+            }, TimeSpan.FromSeconds(20)), "the app never started");
+            app = Process.GetProcessById(int.Parse(text));
+
+            Assert.True(bevel.IsInLauncherJob);
+            Assert.False(WindowsJobObject.IsAssigned(app), "the app would die when the launcher exits");
+            bevel.Kill();
+            Assert.False(app.WaitForExit(500), "stopping Bevel's process closed the app it had started");
+        }
+        finally
+        {
+            try { app?.Kill(); } catch { /* already gone */ }
+            app?.Dispose();
+            try { File.Delete(pidFile); } catch { /* best-effort */ }
+        }
     }
 
     [Fact]

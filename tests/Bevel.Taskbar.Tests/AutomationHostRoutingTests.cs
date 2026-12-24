@@ -61,12 +61,16 @@ public sealed class AutomationHostRoutingTests
     public async Task Open_verb_spawns_an_filer_at_the_container()
     {
         var (router, spawner) = BuildHost();
+        var dir = Directory.CreateTempSubdirectory("bevel-open-").FullName;   // open refuses a folder that is not there
+        try
+        {
+            var res = await router.ExecuteAsync(new ParsedCommand { Verb = BevelVerb.Open, Paths = new[] { P(dir) } }, Ct);
 
-        var res = await router.ExecuteAsync(new ParsedCommand { Verb = BevelVerb.Open, Paths = new[] { P("/tmp/dir") } }, Ct);
-
-        Assert.Equal(ExitCodes.Ok, res.ExitCode);
-        Assert.Equal("/tmp/dir", spawner.Path);
-        Assert.Null(spawner.SelectPath);
+            Assert.Equal(ExitCodes.Ok, res.ExitCode);
+            Assert.Equal(dir.Replace('\\', '/'), spawner.Path);
+            Assert.Null(spawner.SelectPath);
+        }
+        finally { Directory.Delete(dir); }
     }
 
     [Fact]

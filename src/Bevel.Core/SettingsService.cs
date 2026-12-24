@@ -56,6 +56,9 @@ public sealed class SettingsService : ISettingsService, IDisposable
     // File.WriteAllTextAsync (a sharing-violation IOException surfacing in an async-void handler). The
     // DB writes are already sync-over-async, but the file write genuinely yields — this gate covers it.
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    // What the last load or save committed. Snapshots read only this, so they never see (or disturb) a
+    // save that is still running, and the blob always matches its version.
+    private SettingsSnapshot? _committed;
     private int _version; // last-loaded DB version; SaveAsync bumps it, ReloadIfChangedAsync compares
 
     /// <summary>Raised after <see cref="ReloadIfChangedAsync"/> pulls in an external write.</summary>
@@ -96,37 +99,94 @@ public sealed class SettingsService : ISettingsService, IDisposable
     public async Task LoadAsync(CancellationToken ct = default)
     {
         Directory.CreateDirectory(_configDir);
-        var conn = await OpenAsync(ct).ConfigureAwait(false);
-
         // ConfigureAwait(false) throughout: startup calls this as LoadAsync().GetResult() on the
         // Avalonia UI thread. With the default context-capturing await, a continuation would be
         // posted back to that blocked UI thread → deadlock (no windows, app ignores SIGTERM;
         // bevel-zd6). Microsoft.Data.Sqlite's *Async methods complete synchronously so they never
         // capture a context anyway, but ConfigureAwait(false) is kept on every await as the
         // belt-and-suspenders guard the deadlock fix demands.
-        var (json, version) = await ReadRowAsync(conn, ct).ConfigureAwait(false);
-
-        if (json is null)
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            // First run: no row yet. Import a legacy settings.json once if present (so users don't
-            // lose settings), otherwise start from defaults — mirroring today's "missing file
-            // yields defaults". Seed the single row at version 1.
-            if (File.Exists(_configPath))
-                json = await File.ReadAllTextAsync(_configPath, ct).ConfigureAwait(false);
-
-            _raw = ParseRawOrDefault(json);
-
-            _version = await WriteRowAsync(conn, JsonSerializer.Serialize(_raw, SettingsJsonContext.Default.DictionaryStringJsonElement), ct)
-                .ConfigureAwait(false);
+            if (!await TryLoadRowAsync(1, ct).ConfigureAwait(false))
+            {
+                // Peers that are still running ignore a version they have already passed.
+                var seen = Math.Max(_version, new SettingsSnapshotCache(_configDir).TryRead()?.Version ?? 0);
+                if (!TrySetDamagedStoreAside() || !await TryLoadRowAsync(seen + 1, ct).ConfigureAwait(false))
+                {
+                    // Another program holds the file. The shell still has to start; the next start tries again.
+                    _raw = ParseRawOrDefault(await ReadExportAsync(ct).ConfigureAwait(false));
+                    _version = seen + 1;
+                }
+            }
+            MigrateRaw();   // upgrade an older-schema blob before projecting it (bevel-4er2)
+            ApplyRaw();
+            _committed = new(SerializeRaw(), _version);
         }
-        else
+        finally
         {
-            _raw = ParseRawOrDefault(json);
-            _version = version;
+            _writeLock.Release();
         }
+    }
 
-        MigrateRaw();   // upgrade an older-schema blob before projecting it (bevel-4er2)
-        ApplyRaw();
+    /// <summary>Reads the row into <c>_raw</c>. False when the database or the blob in it is damaged.</summary>
+    /// <param name="firstVersion">The version a new row starts at.</param>
+    private async Task<bool> TryLoadRowAsync(int firstVersion, CancellationToken ct)
+    {
+        const int corrupt = 11, notADatabase = 26;
+        try
+        {
+            var conn = await OpenAsync(ct).ConfigureAwait(false);
+            var (json, version) = await ReadRowAsync(conn, ct).ConfigureAwait(false);
+            if (json is not null)
+            {
+                _version = version;
+                return TryParseRaw(json, out _raw);
+            }
+
+            // No row yet: a first run, or a damaged store that was set aside. Import settings.json if there
+            // is a good one (so users don't lose settings), otherwise start from defaults.
+            _raw = ParseRawOrDefault(await ReadExportAsync(ct).ConfigureAwait(false));
+            _version = await WriteRowAsync(conn, JsonSerializer.Serialize(_raw, SettingsJsonContext.Default.DictionaryStringJsonElement),
+                ct, firstVersion).ConfigureAwait(false);
+            return true;
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is corrupt or notADatabase)
+        {
+            Console.Error.WriteLine($"[settings] {_dbPath} is damaged: {ex.Message}");
+            return false;
+        }
+    }
+
+    private async Task<string?> ReadExportAsync(CancellationToken ct)
+        => File.Exists(_configPath) ? await File.ReadAllTextAsync(_configPath, ct).ConfigureAwait(false) : null;
+
+    /// <summary>Renames the damaged database, so that the shell can start and the user still has the file.</summary>
+    private bool TrySetDamagedStoreAside()
+    {
+        _connection?.Dispose();
+        _connection = null;
+        var aside = $"{_dbPath}.damaged-{DateTime.Now:yyyyMMdd-HHmmss-fff}";
+        var moved = new List<string>();
+        try
+        {
+            // All or nothing: a new database must never find the old one's log beside it.
+            foreach (var suffix in new[] { "", "-wal", "-shm" })
+            {
+                if (!File.Exists(_dbPath + suffix)) continue;
+                File.Move(_dbPath + suffix, aside + suffix);
+                moved.Add(suffix);
+            }
+            Console.Error.WriteLine($"[settings] kept the damaged settings as {aside}");
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[settings] could not set {_dbPath} aside: {ex.Message}");
+            foreach (var suffix in moved)
+                try { File.Move(aside + suffix, _dbPath + suffix); } catch { /* it is still kept as "aside" */ }
+            return false;
+        }
     }
 
     /// <summary>
@@ -181,11 +241,27 @@ public sealed class SettingsService : ISettingsService, IDisposable
         try
         {
             var conn = await OpenAsync(ct).ConfigureAwait(false);
-            applyDelta();                 // merge the delta onto the current in-memory state
-            var json = SerializeRaw();
-            // Unconditional upsert: WriteRowAsync seeds version 1 on a first write (Save-without-Load too)
-            // and bumps monotonically thereafter. No CAS — the core is the only writer.
-            _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
+            var (raw, live, settings) = (new Dictionary<string, JsonElement>(_raw), _settings, _settings.Clone());
+            var overrides = _themeOverrides.ToDictionary(o => o.Key, o => new ThemeOverrides { CrispBevels = o.Value.CrispBevels });
+            string json;
+            try
+            {
+                applyDelta();                 // merge the delta onto the current in-memory state
+                json = SerializeRaw();
+                // Unconditional upsert: WriteRowAsync seeds version 1 on a first write (Save-without-Load too)
+                // and bumps monotonically thereafter. No CAS — the core is the only writer.
+                _version = await WriteRowAsync(conn, json, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // The caller hears that this change failed, so the next save must not carry it.
+                live.CopyFrom(settings);
+                (_raw, _settings) = (raw, live);
+                _themeOverrides.Clear();
+                foreach (var (id, o) in overrides) _themeOverrides[id] = o;
+                throw;
+            }
+            _committed = new(json, _version);
             await WritePassiveExportAsync(json, ct).ConfigureAwait(false);
         }
         finally
@@ -255,21 +331,32 @@ public sealed class SettingsService : ISettingsService, IDisposable
         if (json is null)
             return false;
 
-        _raw = ParseRawOrDefault(json);
-        _version = fullVersion;
-        MigrateRaw();   // a peer mid-upgrade may still write an older-schema blob (bevel-4er2)
-        ApplyRaw();
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _raw = ParseRawOrDefault(json);
+            _version = fullVersion;
+            MigrateRaw();   // a peer mid-upgrade may still write an older-schema blob (bevel-4er2)
+            ApplyRaw();
+            _committed = new(SerializeRaw(), _version);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
         Changed?.Invoke();
         return true;
     }
 
     // ── Wire helpers (bevel-6nve): the seam the core-owned IPC path serializes over ──────────────
 
-    /// <summary>Serialize the current settings to the canonical persisted JSON blob — byte-identical to the
-    /// blob <see cref="SaveAsync"/> writes and <see cref="LoadAsync"/> reads back — by running the same
-    /// prune + serialize (<see cref="SerializeRaw"/>) the persist path uses. The core pushes this as its
-    /// snapshot on the wire; no serialization is duplicated here.</summary>
-    public string SnapshotJson() => SerializeRaw();
+    /// <summary>The canonical JSON blob of the last load or save — byte-identical to the blob
+    /// <see cref="SaveAsync"/> writes and <see cref="LoadAsync"/> reads back. The core pushes this as its
+    /// snapshot on the wire. Safe to call while a save is running.</summary>
+    public string SnapshotJson() => Snapshot.Json;
+
+    /// <inheritdoc />
+    public SettingsSnapshot Snapshot => _committed ?? new(SerializeRaw(), _version);
 
     /// <summary>
     /// Merge the changed top-level keys carried in <paramref name="patchJson"/> onto the current <c>_raw</c>
@@ -312,6 +399,10 @@ public sealed class SettingsService : ISettingsService, IDisposable
                 else if (TryReadLegacyUpdateHours(legacyInterval, out var hours))
                     changes["updateCheckIntervalMinutes"] = hours == 8 ? NullJson : UpdateHoursAsMinutes(hours);
             }
+            foreach (var (key, merge) in FilerListMerge.ByKey)
+                if (changes.Remove(FilerListMerge.BasePrefix + key, out var before) && changes.TryGetValue(key, out var after))
+                    changes[key] = JsonSerializer.SerializeToElement(
+                        merge(Strings(before), Strings(after), GetStringArray(key) ?? []), SettingsJsonContext.Default.StringArray);
             foreach (var (key, value) in changes)
             {
                 if (value.ValueKind == JsonValueKind.Null) _raw.Remove(key);
@@ -415,6 +506,9 @@ public sealed class SettingsService : ISettingsService, IDisposable
         foreach (var key in before.Keys)
             if (!after.ContainsKey(key))
                 patch[key] = NullJson;              // removed → RFC 7386 null = delete
+        foreach (var key in FilerListMerge.ByKey.Keys)
+            if (patch.ContainsKey(key))
+                patch[FilerListMerge.BasePrefix + key] = before.TryGetValue(key, out var list) ? list : NullJson;
         if (patch.ContainsKey("taskbarTrayPolicies"))
             patch["$expectedTray"] = JsonSerializer.SerializeToElement(
                 ProjectBlob(beforeBlob).Settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
@@ -454,22 +548,30 @@ public sealed class SettingsService : ISettingsService, IDisposable
         }.ToString();
 
         var conn = new SqliteConnection(cs);
-        await conn.OpenAsync(ct).ConfigureAwait(false);
-
-        // WAL persists in the DB header (idempotent to re-set); busy_timeout is per-connection.
-        // Commands/readers/transactions are disposed with a *synchronous* `using`: their DisposeAsync
-        // completes synchronously for SQLite, and avoiding an implicit await keeps the deadlock
-        // invariant (every genuine I/O await carries ConfigureAwait(false)) airtight and greppable.
-        using (var pragma = conn.CreateCommand())
+        try
         {
-            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;";
-            await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await conn.OpenAsync(ct).ConfigureAwait(false);
+
+            // WAL persists in the DB header (idempotent to re-set); busy_timeout is per-connection.
+            // Commands/readers/transactions are disposed with a *synchronous* `using`: their DisposeAsync
+            // completes synchronously for SQLite, and avoiding an implicit await keeps the deadlock
+            // invariant (every genuine I/O await carries ConfigureAwait(false)) airtight and greppable.
+            using (var pragma = conn.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;";
+                await pragma.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            using (var create = conn.CreateCommand())
+            {
+                create.CommandText = CreateTableSql;
+                await create.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
         }
-
-        using (var create = conn.CreateCommand())
+        catch
         {
-            create.CommandText = CreateTableSql;
-            await create.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            conn.Dispose();   // an open handle would keep a damaged file from being renamed
+            throw;
         }
 
         _connection = conn;
@@ -496,19 +598,20 @@ public sealed class SettingsService : ISettingsService, IDisposable
         return (reader.GetString(0), reader.GetInt32(1));
     }
 
-    // Upsert the single row and return the new version: first write (no row) seeds version 1,
+    // Upsert the single row and return the new version: first write (no row) seeds firstVersion,
     // every later write increments atomically. Wrapped in a transaction so blob+version move together.
-    private static async Task<int> WriteRowAsync(SqliteConnection conn, string json, CancellationToken ct)
+    private static async Task<int> WriteRowAsync(SqliteConnection conn, string json, CancellationToken ct, int firstVersion = 1)
     {
         using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        // ON CONFLICT: seed→version 1; subsequent writes→version+1. Handles Save-without-Load too.
+        // ON CONFLICT: seed→firstVersion; subsequent writes→version+1. Handles Save-without-Load too.
         cmd.CommandText =
-            "INSERT INTO settings (id, json, version) VALUES (1, $json, 1) " +
+            "INSERT INTO settings (id, json, version) VALUES (1, $json, $first) " +
             "ON CONFLICT(id) DO UPDATE SET json = excluded.json, version = settings.version + 1 " +
             "RETURNING version;";
         cmd.Parameters.AddWithValue("$json", json);
+        cmd.Parameters.AddWithValue("$first", firstVersion);
         var version = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false));
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return version;
@@ -542,6 +645,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("hideKnownExtensions", _settings.HideKnownExtensions, d.HideKnownExtensions, SettingsJsonContext.Default.Boolean);
         SetOrPrune("filerLeftPaneWidth", _settings.FilerLeftPaneWidth, d.FilerLeftPaneWidth, SettingsJsonContext.Default.Int32);
         SetOrPrune("filerBar", _settings.FilerBar, d.FilerBar, SettingsJsonContext.Default.String);
+        SetOrPrune("filerShowToolbar", _settings.FilerShowToolbar, d.FilerShowToolbar, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("filerShowStatusBar", _settings.FilerShowStatusBar, d.FilerShowStatusBar, SettingsJsonContext.Default.Boolean);
         SetOrPrune("defaultViewMode", _settings.DefaultViewMode, d.DefaultViewMode, SettingsJsonContext.Default.String);
         SetOrPrune("infoPaneStyle", _settings.InfoPaneStyle.ToString(), d.InfoPaneStyle.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("workAreaStrategy", _settings.WorkAreaStrategy.ToString(), d.WorkAreaStrategy.ToString(), SettingsJsonContext.Default.String);
@@ -796,6 +901,8 @@ public sealed class SettingsService : ISettingsService, IDisposable
             HideKnownExtensions = GetBool("hideKnownExtensions") ?? false,
             FilerLeftPaneWidth = GetInt("filerLeftPaneWidth") ?? 200,
             FilerBar = GetString("filerBar") is { } bar && ValidFilerBars.Contains(bar) ? bar : "None",
+            FilerShowToolbar = GetBool("filerShowToolbar") ?? true,
+            FilerShowStatusBar = GetBool("filerShowStatusBar") ?? true,
             DefaultViewMode = GetString("defaultViewMode") ?? "LargeIcons",
             InfoPaneStyle = GetEnum<InfoPaneStyle>("infoPaneStyle") ?? InfoPaneStyle.Auto,
             WorkAreaStrategy = GetEnum<WorkAreaStrategy>("workAreaStrategy") ?? WorkAreaStrategy.Nudge,
@@ -870,6 +977,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         };
 
         TaskbarLayout.Upgrade(_settings, oldPeerStacks);
+        DownloadsFolder.RepairStacks(_settings);
 
         _themeOverrides.Clear();
         foreach (var (key, el) in _raw)
@@ -899,8 +1007,11 @@ public sealed class SettingsService : ISettingsService, IDisposable
             && el.TryGetInt32(out var value) ? value : null;
 
     private string[]? GetStringArray(string key)
+        => _raw.TryGetValue(key, out var el) && el.ValueKind == JsonValueKind.Array ? Strings(el) : null;
+
+    private static string[] Strings(JsonElement el)
     {
-        if (!_raw.TryGetValue(key, out var el) || el.ValueKind != JsonValueKind.Array) return null;
+        if (el.ValueKind != JsonValueKind.Array) return [];
         // Per-element (bevel-be86 review): one wrong-typed element (e.g. [42] or ["a",5]) must not
         // throw a JsonException out of Load and kill the boot / receive loop — mirror
         // GetComponentInstances' corrupt tolerance and drop just the bad element, keeping the rest.
@@ -1009,6 +1120,9 @@ public sealed class BevelSettings
     /// Replaces the old boolean filerFoldersOpen (migration 1 → 2, bevel-o6cc).</summary>
     public string FilerBar { get; set; } = "None";
 
+    public bool FilerShowToolbar { get; set; } = true;
+    public bool FilerShowStatusBar { get; set; } = true;
+
     /// <summary>M2: work-area strategy (how the taskbar coexists with the Dock).</summary>
     public WorkAreaStrategy WorkAreaStrategy { get; set; } = WorkAreaStrategy.Nudge;
 
@@ -1057,10 +1171,7 @@ public sealed class BevelSettings
     /// capped at 200. Empty when nothing recorded yet.</summary>
     public string[] FilerFolderViews { get; set; } = Array.Empty<string>();
 
-    internal static string[] DefaultStacks { get; } = new[]
-    {
-        System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
-    };
+    internal static string[] DefaultStacks { get; } = [DownloadsFolder.Path];
 
     /// <summary>bevel-0ml: number of taskbar button rows (Win2000 drag-to-resize). 1 = classic single row.</summary>
     public int TaskbarRows { get; set; } = 1;
@@ -1398,11 +1509,8 @@ public enum TaskbarButtonWidthMode
 /// <summary>M2: taskbar work-area coexistence strategy.</summary>
 public enum WorkAreaStrategy
 {
-    /// <summary>Default: Dock auto-hidden + AX repositioning of overlapping windows.</summary>
+    /// <summary>Default: resize a zoomed or tiled window that covers the taskbar.</summary>
     Nudge,
-
-    /// <summary>Opt-in strict: Dock visible at minimum size, taskbar height matches inset.</summary>
-    DockShim,
 
     /// <summary>No mitigation; windows may underlap the taskbar.</summary>
     None,

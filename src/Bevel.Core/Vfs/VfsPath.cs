@@ -92,7 +92,7 @@ public readonly record struct VfsPath
         if (Value.Length < ancestor.Value.Length) return false;
         if (!Value.StartsWith(ancestor.Value, StringComparison.OrdinalIgnoreCase)) return false;
         // Exact match, or a real path boundary follows (so "/a/bc" is NOT under "/a/b").
-        return Value.Length == ancestor.Value.Length || Value[ancestor.Value.Length] == '/';
+        return Value.Length == ancestor.Value.Length || Value[ancestor.Value.Length] == '/' || ancestor.Value[^1] == '/';   // "/" and "C:/"
     }
 
     public override string ToString() => $"{UriPrefix}{Scheme}/{Value}";

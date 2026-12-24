@@ -140,7 +140,8 @@ public sealed class NavigationHistoryTests
 
     [Theory]
     [InlineData("computer", "", "My Computer")]
-    [InlineData("file", "", "FILE")]
+    [InlineData("file", "/", "/")]
+    [InlineData("net", "", "Network")]
     public void LabelFor_uses_special_labels_for_scheme_roots(string scheme, string value, string expected)
         => Assert.Equal(expected, HistoryEntry.LabelFor(new VfsPath(scheme, value)));
 

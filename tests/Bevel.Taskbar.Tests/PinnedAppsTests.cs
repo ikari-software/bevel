@@ -52,9 +52,14 @@ public class PinnedAppsTests
         Assert.Equal("Editor", pin.Title);
         pin.ActivateCommand.Execute(null);
         Assert.Equal(shortcut, Assert.Single(apps.Launched));
+        apps.RaiseEmpty();   // a core that just restarted has not looked for apps yet
+        Dispatcher.UIThread.RunJobs();
+        Assert.Equal("Editor — Not running (click to open)", pin.StatusText);
         apps.Installed.Clear();
+        apps.Installed.Add(new InstalledApp("other", "Other", null));
         apps.RaiseInstalledAppsChanged();
         Dispatcher.UIThread.RunJobs();
+        Assert.Equal("App unavailable — Not installed (right-click to unpin)", pin.StatusText);
         pin.ActivateCommand.Execute(null);
         Assert.Single(apps.Launched);
         await vm.TogglePinAsync(key);
@@ -135,6 +140,7 @@ public class PinnedAppsTests
         public event EventHandler<RunningApp>? AppTerminated { add { } remove { } }
         public event EventHandler<IReadOnlyList<InstalledApp>>? InstalledAppsChanged;
         public void RaiseInstalledAppsChanged() => InstalledAppsChanged?.Invoke(this, Installed);
+        public void RaiseEmpty() => InstalledAppsChanged?.Invoke(this, []);
     }
 
     /// <summary>Counts icon renders; yields a null bitmap (width 0) — only the CALL count matters.</summary>
@@ -382,7 +388,7 @@ public class PinnedAppsTests
                 RoutedEvent = InputElement.KeyDownEvent });
             Assert.Equal("1", Button("com.b").SlotNumber);
             Assert.Equal("3", Button("com.a").SlotNumber);
-            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.Right, KeyModifiers = KeyModifiers.Control,
+            Button("com.b").RaiseEvent(new KeyEventArgs { Key = Key.Right, KeyModifiers = TaskbarShortcuts.Move.Keys,
                 RoutedEvent = InputElement.KeyDownEvent });
             Dispatcher.UIThread.RunJobs();
             Assert.Equal(["com.c", "com.b", "com.a"], vm.PinnedApps);

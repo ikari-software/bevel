@@ -68,7 +68,7 @@ its popups carry no modifier flags at all; a live query is also the only source 
 keyboard Space/Enter activation of the button. Platforms with no live query wired yet report "not
 held", so `OptionClick` is a macOS/Windows mode.
 
-## Known adjacent risk: sticky focus (NOT addressed here)
+## Known adjacent risk: sticky focus (desktop case fixed)
 
 `TaskItemViewModel.IsFocused` is not set from per-window event flags (those went stale and left several
 buttons pressed); it is projected exclusively by `ShellModel.ApplyExclusiveFocus`. That projection is
@@ -78,7 +78,11 @@ that if the foreground moves to something the helper never reports as a focused 
 can stay `true` for a window that is no longer front — and in `Click` mode a click meant to raise that
 window would minimize it.
 
-No freshness gate was added for this: the only correct confirmation is a live-foreground probe
+Clicking the desktop is the case people hit, and it is handled: the Windows window manager reports it as
+`ForegroundChanged` with `ForeignWindow.None` (an empty id), and every button is released. macOS and Linux
+do not report it yet.
+
+No freshness gate was added for the rest: the only correct confirmation is a live-foreground probe
 (a new per-platform frontmost-app query plus a pid/bundle match on the VM) or a full enumeration
 round-trip per reclick, both of which are machinery for a symptom that has not been reproduced once
 bevel-hx63 was fixed. The three modes above are the user-level escape hatch in the meantime. If it is

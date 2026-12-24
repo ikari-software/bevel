@@ -104,6 +104,19 @@ internal sealed class ShellInstanceLock : IDisposable
         }
     }
 
+    /// <summary>Whether a shell holds the lock right now, without taking it or touching its pid file.</summary>
+    internal static bool IsHeld(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return false;
+            using var _ = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (IOException ex) { return IsHeldByAnother(ex); }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
     /// <summary>
     /// Whether an open failure means "another process holds the lock". .NET reports that as a
     /// sharing violation: on Windows ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33) in the

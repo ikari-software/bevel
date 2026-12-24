@@ -31,6 +31,9 @@ internal static class Frameworks
     /// thread (bevel-odf). Lives under /usr/lib/system/ as part of libSystem.</summary>
     public const string LibDispatch = "/usr/lib/system/libdispatch.dylib";
 
+    /// <summary>The private login framework, which locks the screen.</summary>
+    public const string Login = "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
+
     // ── Loading ───────────────────────────────────────────────────────────
     // dlopen lives here, private, as the SOLE way to load a framework in this assembly. It used to be
     // public on AppKitInterop so LoginItemRegistrar could call it, which meant the one thing the

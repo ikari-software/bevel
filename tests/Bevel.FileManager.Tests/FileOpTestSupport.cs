@@ -10,6 +10,7 @@ public sealed class FakeNode : IVfsNode
     public required string DisplayName { get; init; }
     public VfsNodeKind Kind { get; init; } = VfsNodeKind.File;
     public bool MightHaveChildren { get; init; }
+    public bool IsPackage { get; init; }
     public long? Size { get; init; }
     public DateTimeOffset? Modified { get; init; }
     public string TypeDescription { get; init; } = "File";

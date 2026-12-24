@@ -26,6 +26,7 @@ public partial class ProgressDialog : Window
 
     public FileOpResult? Result => _result;
     public bool WasCancelled { get; private set; }
+    private Action? _cancel;
 
     /// <summary>
     /// The id of the operation this dialog renders. The service's progress stream carries every
@@ -49,7 +50,7 @@ public partial class ProgressDialog : Window
         {
             CopyRequest => "Copying...",
             MoveRequest => "Moving...",
-            DeleteRequest d when d.ToTrash => "Moving to Trash...",
+            DeleteRequest d when d.ToTrash => $"Moving to {Bevel.Core.Vfs.TrashProvider.DisplayName}...",
             DeleteRequest => "Deleting...",
             RenameRequest => "Renaming...",
             _ => "Processing...",
@@ -77,9 +78,8 @@ public partial class ProgressDialog : Window
         // Close the dialog once the operation finishes.
         _ = op.Completion.ContinueWith(_ => Dispatcher.UIThread.Post(() => Close()), TaskScheduler.Default);
 
+        _cancel = op.Cancel;
         await ShowDialog(owner);
-
-        if (WasCancelled) op.Cancel();
 
         // The service returns a (possibly Cancelled) result; on hard cancel it may throw
         // OperationCanceledException, which the caller's mutation wrapper handles.
@@ -121,7 +121,7 @@ public partial class ProgressDialog : Window
 
             // Auto-close on completion
             if (progress.Status is FileOpStatus.Completed or FileOpStatus.Failed
-                or FileOpStatus.Cancelled)
+                or FileOpStatus.PartiallyCompleted or FileOpStatus.Cancelled)
             {
                 CancelButton.Content = "Close";
             }
@@ -179,6 +179,7 @@ public partial class ProgressDialog : Window
         }
 
         WasCancelled = true;
+        _cancel?.Invoke();   // now, not after the dialog closes: it closes only once the operation ends
         CancelButton.IsEnabled = false;
         CancelButton.Content = "Cancelling...";
     }

@@ -14,7 +14,7 @@ namespace Bevel.Pal.Windows;
 ///   non-cloaked top-level window, deduped by PID. <c>AppId</c> is the exe path for classic Win32,
 ///   or the AUMID for a packaged/UWP app (the <c>ApplicationFrameHost</c> → <c>CoreWindow</c>-child →
 ///   <c>GetApplicationUserModelId</c> dance, O4/F11).</item>
-///   <item><b>Installed apps</b>: Start-menu <c>.lnk</c> files under <c>%ProgramData%</c> and
+///   <item><b>Installed apps</b>: Start-menu <c>.lnk</c>, <c>.url</c> and <c>.appref-ms</c> files under <c>%ProgramData%</c> and
 ///   <c>%AppData%</c> (recursive), each resolved via <c>IShellLink</c>+<c>IPersistFile</c> on a
 ///   dedicated STA thread; a failed COM resolve falls back to the <c>.lnk</c> path as the AppId (F12).
 ///   PACKAGED (MSIX/UWP) apps have no shortcut file — they are merged in from the shell's AppsFolder
@@ -171,11 +171,12 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 continue;
             try
             {
-                var w = new FileSystemWatcher(dir, "*.lnk")
+                var w = new FileSystemWatcher(dir)
                 {
                     IncludeSubdirectories = true,
                     NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite,
                 };
+                foreach (var extension in LaunchDirectory.ShortcutExtensions) w.Filters.Add("*" + extension);
                 w.Created += OnStartMenuChanged;
                 w.Deleted += OnStartMenuChanged;
                 w.Renamed += OnStartMenuChanged;
@@ -262,16 +263,16 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
     [SupportedOSPlatform("windows")]
     private IReadOnlyList<InstalledApp> EnumerateInstalledApps()
     {
-        // 1. Gather the .lnk paths with plain, cross-platform Directory enumeration (no COM needed).
-        var lnks = new List<string>();
+        // 1. Gather the shortcut paths with plain, cross-platform Directory enumeration (no COM needed).
+        var shortcuts = new List<string>();
         foreach (var dir in _startMenuDirs)
         {
             if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
                 continue;
             try
             {
-                foreach (var f in Directory.EnumerateFiles(dir, "*.lnk", SearchOption.AllDirectories))
-                    lnks.Add(f);
+                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    if (LaunchDirectory.IsShortcut(f)) shortcuts.Add(f);
             }
             catch { /* one unreadable subtree never fails the whole enumeration */ }
         }
@@ -281,7 +282,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
         //    only in that shell namespace; there is no shortcut file to find.
         var resolved = RunOnStaThread(() =>
         {
-            var list = ResolveShortcuts(lnks);
+            var list = ResolveShortcuts(shortcuts);
             var packaged = WindowsAppsFolder.EnumeratePackagedApps();
             if (packaged is not null)
             {
@@ -356,6 +357,11 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
         foreach (var lnk in lnkPaths)
         {
             var displayName = Path.GetFileNameWithoutExtension(lnk);
+            if (!lnk.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+            {
+                result.Add(new InstalledApp(AppId: lnk, DisplayName: displayName, IconPath: UrlIcon(lnk) ?? lnk));
+                continue;
+            }
             string appId = lnk;      // fallback: the .lnk itself is launchable via ShellExecute
             string? iconPath = null;
             string? windowAppId = null;
@@ -383,7 +389,8 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
 
                 var iconSb = new StringBuilder(260);
                 link.GetIconLocation(iconSb, iconSb.Capacity, out _);
-                var icon = iconSb.ToString();
+                // Most of Windows' own shortcuts store it as %windir%\... or %ProgramFiles%\...
+                var icon = Environment.ExpandEnvironmentVariables(iconSb.ToString());
                 iconPath = !string.IsNullOrEmpty(icon)
                     ? icon
                     : (!string.IsNullOrEmpty(target) ? target : null);
@@ -406,6 +413,20 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 IconPath: iconPath, WindowAppId: windowAppId));
         }
         return result;
+    }
+
+    /// <summary>The icon file a .url names (Steam points it at the game's own), or null when it names
+    /// none that exists. The .url file itself then supplies the icon.</summary>
+    private static string? UrlIcon(string path)
+    {
+        const string key = "IconFile=";
+        try
+        {
+            var line = File.ReadLines(path).FirstOrDefault(l => l.StartsWith(key, StringComparison.OrdinalIgnoreCase));
+            var icon = line is null ? null : Environment.ExpandEnvironmentVariables(line[key.Length..].Trim());
+            return File.Exists(icon) ? icon : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Runs <paramref name="work"/> on a fresh, short-lived STA thread (COM apartment set
@@ -577,7 +598,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                     childPid = cp;
             }
             if (childPid == framePid)
-                return null; // couldn't descend to the hosted app — not resolvable as UWP
+                return WindowsWindowManager.WindowAumid(hwnd); // minimized: only the frame itself still knows
         }
 
         // Try GetApplicationUserModelId on the (hosted or direct) process. Non-packaged → APPMODEL_ERROR.
@@ -652,6 +673,7 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
                 FileName = "explorer.exe",
                 Arguments = WindowsAppsFolder.ParsingPrefix + appIdOrPath,
                 UseShellExecute = true,
+                WorkingDirectory = LaunchDirectory.For(appIdOrPath),
             });
             return;
         }
@@ -661,7 +683,11 @@ public sealed class WindowsAppEnvironment : IAppEnvironment, IDisposable
             return;
 
         // ShellExecute semantics: resolves .lnk, .exe, documents, and registered verbs alike.
-        Process.Start(new ProcessStartInfo(appIdOrPath) { UseShellExecute = true });
+        Process.Start(new ProcessStartInfo(appIdOrPath)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = LaunchDirectory.For(appIdOrPath),
+        });
     }
 
     [SupportedOSPlatform("windows")]

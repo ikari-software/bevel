@@ -9,17 +9,17 @@ namespace Bevel.Taskbar;
 public partial class TaskbarView
 {
     private TaskbarFlyout? _quickSettings;
-    partial void RegisterSystemTools(ComponentBarHost host)
+    partial void RegisterSystemTools(TaskbarLayoutHost host)
     {
         host.RegisterLocal(TaskbarComponentTypes.Status, _ =>
         {
-            var button = ToolButton("System", "Quick settings and tray icons");
+            var button = ToolButton("System", _vm?.Tray.MirrorsIcons == true ? "Quick settings and tray icons" : "Quick settings");
             button.Click += OnQuickSettings;
             return button;
         });
         RegisterActivity(host);
     }
-    partial void RegisterActivity(ComponentBarHost host);
+    partial void RegisterActivity(TaskbarLayoutHost host);
 
     private void OnQuickSettings(object? sender, RoutedEventArgs e)
     {

@@ -38,7 +38,7 @@ public static class AddressCompletion
                     if (node.Kind is not (VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot))
                         continue;
                     if (!node.DisplayName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
-                    matches.Add(node.Path.Value);
+                    matches.Add(Navigation.FilerPaths.Native(node.Path.Value));
                 }
             }, ct).ConfigureAwait(false);
         }
@@ -76,6 +76,7 @@ public static class AddressCompletion
         var slash = p.LastIndexOf('/');
         if (slash < 0) return ("", p);                       // relative: no parent to read
         var parent = slash == 0 ? "/" : p[..slash];
+        if (p.StartsWith("//", StringComparison.Ordinal) && parent.LastIndexOf('/') < 2) return ("", p);   // a server's shares cannot be listed
         if (parent.Length == 2 && parent[1] == ':') parent += "/"; // "C:\Users" → "C:/"
         return (parent, p[(slash + 1)..]);
     }

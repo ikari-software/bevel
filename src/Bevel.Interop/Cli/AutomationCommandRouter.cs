@@ -35,7 +35,7 @@ public sealed class AutomationCommandRouter
                 _ => new CommandResult(ExitCodes.BadArgs, $"unhandled verb {cmd.Verb}"),
             };
         }
-        catch (AutomationException ex)
+        catch (Exception ex) when (ex is AutomationException or IOException or UnauthorizedAccessException)
         {
             return new CommandResult(ExitCodes.NotFound, ex.Message);
         }
@@ -52,7 +52,9 @@ public sealed class AutomationCommandRouter
     private async Task<CommandResult> OpenAsync(ParsedCommand cmd, CancellationToken ct)
     {
         var window = await _automation.OpenAsync(cmd.Paths[0], new OpenOptions(cmd.View), ct);
-        return cmd.Json ? Ok($"{{\"window\":{window.Id}}}") : Ok($"opened window {window.Id}");
+        // A window in a new process has no number here (0).
+        return cmd.Json ? Ok($"{{\"window\":{window.Id}}}")
+            : Ok(window.Id == 0 ? $"opened {Display(cmd.Paths[0])}" : $"opened window {window.Id}");
     }
 
     private async Task<CommandResult> SelectAsync(ParsedCommand cmd, CancellationToken ct)
@@ -120,11 +122,11 @@ public sealed class AutomationCommandRouter
             return new CommandResult(ExitCodes.BadArgs, "launch needs an application id");
         // Security (bevel-318a): the launch verb is reachable from the WEB-registered, unauthenticated
         // bevel:// scheme, and the platform launcher would LSOpen ANY rooted .app path — so a drive-by
-        // page plus a planted bundle could run arbitrary code. Accept only a BUNDLE IDENTIFIER (which
-        // LaunchServices resolves against INSTALLED apps), never a filesystem path. Bundle ids never
-        // look like paths, so this rejects the attack shape without touching legitimate launches.
-        if (LooksLikePath(cmd.AppId))
-            return new CommandResult(ExitCodes.BadArgs, "launch takes an application bundle id, not a path");
+        // page plus a planted bundle could run arbitrary code. So a path is refused, unless it is exactly
+        // the id of an INSTALLED program: on Windows that id is the program's Start menu shortcut.
+        if (LooksLikePath(cmd.AppId) &&
+            !(await _automation.QueryAsync(AutomationQuery.Programs, ct)).Programs.Any(p => p.Id == cmd.AppId))
+            return new CommandResult(ExitCodes.BadArgs, "launch takes an id from 'bevelctl query programs', not any other path");
         await _automation.LaunchAsync(cmd.AppId, ct);
         return cmd.Json ? Ok($"{{\"launched\":{JsonStr(cmd.AppId)}}}") : Ok($"launched {cmd.AppId}");
     }

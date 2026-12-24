@@ -37,7 +37,8 @@ internal static class RoleHeartbeatStore
     private static bool _have;
     private static CancellationTokenSource? _pump;
 
-    public static string Dir => BevelRuntimeDir.HealthDir;
+    /// <summary>Settable so tests never touch the heartbeats of a running Bevel.</summary>
+    public static string Dir { get; set; } = BevelRuntimeDir.HealthDir;
 
     public static string PathFor(ShellRole role) =>
         Path.Combine(Dir, role.ToString().ToLowerInvariant());

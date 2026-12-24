@@ -21,6 +21,23 @@ public class BevelCtlParserTests
     }
 
     [Fact]
+    public void Paths_are_made_absolute_against_the_callers_folder()
+    {
+        var here = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "work"));
+        string In(string name) => Path.Combine(here, name);
+        Assert.Equal(["move", In("a.txt"), "--to", here],
+            BevelCtlParser.WithAbsolutePaths(["move", "a.txt", "--to", "."], here));
+        Assert.Equal(["delete", In("a.txt"), "--permanent"],
+            BevelCtlParser.WithAbsolutePaths(["delete", "a.txt", "--permanent"], here));
+        Assert.Equal(["open", "--view", "icons", In("sub")],
+            BevelCtlParser.WithAbsolutePaths(["open", "--view", "icons", "sub"], here));
+        Assert.Equal(["launch", "notepad"], BevelCtlParser.WithAbsolutePaths(["launch", "notepad"], here));
+        Assert.Equal(["query", "windows"], BevelCtlParser.WithAbsolutePaths(["query", "windows"], here));
+        Assert.Equal(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            BevelCtlParser.WithAbsolutePaths(["reveal", "~"], here)[1]);
+    }
+
+    [Fact]
     public void Reveal_parses_paths_absolutely()
     {
         var cmd = Ok("reveal", "/tmp/a", "/tmp/b");

@@ -16,13 +16,15 @@ public sealed class FileManagerModule : IModule
         services.AddSingleton<VfsRoot>(sp =>
         {
             var root = new VfsRoot();
-            root.Register(new LocalFsProvider());
+            // The system's own trash where the platform has one (Windows, Linux); ~/.Trash otherwise.
+            var trash = sp.GetService<Bevel.Pal.Abstractions.ITrashStore>();
+            root.Register(new LocalFsProvider(trashStore: trash));
             // Volume labels come from the active PAL when it provides them (bevel-1cc);
             // GetService (not Required) because the Fake PAL registers none.
             root.Register(new ComputerProvider(sp.GetService<Bevel.Pal.Abstractions.IVolumeLabelSource>()));
             // Makes the Trash tree node browsable (bevel-sw3k) — before this, selecting it threw
             // KeyNotFoundException (swallowed) because no "trash" provider was registered.
-            root.Register(new TrashProvider());
+            root.Register(new TrashProvider(store: trash));
             // bevel-lkib: makes the Network tree node browsable the same way — lists mounted network
             // volumes instead of dying on an unregistered "net" scheme.
             root.Register(new NetworkProvider());

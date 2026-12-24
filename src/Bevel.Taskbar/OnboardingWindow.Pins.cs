@@ -1,4 +1,6 @@
+using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Bevel.Core;
 
 namespace Bevel.Taskbar;
@@ -20,13 +22,16 @@ public partial class OnboardingWindow
         Unpin.Click += async (_, _) => await ChangePin();
         PinEarlier.Click += async (_, _) => await ChangePin(direction: -1);
         PinLater.Click += async (_, _) => await ChangePin(direction: 1);
-        PinsList.KeyDown += async (_, e) =>
-        {
-            if (e.KeyModifiers != KeyModifiers.Control || e.Key is not (Key.Up or Key.Down)) return;
-            e.Handled = true;
-            await ChangePin(direction: e.Key == Key.Up ? -1 : 1);
-        };
+        MoveWithKeys(PinsList, delta => ChangePin(direction: delta));
     }
+
+    // Tunnel: the list itself takes Option with an arrow as a plain arrow.
+    private static void MoveWithKeys(ListBox list, Func<int, Task> move) => list.AddHandler(KeyDownEvent, async (_, e) =>
+    {
+        if (e.KeyModifiers != TaskbarShortcuts.Move.Keys || e.Key is not (Key.Up or Key.Down)) return;
+        e.Handled = true;
+        await move(e.Key == Key.Up ? -1 : 1);
+    }, RoutingStrategies.Tunnel);
 
     private void RefreshPinList(string? select = null)
     {
@@ -64,7 +69,7 @@ public partial class OnboardingWindow
         PinEarlier.IsEnabled = unlocked && !_changingPins && index > 0;
         PinLater.IsEnabled = unlocked && !_changingPins && index >= 0 && index < _pins.Length - 1;
         PinHint.Text = full ? "Unpin an app to make room." : unlocked ?
-            "Use Ctrl with Up or Down to move a pin." : "Unlock the taskbar to move pins.";
+            $"Use {TaskbarShortcuts.Move.Name} with Up or Down to move a pin." : "Unlock the taskbar to move pins.";
     }
 
     private async Task ChangePin(bool add = false, int direction = 0)

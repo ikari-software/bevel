@@ -28,5 +28,7 @@ public class BevelWindow : ClassicWindow
             ExtendClientAreaToDecorationsHint = true;
             ExtendClientAreaChromeHints = ExtendClientAreaChromeHints.NoChrome;
         }
+        else if (OperatingSystem.IsLinux())
+            LinuxWindowFrame.Attach(this);
     }
 }

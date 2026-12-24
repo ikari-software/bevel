@@ -39,9 +39,11 @@ public sealed class LauncherControlTests : IDisposable
     [InlineData("/Users/ikari/Documents", false, null)]
     [InlineData("/", true, null)]
     [InlineData("/tmp/ünïcode path", false, "/tmp/ünïcode path/a-file.txt")]
-    public void SpawnFiler_payload_round_trips(string openPath, bool search, string? selectPath)
+    [InlineData("/work", false, null, Bevel.Interop.ViewMode.Details)]
+    [InlineData("/work", false, "/work/a", Bevel.Interop.ViewMode.List)]
+    public void SpawnFiler_payload_round_trips(string openPath, bool search, string? selectPath, Bevel.Interop.ViewMode? view = null)
     {
-        var payload = LauncherControl.EncodeSpawnFiler(openPath, search, selectPath);
+        var payload = LauncherControl.EncodeSpawnFiler(openPath, search, selectPath, view);
         Assert.Equal((byte)LauncherControl.Command.SpawnFiler, payload[0]);
 
         var decoded = LauncherControl.DecodeSpawnFiler(payload);
@@ -49,6 +51,17 @@ public sealed class LauncherControlTests : IDisposable
         Assert.Equal(openPath, decoded!.Value.OpenPath);
         Assert.Equal(search, decoded.Value.Search);
         Assert.Equal(selectPath, decoded.Value.SelectPath);
+        Assert.Equal(view, decoded.Value.View);
+    }
+
+    [Fact]
+    public async Task Opening_with_a_view_hands_it_to_the_new_filer()
+    {
+        var spawner = new TestFilerSpawner();
+        await new SpawningShellSurface(spawner).OpenAsync(new("file", "/work"), Bevel.Interop.ViewMode.Details, default);
+        Assert.Equal(Bevel.Interop.ViewMode.Details, spawner.View);
+        Assert.Contains("--view=Details", Program.BuildFilerArgs(["--view=List"], "/work", view: spawner.View));
+        Assert.DoesNotContain("--view=List", Program.BuildFilerArgs(["--view=List"], "/work", view: spawner.View));
     }
 
     [Fact]

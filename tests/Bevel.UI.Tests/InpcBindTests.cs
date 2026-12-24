@@ -100,6 +100,24 @@ public sealed class InpcBindTests
     }
 
     [AvaloniaFact]
+    public void Two_properties_on_one_host_both_stay_bound()
+    {
+        var vm = new Vm();
+        var host = new Border();
+        var w = new Window { Content = host };
+        w.Show();
+        var other = 0;
+        InpcBind.Attach(host, vm, nameof(Vm.Count), () => host.Tag = vm.Count);
+        InpcBind.Attach(host, vm, "Other", () => other++);
+
+        vm.Count = 4;
+        vm.Raise("Other");
+        Assert.Equal(4, host.Tag);
+        Assert.Equal(2, other);   // on attach and on the change
+        w.Close();
+    }
+
+    [AvaloniaFact]
     public void Returned_handle_unsubscribes_while_still_attached()
     {
         var vm = new Vm();

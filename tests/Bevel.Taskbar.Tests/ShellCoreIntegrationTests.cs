@@ -118,6 +118,27 @@ public sealed partial class ShellCoreIntegrationTests
         Assert.Equal("Alpha", Assert.Single(installed).DisplayName);
     }
 
+    /// <summary>A helper that is down is not an empty desktop: the pull must fail, so the taskbar keeps its
+    /// buttons and asks again.</summary>
+    [Fact]
+    public async Task A_pull_the_window_source_cannot_answer_fails_instead_of_returning_no_windows()
+    {
+        var pal = new ControllablePal();
+        pal.SeedWindows(Win("a", "Alpha"));
+        var path = NewSocketPath();
+        var nonce = NewNonce();
+        await using var server = new ShellCoreServer(pal, pal, pal, new StubSettings(), path, nonce);
+        await server.StartAsync(Ct);
+        await using var core = new ShellCoreClient(path, nonce);
+        var wm = new ShellCoreWindowManager(core);
+
+        Assert.Single(await wm.EnumerateAsync(Ct));
+        pal.WindowsUnreachable = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await wm.EnumerateAsync(Ct));
+        pal.WindowsUnreachable = false;
+        Assert.Single(await wm.EnumerateAsync(Ct));
+    }
+
     // 2. After connect, each PAL delta the core observes is re-raised on the client as the matching
     //    IWindowManager / IAppEnvironment event.
     [Fact]
@@ -150,6 +171,13 @@ public sealed partial class ShellCoreIntegrationTests
 
         pal.RaiseForegroundChanged(Win("z", "Zed", focused: true));
         Assert.True((await foreground.Task.WaitAsync(Timeout)).IsFocused);
+
+        // Going to the desktop reaches the client too, and never becomes a window of its own.
+        var desktop = new TaskCompletionSource<ForeignWindow>(TaskCreationOptions.RunContinuationsAsynchronously);
+        wm.ForegroundChanged += (_, w) => desktop.TrySetResult(w);
+        pal.RaiseForegroundChanged(ForeignWindow.None);
+        Assert.Equal(ForeignWindow.None.Id, (await desktop.Task.WaitAsync(Timeout)).Id);
+        Assert.DoesNotContain(await wm.EnumerateAsync(Ct), w => w.Id == ForeignWindow.None.Id || w.IsFocused);
 
         pal.RaiseWindowClosed(Win("z", "Zed"));
         Assert.Equal("z", (await closed.Task.WaitAsync(Timeout)).Id.Value);

@@ -36,6 +36,14 @@ Three existing pieces are the model in embryo, and the design leans on all three
 
 - **`TrayItemViewModel`** (`Id`, `Tooltip`, `IconSource`, `IsLive`) arrives from another process and `TrayIconCell` renders it in-bar. That is already a state-only out-of-process component.
 - **`MmfBgraPool`** (`src/Bevel.UI/MmfBgraPool.cs:44`) is a working cross-process BGRA transport, used for icons today.
+  **Correction, 2026-10-04 — this spec was wrong to nominate it for surfaces.** The pool is **append-only**: `TryAdd` on an
+  existing key is a no-op returning `true` (`MmfBgraPool.cs:263`). It therefore serves write-once content keyed by identity
+  (icons) and *cannot* carry a changing surface under a stable key — a surface backed by it displays exactly one frame for the
+  life of the pool, silently, because the frame-ordering gate and the blit path both still report success. Surfaces instead use
+  **`SurfaceFrameBuffer`** (`src/Bevel.UI/SurfaceFrameBuffer.cs`), a per-surface double-buffered, seqlock-versioned region in
+  which a torn read is *detected and rejected* rather than rendered. The pool was deliberately left unchanged: its correctness
+  argument is that published entries are immutable, so a reader observing publish-cursor N observes a whole blob, and every icon
+  in the shell depends on that.
 - **`StackViewModel.cs:276`** documents the per-instance runtime-state hazard and its fix: *"One `PreviewLoader` per stack: its cache is trimmed to that folder's live entries, so stacks never evict each other's cell images."*
 
 ---
@@ -124,7 +132,7 @@ Consequences:
 
 A component's `view` is a tree of Bevel-provided primitives: `glyph`, `label`, `badge`, `separator`, `flyout`, and `surface`.
 
-**`surface` is a primitive, not a parallel rendering mode.** It is a pixel region the component paints itself, backed by `MmfBgraPool`. Making it a primitive rather than a mode means degradation is **local to the region**: a component can be entirely bar-rendered, entirely a surface, or — the useful case — a surface for the one thing that needs arbitrary pixels with ordinary primitives for its label, tooltip and flyout.
+**`surface` is a primitive, not a parallel rendering mode.** It is a pixel region the component paints itself, backed by `SurfaceFrameBuffer` (this originally said `MmfBgraPool`, which cannot stream — see the correction in §2). Making it a primitive rather than a mode means degradation is **local to the region**: a component can be entirely bar-rendered, entirely a surface, or — the useful case — a surface for the one thing that needs arbitrary pixels with ordinary primitives for its label, tooltip and flyout.
 
 > **Why the bar owns rendering at all.** A themable shell cannot let components ship their own pixels wholesale, or *"fidelity = colours + feel + function"* stops holding the moment a user switches theme or re-hues a colourway. A foreign-rendered component is stale on the next switch. This is not hypothetical: `bevel-voqo` (mirror icons go stale), `bevel-yduf` (fails to render icons) and `bevel-sd6n` (items expose no capturable pixels) are the same failure class, already filed against the macOS mirror.
 
@@ -250,7 +258,7 @@ Both buses run **NetMQ + protobuf**. Two separate buses — internal shell bus a
 
 Protobuf needs no new tooling: `Grpc.Tools` 2.70.0 and `Google.Protobuf` 3.29.3 are already in `Directory.Packages.props` with codegen wired off `proto/`.
 
-**Frames never go through any queue.** Pixels land in `MmfBgraPool`; the bus carries only *"frame N ready in slot K"*. Transport choice therefore has no effect on surface throughput.
+**Frames never go through any queue.** Pixels land in the surface's own `SurfaceFrameBuffer` region; the bus carries only *"frame N ready in slot K"*. Transport choice therefore has no effect on surface throughput.
 
 #### 5.3.1 Accepted risk, and the mitigations it requires
 
@@ -265,8 +273,11 @@ Because filesystem permissions no longer protect the channel, the HMAC becomes t
 |---|---|
 | HMAC mandatory on connect | `Handshake.ComputeHmac` carries over unchanged — it is a pure function of nonce + capability and transport-agnostic by design. Immediate rejection; **no state disclosed to an unauthenticated peer.** |
 | Separate nonce per bus | A component that discovers the internal port still cannot reach the internal bus. |
-| Ephemeral random port | Port + nonce written to a per-session file with a user-only ACL — the replacement for socket-directory permissions. |
-| Connection-flood limiting | Any local process can now attempt connects. |
+| One key per component instance | `InstanceKey = HMAC(nonce, instanceId)`. The Hello is keyed with it, and the Dealer identity is derived from it, so a component can only authenticate as itself and nobody can guess the identity of one that crashed. The bus nonce never leaves the bar. |
+| Ephemeral random port | Port, instance key and identity written to a per-instance, per-session file (`ComponentBusEndpointFile`) that only the user can read from the moment it exists — the replacement for socket-directory permissions. |
+| Revoke when the process ends | The launcher calls `ComponentBusServer.Revoke` when a component's process exits or is quarantined. Closing a channel does not revoke: a settings change replaces the channel while the process keeps running. |
+| Message size limits | 256 KiB for any message and 1 KiB before authentication. Pixels never use the bus. |
+| Connection-flood limiting | Any local process can now attempt connects. Not built yet. |
 | ZMQ CURVE on the component bus | Under consideration for the untrusted bus specifically. |
 | ~~Verify NetMQ against `PublishAot` early~~ — **done, and it fails** | Verified 2026-10-03 by publishing *and running* the binary (`bevel-la9j`). NetMQ is not AOT-viable on Windows; AOT is deferred by decision. Note the method, because the obvious version of this check is useless: the publish was clean, so only executing reachable code revealed it. |
 

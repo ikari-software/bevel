@@ -46,7 +46,8 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
     private volatile Capabilities? _forwarded;
     public Capabilities Capabilities => _forwarded ??
         new(Available: true, TrayMode: TrayCapability.Mirrored, Notes: Array.Empty<string>(),
-            SupportsReposition: true, SupportsWorkspaceFilter: OperatingSystem.IsMacOS());
+            SupportsReposition: true, SupportsWorkspaceFilter: OperatingSystem.IsMacOS(),
+            SupportsAttention: !OperatingSystem.IsLinux(), SupportsAppPresence: OperatingSystem.IsMacOS());
 
     /// <summary>Test seam: awaited after the pull's reply arrives and before it is merged — lets a test land a
     /// close delta deterministically in that window.</summary>
@@ -91,7 +92,7 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
                 WindowChanged?.Invoke(this, wch);
                 break;
             case CoreEventKind.WindowForeground when e.Window is { } wf:
-                _known.Upsert(wf);
+                if (wf.Id != ForeignWindow.None.Id) _known.Upsert(wf);
                 ForegroundChanged?.Invoke(this, wf);
                 break;
             // App-environment events are handled by ShellCoreAppEnvironment (same connection).
@@ -101,14 +102,16 @@ public sealed class ShellCoreWindowManager : IWindowManager, IProjectedWindowSou
     /// <summary>The live window list (ShellModel's reconcile pull). Its result is tracked like a delta so a
     /// later snapshot can close those windows too, minus any window closed while the pull was in flight — the
     /// pull is older than that close, and ShellModel reconciles to the returned list (bevel-wheq). Transport
-    /// failures still propagate: the caller treats them as "try again next tick".</summary>
+    /// failures, and a core that cannot read its windows, throw: the caller tries again next tick.</summary>
     public async ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
     {
         var start = _known.BeginPull();
         try
         {
-            var windows = (await _core.SendAsync(new CoreCommand(CoreCommandKind.EnumerateWindows), ct)
-                .ConfigureAwait(false)).Windows ?? Array.Empty<ForeignWindow>();
+            var response = await _core.SendAsync(new CoreCommand(CoreCommandKind.EnumerateWindows), ct)
+                .ConfigureAwait(false);
+            if (!response.Ok) throw new InvalidOperationException(response.Error ?? "Window list unavailable");
+            var windows = response.Windows ?? Array.Empty<ForeignWindow>();
             if (BeforePullMergeForTest is { } gate) await gate().ConfigureAwait(false);
             return _known.MergePull(start, windows);
         }

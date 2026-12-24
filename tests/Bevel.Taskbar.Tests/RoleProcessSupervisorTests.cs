@@ -401,9 +401,10 @@ public sealed class RoleProcessSupervisorTests
         var core = new FakeRoleProcess(ShellRole.Core, log);
         var taskbar = new FakeRoleProcess(ShellRole.Taskbar, log);
         var quit = false;
+        var stops = 0;
         await using var sup = new RoleProcessSupervisor(
             new IRoleProcess[] { core, taskbar }, Poll,
-            quitRequested: () => quit);
+            quitRequested: () => quit, onQuitRequested: () => Interlocked.Increment(ref stops));
         await sup.StartAsync();
 
         quit = true;
@@ -411,6 +412,7 @@ public sealed class RoleProcessSupervisorTests
         await Task.Delay(Poll * 8);
         Assert.Equal(1, taskbar.StartCount); // never respawned
         Assert.True(core.IsAlive);           // unrelated children are not killed by the marker itself
+        Assert.Equal(1, stops);              // the launcher is told to stop, even if the control message was lost
     }
 
     private static RoleHeartbeat Hb(ShellRole role, HeartbeatStatus status, string stamp = "s", bool core = true, string error = "") =>

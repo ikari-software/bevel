@@ -473,6 +473,43 @@ final class WindowServiceTests: XCTestCase {
             "The fallback must skip CGWindowIDs already correlated by the SPI")
     }
 
+    /// Two windows at one frame: only the title can tell which one the user wants to close.
+    func testSameFrameWindowIsPickedByTitleOrNotAtAll() {
+        func pick(_ titles: [String], _ count: Int, _ wanted: String) -> Int? {
+            WindowServiceImpl.pickSameFrameWindow(titles: titles, sameFrameCount: count, wanted: wanted)
+        }
+        XCTAssertEqual(pick(["Documents"], 1, ""), 0)
+        XCTAssertEqual(pick(["Documents", "Music"], 2, "Music"), 1)
+        XCTAssertNil(pick(["Documents", "Documents"], 2, "Documents"))
+        XCTAssertNil(pick(["Documents", "Music"], 2, ""))
+        XCTAssertNil(pick(["Documents"], 2, "Music"), "the wanted window may be on another Space, where AX does not list it")
+        XCTAssertNil(pick([], 1, "Music"))
+    }
+
+    // MARK: - Capture timeout
+
+    func testTimeoutDoesNotWaitForWorkThatIgnoresCancellation() async {
+        let start = Date()
+        let result: Int? = await WindowServiceImpl.withTimeout(seconds: 0.1) {
+            await withCheckedContinuation { c in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) { c.resume(returning: 1) }
+            }
+        }
+        XCTAssertNil(result)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2)
+    }
+
+    func testNoNewCaptureStartsWhileOneIsOverdue() {
+        let captures = WindowServiceImpl.RunningCaptures()
+        let start = Date()
+        let first = captures.begin(limit: 2.5, now: start)
+        XCTAssertNotNil(first)
+        XCTAssertNotNil(captures.begin(limit: 2.5, now: start.addingTimeInterval(1)))
+        XCTAssertNil(captures.begin(limit: 2.5, now: start.addingTimeInterval(3)))
+        captures.end(first!)
+        XCTAssertNotNil(captures.begin(limit: 2.5, now: start.addingTimeInterval(3)))
+    }
+
     func testCorrelateAXElementsReturnsMap() {
         // This exercises the private _AXUIElementGetWindow path.
         // We can't guarantee results without real windows, but it shouldn't crash.

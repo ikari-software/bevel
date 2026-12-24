@@ -54,6 +54,20 @@ public sealed class SettingsSnapshotCacheTests : IDisposable
             Directory.GetFiles(_dir).Select(Path.GetFileName).ToArray());
     }
 
+    [Fact]
+    public void Lost_races_leave_no_temp_file_and_old_leftovers_are_removed()
+    {
+        Directory.CreateDirectory(_dir);
+        var old = Path.Combine(_dir, SettingsSnapshotCache.FileName + ".abc.tmp");
+        File.WriteAllText(old, "");
+        File.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-1));
+        // A folder in the file's place makes the replacing move fail the way Windows does for a file in use.
+        var target = Directory.CreateDirectory(Path.Combine(_dir, SettingsSnapshotCache.FileName)).FullName;
+        Assert.False(new SettingsSnapshotCache(_dir).TryWrite(1, Blue2001Blob));
+        Assert.Empty(Directory.GetFiles(_dir));
+        Directory.Delete(target);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]

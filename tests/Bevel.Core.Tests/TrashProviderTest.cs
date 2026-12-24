@@ -44,14 +44,14 @@ public class TrashProviderTest : IDisposable
     }
 
     [Fact]
-    public async Task Root_resolves_as_a_virtual_root_named_Trash()
+    public async Task Root_resolves_as_a_virtual_root_with_the_systems_name()
     {
         File.WriteAllText(Path.Combine(_trashDir, "x.txt"), "x");
 
         var root = await _provider.ResolveAsync(VfsPath.Root("trash"), default);
 
         Assert.Equal(VfsNodeKind.VirtualRoot, root.Kind);
-        Assert.Equal("Trash", root.DisplayName);
+        Assert.Equal(TrashProvider.DisplayName, root.DisplayName);
         Assert.Equal("trash.full", root.IconKey.SemanticId);   // has items → full basket
     }
 

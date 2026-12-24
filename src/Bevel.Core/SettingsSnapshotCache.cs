@@ -83,23 +83,45 @@ public sealed class SettingsSnapshotCache
                 [SettingsKey] = JsonDocument.Parse(settingsJson).RootElement.Clone(),
             };
             var text = JsonSerializer.Serialize(envelope, SettingsJsonContext.Default.DictionaryStringJsonElement);
-            var tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                File.WriteAllText(tmp, text);
-                File.Move(tmp, _path, overwrite: true);
-                return true;
-            }
-            catch (IOException)
-            {
-                try { File.Delete(tmp); } catch { /* leave nothing behind */ }
-                return false;
-            }
+            DeleteLeftovers();
+            // Windows refuses the move while another peer replaces or reads the file. That is over at once.
+            return TryReplace(text) || (Wait() && TryReplace(text));
         }
         catch (Exception)
         {
             return false;
         }
+
+        static bool Wait() { Thread.Sleep(50); return true; }
+    }
+
+    private bool TryReplace(string text)
+    {
+        var tmp = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(tmp, text);
+            File.Move(tmp, _path, overwrite: true);
+            return true;
+        }
+        catch (Exception)   // Windows reports a lost race as UnauthorizedAccessException, not IOException
+        {
+            try { File.Delete(tmp); } catch { /* leave nothing behind */ }
+            return false;
+        }
+    }
+
+    private bool _cleaned;
+
+    /// <summary>Once per process, removes the temp files that earlier versions left behind. A young one may
+    /// belong to a peer that is writing now.</summary>
+    private void DeleteLeftovers()
+    {
+        if (_cleaned) return;
+        _cleaned = true;
+        foreach (var file in Directory.EnumerateFiles(_dir, FileName + ".*.tmp"))
+            try { if (File.GetLastWriteTimeUtc(file) < DateTime.UtcNow.AddHours(-1)) File.Delete(file); }
+            catch (Exception) { /* in use; the next start tries again */ }
     }
 }
 

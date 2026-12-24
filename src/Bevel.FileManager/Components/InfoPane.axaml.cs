@@ -21,7 +21,7 @@ public partial class InfoPane : UserControl
     private string _description = "";
     private string _instruction = "Select an item to view its description.";
     private string _count = "";
-    private readonly List<(string Text, Action OnClick)> _links = new();
+    private readonly List<(string Text, Action OnClick, string? Tip)> _links = new();
     private readonly List<(string Text, Action OnClick)> _tasks = new();
     private readonly IBrush _xpDefaultWatermark;
     private readonly IBrush _xpDefaultHeader;
@@ -65,9 +65,9 @@ public partial class InfoPane : UserControl
 
     public void ClearLinks() { _links.Clear(); ApplyLinks(); }
 
-    public void AddLink(string text, Action onClick)
+    public void AddLink(string text, Action onClick, string? tip = null)
     {
-        _links.Add((text, onClick));
+        _links.Add((text, onClick, tip));
         ApplyLinks();
     }
 
@@ -227,12 +227,13 @@ public partial class InfoPane : UserControl
         bool modernRow = false, IBrush? arrowBrush = null)
     {
         host.Children.Clear();
-        foreach (var (text, onClick) in _links)
-            AddTextLink(host, text, color, onClick, underline, withArrow, modernRow, arrowBrush);
+        foreach (var (text, onClick, tip) in _links)
+            AddTextLink(host, text, color, onClick, underline, withArrow, modernRow, arrowBrush, tip);
     }
 
     private static void AddTextLink(StackPanel host, string text, IBrush color, Action onClick,
-        bool underline = false, bool withArrow = false, bool modernRow = false, IBrush? arrowBrush = null)
+        bool underline = false, bool withArrow = false, bool modernRow = false, IBrush? arrowBrush = null,
+        string? tip = null)
     {
         var link = new TextBlock
         {
@@ -252,7 +253,8 @@ public partial class InfoPane : UserControl
             link.Margin = new Thickness(0, 1);
             link.Focusable = true;
             AutomationProperties.SetName(link, text);
-            link.PointerPressed += (_, _) => onClick();
+            ToolTip.SetTip(link, tip);
+            ClickGesture.Attach(link, onClick);
             link.KeyDown += (_, e) =>
             {
                 if (e.Key is Key.Enter or Key.Space)
@@ -277,6 +279,7 @@ public partial class InfoPane : UserControl
         // The interactive row is focusable but its child glyph/label carry no accessible name, so name
         // the row itself (matching the XP chevron pattern) — otherwise a screen reader announces "group".
         AutomationProperties.SetName(row, text);
+        ToolTip.SetTip(row, tip);
         var content = new Grid { ColumnDefinitions = new ColumnDefinitions("14,*") };
         var glyph = withArrow ? CreateXpTaskGlyph(arrowBrush) : CreateModernPlaceGlyph(text);
         content.Children.Add(glyph);
@@ -286,7 +289,7 @@ public partial class InfoPane : UserControl
         row.Child = content;
         row.PointerEntered += (_, _) => row.Background = new SolidColorBrush(modernRow ? 0xFFE4EFFB : 0xFFEAF2FF);
         row.PointerExited += (_, _) => row.Background = Brushes.Transparent;
-        row.PointerPressed += (_, _) => onClick();
+        ClickGesture.Attach(row, onClick);
         row.KeyDown += (_, e) =>
         {
             if (e.Key is Key.Enter or Key.Space)

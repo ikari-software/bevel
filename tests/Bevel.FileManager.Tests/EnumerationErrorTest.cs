@@ -61,5 +61,7 @@ public class EnumerationErrorTest
         var reload = typeof(FileManagerWindow).GetMethod("ReloadDifferential", BindingFlags.NonPublic | BindingFlags.Instance)!;
         await (Task)reload.Invoke(win, new object?[] { path })!;
         Dispatcher.UIThread.RunJobs();
+        Assert.False(((Bevel.FileManager.Components.ItemView)typeof(FileManagerWindow)
+            .GetField("ItemView", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(win)!).HasItems);   // no files that are gone
     }
 }

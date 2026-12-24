@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Threading;
@@ -37,6 +36,8 @@ public partial class ClockWidget : UserControl
         // matching the task-button tooltips' Placement=Top (bevel-nji follow-up).
         ToolTip.SetPlacement(TimeDisplay, PlacementMode.Top);
         ToolTip.SetVerticalOffset(TimeDisplay, -2);
+
+        if (SystemOpen.For(SystemOpen.Place.DateTime) is null) ContextFlyout = null;   // its only item
 
         UpdateTime();
 
@@ -79,11 +80,12 @@ public partial class ClockWidget : UserControl
     {
         if (_calendar != null) { _calendar.Hide(); return; }
         if (TopLevel.GetTopLevel(this) == null) return;
-        var calendar = new ClockCalendar(() => Time.GetLocalNow().DateTime, () =>
-        {
-            _calendar?.Hide();
-            OpenDateTimeSettings();
-        });
+        var calendar = new ClockCalendar(() => Time.GetLocalNow().DateTime,
+            SystemOpen.For(SystemOpen.Place.DateTime) is null ? null : () =>
+            {
+                _calendar?.Hide();
+                OpenDateTimeSettings();
+            });
         _grid = calendar;
         UpdateTime();
         _calendar = new TaskbarFlyout(calendar, calendar.FocusDay);
@@ -93,19 +95,10 @@ public partial class ClockWidget : UserControl
 
     private void OnAdjustDateTime(object? sender, Avalonia.Interactivity.RoutedEventArgs e) => OpenDateTimeSettings();
 
-    private static void OpenDateTimeSettings()
+    private static async void OpenDateTimeSettings()
     {
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                if (OperatingSystem.IsMacOS())
-                    Process.Start("open", "x-apple.systempreferences:com.apple.preference.datetime")?.Dispose();
-                else if (OperatingSystem.IsWindows())
-                    Process.Start(new ProcessStartInfo("ms-settings:dateandtime") { UseShellExecute = true })?.Dispose();
-            }
-            catch (Exception ex) { TaskbarLog.Swallowed("Open date and time", ex); }
-        });
+        if (SystemOpen.For(SystemOpen.Place.DateTime) is { } what &&
+            await SystemOpen.StartAsync(what, "Date and time") is { } problem) TaskbarLog.Info(problem);
     }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -188,7 +181,33 @@ public partial class ClockWidget : UserControl
     {
         UpdateTime();
         ArmToNextBoundary();
+        if (_zoneCheckedAt == _shownMinute) return;   // once a minute, also when seconds are shown
+        _zoneCheckedAt = _shownMinute;
+        _ = RefreshZoneAsync();
     }
+
+    private long _shownMinute, _zoneCheckedAt;
+
+    /// <summary>.NET keeps the time zone it first saw until told to forget it, so a changed system zone
+    /// would never show. Reading it touches files or the registry, hence off the UI thread.</summary>
+    internal async Task RefreshZoneAsync()
+    {
+        await Task.Run(() =>
+        {
+            TimeZoneInfo.ClearCachedData();
+            _ = TimeZoneInfo.Local;
+        });
+        UpdateTime();
+    }
+
+    /// <summary>Repaints a clock whose own timer is late: some timers stand still while the computer
+    /// sleeps. The bar calls this every two seconds.</summary>
+    internal void CatchUp()
+    {
+        if (_timer is not null && MinuteOf(Time.GetLocalNow()) != _shownMinute) OnTimerTick(null, EventArgs.Empty);
+    }
+
+    private static long MinuteOf(DateTimeOffset now) => now.Ticks / TimeSpan.TicksPerMinute;
 
     /// <summary>
     /// Where the clock reads the time. Defaults to the system clock; the landing-page render pins it so
@@ -215,9 +234,17 @@ public partial class ClockWidget : UserControl
         UpdateTime();
     }
 
+    /// <summary>Follows the bar's Font size setting. The date line stays a little smaller.</summary>
+    internal void SetFontSize(double size)
+    {
+        TimeDisplay.FontSize = size;
+        DateDisplay.FontSize = size - 2;
+    }
+
     private void UpdateTime()
     {
         var instant = Time.GetLocalNow();
+        _shownMinute = MinuteOf(instant);
         var now = instant.DateTime;
         var time = now.ToString(TimeFormat(_h24, _seconds));
         var date = now.ToString("ddd d MMM");

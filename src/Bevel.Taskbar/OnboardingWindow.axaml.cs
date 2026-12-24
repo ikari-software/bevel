@@ -8,6 +8,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Core.Components;
+using Bevel.Core.Updates;
 using Bevel.Pal.Abstractions;
 
 namespace Bevel.Taskbar;
@@ -24,8 +25,17 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     private async Task EditPropertiesAsync(Action<BevelSettings> edit)
     {
         await _edits.EditAsync(_settings, edit);
-        ApplyBtn.IsEnabled = _edits.IsDirty;
+        UpdateApply();
     }
+
+    private void UpdateApply() =>
+        ApplyBtn.IsEnabled = _edits.IsDirty || _crispEdits.Count != 0 || _loginBefore != null;
+
+    // Edits that PropertySheetEdits cannot undo, because they are not BevelSettings properties: the login
+    // entry the system holds (its state before this sheet changed it) and each theme's crisp bevels.
+    private bool? _loginBefore;
+    private readonly Dictionary<string, (bool? Original, bool Preview)> _crispEdits = [];
+    private readonly SemaphoreSlim _otherEdits = new(1, 1);
     private readonly IPermissionBroker? _permissionBroker;
     private readonly IShellSession? _shellSession;
     private readonly IDockController? _dock;
@@ -45,11 +55,9 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     // permission-poll logic, which would dereference the unset service. The app always builds this
     // window through the DI constructor below.
     /// <summary>
-    /// Hide the settings this platform cannot act on (bevel-platsettings). On Windows the dialog was
-    /// offering macOS-only controls — "Accessibility Permission", "Screen Recording Permission", a
-    /// Work-Area Strategy described as handling "the macOS Dock", and a tray page about mirroring "the
-    /// macOS menu-bar icons". Every one of them is inert there, and an inert control is worse than a
-    /// missing one: it asks the user to grant a permission that does not exist and reads as broken.
+    /// Hide or reword the settings this platform cannot act on (bevel-platsettings). An inert control is
+    /// worse than a missing one: it asks the user to grant a permission that does not exist, or to choose
+    /// something that has no effect, and reads as broken.
     ///
     /// <para>Gated on PAL CAPABILITY, not <c>OperatingSystem.Is*</c> — the same feature-detect contract
     /// the PAL states for its own callers. A permission the platform does not have reports
@@ -60,16 +68,32 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     /// </summary>
     private void HidePlatformInapplicableSections(IWindowManager? windows)
     {
-        // The Dock strategy exists only where a Dock does.
-        if (_dock is not null && !_dock.Capabilities.Available)
-            WorkAreaSection.IsVisible = false;
+        // Bevel moves windows only where it takes the place of a Dock or a native taskbar.
+        if (_dock is not null) WorkAreaSection.IsVisible = _dock.Capabilities.Available;
+        ZoomNote.IsVisible = _dock?.Capabilities is { Available: true, TrayMode: TrayCapability.Mirrored };
 
         // Consolidating a menu bar into the tray is meaningless unless the tray MIRRORS another bar.
         if (_tray is not null && _tray.Capabilities.TrayMode != TrayCapability.Mirrored)
             TrayTab.IsVisible = TraySection.IsVisible = false;
 
         // A provider that only enumerates the current desktop has nothing extra to list.
-        if (windows != null) OtherSpacesCheck.IsVisible = windows.Capabilities.SupportsWorkspaceFilter;
+        if (windows != null)
+        {
+            OtherSpacesCheck.IsVisible = windows.Capabilities.SupportsWorkspaceFilter;
+            AttentionSection.IsVisible = windows.Capabilities.SupportsAttention;
+            if (!windows.Capabilities.SupportsAppPresence)
+            {
+                // Only pins that are not open are windowless here, and "pinned apps first" decides their place.
+                WindowlessLastCheck.Content = "Show pinned apps that aren’t open last";
+                void Update() => WindowlessLastCheck.IsEnabled = AnchorPinsCheck.IsChecked != true;
+                AnchorPinsCheck.IsCheckedChanged += (_, _) => Update();
+                Update();
+            }
+        }
+        if (OperatingSystem.IsMacOS())
+            AttentionAnimationHint.Text += " Tint only is also used while Reduce motion is on in System Settings.";
+        else if (OperatingSystem.IsWindows())
+            AttentionAnimationHint.Text += " Tint only is also used while Animation effects are off in Windows Settings.";
 
         if (_permissionBroker is null) return;
 
@@ -98,7 +122,11 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         catch { return; }   // a broker that cannot answer must not blank the section
 
         if (state != PermissionState.NotApplicable) return;
-        await Dispatcher.UIThread.InvokeAsync(() => section.IsVisible = false);
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            section.IsVisible = false;
+            PermissionsSection.IsVisible = PermRows.Values.Any(row => row.IsVisible);
+        });
     }
 
     public OnboardingWindow()
@@ -109,10 +137,11 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     public OnboardingWindow(ISettingsService settings, IPermissionBroker? permissionBroker = null,
         IShellSession? shellSession = null, IDockController? dock = null, ISystemTrayHost? tray = null,
-        IWindowManager? windows = null)
+        IWindowManager? windows = null, IUpdatePreparer? updates = null)
     {
         InitializeComponent();
         _settings = settings;
+        _updates = updates;
         _permissionBroker = permissionBroker;
         _shellSession = shellSession;
         _dock = dock;
@@ -134,7 +163,6 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         _ = RefreshCrashLogStateAsync();
 
         WASNudge.IsCheckedChanged += OnWorkAreaChanged;
-        WASDockShim.IsCheckedChanged += OnWorkAreaChanged;
         WASNone.IsCheckedChanged += OnWorkAreaChanged;
         RunAtLoginCheck.IsCheckedChanged += OnRunAtLoginChanged;
         FixedWidthCheck.IsCheckedChanged += OnFixedWidthChanged;
@@ -216,6 +244,9 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AlignmentCombo.SelectionChanged += OnPlacementChanged;
         DisplayCombo.SelectionChanged += OnPlacementChanged;
         ReplaceExplorerCheck.IsVisible = OperatingSystem.IsWindows();
+        if (OperatingSystem.IsWindows())
+            ShortcutHint.Text = "Ctrl+Esc opens Start from any app. When Bevel replaces the Windows taskbar, " +
+                "the Windows key opens Start too, and Windows+T focuses the taskbar. " + ShortcutHint.Text;
         ReplaceExplorerCheck.IsCheckedChanged += OnNavigationChanged;
         AutoHideCheck.IsCheckedChanged += OnNavigationChanged;
         AnchorPinsCheck.IsCheckedChanged += OnNavigationChanged;
@@ -225,10 +256,12 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         foreach (var (permission, row) in PermRows)
             row.GrantRequested += (_, _) => OnGrantPermission(permission);
         UpdateIntervalMinutes.ValueChanged += OnUpdateIntervalChanged;
+        DownloadPageBtn.Click += OnDownloadPage;
+        _ = ShowUpdateSupportAsync();
 
         OkBtn.Click += async (_, _) =>
         {
-            await _edits.FinishAsync(_settings, cancel: false);
+            await KeepEditsAsync();
             Close();
         };
         CancelBtn.Click += OnCancel;
@@ -242,18 +275,46 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         RefreshPinList();
         RefreshStacksList();
+        RefreshBehavior();
     });
 
-    private async void OnApply(object? sender, RoutedEventArgs e)
+    private async void OnApply(object? sender, RoutedEventArgs e) => await KeepEditsAsync();
+
+    private async Task KeepEditsAsync()
     {
+        await _otherEdits.WaitAsync();
+        _loginBefore = null;
+        _crispEdits.Clear();
+        _otherEdits.Release();
         await _edits.FinishAsync(_settings, cancel: false);
-        ApplyBtn.IsEnabled = false;
+        UpdateApply();
+    }
+
+    private async Task UndoOtherEditsAsync()
+    {
+        await _otherEdits.WaitAsync();
+        try
+        {
+            if (_loginBefore is { } login && _shellSession is { } session)
+                await Task.Run(() => session.SetRunAtLoginAsync(login));
+            _loginBefore = null;
+            foreach (var (theme, edit) in _crispEdits.ToArray())
+            {
+                await _settings.UpdateThemeOverridesAsync(theme, o =>
+                {
+                    if (o.CrispBevels == edit.Preview) o.CrispBevels = edit.Original;
+                });
+                _crispEdits.Remove(theme);
+            }
+        }
+        finally { _otherEdits.Release(); }
     }
 
     private async void OnCancel(object? sender, RoutedEventArgs e)
     {
         try
         {
+            await UndoOtherEditsAsync();
             await _edits.FinishAsync(_settings, cancel: true);
         }
         catch (Exception ex)
@@ -266,6 +327,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         _pinBar?.RefreshPinSettings(current);
         Bevel.UI.ThemeService.Apply(current.ThemeId);
         Bevel.UI.ThemeVariants.Apply(current);
+        if (Application.Current is { } app)
+            Bevel.UI.ThemeOptions.ApplyCrispBevels(app, _settings.ThemeOverridesFor(current.ThemeId).CrispBevels ?? false);
         Bevel.UI.FontService.Apply(current.UiFontFamily);
         ApplyLive?.Invoke(current);
         Close();
@@ -276,10 +339,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         var s = _settings.Current;
         RunAtLoginCheck.IsChecked = s.RunAtLogin;
         UpdateIntervalMinutes.Value = s.UpdateCheckIntervalMinutes;
-        RefreshUpdateStatus();
 
         WASNudge.IsChecked = s.WorkAreaStrategy == WorkAreaStrategy.Nudge;
-        WASDockShim.IsChecked = s.WorkAreaStrategy == WorkAreaStrategy.DockShim;
         WASNone.IsChecked = s.WorkAreaStrategy == WorkAreaStrategy.None;
 
         // Taskbar button modes (bevel-m2.10). Set before the handlers are wired (ctor order), so
@@ -342,8 +403,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         TrayIconSizeSlider.Value = s.TaskbarTrayIconSize;
         TrayIconSizeValue.Text = TrayScaleLabel(s.TaskbarTrayIconSize);
 
-        LockCheck.IsChecked = s.TaskbarLocked;
-        AlwaysOnTopCheck.IsChecked = s.TaskbarAlwaysOnTop;
+        RefreshBehavior();
         EdgeCombo.SelectedIndex = (int)s.TaskbarEdge;
         AlignmentCombo.SelectedIndex = (int)s.TaskbarAlignment;
         DisplayCombo.SelectedIndex = (int)s.TaskbarDisplayMode;
@@ -352,7 +412,18 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AnchorPinsCheck.IsChecked = s.TaskbarAnchorPins;
         WheelCycleCheck.IsChecked = s.TaskbarWheelCycle;
         OverviewCheck.IsChecked = s.TaskbarShowOverview;
+    }
+
+    private bool _syncingBehavior;
+    // The taskbar menu can change these while the dialog is open.
+    private void RefreshBehavior()
+    {
+        var s = _settings.Current;
+        _syncingBehavior = true;
+        LockCheck.IsChecked = s.TaskbarLocked;
+        AlwaysOnTopCheck.IsChecked = s.TaskbarAlwaysOnTop;
         ShowDesktopCheck.IsChecked = s.TaskbarShowDesktopButton;
+        _syncingBehavior = false;
     }
 
     private void StartPermissionPoll()
@@ -416,23 +487,42 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
     {
         if (sender is not RadioButton rb || rb.IsChecked != true) return;
 
-        var strategy = rb == WASNudge ? WorkAreaStrategy.Nudge
-            : rb == WASDockShim ? WorkAreaStrategy.DockShim
-            : WorkAreaStrategy.None;
-
-        await EditPropertiesAsync(s => s.WorkAreaStrategy = strategy);
+        var strategy = rb == WASNudge ? WorkAreaStrategy.Nudge : WorkAreaStrategy.None;
+        await PersistAndApply(s => s.WorkAreaStrategy = strategy);
     }
 
     private async void OnRunAtLoginChanged(object? sender, RoutedEventArgs e)
     {
-        if (_suppressRunAtLogin) return;
-        if (RunAtLoginCheck.IsChecked is not { } enabled) return;
+        if (_suppressRunAtLogin || RunAtLoginCheck.IsChecked is not { } enabled) return;
 
-        await EditPropertiesAsync(s => s.RunAtLogin = enabled);
-
-        // Actually (un)register with the OS (SMAppService via the PAL) — not just persist the flag.
-        if (_shellSession is not null)
-            await _shellSession.SetRunAtLoginAsync(enabled);
+        await _otherEdits.WaitAsync();
+        try
+        {
+            if (_shellSession is { } session)
+            {
+                bool before = await Task.Run(async () =>
+                {
+                    bool was = await session.IsRunAtLoginEnabledAsync();
+                    if (was == enabled) return was;
+                    await session.SetRunAtLoginAsync(enabled);
+                    // macOS reports a refusal only through the state it keeps.
+                    if (await session.IsRunAtLoginEnabledAsync() != enabled)
+                        throw new InvalidOperationException("The system did not change the login entry.");
+                    return was;
+                });
+                _loginBefore ??= before;
+                if (_loginBefore == enabled) _loginBefore = null;
+            }
+            await PersistAndApply(s => s.RunAtLogin = enabled);
+            UpdateApply();
+        }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed("Change start at login", ex);
+            await ReconcileRunAtLoginAsync();
+            SaveStatus.Text = $"Your system did not allow the login change. {ex.Message}";
+        }
+        finally { _otherEdits.Release(); }
     }
 
     // ── Diagnostics: durable crash-log export (bevel-tak) ────────────────
@@ -468,8 +558,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         try
         {
             // Crash files live in the durable log dir; the restart/filer logs are the temp extras.
-            var extras = new List<string> { Path.Combine(Path.GetTempPath(), "bevel-restart.log") };
-            try { extras.AddRange(Directory.GetFiles(Path.GetTempPath(), "bevel-filer-*.log")); } catch { }
+            var extras = new List<string> { Path.Combine(Bevel.Core.Diagnostics.CrashLog.TraceDir, "bevel-restart.log") };
+            try { extras.AddRange(Directory.GetFiles(Bevel.Core.Diagnostics.CrashLog.TraceDir, "bevel-filer-*.log")); } catch { }
             await Task.Run(() => Bevel.Core.Diagnostics.CrashLog.ExportAsync(Bevel.Core.Diagnostics.CrashLog.DefaultDir, path, extras));
             CrashLogStatus.Text = $"Exported to {Path.GetFileName(path)}";
         }
@@ -777,8 +867,23 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         var crisp = CrispBevelsCheck.IsChecked == true;
         var theme = _settings.Current.ThemeId;
         if (Application.Current is { } app) Bevel.UI.ThemeOptions.ApplyCrispBevels(app, crisp);   // live
-        try { await _settings.UpdateThemeOverridesAsync(theme, o => o.CrispBevels = crisp); }
-        catch (Exception ex) { Console.Error.WriteLine($"[settings] crisp-bevels persist failed: {ex.Message}"); }
+        await _otherEdits.WaitAsync();
+        try
+        {
+            var original = _settings.ThemeOverridesFor(theme).CrispBevels;
+            await _settings.UpdateThemeOverridesAsync(theme, o => o.CrispBevels = crisp);
+            if (_crispEdits.TryGetValue(theme, out var prior) && prior.Preview == original) original = prior.Original;
+            if ((original ?? false) == crisp) _crispEdits.Remove(theme);
+            else _crispEdits[theme] = (original, crisp);
+            SaveStatus.Text = "";
+            UpdateApply();
+        }
+        catch (Exception ex)
+        {
+            SaveStatus.Text = "Could not save. Try again.";
+            TaskbarLog.Swallowed("Save crisp bevels", ex);
+        }
+        finally { _otherEdits.Release(); }
     }
 
     /// <summary>All four clock toggles funnel here: persist the set, then push it onto the live clock
@@ -788,8 +893,13 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         ZoneOne.Loaded -= PopulateClockZones;
         try
         {
-            var zones = await Task.Run(() => TimeZoneInfo.GetSystemTimeZones().Select(z => z.Id)
-                .Append(TimeZoneInfo.Utc.Id).Distinct().OrderBy(id => id, StringComparer.CurrentCulture).ToList());
+            // Windows ids ("Romance Standard Time") mean little, so show its own names, which list the cities.
+            var names = await Task.Run(() => TimeZoneInfo.GetSystemTimeZones().Append(TimeZoneInfo.Utc)
+                .DistinctBy(z => z.Id).ToDictionary(z => z.Id, z => OperatingSystem.IsWindows() ? z.DisplayName : z.Id));
+            var zones = OperatingSystem.IsWindows() ? names.Keys.ToList()   // already in offset order
+                : names.Keys.OrderBy(id => id, StringComparer.CurrentCulture).ToList();
+            ZoneOne.ItemTemplate = ZoneTwo.ItemTemplate = new Avalonia.Controls.Templates.FuncDataTemplate<string>(
+                (id, _) => new TextBlock { Text = id is null ? "" : names.GetValueOrDefault(id, id) });
             var selected = _settings.Current.TaskbarClockTimeZones;
             foreach (var id in selected) if (!zones.Contains(id)) zones.Add(id);
             zones.Insert(0, "None");
@@ -1027,19 +1137,15 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
     private async void OnBehaviorChanged(object? sender, RoutedEventArgs e)
     {
-        var locked = LockCheck.IsChecked ?? false;
-        var onTop = AlwaysOnTopCheck.IsChecked ?? true;
-        var showDesktop = ShowDesktopCheck.IsChecked ?? false;
-        if (_settings.Current.TaskbarLocked == locked
-            && _settings.Current.TaskbarAlwaysOnTop == onTop
-            && _settings.Current.TaskbarShowDesktopButton == showDesktop) return;
+        if (_syncingBehavior || sender is not CheckBox { IsChecked: { } on } check) return;
         await PersistAndApply(s =>
         {
-            s.TaskbarLocked = locked;
-            s.TaskbarAlwaysOnTop = onTop;
-            s.TaskbarShowDesktopButton = showDesktop;
+            if (check == LockCheck) s.TaskbarLocked = on;
+            else if (check == AlwaysOnTopCheck) s.TaskbarAlwaysOnTop = on;
+            else if (check == ShowDesktopCheck) s.TaskbarShowDesktopButton = on;
         });
         RefreshStacksList();
+        RefreshBehavior();
     }
 
     private void OnGrantPermission(ShellPermission permission)
@@ -1080,14 +1186,39 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
 
         // Clamp through the policy so a mistyped value cannot become a hot loop (30 min floor, 1 week cap).
         var clamped = (int)Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval((int)v).TotalMinutes;
-        await EditPropertiesAsync(s => s.UpdateCheckIntervalMinutes = clamped);
+        await PersistAndApply(s => s.UpdateCheckIntervalMinutes = clamped);
         RefreshUpdateStatus();
+    }
+
+    private readonly IUpdatePreparer? _updates;
+    private bool _updatesItself;
+
+    /// <summary>A DMG or portable copy, and a platform with no updater, never checks for updates.</summary>
+    private async Task ShowUpdateSupportAsync()
+    {
+        _updatesItself = _updates is { } updates && await Task.Run(() => updates.CanApply);
+        RefreshUpdateStatus();
+    }
+
+    private async void OnDownloadPage(object? sender, RoutedEventArgs e)
+    {
+        try { await Task.Run(() => Process.Start(SystemOpen.Url("https://bevel.run/"))?.Dispose()); }
+        catch (Exception ex)
+        {
+            TaskbarLog.Swallowed("Open the download page", ex);
+            SaveStatus.Text = "Could not open the page.";
+        }
     }
 
     private void RefreshUpdateStatus()
     {
         var s = _settings.Current;
-        UpdateStatusText.Text = Bevel.Core.Updates.UpdateCheckPolicy.IsEnabled(s.UpdateFeedUrl)
+        bool enabled = Bevel.Core.Updates.UpdateCheckPolicy.IsEnabled(s.UpdateFeedUrl);
+        UpdateIntervalRow.IsVisible = _updatesItself;
+        DownloadPageBtn.IsVisible = enabled && !_updatesItself;
+        UpdateStatusText.Text = enabled && !_updatesItself
+            ? "This copy of Bevel does not update itself. Download new versions from bevel.run."
+            : enabled
             ? $"Update checks run every {Bevel.Core.Updates.UpdateCheckPolicy.ClampInterval(s.UpdateCheckIntervalMinutes).TotalMinutes:0} minutes. Use Start ▸ Restart to update when one is ready."
             : "Automatic update checks are off in this build.";
     }

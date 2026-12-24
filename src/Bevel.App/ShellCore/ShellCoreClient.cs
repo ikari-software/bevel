@@ -35,6 +35,10 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Task _supervisor;
     private volatile bool _connected;
+    // The transport can drop before ConnectOnceAsync has marked the link up. Both sides take this lock, so
+    // the drop is either seen there or finds the link already up.
+    private readonly object _linkGate = new();
+    private bool _dropped;
     private bool _everConnected; // guarded by _connectGate; distinguishes first connect from a reconnect
 
     // ── Session protocol (bevel-4zfs) ────────────────────────────────────────────
@@ -267,6 +271,8 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
         return await SendLiveAsync(cmd, ct).ConfigureAwait(false);
     }
 
+    internal TimeSpan LiveTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
     /// <summary>Never reconnect to satisfy this gesture. RequestAsync captures the current stream
     /// before its first await, including when several senders contend for the write lock.</summary>
     internal async Task<CoreResponse> SendLiveAsync(CoreCommand cmd, CancellationToken ct = default)
@@ -278,7 +284,8 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
         // but a core that's up-but-wedged never sends the frame). On the 5s deadline the linked token
         // cancels the request; the caller treats the cancellation as "unavailable -> next poll reconciles".
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        // A parked tray click may take the core 8 s (MacOSSystemTrayHost), so it gets longer.
+        cts.CancelAfter(cmd.Park ? LiveTimeout * 2 : LiveTimeout);
         var raw = await _client.RequestAsync(CoreProtocol.Serialize(cmd), cts.Token).ConfigureAwait(false);
         return CoreProtocol.Deserialize<CoreResponse>(raw);
     }
@@ -292,7 +299,9 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
         try
         {
             if (_connected) return;
+            lock (_linkGate) _dropped = false;
             await _client.ConnectAsync(ct).ConfigureAwait(false);
+            if (AfterDialForTest is { } gate) await gate().ConfigureAwait(false);
             // Reconnects re-start the session themselves (bevel-4zfs): the core pushes nothing on
             // connect, and the adapters are still subscribed, so the Hello burst rebuilds everything.
             var rehello = false;
@@ -309,13 +318,19 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
             }
             // Only NOW publish the link as up: a session start that saw _connected first could otherwise
             // find the PREVIOUS link's answered claim still in _linkHello and return on its strength.
-            _connected = true;
+            lock (_linkGate)
+            {
+                if (_dropped) throw new IOException("Shell core dropped the link while connecting");
+                _connected = true;
+            }
             // Log on the connected transition (not per path), so a reconnect via EITHER the lazy
             // command path or the supervisor reports once. First connect is silent.
             if (_everConnected)
                 Console.Error.WriteLine("[shellcore] link restored");
             _everConnected = true;
             ConnectionChanged?.Invoke(this, true);
+            // A drop since then may have announced itself before the line above did; say it last.
+            if (!_connected) ConnectionChanged?.Invoke(this, false);
             if (rehello)
                 _ = Task.Run(async () =>
                 {
@@ -333,8 +348,15 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
     /// Runs on the transport thread.</summary>
     private void OnTransportDisconnected(Exception ex)
     {
-        if (!_connected) return; // already down / a reconnect is in flight
-        _connected = false;
+        bool wasUp;
+        lock (_linkGate)
+        {
+            _dropped = true;
+            wasUp = _connected;
+            _connected = false;
+        }
+        _firstDrop.TrySetResult();
+        if (!wasUp) return; // already down / a reconnect is in flight
         Console.Error.WriteLine($"[shellcore] link lost ({ex.GetType().Name}: {ex.Message}) — reconnecting");
         ConnectionChanged?.Invoke(this, false);
         _reconnectSignal.Release();
@@ -369,6 +391,13 @@ public sealed class ShellCoreClient : IShellConnectionStatus, IAsyncDisposable
             }
         }
     }
+
+    /// <summary>Test seam: runs after the dial succeeded and before the link is marked up.</summary>
+    internal Func<Task>? AfterDialForTest { get; set; }
+
+    /// <summary>Test seam: completes when the transport first reports a drop.</summary>
+    internal Task TransportDropForTest => _firstDrop.Task;
+    private readonly TaskCompletionSource _firstDrop = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private int _disposed;
 

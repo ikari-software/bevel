@@ -26,13 +26,13 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
     {
         GroupKey = groupKey ?? "g:" + appId;
         AppId = appId;
-        DisplayName = TaskbarGrouping.DisplayName(appId);
 
         // App-scoped right-click verbs — they act on every window of this one app (the group is keyed
         // by AppId), which is what makes the grouped button's context menu app-specific. Each delegates
         // to the child window's own command so the IWindowManager wiring lives in one place.
         MinimizeAllCommand = new AsyncRelayCommand(() => { RunOnAll(w => w.MinimizeCommand); return Task.CompletedTask; });
-        RestoreAllCommand = new AsyncRelayCommand(() => { RunOnAll(w => w.RestoreCommand); return Task.CompletedTask; });
+        // Only the minimized ones: restoring a maximized window would shrink it.
+        RestoreAllCommand = new AsyncRelayCommand(() => { RunOnAll(w => w.RestoreCommand, w => w.IsMinimized); return Task.CompletedTask; });
         CloseAllCommand = new AsyncRelayCommand(() => { RunOnAll(w => w.CloseCommand); return Task.CompletedTask; });
         // Quit acts on the whole app (all members share one bundle) — delegate to any member's command.
         QuitCommand = new AsyncRelayCommand(() => { Windows.FirstOrDefault()?.QuitCommand.Execute(null); return Task.CompletedTask; });
@@ -50,7 +50,7 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
 
     internal string GroupKey { get; }
     public string AppId { get; }
-    public string DisplayName { get; }
+    public string DisplayName => Windows.FirstOrDefault()?.AppName ?? TaskbarGrouping.DisplayName(AppId);
 
     /// <summary>Minimize / restore / close every window of this app at once (grouped-button context menu).</summary>
     public ICommand MinimizeAllCommand { get; }
@@ -66,10 +66,11 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
 
     /// <summary>Runs one per-window command across the whole group. Snapshots the collection first —
     /// closing/minimizing mutates <see cref="Windows"/> as the shell reacts to each window op.</summary>
-    private void RunOnAll(Func<TaskItemViewModel, ICommand> pick)
+    private void RunOnAll(Func<TaskItemViewModel, ICommand> pick, Func<TaskItemViewModel, bool>? where = null)
     {
         foreach (var w in Windows.ToArray())
         {
+            if (where?.Invoke(w) == false) continue;
             var cmd = pick(w);
             if (cmd.CanExecute(null)) cmd.Execute(null);
         }
@@ -190,6 +191,8 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
             OnPropertyChanged(nameof(Progress));
             OnPropertyChanged(nameof(StatusText));
         }
+        else if (e.PropertyName is nameof(TaskItemViewModel.AppName))
+            RaiseName();
         else if (e.PropertyName is nameof(TaskItemViewModel.AttentionVisual))
             OnPropertyChanged(nameof(AttentionVisual));
     }
@@ -202,11 +205,18 @@ public sealed class TaskGroupViewModel : ObservableObject, ITaskbarItem
         OnPropertyChanged(nameof(StatusText));
     }
 
+    private void RaiseName()
+    {
+        OnPropertyChanged(nameof(DisplayName));
+        OnPropertyChanged(nameof(Label));
+        OnPropertyChanged(nameof(StatusText));
+    }
+
     private void RaiseAggregates()
     {
         OnPropertyChanged(nameof(Count));
         OnPropertyChanged(nameof(Progress));
-        OnPropertyChanged(nameof(Label));
+        RaiseName();
         OnPropertyChanged(nameof(IconSource));
         OnPropertyChanged(nameof(IsFocused));
         OnPropertyChanged(nameof(AttentionVisual));

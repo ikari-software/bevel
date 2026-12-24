@@ -7,6 +7,11 @@ public partial class OnboardingWindow
 {
     private void WireShortcuts()
     {
+        string move = TaskbarShortcuts.Move.Name;
+        MoveKeysHint.Text = "Use Tab to change area. Keys 1–9 and 0 activate pins. Add Shift to launch or Ctrl for actions. " +
+            $"{move} with Left or Right moves a pin. {move} with Up or Down cycles a group.";
+        AnchorPinsHint.Text = "Drag a pinned button to move it. Use 1–9 or 0 while navigating the bar, or " +
+            $"{move} with Left or Right to reorder it.";
         var entries = TaskbarShortcuts.Defaults;
         ShortcutAction.ItemsSource = entries.Select(d => d.Name).ToArray();
         void Refresh()

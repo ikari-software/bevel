@@ -42,6 +42,7 @@ internal sealed class ShellHealthMonitor
     private readonly int _crashLoopLimit;
     private readonly int _skewRestartBudget;
     private readonly int _commTimeoutTicks;
+    private readonly int _staleLimit;
     private readonly Dictionary<ShellRole, State> _states = new();
 
     /// <summary>The launcher's supervision poll — one health tick (Program.RunLauncher passes this).</summary>
@@ -60,8 +61,10 @@ internal sealed class ShellHealthMonitor
         int readyTimeoutTicks = DefaultReadyTimeoutTicks,
         int crashLoopLimit = 3,
         int skewRestartBudget = 2,
-        int commTimeoutTicks = 8)
+        int commTimeoutTicks = 8,
+        int staleLimit = 5)
     {
+        _staleLimit = Math.Max(1, staleLimit);
         _expectedStamp = expectedStamp;
         _readyTimeoutTicks = Math.Max(1, readyTimeoutTicks);
         _crashLoopLimit = Math.Max(1, crashLoopLimit);
@@ -83,9 +86,16 @@ internal sealed class ShellHealthMonitor
         if (hb is { Status: HeartbeatStatus.Failed })
             return Hold(s, role, HealthFault.StartupFailed, NonEmpty(hb.Value.Error, $"{role} reported startup failure"));
 
+        // After sleep or a clock change every heartbeat looks old until its owner writes again (every 2 s).
+        // Only one that stays old across several ticks belongs to a hung process.
         if (hb is { Stale: true, Status: HeartbeatStatus.Ready })
+        {
+            if (++s.StaleTicks < _staleLimit) return HealthVerdict.Ok(role);
+            s.StaleTicks = 0;
             return new HealthVerdict(role, HealthAction.Restart, HealthFault.Communication,
                 $"{role} heartbeat went stale while the process is still alive");
+        }
+        s.StaleTicks = 0;
 
         if (IsSkew(hb, out var skewDetail))
         {
@@ -157,6 +167,7 @@ internal sealed class ShellHealthMonitor
 
     private HealthVerdict ObserveDead(ShellRole role, State s, RoleHeartbeat? hb)
     {
+        s.StaleTicks = 0;
         if (!s.Dead)
         {
             s.Dead = true;
@@ -220,6 +231,7 @@ internal sealed class ShellHealthMonitor
         public int SkewRestarts;
         public int StuckRestarts;
         public int CommTicks;
+        public int StaleTicks;
         public bool EverReady;
         public bool Dead;
         public bool Held;

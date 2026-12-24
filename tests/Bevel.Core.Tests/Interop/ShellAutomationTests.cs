@@ -66,6 +66,10 @@ public sealed class ShellAutomationTests : IDisposable
         Assert.Single(Directory.GetFileSystemEntries(_trash));   // landed in the trash dir
     }
 
+    [Theory, InlineData(DeleteMode.Permanent), InlineData(DeleteMode.Trash)]
+    public Task Deleting_what_is_not_there_fails(DeleteMode mode) =>
+        Assert.ThrowsAsync<FileNotFoundException>(() => _auto.DeleteAsync(new[] { Path_("never.txt") }, mode, Ct));
+
     [Fact]
     public async Task Delete_permanent_removes_the_file()
     {
@@ -111,6 +115,39 @@ public sealed class ShellAutomationTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_work, "m.txt")));            // gone from source
         Assert.Equal("hello", File.ReadAllText(Path.Combine(_work, "dest", "m.txt")));   // landed in dest
         Assert.Equal("m.txt", Assert.Single(moved).FileName);
+    }
+
+    [Fact]
+    public async Task A_folder_cannot_be_moved_or_duplicated_into_itself()
+    {
+        Directory.CreateDirectory(Path.Combine(_work, "proj", "backup"));
+        File.WriteAllText(Path.Combine(_work, "proj", "a.txt"), "1");
+        foreach (var inside in new[] { Path_("proj"), Path_("proj", "backup") })
+        {
+            await Assert.ThrowsAsync<AutomationException>(() => _auto.DuplicateAsync(new[] { Path_("proj") }, inside, Ct));
+            await Assert.ThrowsAsync<AutomationException>(() => _auto.MoveAsync(new[] { Path_("proj") }, inside, Ct));
+        }
+        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(_work, "proj", "backup")));
+        Assert.True(File.Exists(Path.Combine(_work, "proj", "a.txt")));
+    }
+
+    [Fact]
+    public async Task Duplicate_copies_a_folder_link_instead_of_walking_into_it()
+    {
+        Directory.CreateDirectory(Path.Combine(_work, "proj"));
+        FolderLink.Create(Path.Combine(_work, "proj", "loop"), Path.Combine(_work, "proj"));
+        await _auto.DuplicateAsync(new[] { Path_("proj") }, null, Ct);
+        Assert.NotNull(FolderLink.TargetOf(Path.Combine(_work, "proj copy", "loop")));
+    }
+
+    [Fact]
+    public async Task Open_refuses_a_missing_path_and_shows_a_file_in_its_folder()
+    {
+        await Assert.ThrowsAsync<FileNotFoundException>(() => _auto.OpenAsync(Path_("typo"), new OpenOptions(), Ct));
+        File.WriteAllText(Path.Combine(_work, "a.txt"), "1");
+        await _auto.OpenAsync(Path_("a.txt"), new OpenOptions(), Ct);
+        Assert.Equal(1, _surface.RevealItemCount);
+        Assert.Equal(new WindowRef(2), await _auto.OpenAsync(new VfsPath("file", _work), new OpenOptions(), Ct));
     }
 
     [Fact]

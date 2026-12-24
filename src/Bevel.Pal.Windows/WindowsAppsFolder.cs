@@ -40,6 +40,7 @@ internal static class WindowsAppsFolder
     // package's closest asset.
     private const int SiigbfBiggerSizeOk = 0x1;
     private const int SiigbfIconOnly = 0x4;
+    private const int SiigbfThumbnailOnly = 0x8;
 
     /// <summary>
     /// Every PACKAGED app visible in the Start menu, as <see cref="InstalledApp"/>s whose AppId is the
@@ -124,7 +125,15 @@ internal static class WindowsAppsFolder
     /// Decodes a packaged app's logo through the shell image factory. Returns false for any failure so
     /// the caller can fall back to <see cref="WindowsIconProvider"/>'s blank rather than drawing garbage.
     /// </summary>
-    internal static bool TryLoadIcon(string parsingName, int sizePx, out PalImage image)
+    internal static bool TryLoadIcon(string parsingName, int sizePx, out PalImage image) =>
+        TryLoadImage(parsingName, Math.Clamp(sizePx, 16, 256), SiigbfBiggerSizeOk | SiigbfIconOnly, out image);
+
+    /// <summary>A preview of what is in the file, fitted inside <paramref name="maxPx"/>. False when no
+    /// installed thumbnail handler can read it: the shell must not hand back an icon instead.</summary>
+    internal static bool TryLoadThumbnail(string path, int maxPx, out PalImage image) =>
+        TryLoadImage(path, Math.Clamp(maxPx, 16, 1024), SiigbfThumbnailOnly, out image);
+
+    private static bool TryLoadImage(string parsingName, int edge, int flags, out PalImage image)
     {
         image = default!;
         IShellItem? item = null;
@@ -136,11 +145,7 @@ internal static class WindowsAppsFolder
             if (item is not IShellItemImageFactory factory)
                 return false;
 
-            var edge = Math.Clamp(sizePx, 16, 256);
-            var hr = factory.GetImage(
-                new SIZE { cx = edge, cy = edge },
-                SiigbfBiggerSizeOk | SiigbfIconOnly,
-                out var hBitmap);
+            var hr = factory.GetImage(new SIZE { cx = edge, cy = edge }, flags, out var hBitmap);
             if (hr != 0 || hBitmap == IntPtr.Zero)
                 return false;
 

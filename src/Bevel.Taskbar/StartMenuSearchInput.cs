@@ -60,6 +60,7 @@ internal sealed class StartMenuSearchInput
     // bevel-vtc6 review: the current hits of EVERY section — Enter must not launch the top hit when the
     // focused row is a hit of ANY section (a focused TAB row, not just a Programs row).
     private readonly Dictionary<string, IReadOnlyList<SearchHit>> _sectionHits = new(StringComparer.Ordinal);
+    private SearchHit? _picked;   // the row the user moved to; null = the top match
     private RoutedEventArgs? _lastSearchEvent;
     // bevel-vtc6: the Tabs section's inputs, handed over like the host's other delegates — distinct
     // bundle ids of the running apps, the one TabPrefetch warm delegate, and the provider itself.
@@ -91,7 +92,7 @@ internal sealed class StartMenuSearchInput
         _tabProvider = tabProvider;
         QueryChanged += ApplySearch;
         Cleared += ClearSearch;
-        EnterPressed += source => TryLaunchTopMatch(source);
+        EnterPressed += TryLaunchSelected;
         // bevel-vzku: edits made INSIDE the field (once it holds focus) are the query too.
         body.ClassicStrip.QueryEdited += OnFieldEdited;
         body.LunaStrip.QueryEdited += OnFieldEdited;
@@ -123,7 +124,7 @@ internal sealed class StartMenuSearchInput
     /// <summary>Raised when Escape drops the query (the menu itself stays open).</summary>
     public event Action? Cleared;
 
-    /// <summary>Raised on Enter/Return while a search is running; the return value says whether the top
+    /// <summary>Raised on Enter/Return while a search is running; the return value says whether a
     /// match was launched, so the caller can mark the key event handled.</summary>
     public event Func<object?, bool>? EnterPressed;
 
@@ -188,8 +189,12 @@ internal sealed class StartMenuSearchInput
             case Key.Enter or Key.Return when _filter.IsActive:
                 if (EnterPressed?.Invoke(e.Source) == true) e.Handled = true;
                 break;
+            case Key.Up or Key.Down when _filter.IsActive && e.Source is not Button:   // a focused button keeps its own arrows
+                MoveSelection(e.Key == Key.Down ? 1 : -1);
+                e.Handled = true;
+                break;
             default:
-                break;   // arrows / Home / End / mnemonics stay with the menu's own navigation
+                break;   // everything else stays with the field and the menu's own navigation
         }
     }
 
@@ -208,7 +213,8 @@ internal sealed class StartMenuSearchInput
         {
             foreach (var p in _searchSession.Providers)
                 view.RegisterProvider(p);
-            view.HitActivated += hit => { _ = hit.ActivateAsync(); _close(); };
+            view.HitActivated += Launch;
+            view.HitPointed += hit => { _picked = hit; ShowSelection(); };
         }
     }
 
@@ -235,31 +241,39 @@ internal sealed class StartMenuSearchInput
         return true;
     }
 
-    /// <summary>
-    /// Enter's rule while a search is running: launch the top match — UNLESS the keystroke came from a row
-    /// that is itself one of the matches, i.e. the user arrowed focus onto it, in which case that row's own
-    /// activation is the right thing and the search stays out of the way. The focused row is checked
-    /// against EVERY section's hits (programs, windows and tabs — a focused TAB row must not launch the TopHit
-    /// either), not just the Programs section.
-    ///
-    /// Exposed on the host because it is the only honestly testable form of the rule: headless Avalonia
-    /// never realizes a submenu's containers, so no test can produce a focused cascade row to raise the
-    /// key from.
-    /// </summary>
-    public bool EnterShouldLaunchTopMatch(object? keySource)
+    /// <summary>What Enter launches, and the row drawn as selected: the row the user moved to while it is
+    /// still listed, else the top match.</summary>
+    public SearchHit? SelectedHit =>
+        _picked is { } hit && _sectionHits.Values.Any(hits => hits.Contains(hit)) ? hit : _searchSession?.TopHit;
+
+    /// <summary>Focus stays in the field, so that typing goes on; only the selection moves.</summary>
+    private void MoveSelection(int by)
     {
-        if (_searchSession?.TopHit is null) return false;
-        return keySource is not Control c
-            || c.DataContext is not SearchHit focused
-            || !_sectionHits.Values.Any(hits => hits.Contains(focused));
+        var rows = _body.ClassicResults.Hits;   // both views hold the same rows
+        if (rows.Count == 0) return;
+        int at = SelectedHit is { } hit ? rows.IndexOf(hit) : -1;
+        _picked = rows[Math.Clamp(at + by, 0, rows.Count - 1)];
+        ShowSelection();
     }
 
-    private bool TryLaunchTopMatch(object? source)
+    private void ShowSelection()
     {
-        if (!EnterShouldLaunchTopMatch(source) || _searchSession?.TopHit is not { } top) return false;
-        _ = top.ActivateAsync();
-        _close();
+        _body.ClassicResults.Select(SelectedHit);
+        _body.LunaResults.Select(SelectedHit);
+    }
+
+    /// <summary>Enter on a focused button (All Programs, a place, Turn Off) presses that button.</summary>
+    private bool TryLaunchSelected(object? source)
+    {
+        if (source is Button || SelectedHit is not { } hit) return false;
+        Launch(hit);
         return true;
+    }
+
+    private void Launch(SearchHit hit)
+    {
+        _ = hit.ActivateAsync();
+        _close();
     }
 
     /// <summary>
@@ -270,7 +284,9 @@ internal sealed class StartMenuSearchInput
     private void ApplySearch()
     {
         if (!_filter.IsActive) { ClearSearch(); return; }
+        _picked = null;
         _searchSession?.SetQuery(_filter.Query);
+        ShowSelection();
 
         var luna = _body.LunaLayout.IsVisible;
         // bevel-vzku: the first letter is about to hide the column that holds keyboard focus (the first menu
@@ -299,12 +315,13 @@ internal sealed class StartMenuSearchInput
             foreach (var h in hits)
                 if (h.Tag is ProgramItemViewModel p) _searchResults.Add(p);
         }
+        ShowSelection();
         UpdateSearchStrip();
     }
 
     private void UpdateSearchStrip()
     {
-        var n = _sectionHits.Values.Sum(section => section.Count);
+        var n = _sectionHits.Sum(s => _searchSession?.IsAnswered(s.Key) == true ? s.Value.Count : 0);
         var count = n switch { 0 => "no matches", 1 => "1 match", _ => $"{n} matches" };
         _body.ClassicStrip.Query = _filter.Query;
         _body.ClassicStrip.CountText = count;
@@ -321,6 +338,7 @@ internal sealed class StartMenuSearchInput
         // bevel-vzku: if the field held focus, it is about to be hidden — give focus back to the menu.
         var hadFocus = _body.ClassicStrip.IsKeyboardFocusWithin || _body.LunaStrip.IsKeyboardFocusWithin;
         _filter.Clear();
+        _picked = null;
         _searchSession?.Clear();
         _searchResults.Clear();
         _sectionHits.Clear();
