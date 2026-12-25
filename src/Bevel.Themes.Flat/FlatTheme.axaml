@@ -260,7 +260,7 @@
         <Setter Property="Width" Value="21"/><Setter Property="Height" Value="19"/><Setter Property="Padding" Value="0"/>
         <Setter Property="VerticalAlignment" Value="Center"/>
         <Setter Property="Background" Value="{DynamicResource Flat.Brush.CaptionButton}"/><Setter Property="BorderBrush" Value="{DynamicResource Flat.Brush.CaptionButtonBorder}"/>
-        <Setter Property="Template"><ControlTemplate TargetType="Button"><Border Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Content="{TemplateBinding Content}"/></Border></ControlTemplate></Setter>
+        <Setter Property="Template"><ControlTemplate TargetType="Button"><Border Name="Face" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"><ContentPresenter Name="PART_ContentPresenter" HorizontalAlignment="Center" VerticalAlignment="Center" Content="{TemplateBinding Content}"/></Border></ControlTemplate></Setter>
         <Style Selector="^:pointerover /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.CaptionButtonHover}"/></Style>
         <Style Selector="^:pressed /template/ Border#Face"><Setter Property="Background" Value="{DynamicResource Flat.Brush.CaptionButtonPressed}"/></Style>
         <Style Selector="^:disabled /template/ Border#Face"><Setter Property="Opacity" Value=".45"/></Style>
@@ -311,7 +311,7 @@
             <Border Name="Box" Width="14" Height="14" CornerRadius="0" VerticalAlignment="Center" Background="{DynamicResource Flat.Brush.Field}" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1">
               <Path Name="Check" Margin="3,3,2,2" Stroke="{DynamicResource Flat.Brush.Check}" StrokeThickness="2" StrokeLineCap="Round" StrokeJoin="Round" Data="M0,3 L2.5,5.5 L7,0" Opacity="0"/>
             </Border>
-            <ContentPresenter VerticalAlignment="Center" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
+            <ContentPresenter Name="PART_ContentPresenter" VerticalAlignment="Center" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
           </StackPanel>
         </ControlTemplate></Setter>
         <Style Selector="^:checked /template/ Path#Check"><Setter Property="Opacity" Value="1"/></Style>
@@ -324,7 +324,7 @@
         <Setter Property="Template"><ControlTemplate>
           <StackPanel Orientation="Horizontal" Spacing="7" Background="Transparent">
             <Grid Width="14" Height="14" VerticalAlignment="Center"><Ellipse Fill="{DynamicResource Flat.Brush.Field}" Stroke="{DynamicResource Bevel.Brush.Border}" StrokeThickness="1"/><Ellipse Name="Dot" Width="6" Height="6" Fill="{DynamicResource Flat.Brush.Check}" Opacity="0"/></Grid>
-            <ContentPresenter VerticalAlignment="Center" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
+            <ContentPresenter Name="PART_ContentPresenter" VerticalAlignment="Center" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True"/>
           </StackPanel>
         </ControlTemplate></Setter>
         <Style Selector="^:checked /template/ Ellipse#Dot"><Setter Property="Opacity" Value="1"/></Style>
@@ -378,7 +378,7 @@
       </ControlTheme>
       <ControlTheme x:Key="Bevel.Theme.TabItem" TargetType="TabItem">
         <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.WindowText}"/><Setter Property="Padding" Value="10,4"/><Setter Property="Margin" Value="0,2,1,0"/>
-        <Setter Property="Template"><ControlTemplate><Border Name="Tab" Background="#ECE9D8" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1,1,1,0" CornerRadius="0,0,0,0"><ContentPresenter Margin="{TemplateBinding Padding}" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center" RecognizesAccessKey="True"/></Border></ControlTemplate></Setter>
+        <Setter Property="Template"><ControlTemplate><Border Name="Tab" Background="#ECE9D8" BorderBrush="{DynamicResource Bevel.Brush.Border}" BorderThickness="1,1,1,0" CornerRadius="0,0,0,0"><ContentPresenter Name="PART_ContentPresenter" Margin="{TemplateBinding Padding}" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" TextElement.Foreground="{TemplateBinding Foreground}" VerticalAlignment="Center" RecognizesAccessKey="True"/></Border></ControlTemplate></Setter>
         <Style Selector="^:selected"><Setter Property="ZIndex" Value="1"/><Setter Property="Margin" Value="0,0,1,-1"/></Style>
         <Style Selector="^:selected /template/ Border#Tab"><Setter Property="Background" Value="#FFFFFF"/></Style>
         <Style Selector="^:disabled"><Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.GrayText}"/></Style>
