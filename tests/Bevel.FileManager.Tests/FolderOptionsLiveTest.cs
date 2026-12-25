@@ -25,7 +25,8 @@ public sealed class FolderOptionsLiveTest : IDisposable
         Directory.CreateDirectory(_dir);
         Directory.CreateDirectory(_cfg);
         File.WriteAllText(Path.Combine(_dir, "notes.txt"), "x");
-        File.WriteAllText(Path.Combine(_dir, ".secret"), "x");   // dotfile → hidden by convention
+        File.WriteAllText(Path.Combine(_dir, ".secret"), "x");   // hidden by its name, except on Windows
+        if (OperatingSystem.IsWindows()) File.SetAttributes(Path.Combine(_dir, ".secret"), FileAttributes.Hidden);
     }
 
     public void Dispose()
@@ -54,6 +55,13 @@ public sealed class FolderOptionsLiveTest : IDisposable
 
         var on = await Enumerate(includeHidden: true);
         Assert.Contains(".secret", on);
+    }
+
+    [Fact]
+    public async Task A_leading_dot_hides_a_file_only_outside_Windows()
+    {
+        File.WriteAllText(Path.Combine(_dir, ".gitignore"), "x");
+        Assert.Equal(OperatingSystem.IsWindows(), (await Enumerate(includeHidden: false)).Contains(".gitignore"));
     }
 
     // ── End-to-end: the window applies the settings live via ApplyFolderOptions() ──────

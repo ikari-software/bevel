@@ -10,7 +10,15 @@ namespace Bevel.App;
 /// </summary>
 internal static class RestartDiag
 {
-    internal static readonly string LogPath = Path.Combine(Path.GetTempPath(), "bevel-restart.log");
+    internal static readonly string LogPath = TraceFile("bevel-restart.log");
+
+    private static string TraceFile(string name)
+    {
+        var dir = Bevel.Core.Diagnostics.CrashLog.TraceDir;
+        try { Directory.CreateDirectory(dir); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* then nothing is logged */ }
+        return Path.Combine(dir, name);
+    }
 
     public static void Log(string message)
     {
@@ -25,5 +33,5 @@ internal static class RestartDiag
     /// <summary>Per-child stderr log for a supervised Filer (bevel-t48y): a dying peer's managed stack
     /// exists ONLY in its stderr, so each filer's stderr is pumped here instead of vanishing with the
     /// process (<c>bevel-peer-process-crashes</c>; the pid-46808 crash was caught only by luck).</summary>
-    public static string FilerLogPath(int pid) => Path.Combine(Path.GetTempPath(), $"bevel-filer-{pid}.log");
+    public static string FilerLogPath(int pid) => TraceFile($"bevel-filer-{pid}.log");
 }

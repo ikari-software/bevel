@@ -24,7 +24,7 @@
         <!-- Namespace zone panel -->
         <cc:StatusBarItem cc:StatusBar.Size="2*">
             <TextBlock x:Name="NamespaceZoneText"
-                       Text="file"
+                       Text=""
                        VerticalAlignment="Center"
                        Margin="2,0" />
         </cc:StatusBarItem>

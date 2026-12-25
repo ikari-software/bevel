@@ -24,6 +24,10 @@ internal class AutoAttachTitleBar : TemplatedControl
 
         _captionButtons = e.NameScope.Get<CaptionButtons>("PART_CaptionButtons");
 
+        // Bevel: on Linux the window is dragged by pointer events (LinuxWindowFrame), so something must receive them.
+        if (OperatingSystem.IsLinux() && e.NameScope.Find<Control>("PART_GradientBar") is { } bar)
+            bar.IsHitTestVisible = true;
+
         if (VisualRoot is Window window)
         {
             _captionButtons?.Attach(window);

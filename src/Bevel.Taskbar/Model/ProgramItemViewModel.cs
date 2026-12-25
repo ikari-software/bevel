@@ -24,6 +24,7 @@ public sealed class ProgramItemViewModel : ObservableObject
 
     public ProgramItemViewModel(InstalledApp app, IAppEnvironment? appEnv, IconLoader icons)
     {
+        App = app;
         DisplayName = app.DisplayName;
         SubLabel = app.Subtitle;
         _appId = app.AppId;
@@ -37,6 +38,8 @@ public sealed class ProgramItemViewModel : ObservableObject
     /// <summary>Stable identity for reconciliation — the app's bundle id (e.g. com.apple.Safari),
     /// which survives a rename or a moved bundle, unlike <see cref="DisplayName"/> or the icon path.</summary>
     public string AppId => _appId;
+    /// <summary>The entry this item was built from, so a changed one can be told apart.</summary>
+    internal InstalledApp App { get; }
     internal string? WindowAppId { get; }
     private string? _catalogKey;
     internal string CatalogKey => _catalogKey ??= Bevel.Core.TaskbarLaunchKeys.Catalog(AppId);

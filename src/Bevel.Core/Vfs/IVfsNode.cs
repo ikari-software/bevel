@@ -12,6 +12,8 @@ public interface IVfsNode
     long? Size { get; }
     DateTimeOffset? Modified { get; }
     string TypeDescription { get; }
+    /// <summary>A folder that the user sees as one thing to open, such as a macOS app.</summary>
+    bool IsPackage => false;
     IconKey IconKey { get; }
     VfsCapabilities Caps { get; }
 

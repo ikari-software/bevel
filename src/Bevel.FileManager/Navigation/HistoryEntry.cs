@@ -9,14 +9,13 @@ namespace Bevel.FileManager.Navigation;
 /// </summary>
 public sealed record HistoryEntry(int Index, VfsPath Path, string Label)
 {
-    /// <summary>
-    /// Builds a display label for <paramref name="path"/>, mirroring the convention already used
-    /// for the info-pane title (see FileManagerWindow.UpdateInfoPane): "My Computer" for the
-    /// computer-scheme root, the scheme name (uppercased) for other scheme roots, and the leaf
-    /// file name otherwise.
-    /// </summary>
-    public static string LabelFor(VfsPath path)
-        => path.Scheme == "computer" ? "My Computer"
-            : path.IsRoot ? path.Scheme.ToUpperInvariant()
-            : path.FileName;
+    /// <summary>The short name of <paramref name="path"/>: what the user calls a top-level place, else the folder name.</summary>
+    public static string LabelFor(VfsPath path) => !path.IsRoot ? path.FileName : path.Scheme switch
+    {
+        "computer" => "My Computer",
+        "trash" => TrashProvider.DisplayName,
+        "net" => "Network",
+        "file" => "/",
+        _ => path.Scheme,
+    };
 }

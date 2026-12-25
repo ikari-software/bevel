@@ -4,6 +4,8 @@ using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
+using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -130,10 +132,44 @@ public class RenderOnboardingTest
 
             var outPath = Environment.GetEnvironmentVariable("BEVEL_ONB_APPEARANCE_OUT")
                           ?? Path.Combine(Path.GetTempPath(), "bevel-onboarding-appearance.png");
-            // scale: 1 — see SiteShot.Save. This dialog's TabControl content forces an intermediate
-            // composition layer, which Avalonia mis-scales above 1x (chrome at 1x, content magnified and
-            // clipped). Tracked separately; the shot stays honest rather than broken.
-            Bevel.TestSupport.SiteShot.Save(win, outPath, scale: 1);
+            Bevel.TestSupport.SiteShot.Save(win, outPath);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { /* best-effort cleanup */ } }
+    }
+
+    /// <summary>The tabs whose content depends on the platform, as Windows and macOS report themselves.</summary>
+    [AvaloniaTheory]
+    [InlineData("windows", "General")]
+    [InlineData("windows", "Buttons")]
+    [InlineData("windows", "Behavior")]
+    [InlineData("macos", "General")]
+    [InlineData("macos", "Buttons")]
+    public void Render_platform_tabs_to_png(string platform, string tab)
+    {
+        bool mac = platform == "macos";
+        var dir = Path.Combine(Path.GetTempPath(), "bevel-onb-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var mode = mac ? TrayCapability.Mirrored : TrayCapability.Authoritative;
+            var pal = new TestPlatform
+            {
+                Capabilities = new(true, mode, [], SupportsWorkspaceFilter: mac, SupportsAttention: true, SupportsAppPresence: mac)
+            };
+            var win = new OnboardingWindow(new SettingsService(dir),
+                new TestPermissionBroker(mac ? PermissionState.Granted : PermissionState.NotApplicable), null,
+                new Bevel.Pal.Fake.FakeDockController(pal.Capabilities), pal, pal) { Width = 470, Height = 1000 };
+            win.Show();
+            Settle.Until(() => win.PermissionsSection.IsVisible == mac, "permission rows");
+            var tabs = win.GetVisualDescendants().OfType<TabControl>().First();
+            tabs.SelectedItem = tabs.Items.OfType<TabItem>().Single(t => t.Header as string == tab);
+            Dispatcher.UIThread.RunJobs();
+            win.CaptureRenderedFrame();   // the first frame after a tab change can still show the old tab
+            Dispatcher.UIThread.RunJobs();
+            var frame = win.CaptureRenderedFrame();
+            Assert.NotNull(frame);
+            frame!.Save(Path.Combine(Environment.GetEnvironmentVariable("BEVEL_ONB_DIR") ?? Path.GetTempPath(),
+                $"bevel-onboarding-{platform}-{tab.ToLowerInvariant()}.png"));
+            win.Close();
         }
         finally { try { Directory.Delete(dir, true); } catch { /* best-effort cleanup */ } }
     }

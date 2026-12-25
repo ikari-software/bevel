@@ -11,7 +11,7 @@ public partial class TaskbarView
     private TaskbarFlyout? _activities;
     private Button? _activityButton;
 
-    partial void RegisterActivity(ComponentBarHost host)
+    partial void RegisterActivity(TaskbarLayoutHost host)
     {
         host.RegisterLocal(TaskbarComponentTypes.Activity, _ =>
         {

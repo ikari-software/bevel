@@ -141,6 +141,7 @@ public partial class TaskbarView
             EnterMenuScope();
             _keyboardActive = true;
         }
+        _lostFocus = false;
         _startMenu?.Close();
         var zones = KeyboardZones();
         if (zones.Count == 0) { EndKeyboard(); return; }
@@ -156,6 +157,29 @@ public partial class TaskbarView
         if (_showNumbers) ShowNumbers(false);
         if (activating) _window?.CancelKeyFocusHandback();
         ExitMenuScope();
+    }
+
+    private bool _lostFocus;
+
+    private void WatchFocus(TaskbarWindow window)
+    {
+        window.Activated += (_, _) => _lostFocus = false;
+        window.Deactivated += (_, _) =>
+        {
+            _lostFocus = true;
+            QueueEndIfFocusLost();
+        };
+    }
+
+    /// <summary>Clicking another app ends keyboard mode. Posted, because one of the bar's own flyouts may
+    /// be what took the focus, and it gives the focus back when it closes.</summary>
+    private void QueueEndIfFocusLost()
+    {
+        if (!_keyboardActive || !_lostFocus) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_lostFocus && _menuScopeDepth <= 1) EndKeyboard(activating: true);
+        }, DispatcherPriority.Background);
     }
 
     // Only the explicit session owns traversal. Start search and nested flyouts retain their keys.
@@ -183,7 +207,7 @@ public partial class TaskbarView
         bool shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
         if (e.Key is >= Key.D0 and <= Key.D9)
             return ActivatePin(((int)e.Key - (int)Key.D0 + 9) % 10, e.KeyModifiers);
-        if (target is TaskButton && e.KeyModifiers == KeyModifiers.Control)
+        if (target is TaskButton && e.KeyModifiers == TaskbarShortcuts.Move.Keys)
         {
             if (e.Key is Key.Left or Key.Right && !_locked &&
                 _vm?.PinKeyForItem(target.DataContext) is { } key && _vm.IsAppPinned(key))

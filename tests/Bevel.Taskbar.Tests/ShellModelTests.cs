@@ -397,8 +397,11 @@ public sealed class ShellModelTests
             if (id != "ignored") Item(id).Update(Live(id) with { IsMinimized = true });
         };
         await model.Desktop.ToggleAsync();
-        Assert.Equal(["minimize:keep", "minimize:ignored", "minimize:manual", "minimize:reused"], manager.Actions);
+        // A full-screen window has a Space of its own on macOS. On Windows it covers this very desktop.
+        string[] full = OperatingSystem.IsWindows() ? ["minimize:full"] : [];
+        Assert.Equal(["minimize:keep", "minimize:ignored", "minimize:manual", "minimize:reused", .. full], manager.Actions);
         Assert.Equal("Restore windows", model.Desktop.Label);
+        if (OperatingSystem.IsWindows()) Item("full").Update(Live("full") with { Pid = 85 });   // closed since
         Item("manual").Update(Live("manual"));
         Item("manual").Update(Live("manual") with { IsMinimized = true });
         Item("reused").Update(Live("reused") with { IsMinimized = true, Pid = 85 });

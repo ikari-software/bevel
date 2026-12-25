@@ -8,9 +8,7 @@ namespace Bevel.Pal.MacOS;
 ///
 /// <para><b>Bundle requirement.</b> SMAppService only works from a properly signed
 /// <c>.app</c> bundle; when Bevel is run as a bare <c>dotnet Bevel.App.dll</c>,
-/// <c>registerAndReturnError:</c> fails and this reports <c>false</c> rather than
-/// throwing. The SettingsService flag is still the source of truth for the toggle;
-/// this just makes the OS actually honour it once Bevel runs from its bundle.</para>
+/// <c>registerAndReturnError:</c> fails and this reports that rather than throwing.</para>
 /// </summary>
 internal static class LoginItemRegistrar
 {
@@ -47,19 +45,29 @@ internal static class LoginItemRegistrar
 
     /// <summary>
     /// Registers (enabled) or unregisters (disabled) Bevel's main app as a login item.
-    /// Returns true on success; false if ServiceManagement is unavailable or the call failed
-    /// (e.g. not running from a signed bundle).
+    /// Returns null on success, else what to tell the user.
     /// </summary>
-    public static bool SetEnabled(bool enabled)
+    public static string? SetEnabled(bool enabled)
     {
         var service = MainAppService();
         if (service == IntPtr.Zero)
-            return false;
+            return Problem(enabled, StatusNotFound);
 
         var sel = AppKitInterop.Sel(enabled ? "registerAndReturnError:" : "unregisterAndReturnError:");
-        // Pass NULL for the NSError** out-param — we surface success/failure via the BOOL only.
-        return AppKitInterop.SendBool_IntPtr(service, sel, IntPtr.Zero);
+        // The status afterwards says more than the result: it also tells "waits for approval" from "refused".
+        AppKitInterop.SendBool_IntPtr(service, sel, IntPtr.Zero);
+        return Problem(enabled, AppKitInterop.SendNInt(service, AppKitInterop.Sel("status")));
     }
+
+    internal static string? Problem(bool enabled, nint status) => (enabled, status) switch
+    {
+        (true, StatusEnabled) => null,
+        (true, StatusRequiresApproval) =>
+            "macOS needs your approval first. Open System Settings > General > Login Items and turn on Bevel.",
+        (true, _) => "macOS did not accept Bevel as a login item. This works only for a signed copy of Bevel.app.",
+        (false, StatusEnabled) => "macOS did not remove Bevel from the login items. Remove it in System Settings > General > Login Items.",
+        _ => null,
+    };
 
     /// <summary>
     /// True when the OS currently has Bevel registered as an enabled login item.

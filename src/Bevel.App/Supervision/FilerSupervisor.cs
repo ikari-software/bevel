@@ -6,7 +6,8 @@ namespace Bevel.App.Supervision;
 /// restart at last-open-path, never with window state). Immutable per logical instance. A PARKED
 /// spawn (<see cref="Park"/>) carries no path: the window is built hidden at Home and is told its
 /// path only by the <c>Show</c> handoff.</summary>
-internal sealed record FilerSpawnRequest(string? OpenPath, bool Search, string? SelectPath, bool Park = false);
+internal sealed record FilerSpawnRequest(string? OpenPath, bool Search, string? SelectPath, bool Park = false,
+    Bevel.Interop.ViewMode? View = null);
 
 /// <summary>
 /// One supervised Filer process. The supervisor's test seam (the <c>IRoleProcess</c> analogue):
@@ -126,10 +127,10 @@ internal sealed class FilerSupervisor : IAsyncDisposable
     /// false on launch failure (logged) so the caller's fallback — the taskbar's in-process
     /// spawner — still gets the user a window. Never throws to the control-server handler.</summary>
     public async Task<bool> OpenAsync(string openPath, bool search = false, string? selectPath = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default, Bevel.Interop.ViewMode? view = null)
     {
         if (_stopped) return false;
-        var request = new FilerSpawnRequest(openPath, search, selectPath);
+        var request = new FilerSpawnRequest(openPath, search, selectPath, View: view);
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         Instance? claimed = null;
         try
@@ -138,7 +139,8 @@ internal sealed class FilerSupervisor : IAsyncDisposable
             // its request flips to the open request — BEFORE the Show dial leaves the gate, so a second
             // rapid open can never claim (or double-show) the same instance. If the dial then fails,
             // the claim is reverted below and the park stays parked; the open falls back to a cold spawn.
-            claimed = FindParkedLocked();
+            // A parked window cannot be told a view, so that rare request (bevelctl) starts its own Filer.
+            claimed = view is null ? FindParkedLocked() : null;
             if (claimed is not null)
             {
                 claimed.Request = request; // last-open-path tracking: the claim IS the open
@@ -395,6 +397,7 @@ internal sealed class FilerSupervisor : IAsyncDisposable
             extra = new List<string> { "--open-path=" + request.OpenPath };
             if (request.Search) extra.Add("--search");
             if (!string.IsNullOrEmpty(request.SelectPath)) extra.Add("--select=" + request.SelectPath);
+            if (request.View is { } view) extra.Add("--view=" + view);
         }
         var startInfo = Program.CreateRoleStartInfo(ShellRole.Filer, _launcherArgs, _childEnv, extra);
         return new FilerProcess(startInfo);

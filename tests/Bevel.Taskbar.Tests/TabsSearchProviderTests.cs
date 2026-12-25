@@ -543,13 +543,11 @@ public sealed class TabsSearchProviderTests
         }
     }
 
-    /// <summary>bevel-vtc6 review (wrong-row Enter): Enter must NOT launch the TopHit when the keystroke
-    /// comes from a focused row of ANY section — a focused TAB row is a hit too, not just a Programs row.
-    /// (Rows carry their SearchHit as DataContext.)</summary>
+    /// <summary>Arrow keys reach the rows of every section, not just Programs.</summary>
     [AvaloniaFact]
-    public async Task Enter_on_a_focused_tab_row_leaves_the_rows_own_activation_alone()
+    public async Task Down_moves_from_a_program_to_a_tab()
     {
-        var appEnv = new StubAppEnvironment(new InstalledApp("com.calc", "Calculator", null));
+        var appEnv = new StubAppEnvironment(new InstalledApp("com.docs", "Docs Viewer", null));
         var model = new ShellModel(null, appEnv, null, usage: TestUsage.Scratch());
         model.Start();
         model.StartProgramsAsync();
@@ -587,12 +585,9 @@ public sealed class TabsSearchProviderTests
                 "the tab hit to appear");
             var tabHit = results.Rows.OfType<SearchHit>().Single(h => h.Title == "Docs");
 
-            // The tab hit is the TopHit (no program matches "docs") — but a focused TAB row must still
-            // win over the top-match launch, exactly like a focused Programs row.
-            Assert.True(menu.EnterShouldLaunchTopMatch(root));   // menu at large: the top hit launches
-            Assert.False(menu.EnterShouldLaunchTopMatch(new MenuItem { DataContext = tabHit }));
-            // A row that is not a hit at all is no reason to skip the top hit.
-            Assert.True(menu.EnterShouldLaunchTopMatch(new MenuItem { Header = "Run…" }));
+            Assert.Equal("Docs Viewer", menu.SelectedHit!.Title);
+            root.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Down, Source = root });
+            Assert.Same(tabHit, menu.SelectedHit);
         }
         finally
         {

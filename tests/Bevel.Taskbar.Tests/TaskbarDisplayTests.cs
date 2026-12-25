@@ -450,7 +450,7 @@ public sealed class TaskbarDisplayTests
                 var other = new TaskbarViewModel(model, new StartMenuViewModel(model));
                 secondary = new TaskbarWindow(secondary: d) { Content = new TaskbarView { DataContext = other } };
                 return secondary;
-            });
+            }) { FullscreenHasOwnSpace = true };
             displays.Reconcile([Primary, Left], TaskbarDisplayMode.All);
             var peer = Assert.IsType<TaskbarWindow>(secondary);
             var full = Left.ToWindowSpace(Left.Bounds, OperatingSystem.IsWindows());
@@ -493,6 +493,23 @@ public sealed class TaskbarDisplayTests
         }
     }
 
+    /// <summary>On Windows a fullscreen window shares the desktop, so one that lies behind the window
+    /// in use must not keep the bar away.</summary>
+    [AvaloniaFact]
+    public void Without_its_own_space_a_fullscreen_window_needs_focus_like_a_borderless_one()
+    {
+        using var rig = new FullscreenRig(ownSpace: false);
+        var film = rig.Add("film", FullscreenRig.LeftScreen, focused: true, fullscreen: true);
+        var note = rig.Add("note", new PalRect(FullscreenRig.LeftScreen.X + 100, FullscreenRig.LeftScreen.Y + 100, 300, 200));
+        rig.Update();
+        Assert.False(rig.LeftBar.IsVisible);
+
+        rig.Focus(note);
+        Assert.True(rig.LeftBar.IsVisible);
+        rig.Focus(film);
+        Assert.False(rig.LeftBar.IsVisible);
+    }
+
     private sealed class StubConnection : IShellConnectionStatus
     {
         public bool IsConnected { get; private set; } = true;
@@ -519,7 +536,7 @@ public sealed class TaskbarDisplayTests
         public static PalRect LeftScreen => Left.ToWindowSpace(Left.Bounds, OperatingSystem.IsWindows());
         public static PalRect PrimaryScreen => Primary.ToWindowSpace(Primary.Bounds, OperatingSystem.IsWindows());
 
-        public FullscreenRig()
+        public FullscreenRig(bool ownSpace = true)
         {
             _settings = new SettingsService(_directory);
             _settings.Current.TaskbarHideForFullscreen = true;
@@ -529,7 +546,7 @@ public sealed class TaskbarDisplayTests
             _displays = new TaskbarDisplays(PrimaryBar, _settings, d => LeftBar = new TaskbarWindow(secondary: d)
             {
                 Content = new TaskbarView { DataContext = new TaskbarViewModel(Model, new StartMenuViewModel(Model)) }
-            }) { IsAppHidden = HiddenApps.Contains };
+            }) { IsAppHidden = HiddenApps.Contains, FullscreenHasOwnSpace = ownSpace };
             _displays.Reconcile([Primary, Left], TaskbarDisplayMode.All);
         }
 

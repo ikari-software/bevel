@@ -16,6 +16,17 @@ namespace Bevel.FileManager.FileOperations;
 /// <param name="MaxResults">Stop yielding once this many matches have been found (0 = unlimited).</param>
 public sealed record SearchQuery(VfsPath Root, string NameQuery, int MaxDepth = 6, int MaxResults = 500);
 
+/// <summary>What a search did not cover. Filled in while the search runs.</summary>
+public sealed class SearchLimits
+{
+    /// <summary>It stopped at the result limit.</summary>
+    public bool TooMany { get; set; }
+    /// <summary>There were folders below the depth limit.</summary>
+    public bool TooDeep { get; set; }
+    /// <summary>How many folders could not be listed.</summary>
+    public int Unreadable { get; set; }
+}
+
 /// <summary>
 /// Walks a VFS subtree looking for nodes whose display name contains a query string
 /// (case-insensitive). Depth- and result-capped so a search of a huge tree can't run away.
@@ -33,12 +44,13 @@ public sealed class SearchService
 
     /// <summary>Search <paramref name="root"/>'s subtree for nodes whose name contains <paramref name="nameQuery"/>.</summary>
     public IAsyncEnumerable<IVfsNode> SearchAsync(
-        VfsPath root, string nameQuery, int maxDepth = 6, int maxResults = 500, CancellationToken ct = default)
-        => SearchAsync(new SearchQuery(root, nameQuery, maxDepth, maxResults), ct);
+        VfsPath root, string nameQuery, int maxDepth = 6, int maxResults = 500,
+        SearchLimits? limits = null, CancellationToken ct = default)
+        => SearchAsync(new SearchQuery(root, nameQuery, maxDepth, maxResults), limits, ct);
 
     /// <summary>Search using a pre-built <see cref="SearchQuery"/>.</summary>
     public async IAsyncEnumerable<IVfsNode> SearchAsync(
-        SearchQuery query, [EnumeratorCancellation] CancellationToken ct = default)
+        SearchQuery query, SearchLimits? limits = null, [EnumeratorCancellation] CancellationToken ct = default)
     {
         var pattern = (query.NameQuery ?? string.Empty).Trim();
         if (pattern.Length == 0)
@@ -73,13 +85,19 @@ public sealed class SearchService
                 catch
                 {
                     // Inaccessible / unsupported / raced-away folder — skip it, keep searching.
+                    if (limits is not null) limits.Unreadable++;
                     continue;
                 }
 
                 foreach (var node in children)
                 {
-                    if (node.Kind == VfsNodeKind.Folder && depth < query.MaxDepth)
-                        nextLevel.Add(node.Path);
+                    if (node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume)
+                    {
+                        // A drive in My Computer is listed through the folder it stands for.
+                        if (depth < query.MaxDepth)
+                            nextLevel.Add(_vfsRoot.GetProvider(node.Path).ResolveNavigationTarget(node.Path) ?? node.Path);
+                        else if (limits is not null) limits.TooDeep = true;
+                    }
 
                     if (!NameMatches(node.DisplayName, pattern))
                         continue;
@@ -88,7 +106,10 @@ public sealed class SearchService
                     yield return node;
 
                     if (found >= maxResults)
+                    {
+                        if (limits is not null) limits.TooMany = true;
                         yield break;
+                    }
                 }
             }
 

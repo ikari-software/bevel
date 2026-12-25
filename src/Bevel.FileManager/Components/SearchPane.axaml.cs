@@ -44,13 +44,20 @@ public partial class SearchPane : UserControl
     /// <summary>Show a plain status message (e.g. "Searching…", or an error).</summary>
     public void SetStatus(string text) => StatusText.Text = text;
 
-    /// <summary>Show a friendly "N result(s) found" summary once a search completes.</summary>
-    public void SetResultCount(int count) => StatusText.Text = count switch
+    /// <summary>Show how many results a finished search has, and what it left out.</summary>
+    public void SetResultCount(int count, FileOperations.SearchLimits? limits = null)
     {
-        0 => "No results found.",
-        1 => "1 result found.",
-        _ => $"{count} results found.",
-    };
+        var text = count switch
+        {
+            0 => "No results found.",
+            1 => "1 result found.",
+            _ => $"{count} results found.",
+        };
+        if (limits is { TooMany: true }) text = $"Showing the first {count} results. Use a longer name to narrow the search.";
+        if (limits is { TooDeep: true }) text += " Folders many levels down were not searched.";
+        if (limits is { Unreadable: > 0 }) text += " Some folders could not be read.";
+        StatusText.Text = text;
+    }
 
     /// <summary>Clear the query and status — useful when the pane is hidden/reopened.</summary>
     public void Reset()

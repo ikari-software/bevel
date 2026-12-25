@@ -7,6 +7,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -24,13 +25,14 @@ public partial class TaskbarView : UserControl
     private Func<Bevel.Pal.Abstractions.LogoutKind, Task>? _session;   // bevel-4vce
     private Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;  // bevel-ij3n
     private Action? _applyUpdate;   // bevel-ym0: apply the pending package + restart
+    private Func<bool>? _updateNeedsAdministrator;
     private DispatcherTimer? _updateBadgeTimer;
     /// Targeted repair for a lost core link: respawn only the shell-core process (the launcher owns it).
     /// Null when unsupervised — the repair menu then offers only the whole-shell restart.
     private Action? _restartCore;
     private Action? _openSettings;
     private Action<Bevel.Core.Vfs.VfsPath>? _openFolder;
-    /// <summary>bevel-4nct: "Show in Finder" on a task-button menu — reveals the owning app's bundle
+    /// <summary>bevel-4nct: "Show in Filer" on a task-button menu — reveals the owning app's bundle
     /// path in a Filer window (parent open, the app selected). Wired like openFolder.</summary>
     private Action<string>? _revealInFiler;
     private Action? _openSearch;
@@ -77,10 +79,14 @@ public partial class TaskbarView : UserControl
     /// never repaints, so the list must exist before TryShow; a slow/missing helper must not stall
     /// the menu — no submenu beats a stalled one.</summary>
     private static readonly TimeSpan SpaceListBudget = TimeSpan.FromMilliseconds(1500);
-    private string[]? _appliedStacks;   // last TaskbarStacks pushed through ApplyLiveSettings (bevel-2ip7 diff guard)
     /// <summary>Composes the toolbar and notification regions from <see cref="BevelSettings.TaskbarComponents"/> (bevel-aqr7
     /// Task 14). Null until <see cref="InitComponentRegion"/> runs from <see cref="OnLoaded"/>.</summary>
+    private IAppEnvironment? _appEnv;
+    private IIconProvider? _iconProvider;
+    private IThumbnailProvider? _thumbnailProvider;
     private ComponentBarHost? _componentHost;
+    private TaskbarLayoutHost? _layoutHost;
+    internal TaskbarLayoutHost? LayoutHost => _layoutHost;
     /// <summary>Last applied settings snapshot (bevel-5dn). Used to diff-guarded re-apply only changed sections.</summary>
     private BevelSettings? _applied;
     /// <summary>
@@ -137,10 +143,34 @@ public partial class TaskbarView : UserControl
     // open. A depth counter lets nested/overlapping menus (Start menu + a task menu) coexist without one
     // closing dropping key focus the other still needs. Flyouts are wired once each (deduped).
     private int _menuScopeDepth;
+    /// <summary>
+    /// Flyouts already wired into the menu scope, so each is subscribed exactly once.
+    ///
+    /// <para>WEAK keys (Task 7 fix round 1; justification corrected in fix round 2). This used to be
+    /// a strongly-referencing <see cref="HashSet{T}"/>, which was harmless while every entry was one
+    /// of the handful of flyouts built with the view and living as long as it. Component slots
+    /// changed that: <see cref="ScopeComponentFlyouts"/> runs on every apply, and every apply
+    /// REPLACES each slot's controls, so a settings change or a live component-list edit retires the
+    /// flyout the old slot owned.</para>
+    ///
+    /// <para>The direction of the reference is the whole point, and the first version of this comment
+    /// had it backwards. The <c>Opened</c>/<c>Closed</c> handlers live ON the flyout and capture
+    /// <c>this</c>, so they keep the VIEW alive from the flyout — never the flyout alive from the
+    /// view. Once a retired slot is dropped, therefore, NOTHING pins its flyout except this table,
+    /// which made the strong set the sole leak: it accumulated one dead flyout, and the control tree
+    /// each anchors, per apply for the life of the bar. Weak keys remove that last reference while
+    /// still answering "have I wired this one?" for the live ones. (The value is a shared static
+    /// sentinel for the same reason — a value that referenced its own key would resurrect it.)</para>
+    /// </summary>
+    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<
+        Avalonia.Controls.Primitives.FlyoutBase, object> _scopedFlyouts = new();
+    /// <summary>The value for every <see cref="_scopedFlyouts"/> entry — the table is a set, and
+    /// only its keys carry meaning.</summary>
+    private static readonly object Sentinel = new();
     // bevel-psro: type-ahead on the task-button strip (menu-scoped key focus only).
     private readonly Stopwatch _stripTypeClock = Stopwatch.StartNew();
     private Bevel.Core.Input.TypeToFind _stripTypeToFind = null!;
-    private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Avalonia.Controls.Primitives.FlyoutBase, object> _scopedFlyouts = new();
+    private WindowsStartKeys? _startKeys;
     private IntPtr _startHotkeyMonitor;   // native global Ctrl+Esc / Option+Esc monitor token (macOS)
 
     public TaskbarView()
@@ -152,6 +182,8 @@ public partial class TaskbarView : UserControl
         PreviewFrame.PointerEntered += OnPreviewPointerEntered;  // bevel-14yw: keep open over preview
         PreviewFrame.PointerExited += OnPreviewPointerExited;
         ApplyTaskIconMetric();   // seed the glyph token from the tier App already Configure()d
+        MenuTaskManager.IsVisible = SystemOpen.For(SystemOpen.Place.TaskManager) is not null;
+        StartButton.PropertyChanged += (_, e) => { if (e.Property == FontSizeProperty) SizeStartLabel(); };
     }
 
     /// <summary>
@@ -184,6 +216,20 @@ public partial class TaskbarView : UserControl
 
     /// <summary>Respawn just the shell core — the targeted fix, and the one that repairs an unlinked
     /// core socket without disturbing open Filer windows.</summary>
+    /// <summary>Asks before an action that stops file operations which are still running. Tests replace it.</summary>
+    internal Func<string, string, Task<bool>> ConfirmStopping { get; set; } = (action, message) =>
+        new Bevel.UI.ConfirmDialog(action, message, action, destructive: true).ConfirmAsync(null);
+
+    /// <summary>Quitting, restarting and updating all close Filer, and with it any copy in progress.</summary>
+    internal Action? AfterCopying(string action, Action? run) => run is null ? null : async () =>
+    {
+        var running = _vm?.Model.Activity.Running.Length ?? 0;
+        if (running > 0 && !await ConfirmStopping(action,
+            (running == 1 ? "A file operation is still running." : $"{running} file operations are still running.") +
+            " If you go on now, some files may not be copied, moved or deleted.")) return;
+        run();
+    };
+
     private void OnRepairRestartCore(object? sender, RoutedEventArgs e) => _restartCore?.Invoke();
 
     /// <summary>Restart every shell process — the heavier fallback when a core respawn doesn't take.</summary>
@@ -197,6 +243,9 @@ public partial class TaskbarView : UserControl
     /// </summary>
     public void Initialize(
         Bevel.Core.BevelSettings settings,
+        IAppEnvironment? appEnv = null,
+        IIconProvider? iconProvider = null,
+        IThumbnailProvider? thumbnailProvider = null,
         Action? quit = null,
         Action? restart = null,
         Action? restartCore = null,
@@ -213,15 +262,20 @@ public partial class TaskbarView : UserControl
         // bevel-ij3n: pull the core's update-availability answer for the Start-menu badge/relabel.
         Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
         // bevel-ym0: apply the pending package and restart the shell.
-        Action? applyUpdate = null)
+        Action? applyUpdate = null,
+        Func<bool>? updateNeedsAdministrator = null)
     {
+        _updateNeedsAdministrator = updateNeedsAdministrator;
         // Non-settings wiring (PAL services + the shell-command callbacks).
+        _appEnv = appEnv;
+        _iconProvider = iconProvider;
+        _thumbnailProvider = thumbnailProvider;
         _tabProvider = tabProvider;
-        _quit = quit;
-        _restart = restart;
+        _quit = AfterCopying("Quit Bevel", quit);
+        _restart = AfterCopying("Restart Bevel", restart);
         _session = session;
         _queryUpdate = queryUpdate;   // bevel-ij3n
-        _applyUpdate = applyUpdate;   // bevel-ym0
+        _applyUpdate = AfterCopying("Update Bevel", applyUpdate);   // bevel-ym0
         _restartCore = restartCore;
         // Only offer a repair that can actually run: an unsupervised taskbar has no launcher to ask.
         if (RepairRestartCoreItem is not null) RepairRestartCoreItem.IsEnabled = restartCore is not null;
@@ -318,7 +372,7 @@ public partial class TaskbarView : UserControl
         BroadcastSettings = null;
         _concealTimer.Stop();
         _startMenu?.Release();
-        _componentHost?.ApplyLocal([], IsVertical);
+        _layoutHost?.ApplyLocal([], IsVertical);
         _openTaskMenu?.Hide();
         _overview?.Hide();
         _quickSettings?.Hide();
@@ -401,7 +455,7 @@ public partial class TaskbarView : UserControl
     /// and ApplyLiveSettings, never pre-attach where resource lookup fails).</summary>
     private void ApplyAppearance(int fontSize, string bgColor, int opacity)
     {
-        FontSize = fontSize > 0 ? Math.Clamp(fontSize, 8, 32) : 11;
+        ApplyFontSize(fontSize > 0 ? Math.Clamp(fontSize, 8, 32) : ThemeFontSize);
 
         // Opacity is the ALPHA of the taskbar fill (RGBA/HSVA): scale the whole themed background LAYER's
         // alpha uniformly, so the theme's real fill — Luna's purple GRADIENT, Win2000's grey — is kept
@@ -420,22 +474,45 @@ public partial class TaskbarView : UserControl
                 new Avalonia.Markup.Xaml.MarkupExtensions.DynamicResourceExtension("Bevel.Brush.TaskbarBackground");
     }
 
+    private const int ThemeFontSize = 11;
+
+    private void ApplyFontSize(int size)
+    {
+        FontSize = size;
+        Resources["Bevel.Metric.TaskbarFontSize"] = (double)size;
+        Clock.SetFontSize(size);
+        SizeStartLabel();
+        int height = MinButtonHeightFor(size);
+        if (Metrics.Contributions.GetValueOrDefault("text") == height) return;
+        _initialMetrics.SetContribution("text", height);
+        _window?.ContributeHeight("text", height);
+        RefreshMetrics();
+    }
+
+    /// <summary>The button height larger text needs, or 0 when every button size already fits it.</summary>
+    internal static int MinButtonHeightFor(int fontSize) =>
+        fontSize <= ThemeFontSize ? 0 : 18 + (int)Math.Ceiling((fontSize - ThemeFontSize) * 1.4);
+
+    /// <summary>The Start caption grows with the bar's text but keeps the theme's own size as its base. A
+    /// theme that sets none inherits the bar's size already.</summary>
+    private void SizeStartLabel()
+    {
+        if (FontSize == ThemeFontSize || !StartButton.IsSet(FontSizeProperty)) StartLabelText.ClearValue(FontSizeProperty);
+        else StartLabelText.FontSize = StartButton.FontSize + FontSize - ThemeFontSize;
+    }
+
+    /// <summary>Everything that follows the button height, after it changed.</summary>
+    private void RefreshMetrics()
+    {
+        _vm?.Tray.SetGeometry(Metrics);
+        StartButton.MaxHeight = StartButtonMaxHeight();
+        ReapplyButtonHeights();
+        ApplyTaskIconMetric();
+    }
+
     /// <summary>The taskbar fill's alpha as a 0–1 opacity (bevel-cust.appearance). Pure + testable.
     /// The stored percentage is clamped to 20–100 so the bar never vanishes entirely.</summary>
     internal static double FillOpacity(int opacity) => Math.Clamp(opacity, 20, 100) / 100.0;
-
-    /// <summary>Pushes the configured stack folders into the view-model (bevel-2ip7). Diff-guarded so an
-    /// unrelated settings change never touches the strip; the view-model reconciles incrementally (keeps
-    /// survivors, disposes the removed). A no-op until <c>_vm</c> exists — <c>OnLoaded</c> calls it again
-    /// with the latest snapshot, so a change that landed before load is not lost.</summary>
-    private void ApplyStacks(Bevel.Core.BevelSettings s)
-    {
-        if (_vm is null) return;
-        var wanted = Bevel.Core.Components.TaskbarLayout.Folders(s);
-        if (_appliedStacks is not null && _appliedStacks.SequenceEqual(wanted)) return;
-        _appliedStacks = (string[])wanted.Clone();
-        _vm.Stacks.Reconcile(_appliedStacks);
-    }
 
     /// <summary>Pushes every live-applicable setting onto the running taskbar in one shot (clock, Start,
     /// grouping, label mode). Called by the Properties dialog's ApplyLive hook — same process, so the
@@ -541,14 +618,10 @@ public partial class TaskbarView : UserControl
         {
             _trayOverflowCap = s.TaskbarTrayOverflowCap;
             _trayIconSize = s.TaskbarTrayIconSize;
-            _vm?.Tray.Configure(s.TaskbarTrayOverflowCap, s.TaskbarTrayIconSize);
+            _vm?.Tray.Configure(IsVertical ? 1 : s.TaskbarTrayOverflowCap, s.TaskbarTrayIconSize);
             _vm?.Tray.SetConsolidated(s.TaskbarConsolidateMenuBar);   // Strategy C (bevel-7hf4): in-process apply path
         }
 
-        // Stacks (bevel-2ip7) - already has its own diff guard via _appliedStacks
-        ApplyStacks(s);
-
-        ApplyComponentRegion(s);
 
         // Lock/always-on-top/desktop button (bevel-5dn)
         _locked = s.TaskbarLocked;
@@ -583,11 +656,8 @@ public partial class TaskbarView : UserControl
             {
                 _buttonSize = s.TaskbarButtonSize;
                 _initialMetrics.SetContribution("tasks", BarGeometry.ButtonHeightFor(_buttonSize));
-                _window?.ConfigureButtons(_buttonSize);
-                _vm?.Tray.SetGeometry(Metrics);     // resize + re-anchor + refresh band; raises RowsChanged → ApplyRowLayout
-                StartButton.MaxHeight = StartButtonMaxHeight();
-                ReapplyButtonHeights();
-                ApplyTaskIconMetric();         // bigger/smaller glyphs follow the tier, live (bevel-c54t)
+                _window?.ConfigureButtons(_buttonSize);   // resize + re-anchor + refresh band; raises RowsChanged → ApplyRowLayout
+                RefreshMetrics();
             }
         }
         // Width fields or the row count (applied is non-null whenever widthFieldsChanged is false). Row
@@ -606,6 +676,9 @@ public partial class TaskbarView : UserControl
             applied.TaskbarReplaceExplorer != s.TaskbarReplaceExplorer ||
             s.TaskbarTrayOverflowCap != applied.TaskbarTrayOverflowCap || s.TaskbarTrayIconSize != applied.TaskbarTrayIconSize)
             ApplyPlacement(s);
+        // LAST: a component's glyph size and popup side are read when the region is applied, so the
+        // button tier and the edge above have to be settled first or they lag one change behind.
+        ApplyComponentRegion(s);
         _applied = s.Clone();
     }
 
@@ -671,37 +744,24 @@ public partial class TaskbarView : UserControl
         }
     }
 
-    /// <summary>Taskbar right-click → Task Manager: opens macOS Activity Monitor (bevel-cust.ctxmenu).</summary>
-    private void OnTaskManagerClick(object? sender, RoutedEventArgs e)
+    /// <summary>Taskbar right-click → Task Manager (Activity Monitor on macOS, bevel-cust.ctxmenu).</summary>
+    private async void OnTaskManagerClick(object? sender, RoutedEventArgs e)
     {
-        if (OperatingSystem.IsMacOS())
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "open",
-                Arguments = "-a \"Activity Monitor\"",
-                UseShellExecute = true,
-            });
+        if (SystemOpen.For(SystemOpen.Place.TaskManager) is not { } what) return;
+        _window?.CancelKeyFocusHandback();
+        if (await SystemOpen.StartAsync(what, "Task Manager") is { } problem) TaskbarLog.Info(problem);
     }
 
     private void OnLockTaskbarClick(object? sender, RoutedEventArgs e) => _toggleLock?.Invoke();
 
     private void OnPropertiesClick(object? sender, RoutedEventArgs e) => _openSettings?.Invoke();
 
-    // Stack-flyout cell gestures (click-to-open, keyboard activation, drag-out) moved to
-    // StackFlyoutView with the grid markup they belong to (bevel-9elh).
-
-    private void OnStackButtonClick(object? sender, RoutedEventArgs e)
-    {
-        if (sender is Control c && c.DataContext is StackViewModel stack)
-            stack.Refresh();
-        // Bind this stack's recent-contents flyout to the key-focus scope (idempotent), so its rows are
-        // keyboard-navigable while open (bevel-vk4n).
-        if (sender is Button b)
-        {
-            if (b.Flyout is Flyout flyout) flyout.Placement = PopupDirection;
-            WireFlyoutScope(b.Flyout);
-        }
-    }
+    // The stacks region has no click handler here any more (stacks-switchover Task 7). Tapping a
+    // stack is now a ComponentInput the bar forwards to StackComponent, which does its own "mark
+    // seen + refresh" — exactly what OnStackButtonClick used to do with StackViewModel.Refresh() —
+    // and the flyout's key-focus scoping moved to ScopeComponentFlyouts, which runs per apply
+    // instead of per click. Cell gestures already lived in StackFlyoutView (bevel-9elh); the
+    // component's own cells are painted pixels, so their gestures are positions it resolves itself.
 
     protected override void OnLoaded(RoutedEventArgs e)
     {
@@ -725,8 +785,8 @@ public partial class TaskbarView : UserControl
             _vm.PropertyChanged += OnBarStateChanged;
             _vm.Model.Activity.Changed += OnActivity;
             OnActivity();
+            MenuQuick.Header = _vm.Tray.MirrorsIcons ? "_Quick settings and tray icons…" : "_Quick settings…";
         }
-        if (_initialSettings is not null) ApplyStacks(_initialSettings);   // a stacks change that beat OnLoaded (bevel-2ip7)
 
         // Apply the grouping mode before the first layout so Items is already in its final shape
         // (bevel-m2.10.3). Re-plans in place, so it's safe on a re-attach too.
@@ -743,9 +803,14 @@ public partial class TaskbarView : UserControl
         // Compose the toolbar and notification regions from the component list (bevel-aqr7 Task 14), now that _window —
         // and the real BarGeometry it owns — exists. Guarded like the Start menu just below: OnLoaded
         // re-runs on every re-attach, and the host must be built exactly once.
-        if (_componentHost is null)
-            InitComponentRegion(_initialSettings ?? new BevelSettings
-                { TaskbarStacks = _vm?.Stacks.Stacks.Select(item => item.FolderPath).ToArray() ?? [] });
+        if (_layoutHost is null)
+            InitComponentRegion(_initialSettings ?? new BevelSettings { TaskbarStacks = [] });
+
+        // Fix round 1, F2: re-arm the theme listener on EVERY OnLoaded (including a re-attach of an
+        // ALREADY-BUILT host), not just the first build above. AttachThemeListener is idempotent, so
+        // this is a no-op on the very first load (the host was just built with no listener yet) and
+        // the thing that actually restores the push after OnUnloaded's matching Detach below.
+        _componentHost?.AttachThemeListener();
 
         // Hand the Start menu the reconciled Programs projection (bevel-d2z) so its cascade binds
         // the off-thread collection instead of enumerating + rendering icons on the UI thread.
@@ -758,7 +823,8 @@ public partial class TaskbarView : UserControl
             tabProvider: _tabProvider,
             queryUpdate: _queryUpdate,
             applyUpdate: _applyUpdate,
-            updateBadgeChanged: ShowStartUpdateBadge);
+            updateBadgeChanged: ShowStartUpdateBadge,
+            updateNeedsAdministrator: _updateNeedsAdministrator);
         // The menu hosts its content in a Popup, which only opens once attached to a visual tree
         // (it needs a TopLevel). It contributes no layout size, so parenting it in the taskbar
         // grid is invisible but is what lets the Start menu appear on screen.
@@ -767,10 +833,13 @@ public partial class TaskbarView : UserControl
 
         StartUpdatePoll();
 
-        // A fullscreen hide can detach and reattach this view. The native monitor follows
+        // A fullscreen hide can detach and reattach this view. The global key hooks follow
         // attachment, while event handlers below are wired once for the view's lifetime.
+        // Only a real native window gets one, so headless tests register nothing process-wide.
         if (_startHotkeyMonitor == IntPtr.Zero && _window is { HasNativeWindow: true, IsSecondary: false })
             _startHotkeyMonitor = TaskbarNative.AddGlobalKeyDownMonitor(OnGlobalStartHotkey);
+        else if (_startKeys is null && _window is { HasWindowsHandle: true, IsSecondary: false } bar)
+            _startKeys = new WindowsStartKeys(() => bar.ReplacesExplorer, OnStartKey);
 
         // Subscribe exactly once. OnLoaded runs again on every re-attach to the visual tree; without
         // this guard a reparent would double-wire every handler (double tooltips, double reflows).
@@ -859,9 +928,33 @@ public partial class TaskbarView : UserControl
             if (Application.Current?.TryGetFeature(typeof(IActivatableLifetime)) is IActivatableLifetime life)
                 life.Deactivated += OnAppDeactivated;
 
+            if (_window is not null) WatchFocus(_window);
+
             // Drag-to-resize the bar in whole button-row steps (bevel-0ml).
             if (_window is not null)
                 _window.RowsChanged += _ => ApplyRowLayout();
+
+            // Stacks-switchover Task 4, fix round 1, item 1: the EXISTING signal — TaskbarWindow's
+            // own ScalingChanged, which already drives its work-area recompute (RecomputeWorkAreaBand,
+            // see TaskbarWindow.cs) and logging — now also reaches the component host, the same way a
+            // theme switch does. Not a second path: ApplyScale is the SAME method InitComponentRegion
+            // calls at first paint. Wired once here (inside the `_wired` guard), same as RowsChanged
+            // immediately above, since _window is stable for this view's life once set.
+            if (_window is not null)
+                _window.ScalingChanged += (_, _) => ApplyScale(_window!.RenderScaling);
+
+            // Fix round 1, F2: genuine end-of-life for the component host is the OWNING WINDOW'S
+            // Closed event, not this view's OnUnloaded — OnUnloaded fires on every re-attach too
+            // (see the comment on the Subscribe-exactly-once guard just above), so disposing there
+            // would tear down and reconnect every live component on a routine reparent. Closed is
+            // the real final hook: TaskbarWindow.OnClosed's own comment notes "a graceful shutdown
+            // closes the window first," and this view is not DI-registered as a singleton, so a
+            // fresh TaskbarView/TaskbarWindow pair is what the next launch gets anyway — there is no
+            // "reopen this same window" path to protect against. Wired once here (inside the
+            // `_wired` guard), same as RowsChanged just above, since _window is stable for this
+            // view's life once set.
+            if (_window is not null)
+                _window.Closed += (_, _) => DisposeComponentHostOnWindowClosed();
             ResizeGrip.PointerPressed += OnGripPressed;
             ResizeGrip.PointerMoved += OnGripMoved;
             ResizeGrip.PointerReleased += OnGripReleased;
@@ -908,7 +1001,7 @@ public partial class TaskbarView : UserControl
     {
         _vm?.Model.Activity.UpdateReady(version);
         StartUpdateBadge.IsVisible = version is not null;
-        UpdateTip.Set(StartButton, version, PopupDirection);
+        UpdateTip.Set(StartButton, version, PopupDirection, _updateNeedsAdministrator?.Invoke() == true);
     }
 
     internal void DismissForFullscreen()
@@ -940,6 +1033,8 @@ public partial class TaskbarView : UserControl
             TaskbarNative.RemoveMonitor(_startHotkeyMonitor);
             _startHotkeyMonitor = IntPtr.Zero;
         }
+        _startKeys?.Dispose();
+        _startKeys = null;
         _reduceMotionTimer?.Stop();   // bevel-qb19: no reduce-motion re-probe timer on a dead view
         _reduceMotionTimer = null;
         if (_updateBadgeTimer is not null)
@@ -955,7 +1050,39 @@ public partial class TaskbarView : UserControl
             _tabs?.Dispose();
             _tabs = null;
         }
+
+        // Fix round 1, F2: OnUnloaded is a DETACH hook, not end-of-life — it fires on every
+        // re-attach to the visual tree too (see the Subscribe-exactly-once comment in OnLoaded,
+        // which predates this task). Disposing the whole host (and its possibly IPC-backed
+        // channels) here would turn a routine reparent into a full teardown/reconnect of every live
+        // component. Only the cheap, symmetric half of the lifecycle belongs here: stop the STATIC
+        // Glyphs.ThemeCacheInvalidated push. The matching Attach happens in OnLoaded, every time.
+        // Full disposal is wired to the owning window's Closed event instead — see
+        // DisposeComponentHostOnWindowClosed and the `_wired` block in OnLoaded.
+        _componentHost?.DetachThemeListener();
+
         base.OnUnloaded(e);
+    }
+
+    /// <summary>
+    /// The component host's genuine end-of-life, wired to <see cref="TaskbarWindow.Closed"/> (see
+    /// the `_wired` block in <see cref="OnLoaded"/>) rather than to this view's <see
+    /// cref="OnUnloaded"/>, which is only a detach hook (fix round 1, F2). Nulls <see
+    /// cref="_componentHost"/> first so nothing can observe a disposed-but-still-referenced host;
+    /// fire-and-forget because this runs from an event handler that must not await, with faults
+    /// routed through <see cref="TaskbarLog.Swallowed"/> (a component misbehaving on teardown is its
+    /// own problem, not this view's — same reasoning as <c>ApplyCoreAsync</c>'s channel-teardown
+    /// loop).
+    /// </summary>
+    private void DisposeComponentHostOnWindowClosed()
+    {
+        var host = _componentHost;
+        _componentHost = null;
+        if (host is null) return;
+
+        _ = host.DisposeAsync().AsTask()
+            .ContinueWith(t => TaskbarLog.Swallowed("component bar host dispose", t.Exception!),
+                          TaskContinuationOptions.OnlyOnFaulted);
     }
 
     /// <summary>
@@ -1096,7 +1223,8 @@ public partial class TaskbarView : UserControl
         if (e.Key is not (Key.Enter or Key.Space)) return;
         if (sender is not Control c || c.DataContext is not TrayItemViewModel item || _vm is null) return;
         e.Handled = true;
-        await _vm.Tray.Forward(item.Id, TrayButton.Left, ToTrayModifiers(e.KeyModifiers));
+        try { await _vm.Tray.Forward(item.Id, TrayButton.Left, ToTrayModifiers(e.KeyModifiers)); }
+        catch (Exception ex) { TaskbarLog.Swallowed("Tray icon key", ex); }   // async void: an escape ends the taskbar
     }
 
     private static TrayModifiers ToTrayModifiers(KeyModifiers mods)
@@ -1174,6 +1302,7 @@ public partial class TaskbarView : UserControl
     private void OnPreviewPointerExited(object? sender, PointerEventArgs e)
     {
         _pointerOverPreview = false;
+        ArmConceal();
         ScheduleHideTooltip();       // leaving the preview (and not re-entering a button) hides it
     }
 
@@ -1251,6 +1380,7 @@ public partial class TaskbarView : UserControl
         if (TooltipPopup.IsOpen)
             TaskbarLog.Debug("TOOLTIP hide (open=true->false)");
         _hideTooltipTimer?.Stop();
+        if (_pointerOverPreview) ArmConceal();   // closed under the pointer, so no exit event will come
         _pointerOverPreview = false;
         _tooltipTimer?.Stop();
         _tooltipAnchor = null;
@@ -1287,6 +1417,7 @@ public partial class TaskbarView : UserControl
         HideTaskbarTooltip();
         _startMenu?.Close();
         _openTaskMenu?.Hide();   // the app-centric task-button menu (bevel-ww71) — same non-activating reason
+        EndKeyboard(activating: true);
     }
 
     /// <summary>Start button height cap, in button rows (user: "cap start at 2x-3x row height").</summary>
@@ -1374,7 +1505,7 @@ public partial class TaskbarView : UserControl
                     onActivateForeign: () => _window?.CancelKeyFocusHandback(),
                     onActivationFailed: () => _tabs?.Invalidate(TabBundleIdOf(dc)),
                     appActions: bundleId => AppActionsFor(bundleId, _vm?.PinKeyForItem(dc)),
-                    onShowInFinder: _revealInFiler,
+                    onShowInFiler: _revealInFiler,
                     // bevel-be86: Pin/Unpin, keyed on the bundle id; the toggle persists through the
                     // settings store (TaskbarViewModel.TogglePinAsync) and the strip re-projects on change.
                     // Fire-and-forget is wrapped so a settings failure can't surface as an unobserved
@@ -1601,7 +1732,7 @@ public partial class TaskbarView : UserControl
             $"expectedH={Metrics.HeightForRows(rows)} screen={screen?.Bounds} workArea={screen?.Work} " +
             $"band={_window?.GetWorkAreaBand()}");
         _vm?.Tray.SetRows(IsVertical ? 1 : rows);   // tray visible cap is PER ROW, and it lays out that many rows (bevel-m3)
-        Clock.SetRows(rows);       // date drops under the time on a multi-row bar
+        Clock.SetRows(IsVertical ? Math.Max(2, rows) : rows);   // date drops under the time on a multi-row or side bar
         LayoutButtons();
     }
 
@@ -1887,6 +2018,7 @@ public partial class TaskbarView : UserControl
     {
         if (_menuScopeDepth > 0 && --_menuScopeDepth == 0)
             _window?.SetKeyFocusAllowed(false);
+        QueueEndIfFocusLost();
         ArmConceal();
     }
 
@@ -1910,7 +2042,11 @@ public partial class TaskbarView : UserControl
     /// popover drives the become-key flip just like the Start menu does.</summary>
     private void WireFlyoutScope(Avalonia.Controls.Primitives.FlyoutBase? flyout)
     {
-        if (flyout is null || !_scopedFlyouts.TryAdd(flyout, this)) return;
+        if (flyout is null) return;
+        // TryAdd is the dedupe: false means this flyout is already wired. The handlers below keep
+        // the flyout alive through their closures either way, so the weak key buys nothing until
+        // the flyout itself is dropped — which is exactly the case that used to leak.
+        if (!_scopedFlyouts.TryAdd(flyout, Sentinel)) return;
         flyout.Opened += (_, _) => EnterMenuScope();
         flyout.Closed += (_, _) => ExitMenuScope();
     }
@@ -1925,11 +2061,20 @@ public partial class TaskbarView : UserControl
         const ulong optionFlag = 1UL << 19;
         if (keyCode != escKeyCode) return;
         if ((modifierFlags & (controlFlag | optionFlag)) == 0) return;
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (_released) return;
-            if (RouteStart != null) RouteStart();
-            else ToggleStartMenu(fromKeyboard: true);
-        });
+        OnStartKey(StartKey.Start);
     }
+
+    /// <summary>A system-wide key asked for the shell. Called on a native hook's thread.</summary>
+    private void OnStartKey(StartKey key) => Dispatcher.UIThread.Post(() =>
+    {
+        if (_released) return;
+        if (key == StartKey.Taskbar)
+        {
+            if (_window is { IsFullscreenSuppressed: true }) return;   // no bar to focus, and the app keeps its keys
+            Reveal();
+            BeginKeyboard();
+        }
+        else if (RouteStart != null) RouteStart();
+        else ToggleStartMenu(fromKeyboard: true);
+    }, DispatcherPriority.Input);
 }

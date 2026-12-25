@@ -45,8 +45,14 @@ public interface ISettingsService : IDisposable
     /// what a <see cref="LoadAsync"/> round-trips. The core pushes this as its snapshot on the wire.</summary>
     string SnapshotJson();
 
+    /// <summary><see cref="SnapshotJson"/> and the <see cref="Version"/> it belongs to, read as one.</summary>
+    SettingsSnapshot Snapshot => new(SnapshotJson(), Version);
+
     /// <summary>Merge the changed top-level keys carried in <paramref name="patchJson"/> onto the current
     /// state, then migrate + project + persist. The core (sole writer) applies UI-role update requests
     /// through this path.</summary>
     Task ApplyPatchJsonAsync(string patchJson, CancellationToken ct = default);
 }
+
+/// <summary>A settings blob and the store version it was saved as.</summary>
+public sealed record SettingsSnapshot(string Json, int Version);

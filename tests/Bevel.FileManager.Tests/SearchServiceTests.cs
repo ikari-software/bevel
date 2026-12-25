@@ -97,6 +97,39 @@ public class SearchServiceTests
     }
 
     [Fact]
+    public async Task Says_what_a_search_left_out()
+    {
+        var (vfsRoot, root) = BuildTree(new HashSet<VfsPath> { P("root/dirPlain") });
+        var svc = new SearchService(vfsRoot);
+
+        var all = new SearchLimits();
+        await Drain(svc.SearchAsync(root, "match", limits: all));
+        Assert.False(all.TooMany || all.TooDeep);
+        Assert.Equal(1, all.Unreadable);
+
+        var capped = new SearchLimits();
+        await Drain(svc.SearchAsync(root, "match", maxResults: 2, limits: capped));
+        Assert.True(capped.TooMany);
+
+        var shallow = new SearchLimits();
+        await Drain(svc.SearchAsync(root, "match", maxDepth: 1, limits: shallow));
+        Assert.True(shallow.TooDeep);
+    }
+
+    /// <summary>My Computer lists drives, whose files are under another scheme.</summary>
+    [Fact]
+    public async Task Searches_inside_the_drives_of_My_Computer()
+    {
+        var (vfsRoot, root) = BuildTree();
+        vfsRoot.Register(new FakeVfsProvider(new()
+        {
+            [VfsPath.Root("computer")] = [new FakeNode { Path = new("computer", "C"), DisplayName = "Local Disk", Kind = VfsNodeKind.Volume }],
+        }, [], "computer", root));
+        var results = await Drain(new SearchService(vfsRoot).SearchAsync(VfsPath.Root("computer"), "match"));
+        Assert.Equal(4, results.Count);
+    }
+
+    [Fact]
     public async Task Finds_matches_by_substring_case_insensitively()
     {
         var (vfsRoot, root) = BuildTree();
@@ -239,13 +272,18 @@ public class SearchServiceTests
         private readonly Dictionary<VfsPath, List<IVfsNode>> _children;
         private readonly HashSet<VfsPath> _throwingFolders;
 
-        public FakeVfsProvider(Dictionary<VfsPath, List<IVfsNode>> children, HashSet<VfsPath> throwingFolders)
+        public FakeVfsProvider(Dictionary<VfsPath, List<IVfsNode>> children, HashSet<VfsPath> throwingFolders,
+            string scheme = "fake", VfsPath? drive = null)
         {
+            Scheme = scheme;
+            _drive = drive;
             _children = children;
             _throwingFolders = throwingFolders;
         }
 
-        public string Scheme => "fake";
+        private readonly VfsPath? _drive;
+        public string Scheme { get; }
+        public VfsPath? ResolveNavigationTarget(VfsPath path) => path.IsRoot ? null : _drive;
 
         public ValueTask<IVfsNode> ResolveAsync(VfsPath path, CancellationToken ct)
             => throw new NotImplementedException();

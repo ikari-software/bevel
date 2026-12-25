@@ -2,11 +2,15 @@
 
 Bevel Desktop is a cross-platform desktop shell replacement: a themable taskbar
 (window list, Start menu, system tray, clock) and an integrated classic-style
-file manager. This guide covers installing, running, and removing Bevel on macOS.
+file manager. It runs on macOS 15 or later (Apple Silicon) and Windows (x64).
+The Linux (x64) build is a preview: it has the file manager and the Start menu,
+but the taskbar cannot show open windows or tray icons yet.
 
 ---
 
 ## 1. Install
+
+### macOS
 
 Download the latest DMG from [bevel.run](https://bevel.run/) (or the GitHub
 Releases page), open it, and drag **Bevel.app** into your **Applications** folder.
@@ -14,9 +18,29 @@ Releases page), open it, and drag **Bevel.app** into your **Applications** folde
 > Bevel is code-signed and notarized. If macOS warns about an unidentified
 > developer, right-click the app and choose **Open**.
 
+### Windows
+
+Download one of these from [bevel.run](https://bevel.run/#download):
+
+- **Setup** installs Bevel for you alone, in `%LOCALAPPDATA%\BevelDesktop`.
+- **MSI** can install it for all users.
+- **Portable** is a zip. Unpack it and start `Bevel.App.exe`.
+
+The files are not signed yet, so Windows SmartScreen may warn. If you got the
+file from the address above, choose **More info ▸ Run anyway**.
+
+### Linux
+
+Download the AppImage, make it executable (`chmod +x`) and run it. The tar.gz
+holds the same programs, but it does not update itself.
+
 ## 2. First run and permissions
 
-Launch Bevel from Applications. On first run, Bevel asks for several macOS
+On Windows and Linux, Bevel needs no permissions. On Windows, Bevel's taskbar
+appears beside the Windows taskbar, which stays until you hide it in
+**Properties ▸ Behavior**.
+
+On macOS, launch Bevel from Applications. On first run, Bevel asks for several macOS
 permissions. **Bevel and its helper are separate TCC entries** — you may need to
 grant each one individually in **System Settings ▸ Privacy & Security**:
 
@@ -77,7 +101,7 @@ stop recording visits, or clear Filer history.
 Use **Toolbars** to add stacked folders, independent Quick Launch shortcuts,
 a browsable folder or Desktop, web links, an Address field, a spacer,
 Quick settings or Activity. Use **Earlier** and **Later** or Ctrl+Up and
-Ctrl+Down within a section. **»** pages through tools when space runs out.
+Ctrl+Down (Option on macOS) within a section. **»** pages through tools when space runs out.
 **Reset toolbars** keeps stacked folders. Unlock the taskbar to edit the layout.
 
 **Address** opens local folders, supported documents and HTTP or HTTPS links.
@@ -152,15 +176,15 @@ action shortcuts in **Behavior ▸ Taskbar shortcuts**.
 | Ctrl+I, Ctrl+M, Ctrl+T | Quick settings, activity, calendar |
 | Ctrl+R, Ctrl+P | Run, toggle pin numbers |
 | 1 through 9, then 0 | Activate a pin. Hold Shift to launch or Ctrl for its menu |
-| Ctrl+Left or Ctrl+Right | Move the focused pin on an unlocked bar |
-| Ctrl+Up or Ctrl+Down | Cycle through a group's windows |
+| Ctrl+Left or Ctrl+Right (Option on macOS) | Move the focused pin on an unlocked bar |
+| Ctrl+Up or Ctrl+Down (Option on macOS) | Cycle through a group's windows |
 
 ### Updates
 
 A Velopack installation checks for updates every 30 minutes by default. Change
 the interval in **Properties ▸ General ▸ Updates**. On macOS, automatic
 updates require the Velopack package installer. If you installed from the DMG,
-download a newer DMG to upgrade.
+download a newer DMG to upgrade. On Linux, only the AppImage updates itself.
 
 A dot on Start means a newer version has downloaded. Open Start to see the
 version beside **Restart to update**, or hover over Start or the restart entry
@@ -169,19 +193,49 @@ when you are ready to restart Bevel.
 
 ## 4. The Filer (file manager)
 
-Open the Filer from the Start menu or with `bevelctl open ~`. Features: tabs,
+Open the Filer from the Start menu or with `bevelctl open <folder>`. Features: tabs,
 icons/list/details views, drag-and-drop, rename, search, and an info panel.
+
+- **View** shows or hides the toolbar and the status bar. **View ▸ Arrange Icons**
+  sorts the list and marks the order in use.
+- **File ▸ Create Shortcut** and **Edit ▸ Paste Shortcut** make a `.lnk` file on
+  Windows and a symbolic link on macOS and Linux.
+- **Go ▸ Recent Locations** lists the folders this tab has shown.
+- In the Favorites and History bars, the arrow keys move, Enter opens and Delete
+  removes a row. Right-click a history row to clear the history.
+
+| Keys | Action |
+|---|---|
+| Ctrl+Tab, Ctrl+Page Down | Next tab (Ctrl on macOS too, as in Finder) |
+| Ctrl+Shift+Tab, Ctrl+Page Up | Previous tab |
+| Ctrl+Shift+1 to 5 (Cmd+Shift on macOS) | Large icons, small icons, list, details, thumbnails |
+| Alt+Left, Alt+Right, Alt+Up | Back, forward, parent folder |
+| F6 | Next part of the window |
+| Space | Preview the selection on macOS; select the current item elsewhere |
 
 ## 5. Themes
 
-Switch themes in **Taskbar settings ▸ Appearance**. Built-in themes:
+Switch themes in **Properties ▸ Appearance**. Built-in themes:
 **Bevel 1999 Industrial** (default), **Bevel 2001 Blue**, **Flat** and **Pastel**.
+
+Bevel 1999 Industrial has two high contrast colour schemes. If a Windows contrast
+theme is on, Bevel follows it, and your own theme choice returns when you turn it off.
 
 ## 6. Automation: `bevelctl` and `bevel://`
 
-Bevel ships a CLI tool and a URL scheme for automation.
+Bevel has a command-line tool on every system, and a URL scheme on macOS.
 
 ### bevelctl
+
+The tool is not on your PATH. You find it here:
+
+| System | Location |
+|---|---|
+| macOS | `/Applications/Bevel.app/Contents/MacOS/bevelctl` |
+| Windows, Setup | `%LOCALAPPDATA%\BevelDesktop\current\bevelctl.exe` |
+| Windows, MSI for all users | `%ProgramFiles%\ikari software\Bevel Desktop\current\bevelctl.exe` |
+| Windows, portable | `current\bevelctl.exe` in your folder |
+| Linux | beside `Bevel.App` in the tar.gz |
 
 ```
 usage: bevelctl <reveal|open|select|mkdir|delete|duplicate|move|launch|query|quit> ...
@@ -197,7 +251,12 @@ usage: bevelctl <reveal|open|select|mkdir|delete|duplicate|move|launch|query|qui
   quit
 ```
 
-### bevel:// URL scheme
+`open` shows a folder in the Filer, for example
+`bevelctl.exe open "%USERPROFILE%\Documents" --view details`. For a file it opens
+the folder and selects the file. `launch` takes an id from
+`bevelctl query programs`.
+
+### bevel:// URL scheme (macOS only)
 
 `bevel://` accepts **non-destructive verbs only** (web pages can fire URLs):
 
@@ -209,14 +268,23 @@ Destructive verbs (`delete`, `move`, `mkdir`, …) are refused from URLs — use
 
 ## 7. Quitting Bevel
 
-Use **Start menu ▸ Turn Off…** (or `bevelctl quit`). **Never `kill -9` the Bevel
-process** — it strands the macOS Dock (Bevel hides the Dock while running and
-restores it on clean exit).
+Use **Start ▸ Shut Down ▸ Quit Bevel** (or `bevelctl quit`).
+
+Do not kill the process (`kill -9`, or **End task** in Task Manager). Bevel hides
+the macOS Dock while it runs, and the Windows taskbar if you asked for that, and
+it brings them back only when it exits normally.
 
 ## 8. Recovering a half-dead shell
 
-If Bevel crashes or is killed, orphaned processes can leave the Dock hidden.
-Run the recovery script inside the app bundle:
+**Windows:** if the Windows taskbar is missing after a crash, start Bevel again.
+It brings the taskbar back at the start. If you had chosen to hide it, it is then
+hidden again until you quit Bevel. If you have no desktop at all, see
+[Restoring the Windows shell](../windows/restore-shell.md).
+
+**Linux:** start Bevel again.
+
+**macOS:** if Bevel crashes or is killed, orphaned processes can leave the Dock
+hidden. Run the recovery script inside the app bundle:
 
 ```bash
 /Applications/Bevel.app/Contents/Resources/bevel-recover.sh
@@ -227,9 +295,16 @@ the process is wedged.
 
 ## 9. Exporting crash logs
 
-If Bevel crashes, durable logs are kept in `~/Library/Logs/Bevel`. To export
-them as a zip for a bug report: open **Taskbar settings ▸ Diagnostics ▸ Export
-crash logs…**.
+If Bevel crashes, it keeps a log in:
+
+| System | Folder |
+|---|---|
+| macOS | `~/Library/Logs/Bevel` |
+| Windows | `%LOCALAPPDATA%\bevel\logs` |
+| Linux | `~/.local/state/bevel/logs` |
+
+To export the logs as a zip for a bug report, open **Properties ▸ General** and
+choose **Export crash logs…**.
 
 ---
 

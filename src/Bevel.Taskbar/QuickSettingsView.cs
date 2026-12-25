@@ -21,12 +21,14 @@ internal sealed class QuickSettingsView : ScrollViewer, IDisposable
     private readonly Button _more = new() { Content = "+5" };
     private readonly Button _mute = new();
     private readonly StackPanel _icons = new() { Spacing = 3 };
+    private readonly StackPanel _tray = new() { Spacing = 6 };
     private readonly TextBlock _error = Label();
     private readonly TextBlock _sound = Label(), _network = Label(), _power = Label(), _input = Label();
     private bool _busy, _closed;
     internal SystemStatus Status { get; private set; } = new();
     internal bool CanAdjust => _less.IsVisible;
     internal bool CanMute => _mute.IsVisible;
+    internal bool ShowsTrayIcons => _tray.IsVisible;
     internal string? Error => _error.Text;
 
     public QuickSettingsView(TaskbarViewModel bar)
@@ -52,9 +54,11 @@ internal sealed class QuickSettingsView : ScrollViewer, IDisposable
                 Section("Network", _network, "network-status", "Network"),
                 Section("Power", _power, "powersleep", "Battery"),
                 Section("Input", _input, "typing", "Keyboard"),
-                Heading("Tray icons"), _icons,
+                _tray,
             }
         };
+        _tray.Children.Add(Heading("Tray icons"));
+        _tray.Children.Add(_icons);
         _timer.Tick += OnTick;
         Display();
         ReloadTray();
@@ -97,7 +101,7 @@ internal sealed class QuickSettingsView : ScrollViewer, IDisposable
                 if (await top.Launcher.LaunchUriAsync(new Uri(uri))) return;
             }
             catch (Exception) { }
-            Message("Open " + title + " in System Settings.");
+            Message("Open " + title + (OperatingSystem.IsMacOS() ? " in System Settings." : " in Windows Settings."));
         };
         return Row(open, new StackPanel { Children = { Heading(title), detail } });
     }
@@ -182,8 +186,10 @@ internal sealed class QuickSettingsView : ScrollViewer, IDisposable
         }
         foreach (var (owner, rule) in _bar.Tray.Rules)
             if (seen.Add(owner)) AddRule(null, owner, owner + " (offline)", rule);
+        // Where Bevel mirrors no icons (Windows keeps its own notification area) there is nothing to choose.
+        _tray.IsVisible = _bar.Tray.MirrorsIcons || _icons.Children.Count != 0;
         var note = Label();
-        note.Text = _icons.Children.Count == 0 ? "No mirrored icons. Use the host’s notification area."
+        note.Text = _icons.Children.Count == 0 ? "There are no menu bar icons to show."
             : "Priority icons get space first. A temporary choice lasts until the icon disappears.";
         _icons.Children.Add(note);
     }

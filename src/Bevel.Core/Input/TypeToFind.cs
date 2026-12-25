@@ -35,6 +35,9 @@ public sealed class TypeToFind
     /// <summary>The prefix accumulated so far (callers may surface it, e.g. a search hint).</summary>
     public string Buffer => _buffer;
 
+    /// <summary>The prefix the next typed character would extend; empty once the user has paused.</summary>
+    public string Pending => _nowMs() - _lastMs > _resetMs ? "" : _buffer;
+
     /// <summary>Forget the accumulated prefix — call on focus loss or when the list is reloaded.</summary>
     public void Reset() => _buffer = "";
 

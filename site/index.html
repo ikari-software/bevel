@@ -276,7 +276,7 @@
             See it running
           </a>
         </div>
-        <p class="meta">v0.1.0 &nbsp;·&nbsp; <b>macOS</b> Apple Silicon &nbsp;·&nbsp; <b>Windows</b> x64 &nbsp;·&nbsp; built from scratch</p>
+        <p class="meta">v0.5.0 &nbsp;·&nbsp; <b>macOS</b> Apple Silicon &nbsp;·&nbsp; <b>Windows</b> x64 &nbsp;·&nbsp; built from scratch</p>
       </div>
 
       <!-- real render: Bevel 2001 Blue, composited from the shell's own headless frames -->
@@ -301,7 +301,7 @@
         <article class="card"><div class="cap"><svg><use href="#i-taskbar"/></svg>Taskbar, Start &amp; tray</div><div class="body"><h3>Put the bar on any edge</h3><p>Pin apps, find open windows from Start, and switch between grouped windows with previews where available. Add a folder, the calendar or quick settings. Follow copies and moves from Filer. Let the bar slide out of the way of fullscreen apps and games. On macOS, mirror menu bar icons. On Windows, keep the native notification area alongside Bevel.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-vector"/></svg>Pure vector, always</div><div class="body"><h3>No bitmaps, ever</h3><p>Every icon and control is code-drawn geometry bound to theme tokens — antialiased, Retina-crisp, and infinitely scalable.</p></div></article>
         <article class="card"><div class="cap"><svg><use href="#i-native"/></svg>Native underneath</div><div class="body"><h3>A real PAL per OS</h3><p>A multi-process shell: on macOS, sandboxed helpers over gRPC/UDS with AX + ScreenCaptureKit; on Windows, in-process Win32/COM (WinEvent + a dedicated STA worker) selected by <code>--pal=windows</code>.</p></div></article>
-        <article class="card"><div class="cap"><svg><use href="#i-open"/></svg>Yours to shape</div><div class="body"><h3>Scriptable &amp; open</h3><p>Drive it from the command line with <code>bevelctl</code> and <code>bevel://</code> verbs. Every surface is a theme token, so a new skin is a resource dictionary, not a fork.</p></div></article>
+        <article class="card"><div class="cap"><svg><use href="#i-open"/></svg>Yours to shape</div><div class="body"><h3>Scriptable &amp; open</h3><p>Drive it from the command line with <code>bevelctl</code>, and on macOS with <code>bevel://</code> links. Every surface is a theme token, so a new skin is a resource dictionary, not a fork.</p></div></article>
       </div>
     </section>
 
@@ -309,20 +309,26 @@
       <div class="sechead">
         <span class="eyebrow">Screenshots</span>
         <h2>See it running.</h2>
-        <p>Every frame here is rendered by the shell itself — captured straight from Bevel, not drawn for the page.</p>
+        <p>Every frame here is rendered by the shell itself — captured straight from Bevel, not drawn for the page. Where a capture predates a rebuild of what it shows, it says so.</p>
       </div>
       <div class="screens-grid">
         <figure class="shot">
-          <div class="frame"><img src="shots/startmenu-industrial1999.png" width="211" height="243" loading="lazy" alt="The Bevel Start menu in the Bevel 1999 Industrial skin, with the Bevel version on its bottom line."></div>
+          <div class="frame"><img src="shots/startmenu-industrial1999.png" width="211" height="224" loading="lazy" alt="The Bevel Start menu in the Bevel 1999 Industrial skin, with the Bevel version on its bottom line."></div>
           <figcaption><span class="tag">1999 Industrial</span> the Start menu, in the default skin</figcaption>
         </figure>
         <figure class="shot">
-          <div class="frame"><img src="shots/startmenu-search.png" width="211" height="214" loading="lazy" alt="Start search for cal finds Calculator, Calendar, Calm Notes and an open Team calendar window."></div>
+          <div class="frame"><img src="shots/startmenu-search.png" width="211" height="194" loading="lazy" alt="Start search for cal finds Calculator, Calendar, Calm Notes and an open Team calendar window."></div>
           <figcaption><span class="tag">Type to search</span> find apps and open windows together, then press Enter for the first result</figcaption>
         </figure>
         <figure class="shot">
-          <div class="frame"><img src="shots/stack-grid.png" width="316" height="228" loading="lazy" alt="The Downloads stack open as a grid: four image thumbnails in sunken photo frames, and two files with no preview showing their system type icons."></div>
-          <figcaption><span class="tag">Downloads stack</span> real thumbnails, with an honest type icon where there is no preview</figcaption>
+          <div class="frame"><img src="shots/stack-grid.png" width="316" height="232" loading="lazy" alt="The Downloads stack open as a grid: four image thumbnails in sunken photo frames, and two files with no preview showing their system type icons."></div>
+          <!-- bevel-xmfj: this capture is a real render, but of the stacks flyout as it was BEFORE the
+               rebuild that made every stack a bar component. The flyout still shows real thumbnails and
+               a real type icon where there is no preview, so the caption's claim holds; what is stale is
+               the exact chrome. The re-capture has to happen on macOS (harvest-shots.sh), and the note
+               comes off then. Windows now has thumbnails too, but it draws other file icons,
+               so do NOT substitute a render from there. -->
+          <figcaption><span class="tag">Downloads stack</span> real thumbnails, with an honest type icon where there is no preview <small>— captured before the stacks rebuild; re-capture pending</small></figcaption>
         </figure>
         <figure class="shot">
           <div class="frame"><img src="shots/taskbar-calendar.png" width="272" height="311" loading="lazy" alt="The taskbar calendar in Bevel 2001 Blue, showing December 2026 and clocks for UTC and Tokyo."></div>
@@ -397,7 +403,7 @@
             </div>
             <p class="dl-meta">Bevel-0.5.0.dmg · arm64 · notarized</p>
             <dl class="kv">
-              <dt>platform</dt><dd>macOS 13+ · Apple Silicon</dd>
+              <dt>platform</dt><dd>macOS 15+ · Apple Silicon</dd>
               <dt>signature</dt><dd>Developer ID · stapled notarization</dd>
             </dl>
             <p class="note">Building from source? <code>packaging/macos/build-app.sh</code> then <code>dev-sign.sh</code> — re-sign after each rebuild so TCC grants stick.</p>
@@ -420,13 +426,13 @@
               <dt>install</dt><dd><code>%LOCALAPPDATA%\BevelDesktop</code></dd>
               <dt>updates</dt><dd>Velopack · stable</dd>
             </dl>
-            <p class="note">The Start menu has "Restore Windows Explorer shell", or run <code>Bevel.App.exe --restore-shell</code>. See <code>docs/windows/restore-shell.md</code>.</p>
+            <p class="note">The Start menu has "Restore Windows Explorer shell", or run <code>"%LOCALAPPDATA%\BevelDesktop\current\Bevel.App.exe" --restore-shell</code>. For the MSI and the portable zip, see <code>docs/windows/restore-shell.md</code>.</p>
           </div>
         </div>
         <div class="dlpanel">
           <div class="cap"><svg width="15" height="15" viewBox="0 0 24 24" fill="#fff"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10 10-4.5 10-10S17.5 2 12 2zm0 2c1.7 0 3.3.5 4.6 1.5L5.5 16.6C4.5 15.3 4 13.7 4 12c0-4.4 3.6-8 8-8zm0 16c-1.7 0-3.3-.5-4.6-1.5L18.5 7.4c1 1.3 1.5 2.9 1.5 4.6 0 4.4-3.6 8-8 8z"/></svg>Linux x64</div>
           <div class="body">
-            <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">Self-contained publish for experimentation. The Linux PAL is incomplete — use <code>--pal=fake</code> for the UI demo.</p>
+            <p style="margin:0 0 12px; font-size:14.5px; color:var(--muted)">A technical preview. The file manager works on your real files. The taskbar cannot show your real windows or tray icons yet.</p>
             <div class="dl-actions">
               <a class="btn" href="https://github.com/ikari-software/bevel/releases/download/v0.5.0/BevelDesktop-linux-x64-stable.AppImage">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
@@ -439,8 +445,8 @@
             </div>
             <p class="dl-meta">BevelDesktop-linux-x64-stable.AppImage · tar.gz · unsigned</p>
             <dl class="kv">
-              <dt>launch</dt><dd><code>chmod +x BevelDesktop-linux-x64-stable.AppImage &amp;&amp; ./BevelDesktop-linux-x64-stable.AppImage --pal=fake</code></dd>
-              <dt>note</dt><dd>no native window/tray PAL yet</dd>
+              <dt>launch</dt><dd><code>chmod +x BevelDesktop-linux-x64-stable.AppImage &amp;&amp; ./BevelDesktop-linux-x64-stable.AppImage</code></dd>
+              <dt>note</dt><dd>no window list or tray icons yet</dd>
             </dl>
             <p class="note">Tux the penguin by Larry Ewing. Linux is a trademark of Linus Torvalds.</p>
           </div>

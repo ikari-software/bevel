@@ -131,6 +131,79 @@ public sealed class RoleSelectorTests
         Assert.True(clients[0].ServiceKey is null, "the process's single core client must be non-keyed (shared)");
     }
 
+    [Theory]
+    [InlineData(ShellRole.Core, "SettingsService")]
+    [InlineData(ShellRole.Taskbar, "RemoteSettingsService")]
+    [InlineData(ShellRole.Filer, "RemoteSettingsService")]
+    [InlineData(ShellRole.Desktop, "RemoteSettingsService")]
+    public void Without_a_real_platform_the_core_still_owns_the_settings(ShellRole role, string expected)
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Fake, role);
+        Assert.Equal(expected, services.Single(d => d.ServiceType == typeof(ISettingsService)).ImplementationType?.Name);
+    }
+
+    [Fact]
+    public void On_linux_files_are_opened_for_real()
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Fake, ShellRole.Filer).AddLinuxFiles();
+        using var provider = services.BuildServiceProvider();
+        Assert.IsType<Bevel.Core.XdgFileOpener>(provider.GetRequiredService<IFileOpener>());
+    }
+
+    [Fact]
+    public async Task On_linux_no_dock_menu_bar_or_permission_is_claimed()
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Fake, ShellRole.Taskbar).AddLinuxFiles();
+        using var provider = services.BuildServiceProvider();
+        Assert.False(provider.GetRequiredService<IDockController>().Capabilities.Available);
+        Assert.NotEqual(TrayCapability.Mirrored, provider.GetRequiredService<ISystemTrayHost>().Capabilities.TrayMode);
+        foreach (var permission in Enum.GetValues<ShellPermission>())
+            Assert.Equal(PermissionState.NotApplicable,
+                await provider.GetRequiredService<IPermissionBroker>().GetStateAsync(permission));
+    }
+
+    [Fact]
+    public async Task The_linux_preview_invents_nothing_and_says_what_is_missing()
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(PalKind.Linux, ShellRole.Taskbar);
+        await using var provider = services.BuildServiceProvider();
+        Assert.Empty(await provider.GetRequiredService<IWindowManager>().EnumerateAsync());
+        Assert.False(provider.GetRequiredService<IWindowManager>().Capabilities.Available);
+        Assert.Empty(await provider.GetRequiredService<ISystemTrayHost>().GetItemsAsync());
+        Assert.IsType<Bevel.Core.XdgAppEnvironment>(provider.GetRequiredService<IAppEnvironment>());
+        Assert.IsType<Bevel.Core.LogindShellSession>(provider.GetRequiredService<IShellSession>());
+        Assert.False(provider.GetRequiredService<IThumbnailProvider>().CanPreview("a.png"));
+        Assert.Same(PreviewNotice.Linux, provider.GetRequiredService<PreviewNotice>());
+    }
+
+    [Theory]
+    [InlineData(PalKind.Linux, ShellRole.Core, true)]
+    [InlineData(PalKind.Linux, ShellRole.Taskbar, false)]
+    [InlineData(PalKind.Fake, ShellRole.Core, false)]
+    public void The_linux_core_checks_for_updates(PalKind pal, ShellRole role, bool checks)
+    {
+        var services = new ServiceCollection();
+        services.AddBevelPlatform(pal, role);
+        Assert.Equal(checks, services.Any(d => d.ImplementationType == typeof(Bevel.App.Updates.UpdateCheckService)));
+    }
+
+    [Fact]
+    public void The_preview_notice_is_shown_once()
+    {
+        var dir = Directory.CreateTempSubdirectory("bevel-notice-").FullName;
+        try
+        {
+            Assert.True(PreviewNotice.Demo.FirstTime(dir));
+            Assert.False(PreviewNotice.Demo.FirstTime(dir));
+            Assert.True(PreviewNotice.Linux.FirstTime(dir));
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
     // ── Windows PAL wiring (bevel-ncfp.1 / U1) ───────────────────────────────────────────────────
 
     [Theory]
@@ -138,6 +211,7 @@ public sealed class RoleSelectorTests
     [InlineData("--pal=win", PalKind.Windows)]        // short alias
     [InlineData("--pal=WINDOWS", PalKind.Windows)]    // case-insensitive
     [InlineData("--pal=macos", PalKind.MacOS)]
+    [InlineData("--pal=linux", PalKind.Linux)]
     [InlineData("--pal=nonsense", PalKind.Fake)]      // unknown -> Fake scaffold
     public void PalSelector_parses_windows(string arg, PalKind expected) =>
         Assert.Equal(expected, PalSelector.FromArgs(new[] { arg }));

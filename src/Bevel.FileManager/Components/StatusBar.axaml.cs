@@ -38,12 +38,5 @@ public partial class StatusBar : UserControl
         TotalSizeText.Text = string.Empty;
     }
 
-    private static string FormatSize(long bytes)
-    {
-        if (bytes == 0) return string.Empty;
-        if (bytes < 1024) return $"{bytes} bytes";
-        if (bytes < 1024 * 1024) return $"{bytes / 1024.0:F1} KB";
-        if (bytes < 1024 * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
-        return $"{bytes / (1024.0 * 1024 * 1024):F2} GB";
-    }
+    private static string FormatSize(long bytes) => bytes == 0 ? string.Empty : FileSize.Format(bytes);
 }

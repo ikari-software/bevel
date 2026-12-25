@@ -45,6 +45,9 @@ public sealed class TrayViewModel : ObservableObject, IDisposable
 
     private bool _consolidated;
 
+    /// <summary>The host copies other apps' icons into this tray. Windows keeps its own notification area.</summary>
+    internal bool MirrorsIcons => _tray?.Capabilities is { Available: true, TrayMode: TrayCapability.Mirrored };
+
     /// <summary>Default per-row overflow budget in BOX-WIDTHS (bevel-cust.tray): the tray shows up to this
     /// many box-slots of icons per taskbar row before the rest move under the overflow chevron.</summary>
     public const int DefaultVisibleCap = 8;

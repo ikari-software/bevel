@@ -42,7 +42,9 @@ public static partial class AppleEventInbound
     /// <summary>How long a suspended-event query may run before it is cancelled and answered -1712.</summary>
     static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(10);
 
-    [DllImport(Frameworks.LibDispatch)] static extern IntPtr dispatch_get_main_queue();
+    // dispatch_get_main_queue() is an inline function in Apple's header: only this data symbol is exported.
+    static readonly Lazy<IntPtr> MainQueue =
+        new(() => NativeLibrary.GetExport(NativeLibrary.Load(Frameworks.LibDispatch), "_dispatch_main_q"));
     // dispatch_async takes a BLOCK, not a raw function pointer — passing
     // Marshal.GetFunctionPointerForDelegate(...) there is UB (ce-code-review bevel-odf). Use the
     // function+context form dispatch_async_f instead.
@@ -67,7 +69,8 @@ public static partial class AppleEventInbound
     static void PostToMain(Action action)
     {
         var handle = GCHandle.Alloc(action);
-        dispatch_async_f(dispatch_get_main_queue(), GCHandle.ToIntPtr(handle), MainWorkPtr);
+        try { dispatch_async_f(MainQueue.Value, GCHandle.ToIntPtr(handle), MainWorkPtr); }
+        catch { handle.Free(); throw; }
     }
 
     /// <summary>bevel-odf: which queries may be answered inline on the UI thread. The five property
@@ -118,15 +121,21 @@ public static partial class AppleEventInbound
                 result = await handler(query, cts.Token).ConfigureAwait(false);
             }
             catch (Exception ex) { Trace($"QUERY async failed: {ex.Message}"); }
-            PostToMain(() =>
+            // Reply + resume on the main thread. A timeout/fault writes -1712 — the event is
+            // NEVER left suspended, or the script that asked would hang.
+            void Reply()
             {
-                // Reply + resume on the main thread. A timeout/fault writes -1712 — the event is
-                // NEVER left suspended.
-                var replyEvt = AppKitInterop.SendIntPtr_IntPtr(mgr, Sel("replyAppleEventForSuspensionID:"), suspensionID);
-                if (result is not null) WriteReply(replyEvt, result);
-                else WriteErrorReply(replyEvt, -1712);
-                AppKitInterop.SendVoid_IntPtr(mgr, Sel("resumeWithSuspensionID:"), suspensionID);
-            });
+                try
+                {
+                    var replyEvt = AppKitInterop.SendIntPtr_IntPtr(mgr, Sel("replyAppleEventForSuspensionID:"), suspensionID);
+                    if (result is not null) WriteReply(replyEvt, result);
+                    else WriteErrorReply(replyEvt, -1712);
+                }
+                catch (Exception ex) { Trace($"QUERY reply failed: {ex.Message}"); }
+                finally { AppKitInterop.SendVoid_IntPtr(mgr, Sel("resumeWithSuspensionID:"), suspensionID); }
+            }
+            try { PostToMain(Reply); }
+            catch (Exception ex) { Trace($"QUERY post failed: {ex.Message}"); Reply(); }
         });
     }
 

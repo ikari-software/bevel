@@ -83,7 +83,9 @@ public sealed class FileOperationService : IDisposable
         var opId = Guid.NewGuid().ToString("N")[..12];
         var cts = CancellationTokenSource.CreateLinkedTokenSource(externalCt);
         _inFlight[opId] = cts;
-        var completion = DispatchAsync(opId, request, cts);
+        // Off the caller's thread: the local provider does its scans and deletes synchronously, which
+        // froze the window that started them.
+        var completion = Task.Run(() => DispatchAsync(opId, request, cts));
         return new FileOpHandle(opId, cts, completion);
     }
 
@@ -153,8 +155,24 @@ public sealed class FileOperationService : IDisposable
     {
         var isMove = kind == FileOpKind.Move;
         var ct = opCts.Token;
-        var scan = await _scanner.ScanAsync(opId, sources, destination, kind, ct);
         var results = new List<FileItemResult>();
+        // Items already in the destination: a copy gets a new name, as in Explorer. A move is refused.
+        // Merging a folder into itself would end by removing the "emptied" source, which for an empty
+        // folder is the folder itself.
+        bool IsAlreadyThere(VfsPath s)
+            => VfsPath.Combine(destination, s.FileName) is var d && d.IsAtOrUnder(s) && s.IsAtOrUnder(d);
+        var copyNames = new Dictionary<VfsPath, string>();
+        if (!isMove)
+            foreach (var s in sources.Where(IsAlreadyThere))
+                copyNames[s] = await FreeCopyNameAsync(destination, s.FileName, ct);
+        foreach (var s in sources.Where(s => isMove && IsAlreadyThere(s)))
+            results.Add(new FileItemResult
+            {
+                Source = s, Destination = s, Status = FileItemResultStatus.Failed,
+                ErrorMessage = "The source and destination are the same.",
+            });
+        var scan = await _scanner.ScanAsync(
+            opId, sources.Where(s => !isMove || !IsAlreadyThere(s)).ToList(), destination, kind, ct, copyNames);
         var completed = new List<FileOpJob>();
 
         // Jobs on different volumes run concurrently, so every mutation of the shared
@@ -187,11 +205,13 @@ public sealed class FileOperationService : IDisposable
                 if (resolved == ConflictResolution.Cancel)
                 {
                     job.Status = FileOpJobStatus.Cancelled;
-                    AddResult(Outcome(job, FileItemResultStatus.Cancelled));
+                    // Someone who just chose Cancel knows why it stopped.
+                    AddResult(Outcome(job, FileItemResultStatus.Cancelled, _conflicts.AsksUser ? null :
+                        $"'{job.Destination.FileName}' already exists in the destination, so the operation stopped here."));
                     opCts.Cancel();
                     return;
                 }
-                if (resolved == ConflictResolution.No)
+                if (resolved is ConflictResolution.No or ConflictResolution.NoToAll)
                 {
                     job.Status = FileOpJobStatus.Skipped;
                     AddResult(Outcome(job, FileItemResultStatus.Skipped));
@@ -200,6 +220,7 @@ public sealed class FileOperationService : IDisposable
 
                 if (isMove) await MoveFileAsync(job, ct);
                 else await CopyFileAsync(job, ct);
+                if (isMove && _vfs.GetProvider(job.Source) is TrashProvider trash) trash.Forget(job.Source);
 
                 job.Status = FileOpJobStatus.Completed;
                 lock (sync)
@@ -229,7 +250,13 @@ public sealed class FileOperationService : IDisposable
             }
         });
 
-        if (completed.Count > 0)
+        // The queues stop at a cancel. Record what they never reached, or it looks like it was done.
+        var reached = results.Select(r => r.Source).ToHashSet();
+        results.AddRange(scan.Jobs.Where(j => !reached.Contains(j.Source))
+            .Select(j => Outcome(j, FileItemResultStatus.Cancelled)));
+
+        // Nothing can be put back INTO the trash, so a restore isn't offered for undo.
+        if (completed.Count > 0 && !(isMove && completed.All(j => j.Source.Scheme == "trash")))
         {
             _undoStack.Push(isMove
                 ? new MoveUndoEntry
@@ -245,7 +272,7 @@ public sealed class FileOperationService : IDisposable
                     OperationId = opId,
                     Timestamp = DateTimeOffset.UtcNow,
                     OriginalKind = FileOpKind.Copy,
-                    CopiedPaths = completed.Select(j => j.Destination).ToList(),
+                    CopiedPaths = completed.Where(j => !j.MergesIntoExistingFolder).Select(j => j.Destination).ToList(),
                     Description = $"Copied {completed.Count} item(s)",
                 });
         }
@@ -255,6 +282,7 @@ public sealed class FileOperationService : IDisposable
         {
             OperationId = opId, Kind = kind,
             Status = status, ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
         EmitProgress(opId, status, scan.TotalFileCount, scan.TotalFileCount,
             scan.TotalSize, scan.TotalSize, "");
@@ -262,12 +290,31 @@ public sealed class FileOperationService : IDisposable
         return finalResult;
     }
 
+    private async Task<string> FreeCopyNameAsync(VfsPath folder, string name, CancellationToken ct)
+    {
+        var candidate = $"Copy of {name}";
+        for (var n = 2; await FileOpHelpers.TryResolveAsync(_vfs, VfsPath.Combine(folder, candidate), ct) is not null; n++)
+            candidate = $"Copy ({n}) of {name}";
+        return candidate;
+    }
+
     private async Task MoveFileAsync(FileOpJob job, CancellationToken ct)
     {
         var sourceProvider = _vfs.GetProvider(job.Source);
         var sourceNode = await sourceProvider.ResolveAsync(job.Source, ct);
 
-        if (sourceNode.Kind == VfsNodeKind.Folder)
+        if (sourceNode.Kind == VfsNodeKind.Folder && FileOpHelpers.IsFolderLink(_vfs, job.Source))
+        {
+            var link = sourceProvider.ResolveEffectivePath(job.Source)!;
+            if (sourceProvider.CanFastMoveWithin(job.Source, job.Destination))
+            {
+                Directory.Move(link, PrepareLinkDestination(job));   // renames the link, not its target
+                return;
+            }
+            FolderLink.Create(PrepareLinkDestination(job), FolderLink.TargetOf(link)!);
+            Directory.Delete(link, recursive: false);
+        }
+        else if (sourceNode.Kind == VfsNodeKind.Folder)
         {
             var destProvider = _vfs.GetProvider(job.Destination);
             var destMutator = await destProvider.GetMutatorAsync(job.Destination.ParentValue == ""
@@ -321,12 +368,26 @@ public sealed class FileOperationService : IDisposable
         }
     }
 
+    /// <summary>The native path for a link at the job's destination, with its parent folder in place.</summary>
+    private string PrepareLinkDestination(FileOpJob job)
+    {
+        var native = _vfs.GetProvider(job.Destination).ResolveEffectivePath(job.Destination)
+            ?? throw new InvalidOperationException("This location can't hold a link to a folder.");
+        if (Path.GetDirectoryName(native) is { } parent) Directory.CreateDirectory(parent);
+        return native;
+    }
+
     private async Task CopyFileAsync(FileOpJob job, CancellationToken ct)
     {
         var sourceProvider = _vfs.GetProvider(job.Source);
         var sourceNode = await sourceProvider.ResolveAsync(job.Source, ct);
 
-        if (sourceNode.Kind == VfsNodeKind.Folder)
+        if (sourceNode.Kind == VfsNodeKind.Folder && FileOpHelpers.IsFolderLink(_vfs, job.Source))
+        {
+            var target = FolderLink.TargetOf(sourceProvider.ResolveEffectivePath(job.Source)!)!;
+            FolderLink.Create(PrepareLinkDestination(job), target);
+        }
+        else if (sourceNode.Kind == VfsNodeKind.Folder)
         {
             var destProvider = _vfs.GetProvider(job.Destination);
             var parentPath = job.Destination.ParentValue == ""
@@ -361,6 +422,13 @@ public sealed class FileOperationService : IDisposable
         // would throw NotSupportedException deep inside CopyToAsync).
         if (destMutator is null)
             throw new InvalidOperationException($"Destination is read-only; cannot copy to '{destination}'.");
+
+        if (sourceProvider.ResolveEffectivePath(source) is { } nativeSource
+            && destProvider.ResolveEffectivePath(destination) is { } nativeDestination)
+        {
+            await Task.Run(() => LocalFileCopy.Copy(nativeSource, nativeDestination, ct), ct);
+            return;
+        }
 
         await using var readStream = await sourceProvider.OpenReadAsync(source, ct);
         await using var writeStream = await destMutator.OpenWriteAsync(destination, ct);
@@ -509,6 +577,7 @@ public sealed class FileOperationService : IDisposable
         {
             OperationId = opId, Kind = FileOpKind.Delete,
             Status = status, ItemResults = results,
+            ErrorMessage = FileOpHelpers.BuildErrorMessage(results),
         };
         EmitProgress(opId, status, request.Paths.Count, request.Paths.Count, 0, 0, "");
 

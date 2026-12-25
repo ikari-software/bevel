@@ -66,7 +66,7 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public void Single_file_shows_type_location_size_and_modified_date()
     {
-        var modified = new DateTimeOffset(2025, 3, 14, 9, 30, 0, TimeSpan.Zero);
+        var modified = new DateTimeOffset(2025, 3, 14, 9, 30, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2025, 3, 14)));
         var node = new FakeFileNode
         {
             Path = new VfsPath("file", "/Users/test/Documents/report.txt"),
@@ -81,7 +81,7 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("report.txt Properties", dialog.Title);
         Assert.Equal("report.txt", dialog.NameField.Text);
         Assert.Equal("Text Document", dialog.TypeValue.Text);
-        Assert.Equal("/Users/test/Documents", dialog.LocationValue.Text);
+        Assert.Equal(Navigation.FilerPaths.Native("/Users/test/Documents"), dialog.LocationValue.Text);
         Assert.Equal("12.1 KB (12,345 bytes)", dialog.SizeValue.Text);
         Assert.Equal("16.0 KB (16,384 bytes)", dialog.SizeOnDiskValue.Text); // rounded up to a 4 KiB cluster
         Assert.False(dialog.ContainsRowGrid.IsVisible);
@@ -108,8 +108,8 @@ public sealed class PropertiesDialogTests : IDisposable
     [AvaloniaFact]
     public void Single_file_surfaces_created_accessed_and_attribute_state()
     {
-        var created = new DateTimeOffset(2024, 1, 2, 3, 4, 0, TimeSpan.Zero);
-        var accessed = new DateTimeOffset(2025, 6, 7, 8, 9, 0, TimeSpan.Zero);
+        var created = new DateTimeOffset(2024, 1, 2, 3, 4, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2024, 1, 2)));
+        var accessed = new DateTimeOffset(2025, 6, 7, 8, 9, 0, TimeZoneInfo.Local.GetUtcOffset(new DateTime(2025, 6, 7)));
         var node = new FakeFileNode
         {
             Path = new VfsPath("file", "/x/a.txt"),
@@ -198,7 +198,7 @@ public sealed class PropertiesDialogTests : IDisposable
         Assert.Equal("2 items selected", dialog.NameField.Text);
         Assert.True(dialog.NameField.IsReadOnly);
         Assert.Equal("Files", dialog.TypeValue.Text);
-        Assert.Equal("/Users/test", dialog.LocationValue.Text); // shared parent
+        Assert.Equal(Navigation.FilerPaths.Native("/Users/test"), dialog.LocationValue.Text); // shared parent
         Assert.Equal("2.9 KB (3,000 bytes)", dialog.SizeValue.Text);
         Assert.False(dialog.ContainsRowGrid.IsVisible);
         Assert.Null(dialog.ContainsScanTask);

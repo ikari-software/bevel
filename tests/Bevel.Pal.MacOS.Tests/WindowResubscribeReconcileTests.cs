@@ -33,6 +33,19 @@ public sealed class WindowResubscribeReconcileTests
         => _ => ValueTask.FromResult<IReadOnlyList<ForeignWindow>?>(ids.Select(Win).ToList());
 
     [Fact]
+    public void A_focus_change_without_a_window_reports_the_desktop()
+    {
+        using var lifecycle = new HelperLifecycle(NullLogger<HelperLifecycle>.Instance);
+        using var wm = new MacOSWindowManager(lifecycle, NullLogger<MacOSWindowManager>.Instance);
+        var seen = new List<ForeignWindow>();
+        wm.ForegroundChanged += (_, w) => seen.Add(w);
+        wm.Apply(WindowChange.Types.Kind.Closed, null);
+        Assert.Empty(seen);
+        wm.Apply(WindowChange.Types.Kind.Focused, null);
+        Assert.Equal(ForeignWindow.None, Assert.Single(seen));
+    }
+
+    [Fact]
     public async Task A_window_that_vanished_while_the_stream_was_down_is_closed_on_resubscribe()
     {
         var (wm, log, lifecycle) = NewManager();

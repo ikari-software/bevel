@@ -33,36 +33,28 @@
                         </StackPanel>
                     </HeaderedContentControl>
 
-                    <HeaderedContentControl x:Name="WorkAreaSection" Header="Work-Area Strategy" HorizontalContentAlignment="Stretch">
+                    <HeaderedContentControl x:Name="WorkAreaSection" Header="Windows that cover the taskbar" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="6">
-                            <TextBlock Text="How the taskbar handles the macOS Dock."
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" />
-
                             <RadioButton x:Name="WASNudge"
-                                         Content="Window Nudging (default)"
+                                         Content="Move them off the taskbar (default)"
                                          FontSize="11" GroupName="WorkArea">
                                 <RadioButton.IsChecked>True</RadioButton.IsChecked>
                             </RadioButton>
                             <!-- Honest about what Nudge is (02 Req 9.2): macOS cannot reserve work area
                                  for our bar, so Zoom / maximize still target the whole screen and the
                                  window is corrected a moment later (bevel-yv2m). -->
-                            <TextBlock Text="Dock auto-hides; overlapping windows are nudged up. macOS Zoom still fills the whole screen first, so a zoomed window snaps up off the taskbar a moment later."
+                            <TextBlock Text="Resize a maximized or snapped window so that it stops at the taskbar."
+                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                            <TextBlock x:Name="ZoomNote" IsVisible="False"
+                                       Text="macOS Zoom still fills the whole screen first. The window moves off the taskbar a moment later."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
-                            <RadioButton x:Name="WASDockShim"
-                                         Content="Dock Shim (strict)"
-                                         FontSize="11" GroupName="WorkArea" />
-                            <TextBlock x:Name="DockShimNote"
-                                       Text="Dock stays visible; taskbar height matches Dock inset. (Measurement required)"
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       Margin="20,0,0,0" />
-
                             <RadioButton x:Name="WASNone"
-                                         Content="None"
+                                         Content="Leave them alone"
                                          FontSize="11" GroupName="WorkArea" />
-                            <TextBlock Text="No mitigation; windows may underlap the taskbar."
+                            <TextBlock Text="Part of a window can be hidden behind the taskbar."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        Margin="20,0,0,0" />
                         </StackPanel>
@@ -73,7 +65,7 @@
                             <CheckBox x:Name="RunAtLoginCheck"
                                       Content="Launch Bevel at login"
                                       FontSize="11" />
-                            <TextBlock Text="Starts the desktop and taskbar when you log in."
+                            <TextBlock Text="Starts Bevel when you log in."
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
@@ -115,7 +107,7 @@
                          owner flips the default). Status line is read-only. -->
                     <HeaderedContentControl x:Name="UpdatesSection" Header="Updates" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="6">
-                            <StackPanel Orientation="Horizontal" Spacing="6">
+                            <StackPanel x:Name="UpdateIntervalRow" Orientation="Horizontal" Spacing="6">
                                 <TextBlock Text="Check for updates every"
                                            FontSize="11" VerticalAlignment="Center" />
                                 <NumericUpDown x:Name="UpdateIntervalMinutes"
@@ -125,7 +117,9 @@
                             </StackPanel>
                             <TextBlock x:Name="UpdateStatusText"
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                                       TextWrapping="Wrap" />
+                            <Button x:Name="DownloadPageBtn" Content="Open download page" IsVisible="False"
+                                    FontSize="11" HorizontalAlignment="Left" />
                         </StackPanel>
                     </HeaderedContentControl>
 
@@ -242,7 +236,7 @@
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
                             <CheckBox x:Name="WindowlessLastCheck"
-                                      Content="Show windowless apps (dock-dots) last"
+                                      Content="Show apps with no open window last"
                                       FontSize="11" Margin="0,4,0,0" />
 
                             <CheckBox x:Name="OtherSpacesCheck" Checked="OnOtherSpacesChanged" Unchecked="OnOtherSpacesChanged"
@@ -266,31 +260,33 @@
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
 
-                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
-                                <TextBlock Text="Attention" FontSize="11" VerticalAlignment="Center" Width="86" />
-                                <ComboBox x:Name="AttentionAnimationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
-                                    <ComboBoxItem>Pulse (default)</ComboBoxItem>
-                                    <ComboBoxItem>Light sweep</ComboBoxItem>
-                                    <ComboBoxItem>Tint only</ComboBoxItem>
-                                    <ComboBoxItem>Off</ComboBoxItem>
-                                </ComboBox>
-                            </StackPanel>
-                            <TextBlock x:Name="AttentionAnimationHint"
-                                       Text="How a button flashes when its window asks for attention (a window appearing or changing title while its app is in the background). 'Off' disables attention visuals entirely; 'Tint only' is also forced automatically when macOS Reduce Motion is on."
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" Margin="20,0,0,0" />
+                            <StackPanel x:Name="AttentionSection" Spacing="6">
+                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                    <TextBlock Text="Attention" FontSize="11" VerticalAlignment="Center" Width="86" />
+                                    <ComboBox x:Name="AttentionAnimationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
+                                        <ComboBoxItem>Pulse (default)</ComboBoxItem>
+                                        <ComboBoxItem>Light sweep</ComboBoxItem>
+                                        <ComboBoxItem>Tint only</ComboBoxItem>
+                                        <ComboBoxItem>Off</ComboBoxItem>
+                                    </ComboBox>
+                                </StackPanel>
+                                <TextBlock x:Name="AttentionAnimationHint"
+                                           Text="How a button flashes when its window asks for attention while you use another app."
+                                           FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                           TextWrapping="Wrap" Margin="20,0,0,0" />
 
-                            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
-                                <TextBlock Text="Attention stop" FontSize="11" VerticalAlignment="Center" Width="86" />
-                                <ComboBox x:Name="AttentionDurationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
-                                    <ComboBoxItem>Stop after a few pulses (classic)</ComboBoxItem>
-                                    <ComboBoxItem>Until the window is activated</ComboBoxItem>
-                                </ComboBox>
+                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                    <TextBlock Text="Attention stop" FontSize="11" VerticalAlignment="Center" Width="86" />
+                                    <ComboBox x:Name="AttentionDurationCombo" FontSize="11" Width="200" VerticalAlignment="Center">
+                                        <ComboBoxItem>Stop after a few pulses (classic)</ComboBoxItem>
+                                        <ComboBoxItem>Until the window is activated</ComboBoxItem>
+                                    </ComboBox>
+                                </StackPanel>
+                                <TextBlock x:Name="AttentionDurationHint"
+                                           Text="After a few pulses (about 4 seconds) the button keeps a plain tint. This has no effect with Tint only or Off."
+                                           FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
+                                           TextWrapping="Wrap" Margin="20,0,0,0" />
                             </StackPanel>
-                            <TextBlock x:Name="AttentionDurationHint"
-                                       Text="Classic stops the flash after about 3 pulses (~4s) and leaves a static tint. 'Until activated' keeps animating until the window is clicked/focused or closed — closer to the macOS Dock bounce. Ignored when the animation is Tint only or Off."
-                                       FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
-                                       TextWrapping="Wrap" Margin="20,0,0,0" />
 
                             <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
                                 <TextBlock Text="Button size" FontSize="11" VerticalAlignment="Center" />
@@ -574,7 +570,7 @@
                     </HeaderedContentControl>
                     <HeaderedContentControl Header="Taskbar shortcuts" HorizontalContentAlignment="Stretch">
                         <StackPanel Margin="10,6,6,6" Spacing="6">
-                            <TextBlock Text="Right-click the taskbar to focus windows or the notification area. The two focus shortcuts also work from Start. Other shortcuts apply while navigating the bar."
+                            <TextBlock x:Name="ShortcutHint" Text="Right-click the taskbar to focus windows or the notification area. The two focus shortcuts also work from Start. Other shortcuts apply while navigating the bar."
                                        TextWrapping="Wrap" FontSize="11" />
                             <Grid ColumnDefinitions="*,132" ColumnSpacing="8">
                                 <ComboBox x:Name="ShortcutAction" HorizontalAlignment="Stretch"
@@ -583,7 +579,7 @@
                                          AutomationProperties.Name="Press a new shortcut" />
                             </Grid>
                             <TextBlock x:Name="ShortcutMessage" TextWrapping="Wrap" FontSize="11" />
-                            <TextBlock Text="Use Tab to change area. Keys 1–9 and 0 activate pins. Add Shift to launch or Ctrl for actions. Ctrl with Left or Right moves a pin. Ctrl with Up or Down cycles a group."
+                            <TextBlock x:Name="MoveKeysHint"
                                        TextWrapping="Wrap" FontSize="11" />
                             <Button x:Name="ResetShortcuts" Content="Restore shortcut defaults" HorizontalAlignment="Left" />
                         </StackPanel>
@@ -638,7 +634,7 @@
 
                             <CheckBox x:Name="AnchorPinsCheck" FontSize="11" Margin="0,4,0,0"
                                       Content="Keep pinned apps first, in pin order" />
-                            <TextBlock Text="Drag a pinned button to move it. Use 1–9 or 0 while navigating the bar, or Ctrl with Left or Right to reorder it."
+                            <TextBlock x:Name="AnchorPinsHint"
                                        FontSize="10" Foreground="{DynamicResource Bevel.Brush.GrayText}"
                                        TextWrapping="Wrap" Margin="20,0,0,0" />
                             <CheckBox x:Name="WheelCycleCheck" FontSize="11" Margin="0,4,0,0"
@@ -664,8 +660,8 @@
                    HorizontalAlignment="Left" VerticalAlignment="Center" />
         <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right"
                     Spacing="6" Margin="0,10,0,0">
-            <Button x:Name="OkBtn" Content="OK" Width="75" />
-            <Button x:Name="CancelBtn" Content="Cancel" Width="75" />
+            <Button x:Name="OkBtn" Content="OK" Width="75" IsDefault="True" />
+            <Button x:Name="CancelBtn" Content="Cancel" Width="75" IsCancel="True" />
             <Button x:Name="ApplyBtn" Content="Apply" Width="75" IsEnabled="False" />
         </StackPanel>
     </Grid>

@@ -9,14 +9,14 @@
         <!-- Win2000 3D sunken border for the search pane -->
         <Style Selector="Border.SearchBorder">
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="BorderBrush" Value="#FF808080" />
-            <Setter Property="Background" Value="#FFD4D0C8" />
+            <Setter Property="BorderBrush" Value="{DynamicResource Bevel.Brush.ButtonShadow}" />
+            <Setter Property="Background" Value="{DynamicResource Bevel.Brush.ButtonFace}" />
         </Style>
 
         <!-- Win2000 sunken text box look -->
         <Style Selector="TextBox.Sunken">
             <Setter Property="BorderThickness" Value="1" />
-            <Setter Property="BorderBrush" Value="#FF808080" />
+            <Setter Property="BorderBrush" Value="{DynamicResource Bevel.Brush.ButtonShadow}" />
             <Setter Property="MinHeight" Value="22" />
             <Setter Property="MaxHeight" Value="22" />
         </Style>
@@ -26,7 +26,6 @@
             <Setter Property="MinHeight" Value="22" />
             <Setter Property="MinWidth" Value="75" />
             <Setter Property="Padding" Value="8,2" />
-            <Setter Property="FontFamily" Value="Tahoma, sans-serif" />
             <Setter Property="FontSize" Value="11" />
         </Style>
 
@@ -43,7 +42,6 @@
         <Style Selector="TextBlock.FieldLabel">
             <Setter Property="VerticalAlignment" Value="Center" />
             <Setter Property="Margin" Value="4,0,4,0" />
-            <Setter Property="FontFamily" Value="Tahoma, sans-serif" />
             <Setter Property="FontSize" Value="11" />
         </Style>
     </UserControl.Styles>
@@ -57,7 +55,7 @@
                         x:Name="CloseButton"
                         Click="OnCloseClick">
                     <Path Width="8" Height="8"
-                          Stroke="#FF000000"
+                          Stroke="{DynamicResource Bevel.Brush.WindowText}"
                           StrokeThickness="1"
                           Data="M0,0 L8,8 M8,0 L0,8" />
                 </Button>
@@ -99,9 +97,10 @@
             <!-- Status / result-count line -->
             <TextBlock x:Name="StatusText"
                        Text=""
+                       TextWrapping="Wrap"
                        FontSize="11"
                        Margin="0,0,0,2"
-                       Foreground="#FF000000" />
+                       Foreground="{DynamicResource Bevel.Brush.WindowText}" />
         </DockPanel>
     </Border>
 </UserControl>

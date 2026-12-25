@@ -107,6 +107,49 @@ public class SearchSessionTests
         Assert.Equal("b1", session.TopHit!.Title);   // first section in Order wins
     }
 
+    /// <summary>"git" lists a tab, "gitx" matches nothing: Enter before the slow section answers again must
+    /// not open the old tab.</summary>
+    [Fact]
+    public void Hits_of_the_previous_query_stay_listed_but_are_never_the_top_hit()
+    {
+        var gate = new TaskCompletionSource();
+        var tabs = new FakeProvider
+        {
+            SectionId = "tabs", RunsInline = true,
+            Run = async (q, _, publish, _) =>
+            {
+                if (q == "gitx") await gate.Task;
+                publish(q == "git" ? [Hit("GitHub")] : []);
+            },
+        };
+        var session = new SearchSession([tabs], a => a());
+        session.SetQuery("git");
+        Assert.Equal("GitHub", session.TopHit!.Title);
+
+        session.SetQuery("gitx");
+        Assert.Single(session.Section("tabs"));
+        Assert.False(session.IsAnswered("tabs"));
+        Assert.Null(session.TopHit);
+
+        gate.SetResult();
+        Assert.True(SpinWait.SpinUntil(() => session.IsAnswered("tabs"), 5000));
+        Assert.Empty(session.Section("tabs"));
+    }
+
+    [Fact]
+    public void A_provider_that_does_not_answer_loses_its_old_hits()
+    {
+        var flaky = new FakeProvider
+        {
+            RunsInline = true,
+            Run = (q, _, publish, _) => { if (q != "a") throw new InvalidOperationException(); publish([Hit("old")]); return Task.CompletedTask; },
+        };
+        var session = new SearchSession([flaky], a => a());
+        session.SetQuery("a");
+        session.SetQuery("ab");
+        Assert.Empty(session.Section("s"));
+    }
+
     [Fact]
     public void Clear_empties_every_section_and_notifies()
     {

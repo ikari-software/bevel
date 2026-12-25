@@ -1,7 +1,9 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Core.Vfs;
+using Bevel.FileManager.Navigation;
 
 namespace Bevel.FileManager.Components;
 
@@ -14,13 +16,14 @@ namespace Bevel.FileManager.Components;
 /// </summary>
 public sealed class HistoryBar : UserControl
 {
-    private readonly StackPanel _items = new() { Spacing = 1, Margin = new Thickness(2) };
+    private readonly StackPanel _items = BarRow.CreateList("History");
     private ISettingsService? _settings;
+    private string[]? _shown;
+    private DateOnly _shownOn;
 
     public HistoryBar()
     {
         Content = new ScrollViewer { Content = _items };
-        Refresh();   // the "no entries yet" hint is the empty state, even before a settings service arrives
     }
 
     /// <summary>Raised when a visit is clicked; the window navigates.</summary>
@@ -35,10 +38,29 @@ public sealed class HistoryBar : UserControl
     /// <summary>Activation seam for tests/automation: raises the same navigation as a click.</summary>
     internal void Activate(VfsPath path) => NavigateRequested?.Invoke(path);
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        Refresh();
+    }
+
+    /// <summary>Shows the current log. Does nothing while the bar is hidden (showing it refreshes it) or when
+    /// the log has not changed: every settings change in any window calls this.</summary>
     public void Refresh()
     {
-        _items.Children.Clear();
-        var visits = FilerHistory.Parse(_settings?.Current.FilerHistory ?? Array.Empty<string>());
+        if (!this.IsAttachedToVisualTree()) return;
+        var log = _settings?.Current.FilerHistory ?? Array.Empty<string>();
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        if (_shown is not null && today == _shownOn && _shown.AsSpan().SequenceEqual(log)) return;
+        _shown = log.ToArray();
+        _shownOn = today;
+
+        BarRow.Rebuild(_items, () => Fill(log, today));
+    }
+
+    private void Fill(string[] log, DateOnly today)
+    {
+        var visits = FilerHistory.Parse(log);
         if (visits.Count == 0)
         {
             _items.Children.Add(new TextBlock
@@ -51,7 +73,8 @@ public sealed class HistoryBar : UserControl
             return;
         }
 
-        var today = DateOnly.FromDateTime(DateTime.Now);
+        var labels = FilerPaths.LabelsFor(visits.Select(v => v.Path).ToArray());
+        var next = 0;
         foreach (var (day, dayVisits) in FilerHistory.GroupByDay(visits))
         {
             _items.Children.Add(new TextBlock
@@ -61,7 +84,7 @@ public sealed class HistoryBar : UserControl
                 Margin = new Thickness(4, 6, 4, 2),
             });
             foreach (var visit in dayVisits)
-                _items.Children.Add(BuildRow(visit));
+                _items.Children.Add(BuildRow(visit, labels[next++]));
         }
     }
 
@@ -70,9 +93,8 @@ public sealed class HistoryBar : UserControl
          : day == today.AddDays(-1) ? "Yesterday"
          : day.ToString("dddd, MMMM d");
 
-    private Control BuildRow(FilerVisit visit)
+    private Control BuildRow(FilerVisit visit, string label)
     {
-        var label = Navigation.HistoryEntry.LabelFor(visit.Path);
         var text = new TextBlock { Text = label, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
         var when = new TextBlock
         {
@@ -81,14 +103,26 @@ public sealed class HistoryBar : UserControl
             Opacity = 0.65,
             Margin = new Thickness(8, 0, 4, 0),
         };
-        var row = new DockPanel { Margin = new Thickness(2, 1), Background = Avalonia.Media.Brushes.Transparent };
+        void Remove() => _ = EditAsync(log => log.Where(e => e != FilerHistory.Entry(visit.Path, visit.When)).ToArray());
+
+        var row = new BarRow(label, FilerPaths.Full(visit.Path), () => NavigateRequested?.Invoke(visit.Path), Remove);
         DockPanel.SetDock(when, Dock.Right);
         row.Children.Add(when);
         row.Children.Add(text);
-        row.PointerPressed += (_, e) =>
-        {
-            if (e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) NavigateRequested?.Invoke(visit.Path);
-        };
+
+        var remove = new MenuItem { Header = "Remove" };
+        remove.Click += (_, _) => Remove();
+        var clear = new MenuItem { Header = "Clear History" };
+        clear.Click += (_, _) => _ = EditAsync(_ => Array.Empty<string>());
+        row.ContextMenu = new ContextMenu { Items = { remove, clear } };
         return row;
+    }
+
+    private async Task EditAsync(Func<string[], string[]> edit)
+    {
+        if (_settings is null) return;
+        try { await _settings.UpdateAsync(s => s.FilerHistory = edit(s.FilerHistory)); }
+        catch (Exception ex) { System.Diagnostics.Trace.TraceWarning($"history write failed: {ex.Message}"); }
+        Refresh();
     }
 }

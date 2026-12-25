@@ -8,6 +8,7 @@ public partial class Toolbar : UserControl
     public Toolbar()
     {
         InitializeComponent();
+        Bevel.UI.CommandKey.Localize(this);
     }
 
     // The icons are bitmaps rasterized from theme tokens (ToolbarIcons.Raster), so they are drawn when the

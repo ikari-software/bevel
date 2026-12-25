@@ -82,13 +82,14 @@ public sealed class ItemViewModel : INotifyPropertyChanged
 
     static int VisibleLength(string name, IVfsNode node, bool hideExtensions)
     {
-        if (!hideExtensions || IsFolderNode(node)) return name.Length;
+        if (!hideExtensions || (IsFolderNode(node) && !node.IsPackage)) return name.Length;
         var ext = System.IO.Path.GetExtension(name.AsSpan());
         // Never strip dotfiles (".bashrc" → ext == the whole name) or extensionless names.
         return ext.Length <= 1 || ext.Length >= name.Length ? name.Length : name.Length - ext.Length;
     }
     public VfsNodeKind Kind => _node.Kind;
     public bool IsFolder => IsFolderNode(_node);
+    public bool IsPackage => _node.IsPackage;
     internal static bool IsFolderNode(IVfsNode node)
         => node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
     public long? Size => _node.Size;
@@ -96,16 +97,9 @@ public sealed class ItemViewModel : INotifyPropertyChanged
     public string TypeDescription => _node.TypeDescription;
     public IconKey IconKey => _node.IconKey;
 
-    public string SizeDisplay => Size switch
-    {
-        null => "",
-        < 1024 => $"{Size} B",
-        < 1024 * 1024 => $"{Size / 1024.0:0} KB",
-        < 1024 * 1024 * 1024 => $"{Size / (1024.0 * 1024):0} MB",
-        _ => $"{Size / (1024.0 * 1024 * 1024):0} GB",
-    };
+    public string SizeDisplay => Size is { } size ? FileSize.Format(size) : "";
 
-    public string ModifiedDisplay => Modified?.ToString("g") ?? "";
+    public string ModifiedDisplay => Modified?.ToLocalTime().ToString("g") ?? "";
 
     // ── Mutable presentation state ────────────────────────────────────
 

@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Bevel.Pal.Abstractions;
 using Xunit;
 
@@ -34,8 +35,11 @@ public class RenderStartMenuTest
         window.Show();
         Dispatcher.UIThread.RunJobs();
 
-        // Hover the "Documents" row to exercise the navy full-row selection + white text.
-        window.MouseMove(new Point(110, 34));
+        // Hover Help to exercise the navy full-row selection + white text. A row with a submenu would open it,
+        // and inside this small window the submenu covers its neighbours.
+        var help = content.GetVisualDescendants().OfType<MenuItem>().First(m => m.Name == "HelpItem");
+        var pointer = help.TranslatePoint(new Point(40, help.Bounds.Height / 2), window)!.Value;
+        window.MouseMove(pointer);
         Dispatcher.UIThread.RunJobs();
 
         var frame = Bevel.TestSupport.SiteShot.CaptureSettled(window, what: "classic start menu");
@@ -43,7 +47,7 @@ public class RenderStartMenuTest
 
         var outPath = Environment.GetEnvironmentVariable("BEVEL_RENDER_OUT")
                       ?? Path.Combine(Path.GetTempPath(), "bevel-startmenu-render.png");
-        Bevel.TestSupport.SiteShot.Save(window, outPath);
+        Bevel.TestSupport.SiteShot.Save(window, outPath, pointer: pointer);
     }
 
     /// <summary>

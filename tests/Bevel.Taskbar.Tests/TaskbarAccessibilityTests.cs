@@ -1,8 +1,10 @@
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.XUnit;
 using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -337,20 +339,39 @@ public class TaskbarAccessibilityTests
 
     // ── Every component slot is reachable by name (bevel-aqr7) ───────────
 
-    // bevel-aqr7: every component slot must be reachable by name, surfaces and inert placeholders
-    // included — a failed component that is invisible to a screen reader is worse than a visible gap.
+    /// <summary>
+    /// bevel-aqr7: every component slot must be reachable by name, surfaces and inert placeholders
+    /// included — a failed component that is invisible to a screen reader is worse than a visible gap.
+    ///
+    /// <para>fix-wave items 4 and 6 (whole-branch review Findings 4 and 9): this used to read
+    /// <c>AutomationProperties.GetName(inert.Content)</c>, i.e. the attached property the previous
+    /// line had just set — so ANY placeholder shape passed it, including the bare <c>Border</c> whose
+    /// <c>NoneAutomationPeer</c> reported <c>ctrl=None isControl=False isContent=False</c> and was
+    /// therefore filtered straight out of UIA's control and content views. It now asserts what a
+    /// screen reader actually sees: the real peer's role, name, and membership of both views.</para>
+    /// </summary>
     [AvaloniaFact]
-    public void Every_component_slot_exposes_an_automation_name()
+    public void Every_component_slot_exposes_an_automation_name_and_role_through_its_peer()
     {
         var inert = ComponentSlot.Inert(
             new ComponentInstance("x", "com.example.absent", new Dictionary<string, string>(), true),
             "not installed");
-        Assert.False(string.IsNullOrWhiteSpace(AutomationProperties.GetName(inert.Content)));
+
+        var inertPeer = ControlAutomationPeer.CreatePeerForElement(inert.Content);
+        Assert.NotNull(inertPeer);
+        Assert.False(string.IsNullOrWhiteSpace(inertPeer!.GetName()));
+        // The three that were wrong: a placeholder nobody can discover defeats its own purpose.
+        Assert.NotEqual(AutomationControlType.None, inertPeer.GetAutomationControlType());
+        Assert.True(inertPeer.IsControlElement(), "filtered out of UIA's control view");
+        Assert.True(inertPeer.IsContentElement(), "filtered out of UIA's content view");
 
         var host = new SurfaceHost(new SurfaceOwnership());
         var surface = host.CreateView(
             new SurfacePrimitive("face", 16, 16, "Clock face", "Image"), "inst-a");
-        Assert.Equal("Clock face", AutomationProperties.GetName(surface));
+        var surfacePeer = ControlAutomationPeer.CreatePeerForElement(surface);
+        Assert.NotNull(surfacePeer);
+        Assert.Equal("Clock face", surfacePeer!.GetName());
+        Assert.Equal(AutomationControlType.Image, surfacePeer.GetAutomationControlType());
     }
 
     /// <summary>
@@ -370,6 +391,159 @@ public class TaskbarAccessibilityTests
         var name = AutomationProperties.GetName(inert.Content);
         Assert.Contains(type.DisplayName, name);
         Assert.DoesNotContain(type.Id, name);
+    }
+
+    // ── A component's own accessible name and tooltip (Task 2, bevel-k3pr) ──
+    // ComponentSlot.Live used to set the automation name to type.DisplayName unconditionally, so
+    // every stack instance announced as "Folder stack" regardless of which folder it showed — the
+    // exact P0 defect bevel-k3pr named. ComponentState.AccessibleName/Tooltip are explicit optional
+    // members (stacks-switchover contract decision 2), not reserved keys inside Values.
+
+    [AvaloniaFact]
+    public void A_live_slot_announces_the_components_own_published_accessible_name()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+        var state = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Downloads");
+
+        var slot = ComponentSlot.Live(inst, type, state, ComponentSizing.Content, glyphSize: 16, _ => { });
+
+        Assert.Equal("Downloads", AutomationProperties.GetName(slot.Content));
+    }
+
+    /// <summary>
+    /// Review Focus 4: with no AccessibleName published, the slot must fall back to the manifest's
+    /// DisplayName — never empty, never the raw reverse-DNS TypeId, for the identical reason
+    /// <see cref="ComponentSlot.Inert"/>'s own fallback does (a screen reader should not read
+    /// <c>run.bevel.stack</c> aloud). Unlike Inert's case, the manifest here is ALWAYS resolved
+    /// (Live is only ever called with one), so there is no further fallback to the raw id.
+    /// </summary>
+    [AvaloniaFact]
+    public void A_live_slot_falls_back_to_the_manifest_display_name_when_no_accessible_name_is_published()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+        var state = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false);
+
+        var slot = ComponentSlot.Live(inst, type, state, ComponentSizing.Content, glyphSize: 16, _ => { });
+
+        var name = AutomationProperties.GetName(slot.Content);
+        Assert.False(string.IsNullOrEmpty(name));
+        Assert.Equal(type.DisplayName, name);
+        Assert.DoesNotContain(type.Id, name);
+    }
+
+    [AvaloniaFact]
+    public void A_live_slots_tooltip_follows_the_published_tooltip_and_is_absent_when_unpublished()
+    {
+        var type = StackComponentManifest.Create();
+        var inst = new ComponentInstance("x", type.Id, new Dictionary<string, string>(), true);
+
+        var published = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            Tooltip: "/Users/x/Downloads");
+        var withTooltip = ComponentSlot.Live(inst, type, published, ComponentSizing.Content, 16, _ => { });
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(withTooltip.Content));
+
+        // Absent, not an empty bubble: no Tooltip property was ever set.
+        var unpublished = new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false);
+        var withoutTooltip = ComponentSlot.Live(inst, type, unpublished, ComponentSizing.Content, 16, _ => { });
+        Assert.Null(ToolTip.GetTip(withoutTooltip.Content));
+    }
+
+    /// <summary>
+    /// Depends on Task 1's live-state plumbing. A LATER publish must be able to rename an
+    /// already-live slot and change its tooltip — the case a folder stack actually relies on when
+    /// the user renames its folder while the bar is running. Driven through
+    /// <see cref="ComponentBarHost"/>'s production entry point (ApplyAsync + a real StateChanged
+    /// publish from a channel double), not by calling ComponentSlot.ApplyIdentity directly — mirrors
+    /// ComponentLiveStateTests' pattern for the same reason: it proves the host's routing, not just
+    /// the helper method.
+    /// </summary>
+    [AvaloniaFact]
+    public async Task A_later_publish_renames_an_already_live_slot_and_updates_its_tooltip()
+    {
+        var type = StackComponentManifest.Create();
+        var registry = new ComponentRegistry(new HashSet<string>(StringComparer.Ordinal));
+        IdentityChannel? channel = null;
+        registry.Register(type, _ => channel = new IdentityChannel());
+        var geometry = new BarGeometry(1);
+        var host = new ComponentBarHost(registry, new ComponentHealth(), () => geometry);
+        var inst = new ComponentInstance(ComponentInstance.NewId(), type.Id, new Dictionary<string, string>(), true);
+
+        await host.ApplyAsync(new[] { inst }, CancellationToken.None);
+        var slot = host.Slots.Single();
+
+        // THE TAB STOP, not only the host container (fix round 3). The host is deliberately not
+        // focusable, so asserting on it alone measured the one element a user can never reach —
+        // measured, a rename updated the host to "Archive" while the button a user actually lands on
+        // still announced "Downloads". Every assertion below is made on BOTH.
+        var tabStop = Assert.Single(
+            slot.Content.GetSelfAndLogicalDescendants().OfType<Control>().Where(c => c.Focusable));
+
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(tabStop));
+        Assert.Null(ToolTip.GetTip(slot.Content));
+        Assert.Null(ToolTip.GetTip(tabStop));
+
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Downloads", Tooltip: "/Users/x/Downloads"));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal("Downloads", AutomationProperties.GetName(slot.Content));
+        Assert.Equal("Downloads", AutomationProperties.GetName(tabStop));
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(slot.Content));
+        Assert.Equal("/Users/x/Downloads", ToolTip.GetTip(tabStop));
+        Assert.Same(slot, host.Slots.Single());   // still the same ComponentSlot — no rebuild
+
+        // A SECOND rename: the case that actually failed. The first publish could set a name on an
+        // unnamed control; renaming needs the slot to know which names are its own to overwrite.
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false,
+            AccessibleName: "Archive", Tooltip: "/Users/x/Archive"));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal("Archive", AutomationProperties.GetName(slot.Content));
+        Assert.Equal("Archive", AutomationProperties.GetName(tabStop));
+        Assert.Equal("/Users/x/Archive", ToolTip.GetTip(tabStop));
+
+        // A later publish that stops sending AccessibleName falls back to the manifest DisplayName
+        // again, rather than freezing on whatever name was announced first.
+        channel!.Raise(new ComponentState(inst.InstanceId, new Dictionary<string, string>(), Inert: false));
+        Dispatcher.UIThread.RunJobs();
+
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(slot.Content));
+        Assert.Equal(type.DisplayName, AutomationProperties.GetName(tabStop));
+        Assert.Null(ToolTip.GetTip(slot.Content));
+        Assert.Null(ToolTip.GetTip(tabStop));
+
+        // The cue keeps the name its OWN primitive supplied through every one of those renames —
+        // the thing the "only where unnamed" rule was protecting, which the marker must preserve.
+        var cue = Assert.Single(
+            slot.Content.GetSelfAndLogicalDescendants().OfType<ContentControl>()
+                .Where(c => AutomationProperties.GetName(c) == "New items"));
+        Assert.NotNull(cue);
+    }
+
+    /// <summary>A channel whose only job is to let a test publish an arbitrary ComponentState after
+    /// connect — mirrors ComponentLiveStateTests.StateChannel, kept local to this file's own test.</summary>
+    private sealed class IdentityChannel : IComponentChannel
+    {
+        public event Action<ComponentState>? StateChanged;
+#pragma warning disable CS0067 // never raised by this double
+        public event Action<SurfaceFrame>? FrameReady;
+#pragma warning restore CS0067
+        public Task<ComponentState> ConnectAsync(ComponentInstance i, CancellationToken ct)
+            => Task.FromResult(new ComponentState(i.InstanceId, new Dictionary<string, string>(), Inert: false));
+        public Task SendAsync(ComponentInput input, CancellationToken ct) => Task.CompletedTask;
+        public Task PushThemeAsync(IReadOnlyDictionary<string, string> argb, int revision, double scale, CancellationToken ct)
+            => Task.CompletedTask;
+#pragma warning disable CS0067   // Task 6b: this double never asks the bar for anything
+        public event Action<ComponentRequest>? RequestReceived;
+#pragma warning restore CS0067
+        public Task AssignSurfaceAsync(SurfaceAssignment assignment, CancellationToken ct)
+            => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Raise(ComponentState state) => StateChanged?.Invoke(state);
     }
 
     // ── Test doubles ─────────────────────────────────────────────────────

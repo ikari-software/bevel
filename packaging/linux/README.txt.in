@@ -2,14 +2,28 @@ Bevel Desktop @VERSION@ — Linux x64
 ================================================================
 
 Bevel is a themable desktop shell in the Windows 2000/XP visual language. The
-Linux PAL is still incomplete: the taskbar/tray/window integration is not there
-yet, so use --pal=fake for the UI demo.
+Linux build is a technical preview.
+
+WHAT WORKS
+  Filer (it changes your REAL files; deleted files go to the desktop's trash),
+  opening files with your default programs, the Start menu with your installed
+  programs, themes and settings. Log Off, Lock, Restart and Shut down need
+  systemd.
+
+WHAT DOES NOT WORK YET
+  The taskbar cannot show your open windows or tray icons.
 
 RUN
-  ./Bevel.App --pal=fake                 UI-only demo (safe)
-  ./Bevel.App --role=filer --open-path ~/Documents
+  ./Bevel.App
+  ./Bevel.App --pal=fake                 demo: windows, tray icons and programs
+                                         are made up, but Filer is real
+  ./bevelctl open ~/Documents            while Bevel runs
   ./bevelctl query version
 
-The AppImage is self-updating; the tarball is the plain portable copy.
+The AppImage updates itself: Bevel gets a new version in the background, and
+Start > Restart to update installs it. The tarball does not.
+
+Your settings are in ~/.config/bevel, and crash logs in
+~/.local/state/bevel/logs.
 
 This tech-preview binary is not code-signed.

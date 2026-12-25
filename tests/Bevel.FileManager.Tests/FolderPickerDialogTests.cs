@@ -91,6 +91,51 @@ public sealed class FolderPickerDialogTests : IDisposable
         Assert.Equal("file", confirmed.Value.Scheme);
     }
 
+    private static FolderPickerDialog Destination(VfsPath current)
+    {
+        var root = NewVfsRoot();
+        root.Register(new ComputerProvider());
+        root.Register(new NetworkProvider());
+        var dialog = FolderPickerDialog.ForDestination(root, current, "Move Items");
+        DispatcherPump.PumpUntil(dialog.Revealed);
+        return dialog;
+    }
+
+    [AvaloniaFact]
+    public void Picking_a_destination_offers_every_place_and_starts_at_the_current_folder()
+    {
+        var current = new VfsPath("file", Path.Combine(_dir, "SubFolder"));
+        var dialog = Destination(current);
+
+        Assert.Equal(["Home", "My Computer", "Network"], dialog.Tree.Items.OfType<TreeViewItem>().Select(i => i.Header));
+        Assert.Equal(current, dialog.ConfirmSelection());
+        Assert.True(dialog.Ok.IsEnabled);
+    }
+
+    [AvaloniaFact]
+    public void A_drive_can_be_opened_and_chosen_but_my_computer_cannot()
+    {
+        var dialog = Destination(new VfsPath("file", Path.GetPathRoot(_dir)!));
+        var computer = dialog.Tree.Items.OfType<TreeViewItem>().ElementAt(1);
+        var drive = Assert.IsType<TreeViewItem>(dialog.Tree.SelectedItem);
+        Assert.Contains(drive, computer.Items);
+        Assert.Equal("file", dialog.ConfirmSelection()!.Value.Scheme);
+        Expand(dialog, drive);
+        Assert.NotEmpty(drive.Items);
+
+        dialog.SelectNode(computer);
+        Assert.False(dialog.Ok.IsEnabled);
+        Assert.Null(dialog.ConfirmSelection());
+    }
+
+    [AvaloniaFact]
+    public void A_folder_that_is_not_listed_leaves_nothing_chosen()
+    {
+        var dialog = Destination(new VfsPath("file", Path.Combine(_dir, "gone", "deeper")));
+        Assert.Null(dialog.ConfirmSelection());
+        Assert.False(dialog.Ok.IsEnabled);
+    }
+
     [AvaloniaFact]
     public void Deselecting_disables_ok_and_confirm_returns_null_again()
     {

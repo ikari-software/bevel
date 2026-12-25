@@ -1,6 +1,8 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Media;
+using Classic.CommonControls;
 
 namespace Bevel.UI;
 
@@ -25,6 +27,8 @@ public static class ColorSchemeService
         ("Brick", "Brick"),
         ("Desert", "Desert"),
         ("Eggplant", "Eggplant"),
+        (HighContrastBlack, "High Contrast Black"),
+        (HighContrastWhite, "High Contrast White"),
         ("Maple", "Maple"),
         ("Marine", "Marine"),
         ("Plum", "Plum"),
@@ -39,14 +43,18 @@ public static class ColorSchemeService
     /// <summary>The default scheme id (Win2000 "Windows Standard"). An empty/unknown persisted value
     /// resolves to this.</summary>
     public const string DefaultScheme = "StandardWindows";
+    public const string HighContrastBlack = "HighContrastBlack";
+    public const string HighContrastWhite = "HighContrastWhite";
 
     // The scheme dictionary we merged last, so a switch replaces rather than stacks.
-    private static ResourceInclude? _applied;
+    private static ResourceDictionary? _applied;
     private static string _appliedId = DefaultScheme;
+    private static IReadOnlyDictionary<object, Color> _appliedColors = NoColors;
     // The Application resources _applied was merged into. These statics outlive an Application (every headless
     // test gets a fresh one); a guard that ignored WHICH resources would skip a fresh Application (bevel-yfkw).
     private static IResourceDictionary? _owner;
 
+    private static IReadOnlyDictionary<object, Color> NoColors { get; } = new Dictionary<object, Color>();
     private static readonly Uri BaseUri = new("avares://Bevel.App/App.axaml");
     private static IResourceDictionary? _aliasesMergedInto;
     private static ResourceInclude? _aliases;
@@ -79,16 +87,41 @@ public static class ColorSchemeService
     /// is up; no-op if the scheme is already applied. Must be called on the UI thread.</summary>
     public static void Apply(string? id)
     {
-        var scheme = string.IsNullOrWhiteSpace(id) || !IsKnown(id!) ? DefaultScheme : id!;
+        Apply(string.IsNullOrWhiteSpace(id) || !IsKnown(id!) ? DefaultScheme : id!, NoColors);
+    }
+
+    /// <summary>Applies the system's high contrast look: its scheme, with its own colours over it.</summary>
+    public static void Apply(ContrastLook look) => Apply(look.Scheme, look.Colors);
+
+    private static void Apply(string scheme, IReadOnlyDictionary<object, Color> colors)
+    {
         if (Application.Current?.Resources is not { } appResources) return;
-        if (scheme == _appliedId && _applied is not null && ReferenceEquals(_owner, appResources)) return;
+        if (scheme == _appliedId && _applied is not null && ReferenceEquals(_owner, appResources)
+            && colors.Count == _appliedColors.Count && !colors.Except(_appliedColors).Any()) return;
 
         EnsureAliases(appResources);
 
-        var dict = new ResourceInclude(BaseUri)
+        var dict = new ResourceDictionary();
+        dict.MergedDictionaries.Add(new ResourceInclude(BaseUri)
         {
             Source = new Uri($"avares://Classic.Avalonia.Theme/Colors/{scheme}.axaml"),
-        };
+        });
+        foreach (var (key, color) in colors) dict[key] = color;
+        if (scheme is HighContrastBlack or HighContrastWhite)
+        {
+            // The ordinary schemes rely here on shades that a contrast scheme does not have.
+            dict["Bevel.Metric.DisabledEmboss"] = 0.0;
+            Role("DiagonalBrush", SystemColors.ControlColorKey);        // the dither under a pressed button's text
+            Role("DiagonalBrushLight", SystemColors.ControlColorKey);
+            Role("Bevel.Brush.CaptionTextInactive", SystemColors.InactiveCaptionTextColorKey);
+            Role(SystemColors.InactiveSelectionHighlightBrushKey, SystemColors.HighlightColorKey);
+            Role(SystemColors.InactiveSelectionHighlightTextBrushKey, SystemColors.HighlightTextColorKey);
+            // The Start menu's brand strip: its fixed blue would be the only colour left outside the scheme.
+            dict["Bevel.Color.ActiveTitle"] = Shade(SystemColors.ActiveCaptionColorKey);
+            dict["Bevel.Color.GradientActiveTitle"] = Shade(SystemColors.ActiveCaptionColorKey);
+            Color Shade(object color) => (Color)(dict.TryGetResource(color, null, out var c) ? c : null)!;
+            void Role(object brush, object color) => dict[brush] = new SolidColorBrush(Shade(color));
+        }
 
         // Replace the previously-applied scheme (if any) so schemes don't stack in the merge list.
         if (_applied is not null && ReferenceEquals(_owner, appResources))
@@ -97,6 +130,7 @@ public static class ColorSchemeService
         _applied = dict;
         _owner = appResources;
         _appliedId = scheme;
+        _appliedColors = colors;
         Glyphs.InvalidateThemeCache();   // AFTER the swap: subscribers rebuild from the new scheme (bevel-yfkw)
     }
 

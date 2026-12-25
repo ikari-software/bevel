@@ -63,14 +63,14 @@ public sealed class TrashUiTests : IDisposable
 
         var inTrash = ContextMenuBuilder.BuildFolderBackgroundMenu(
             new ContextMenuActions { InTrash = () => true, EmptyTrash = () => { } });
-        Assert.Contains(Headers(inTrash), m => (m.Header as string)?.Contains("Empty Trash") == true);
+        Assert.Contains(Headers(inTrash), m => (m.Header as string)?.Contains($"Empty {TrashProvider.DisplayName}") == true);
 
         var outside = ContextMenuBuilder.BuildFolderBackgroundMenu(
             new ContextMenuActions { InTrash = () => false, EmptyTrash = () => { } });
-        Assert.DoesNotContain(Headers(outside), m => (m.Header as string)?.Contains("Empty Trash") == true);
+        Assert.DoesNotContain(Headers(outside), m => (m.Header as string)?.Contains($"Empty {TrashProvider.DisplayName}") == true);
 
         var noFlag = ContextMenuBuilder.BuildFolderBackgroundMenu(new ContextMenuActions { EmptyTrash = () => { } });
-        Assert.DoesNotContain(Headers(noFlag), m => (m.Header as string)?.Contains("Empty Trash") == true);
+        Assert.DoesNotContain(Headers(noFlag), m => (m.Header as string)?.Contains($"Empty {TrashProvider.DisplayName}") == true);
     }
 
     [AvaloniaFact]

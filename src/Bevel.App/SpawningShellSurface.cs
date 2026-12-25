@@ -12,8 +12,8 @@ public interface IFilerSpawner
 {
     /// <summary>Launch a Filer at <paramref name="path"/>. <paramref name="selectPath"/> (a
     /// <c>reveal</c> target) is highlighted once its folder lists; <paramref name="search"/> opens
-    /// straight into Find mode.</summary>
-    void Spawn(string path, string? selectPath = null, bool search = false);
+    /// straight into Find mode; <paramref name="view"/> is the view to show the folder in.</summary>
+    void Spawn(string path, string? selectPath = null, bool search = false, ViewMode? view = null);
 }
 
 /// <summary>The in-process spawner: forwards to <see cref="Program.SpawnFiler"/> — today's
@@ -21,8 +21,8 @@ public interface IFilerSpawner
 /// launcher is unreachable.</summary>
 public sealed class ProcessFilerSpawner : IFilerSpawner
 {
-    public void Spawn(string path, string? selectPath = null, bool search = false)
-        => Program.SpawnFiler(path, search: search, selectPath: selectPath);
+    public void Spawn(string path, string? selectPath = null, bool search = false, ViewMode? view = null)
+        => Program.SpawnFiler(path, search: search, selectPath: selectPath, view: view);
 }
 
 /// <summary>
@@ -39,10 +39,10 @@ public sealed class LauncherFilerSpawner : IFilerSpawner
     public LauncherFilerSpawner(IFilerSpawner? fallback = null)
         => _fallback = fallback ?? new ProcessFilerSpawner();
 
-    public void Spawn(string path, string? selectPath = null, bool search = false)
+    public void Spawn(string path, string? selectPath = null, bool search = false, ViewMode? view = null)
     {
-        if (Bevel.App.Supervision.LauncherControl.TrySpawnFiler(path, search, selectPath)) return;
-        _fallback.Spawn(path, selectPath, search);
+        if (Bevel.App.Supervision.LauncherControl.TrySpawnFiler(path, search, selectPath, view)) return;
+        _fallback.Spawn(path, selectPath, search, view);
     }
 }
 
@@ -84,7 +84,7 @@ public sealed class SpawningShellSurface : IShellSurface
 
     public Task<WindowRef> OpenAsync(VfsPath container, ViewMode? view, CancellationToken ct)
     {
-        _spawner.Spawn(container.Value);
+        _spawner.Spawn(container.Value, view: view);
         return Task.FromResult(Spawned);
     }
 

@@ -14,15 +14,19 @@ namespace Bevel.FileManager.Components;
 public sealed class ContextMenuActions
 {
     public Action? Open { get; init; }
+    /// <summary>Browses inside a package (a macOS app), whose Open starts it.</summary>
+    public Action? ShowPackageContents { get; init; }
     /// <summary>Lazily enumerates the apps that can open the selected item (populated when the
     /// "Open With" submenu is first opened, so the LaunchServices query never delays the menu).</summary>
     public Func<Task<IReadOnlyList<OpenWithHandler>>>? GetOpenWithHandlers { get; init; }
     /// <summary>Opens the selected item with the chosen handler app.</summary>
     public Action<OpenWithHandler>? OpenWithApp { get; init; }
-    /// <summary>Reveals the selected item in the system file browser (Finder).</summary>
-    public Action? RevealInFinder { get; init; }
-    /// <summary>Opens the CURRENT folder in the system file browser (Finder) — folder-background menu.</summary>
-    public Action? OpenLocationInFinder { get; init; }
+    /// <summary>Reveals the selected item in the system file browser.</summary>
+    public Action? RevealInFileBrowser { get; init; }
+    /// <summary>The system browser those two verbs open, as the user knows it.</summary>
+    public string FileBrowserName { get; init; } = "File Browser";
+    /// <summary>Opens the CURRENT folder in the system file browser — folder-background menu.</summary>
+    public Action? OpenLocationInFileBrowser { get; init; }
     public Action? SendTo { get; init; }
     public Action? Cut { get; init; }
     public Action? Copy { get; init; }
@@ -43,7 +47,13 @@ public sealed class ContextMenuActions
     public Func<bool>? CanPaste { get; init; }
     public Func<bool>? CanUndo { get; init; }
     public Action<string>? ViewChanged { get; init; }
+    /// <summary>The key of the view in use, as passed to <see cref="ViewChanged"/>.</summary>
+    public Func<string>? CurrentView { get; init; }
+    /// <summary>Sorts by a column. Picking the current one again changes nothing.</summary>
     public Action<string>? ArrangeIcons { get; init; }
+    /// <summary>True for ascending.</summary>
+    public Action<bool>? SortDirection { get; init; }
+    public Func<(string Key, bool Ascending)>? CurrentSort { get; init; }
     public Action<string>? NewItem { get; init; }
 }
 
@@ -65,7 +75,7 @@ public static class ContextMenuBuilder
     {
         var menu = new ContextMenu();
         var caps = node.Caps;
-        var isFolder = node.Kind is VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot;
+        var isFolder = !node.IsPackage && node.Kind is (VfsNodeKind.Folder or VfsNodeKind.Volume or VfsNodeKind.VirtualRoot);
 
         // 1) Default verb – bold "Open" for files, "Explore" for folders
         var defaultVerb = isFolder ? "E_xplore" : "_Open";
@@ -73,7 +83,10 @@ public static class ContextMenuBuilder
         defaultItem.IsEnabled = actions.Open is not null;
         menu.Items.Add(defaultItem);
 
-        // bevel-j905: trash items get "Restore…" right after the default verb.
+        if (node.IsPackage && actions.ShowPackageContents is not null)
+            menu.Items.Add(MakeItem("Show Package _Contents", actions.ShowPackageContents));
+
+        // bevel-j905: trash items get "Restore" right after the default verb.
         if (node.Path.Scheme == "trash" && actions.Restore is not null)
             menu.Items.Add(MakeItem("_Restore…", actions.Restore));
 
@@ -82,9 +95,9 @@ public static class ContextMenuBuilder
         PopulateOpenWith(openWith, isFolder, actions, repopulateEachOpen: false);
         menu.Items.Add(openWith);
 
-        // Reveal in the system file browser (Finder) — reveals + selects the item (bevel-wxt).
-        var reveal = MakeItem("Reveal in _Finder", actions.RevealInFinder);
-        reveal.IsEnabled = actions.RevealInFinder is not null;
+        // Reveal in the system file browser — reveals + selects the item (bevel-wxt).
+        var reveal = MakeItem($"Reveal in _{actions.FileBrowserName}", actions.RevealInFileBrowser);
+        reveal.IsEnabled = actions.RevealInFileBrowser is not null;
         menu.Items.Add(reveal);
 
         menu.Items.Add(new Separator());
@@ -111,7 +124,7 @@ public static class ContextMenuBuilder
 
         // 5) Create Shortcut / Delete / Rename
         var shortcut = MakeItem("Create _Shortcut", actions.CreateShortcut);
-        shortcut.IsEnabled = actions.CreateShortcut is not null;
+        shortcut.IsEnabled = actions.CreateShortcut is not null && node.Path.Scheme == "file";
         menu.Items.Add(shortcut);
 
         var del = MakeItem("_Delete", actions.Delete, gesture: "Delete");
@@ -195,11 +208,12 @@ public static class ContextMenuBuilder
         // bevel-j905: inside the Trash the background menu leads with Empty Trash.
         if (actions.InTrash?.Invoke() == true && actions.EmptyTrash is not null)
         {
-            menu.Items.Add(MakeItem("_Empty Trash…", actions.EmptyTrash));
+            menu.Items.Add(MakeItem($"_Empty {Bevel.Core.Vfs.TrashProvider.DisplayName}…", actions.EmptyTrash));
             menu.Items.Add(new Separator());
         }
 
         // 1) View submenu
+        var currentView = actions.CurrentView?.Invoke();
         var view = new MenuItem { Header = "_View" };
         foreach (var (label, key) in new[]
         {
@@ -210,7 +224,7 @@ public static class ContextMenuBuilder
             ("Th_umbnails", "thumbnails"),
         })
         {
-            var item = new MenuItem { Header = label };
+            var item = MakeRadio(label, "View", key == currentView);
             var capturedKey = key;
             if (actions.ViewChanged is not null)
                 item.Click += (_, _) => actions.ViewChanged(capturedKey);
@@ -220,25 +234,16 @@ public static class ContextMenuBuilder
 
         // 2) Arrange Icons submenu
         var arrange = new MenuItem { Header = "Arrange _Icons" };
-        var arrangeKeys = new[] { "name", "type", "size", "date" };
-        var arrangeLabels = new[] { "by _Name", "by _Type", "by _Size", "by _Date" };
-        for (int i = 0; i < arrangeKeys.Length; i++)
-        {
-            var item = new MenuItem { Header = arrangeLabels[i] };
-            var capturedKey = arrangeKeys[i];
-            if (actions.ArrangeIcons is not null)
-                item.Click += (_, _) => actions.ArrangeIcons(capturedKey);
-            arrange.Items.Add(item);
-        }
+        FillArrangeIcons(arrange, actions);
         menu.Items.Add(arrange);
 
-        // 3) Refresh + Open this folder in the system file browser (Finder) — bevel-wxt.
+        // 3) Refresh + Open this folder in the system file browser — bevel-wxt.
         var refresh = MakeItem("_Refresh", actions.Refresh, gesture: "F5");
         menu.Items.Add(refresh);
 
-        var openInFinder = MakeItem("_Open in Finder", actions.OpenLocationInFinder);
-        openInFinder.IsEnabled = actions.OpenLocationInFinder is not null;
-        menu.Items.Add(openInFinder);
+        var openInBrowser = MakeItem($"_Open in {actions.FileBrowserName}", actions.OpenLocationInFileBrowser);
+        openInBrowser.IsEnabled = actions.OpenLocationInFileBrowser is not null;
+        menu.Items.Add(openInBrowser);
 
         menu.Items.Add(new Separator());
 
@@ -248,7 +253,8 @@ public static class ContextMenuBuilder
         menu.Items.Add(paste);
 
         var pasteShortcut = MakeItem("Paste S_hortcut", actions.PasteShortcut);
-        pasteShortcut.IsEnabled = actions.CanPaste?.Invoke() == true && actions.PasteShortcut is not null;
+        pasteShortcut.IsEnabled = actions.CanPaste?.Invoke() == true && actions.PasteShortcut is not null
+            && actions.InTrash?.Invoke() != true;
         menu.Items.Add(pasteShortcut);
 
         var undo = MakeItem("_Undo", actions.Undo, gesture: "Ctrl+Z");
@@ -283,7 +289,31 @@ public static class ContextMenuBuilder
         return menu;
     }
 
+    /// <summary>Fills "Arrange Icons" with the sort columns and directions, the ones in use marked. The View menu
+    /// shares it and refills it each time it opens.</summary>
+    public static void FillArrangeIcons(MenuItem arrange, ContextMenuActions actions)
+    {
+        var sort = actions.CurrentSort?.Invoke();
+        arrange.Items.Clear();
+        foreach (var (label, key) in new[] { ("by _Name", "name"), ("by _Type", "type"), ("by _Size", "size"), ("by _Date", "date") })
+        {
+            var item = MakeRadio(label, "SortColumn", key == sort?.Key);
+            item.Click += (_, _) => actions.ArrangeIcons?.Invoke(key);
+            arrange.Items.Add(item);
+        }
+        arrange.Items.Add(new Separator());
+        foreach (var (label, ascending) in new[] { ("_Ascending", true), ("D_escending", false) })
+        {
+            var item = MakeRadio(label, "SortDirection", ascending == sort?.Ascending);
+            item.Click += (_, _) => actions.SortDirection?.Invoke(ascending);
+            arrange.Items.Add(item);
+        }
+    }
+
     // ── Helpers ────────────────────────────────────────────────────────
+
+    private static MenuItem MakeRadio(string header, string group, bool isChecked) => new()
+        { Header = header, ToggleType = MenuItemToggleType.Radio, GroupName = group, IsChecked = isChecked };
 
     private static MenuItem MakeItem(
         string header,
@@ -297,7 +327,7 @@ public static class ContextMenuBuilder
             item.FontWeight = BoldWeight;
 
         if (gesture is not null)
-            item.InputGesture = KeyGesture.Parse(gesture); // display-only; the real key binding is wired in the window
+            item.InputGesture = Bevel.UI.CommandKey.Gesture(KeyGesture.Parse(gesture)); // display-only; the real key binding is wired in the window
 
         if (action is not null)
             item.Click += (_, _) => action();

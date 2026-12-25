@@ -303,9 +303,10 @@ public sealed class ShellCoreServer : IAsyncDisposable
         var traySnapshot = new CoreEvent(CoreEventKind.TraySnapshot, TrayItems: _trayById.Values.ToArray(),
             Epoch: _epoch, TrayCapabilities: _tray.Capabilities);   // bevel-mhvu
         // The settings blob lives in the service (its own single-writer discipline), not the _gate-guarded
-        // projection — SnapshotJson/Version are cheap in-memory reads.
+        // projection. Snapshot is the last committed state, so a save that is running does not affect it.
+        var settings = _settings.Snapshot;
         var settingsSnapshot = new CoreEvent(CoreEventKind.SettingsSnapshot,
-            SettingsJson: _settings.SnapshotJson(), SettingsVersion: _settings.Version,
+            SettingsJson: settings.Json, SettingsVersion: settings.Version,
             Epoch: _epoch);
         // No window/tray snapshot until that projection is real (bevel-wheq / bevel-ri8c): see _windowsSeeded
         // and _traySeeded. Omitted events take no seq, so a client's sequence stays gapless.
@@ -378,7 +379,18 @@ public sealed class ShellCoreServer : IAsyncDisposable
     // ── PAL events -> projection update + delta broadcast ────────────────
     private void OnWindowOpened(object? _, ForeignWindow w) => UpsertAndBroadcast(w, CoreEventKind.WindowOpened);
     private void OnWindowChanged(object? _, ForeignWindow w) => UpsertAndBroadcast(w, CoreEventKind.WindowChanged);
-    private void OnForegroundChanged(object? _, ForeignWindow w) => UpsertAndBroadcast(w, CoreEventKind.WindowForeground);
+    private void OnForegroundChanged(object? _, ForeignWindow w)
+    {
+        if (w.Id != ForeignWindow.None.Id) { UpsertAndBroadcast(w, CoreEventKind.WindowForeground); return; }
+        // The desktop has focus. Not a window, so it never enters the projection.
+        lock (_gate)
+        {
+            if (_seedBuffer is not null) return;
+            foreach (var (id, known) in _windowById.ToArray())
+                if (known.IsFocused) _windowById[id] = known with { IsFocused = false };
+        }
+        BroadcastStamped(new CoreEvent(CoreEventKind.WindowForeground, Window: w));
+    }
 
     private void OnWindowClosed(object? _, ForeignWindow w)
     {
@@ -432,8 +444,8 @@ public sealed class ShellCoreServer : IAsyncDisposable
     /// essentially every keystroke — and each one base64'd the app's icon into the JSON frame again.
     /// The icon is per-APP and practically never changes.</para>
     ///
-    /// <para>Safe for the one consumer that reads it: <c>ShellModel.ApplyUpdate</c> re-attempts an icon
-    /// only while the button still has none, and its loader no-ops on a null PNG, so an omitted icon
+    /// <para>Safe for the one consumer that reads it: <c>ShellModel.ApplyUpdate</c> loads an icon
+    /// only when it differs from the one the button shows, and its loader no-ops on a null PNG, so an omitted icon
     /// never blanks a good one. The case that MUST keep working is the opposite one — a window first
     /// seen before its app icon was ready arrives icon-less and depends on a later event to carry it.
     /// Comparing hashes handles that: absent-then-present is a CHANGE and is sent. A client that
@@ -549,7 +561,10 @@ public sealed class ShellCoreServer : IAsyncDisposable
                 lock (_gate)
                     return new CoreResponse(Ok: true, TrayItems: _trayById.Values.ToArray());
             case CoreCommandKind.EnumerateWindows:
-                return new CoreResponse(Ok: true, Windows: await _windows.EnumerateAsync(ct).ConfigureAwait(false));
+                // Null means the helper is down. Sent as an empty list it would clear every task button.
+                return await _windows.TrySeedWindowsAsync(ct).ConfigureAwait(false) is { } live
+                    ? new CoreResponse(Ok: true, Windows: live)
+                    : CoreResponse.Fail("Window list unavailable");
             case CoreCommandKind.EnumerateWindowsProjected:
                 // Straight off the projection the delta stream already maintains — no helper pass, and
                 // the icons dropped (bevel-ougs). Under _gate so it never observes a half-applied seed.
@@ -644,15 +659,17 @@ public sealed class ShellCoreServer : IAsyncDisposable
             case CoreCommandKind.GetSettings:
                 // The on-connect bootstrap pull (a peer that connected before the snapshot, or is
                 // re-syncing) — hand back the current blob + version.
-                return new CoreResponse(Ok: true, SettingsJson: _settings.SnapshotJson(), SettingsVersion: _settings.Version);
+                var stored = _settings.Snapshot;
+                return new CoreResponse(Ok: true, SettingsJson: stored.Json, SettingsVersion: stored.Version);
             case CoreCommandKind.ApplySettingsUpdate:
                 // The core is the sole writer: apply the peer's changed-keys merge patch, then broadcast the
                 // fresh blob to EVERY UI process (including the sender) so they all re-project off one source.
                 await _settings.ApplyPatchJsonAsync(
                     cmd.SettingsPatchJson ?? throw new ArgumentException("ApplySettingsUpdate needs SettingsPatchJson"),
                     ct).ConfigureAwait(false);
+                var saved = _settings.Snapshot;
                 BroadcastStamped(new CoreEvent(CoreEventKind.SettingsChanged,
-                    SettingsJson: _settings.SnapshotJson(), SettingsVersion: _settings.Version));
+                    SettingsJson: saved.Json, SettingsVersion: saved.Version));
                 return CoreResponse.Success();
             default:
                 return CoreResponse.Fail($"unknown command {cmd.Kind}");

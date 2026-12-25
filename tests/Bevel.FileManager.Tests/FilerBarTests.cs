@@ -49,6 +49,37 @@ public sealed class FilerBarTests : IDisposable
         return (win, controller);
     }
 
+    /// <summary>A pre-warmed window is built early and shown later; it must open with today's settings.</summary>
+    [AvaloniaFact]
+    public async Task A_window_built_earlier_catches_up_with_saved_settings()
+    {
+        File.WriteAllText(Path.Combine(_dir, "a.txt"), "");
+        var (win, _) = await BuildWindow();
+        try
+        {
+            var settings = Field<ISettingsService>(win, "_settings");
+            var items = Field<ItemView>(win, "ItemView");
+            await settings.UpdateAsync(s =>
+            {
+                s.FilerBar = "Folders";
+                s.FilerLeftPaneWidth = 333;
+                s.DefaultViewMode = "Details";
+                s.ShowHiddenFiles = true;
+            });
+
+            win.ReapplySettings();
+            Dispatcher.UIThread.RunJobs();
+
+            Assert.Equal("Folders", Field<FilerBar>(win, "FilerPane").Title);
+            Assert.True(Field<FilerBar>(win, "FilerPane").IsVisible);
+            Assert.Equal(333, Field<int>(win, "_leftPaneWidth"));
+            Assert.Equal(ViewMode.Details, items.ViewMode);
+            Assert.True(Field<(bool Hidden, bool Extensions)>(win, "_lastListingInputs").Hidden);
+            Assert.True(settings.Current.FilerFolderViews is null or { Length: 0 }); // reading back saves nothing
+        }
+        finally { win.Close(); }
+    }
+
     [AvaloniaFact]
     public async Task ShowBar_swaps_the_pane_and_persists_the_choice()
     {

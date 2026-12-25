@@ -32,10 +32,28 @@ public sealed class UninstallPlanTests : IDisposable
         {
             ConfigDir = config,
             DockMarkerFile = Path.Combine(bevelDir, "dock-claimed.json"),
+            Os = UninstallOs.MacOS,
+            LogDir = runtime,
             RuntimeRoot = runtime,
             AppBundlePath = bundle,
             KeepSettings = keepSettings,
         };
+    }
+
+    [Fact]
+    public void On_Linux_the_plan_removes_the_autostart_entry()
+    {
+        var entry = Path.Combine(_root, "autostart", "bevel.desktop");
+        var plan = UninstallPlan.Build(new UninstallEnvironment
+        {
+            Os = UninstallOs.Linux, AutostartFile = entry, AppBundlePath = "",
+            ConfigDir = _root, DockMarkerFile = Path.Combine(_root, ".bevel", "dock-claimed.json"), RuntimeRoot = _root, LogDir = Path.Combine(_root, "logs"),
+            CacheDirs = UninstallEnvironment.CachesIn(_root, mac: false),
+        });
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == entry);
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == Path.Combine(_root, "logs"));
+        Assert.Contains(plan, a => a.Kind == UninstallActionKind.DeletePath && a.Target == "/var/tmp/velopack/BevelDesktop");
+        Assert.DoesNotContain(UninstallPlan.Build(Env()), a => a.Target.EndsWith("bevel.desktop", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -64,6 +82,7 @@ public sealed class UninstallPlanTests : IDisposable
                 UninstallActionKind.DeletePath,   // bevel-core
                 UninstallActionKind.DeletePath,   // bevel-filers
                 UninstallActionKind.DeletePath,   // bevel-health
+                UninstallActionKind.DeletePath,   // bevel-surfaces
                 UninstallActionKind.DeletePath,   // bevel-helper
                 UninstallActionKind.DeletePath,   // bevel-restart.log
                 UninstallActionKind.DeletePath,   // bevel-filer-*.log
@@ -72,7 +91,7 @@ public sealed class UninstallPlanTests : IDisposable
             kinds);
 
         var targets = plan.Select(a => a.Target).ToArray();
-        Assert.Contains(Path.Combine(env.ConfigDir, "shell.lock.pid"), targets);
+        Assert.Contains(env.LockFile, targets);
         Assert.Contains(env.DockMarkerFile, targets);
         Assert.Contains(env.ConfigDir, targets);
         Assert.Contains(Path.Combine(env.RuntimeRoot, "bevel-core"), targets);
@@ -80,6 +99,21 @@ public sealed class UninstallPlanTests : IDisposable
         Assert.Contains(Path.Combine(env.RuntimeRoot, "bevel-filer-*.log"), targets);
         Assert.Contains(UninstallEnvironment.BundleId, plan.Single(a => a.Kind == UninstallActionKind.ResetTcc).Target);
         Assert.Contains(UninstallEnvironment.HelperBundleId, plan.Single(a => a.Kind == UninstallActionKind.ResetTcc).Target);
+    }
+
+    [Fact]
+    public void A_folder_that_still_holds_something_stays()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "data")).FullName;
+        var file = Path.Combine(folder, "win-taskbar-claimed.json");
+        File.WriteAllText(file, "{}");
+        Uninstaller.DeleteIfEmpty(folder);
+        Assert.True(File.Exists(file));
+
+        File.Delete(file);
+        Uninstaller.DeleteIfEmpty(folder);
+        Assert.False(Directory.Exists(folder));
+        Uninstaller.DeleteIfEmpty(folder); // already gone is fine
     }
 
     [Fact]

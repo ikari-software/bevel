@@ -17,7 +17,12 @@ public class SymlinkCopyTest
         File.WriteAllText(Path.Combine(src, "real", "a.txt"), "x");
 
         // A directory symlink pointing back at the source itself — following it would recurse forever.
-        Directory.CreateSymbolicLink(Path.Combine(src, "loop"), src);
+        try { Directory.CreateSymbolicLink(Path.Combine(src, "loop"), src); }
+        catch (IOException e) when (OperatingSystem.IsWindows() && (e.HResult & 0xFFFF) == 1314)
+        {
+            Directory.Delete(root, true);
+            return;   // this Windows account may not create symbolic links (needs Developer Mode)
+        }
         // A file symlink to a target outside src.
         File.WriteAllText(Path.Combine(root, "target.txt"), "y");
         File.CreateSymbolicLink(Path.Combine(src, "link.txt"), Path.Combine(root, "target.txt"));

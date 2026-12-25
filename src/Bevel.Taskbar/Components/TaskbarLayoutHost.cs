@@ -5,10 +5,14 @@ using Bevel.Core.Components;
 
 namespace Bevel.Taskbar.Components;
 
-/// <summary>In-process controls have a typed renderer. Keep an existing control, focus and open
-/// flyout through changes to unrelated instances. The channel host is reserved for external views.</summary>
-public sealed partial class ComponentBarHost
+/// <summary>Owns the ORDER of the toolbar and notification regions, and the bar's own native controls
+/// in them (clock, shortcuts, spacers). Keeps an existing control, focus and open flyout through
+/// changes to unrelated instances. A contract component is placed here too, but only as a mount: its
+/// content is composed by <see cref="ComponentBarHost"/> and arrives later, off a channel.</summary>
+internal sealed class TaskbarLayoutHost(ComponentHealth health)
 {
+    private readonly List<ComponentSlot> _slots = new();
+    internal IReadOnlyList<ComponentSlot> Slots => _slots;
     internal StackPanel Tools { get; } = new() { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
     internal StackPanel Notifications { get; } = new() { Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
     private readonly Dictionary<string, Func<ComponentInstance, Control?>> _renderers = new();
@@ -41,7 +45,7 @@ public sealed partial class ComponentBarHost
             }
             catch (Exception ex)
             {
-                _health.RecordCrash(spec.InstanceId);
+                health.RecordCrash(spec.InstanceId);
                 TaskbarLog.Swallowed("Build taskbar control", ex);
                 next.Add(ComponentSlot.Inert(spec, "This control is unavailable. Edit it in Taskbar Properties."));
             }

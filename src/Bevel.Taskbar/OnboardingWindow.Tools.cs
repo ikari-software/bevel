@@ -24,17 +24,19 @@ public partial class OnboardingWindow
         RefreshPrograms();
     }
 
-    private void RefreshPrograms()
+    internal void RefreshPrograms()
     {
-        string? selected = _programs.ElementAtOrDefault(ToolPrograms.SelectedIndex)?.CatalogKey;
+        string? tool = _programs.ElementAtOrDefault(ToolPrograms.SelectedIndex)?.CatalogKey;
+        string? pin = _programs.ElementAtOrDefault(PinPrograms.SelectedIndex)?.CatalogKey;
         _programs = _catalog?.Programs.OrderBy(a => a.DisplayName, StringComparer.CurrentCultureIgnoreCase).ToArray() ?? [];
         var labels = _programs.Select(AppTitle).ToArray();
         ToolPrograms.ItemsSource = labels;
         PinPrograms.ItemsSource = labels;
-        PinPrograms.SelectedIndex = labels.Length == 0 ? -1 : 0;
+        // Never swap a chosen app that has gone for another one.
+        int Find(string? key) => key != null ? Array.FindIndex(_programs, p => p.CatalogKey == key) : labels.Length == 0 ? -1 : 0;
+        PinPrograms.SelectedIndex = Find(pin);
         RefreshPinList();
-        ToolPrograms.SelectedIndex = _programs.Length == 0 ? -1 :
-            Math.Max(0, Array.FindIndex(_programs, p => p.CatalogKey == selected));
+        ToolPrograms.SelectedIndex = Find(tool);
         RefreshTools();
     }
 
@@ -44,11 +46,12 @@ public partial class OnboardingWindow
         ToolKind.SelectionChanged += (_, _) => UpdateToolButtons();
         ToolPrograms.SelectionChanged += (_, _) => UpdateToolButtons();
         ToolsList.SelectionChanged += (_, _) => UpdateToolButtons();
-        ToolsList.KeyDown += async (_, e) =>
+        MoveWithKeys(ToolsList, MoveTool);
+        ToolUrl.KeyDown += async (_, e) =>
         {
-            if (e.KeyModifiers != KeyModifiers.Control || e.Key is not (Key.Up or Key.Down)) return;
-            e.Handled = true;
-            await MoveTool(e.Key == Key.Up ? -1 : 1);
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;   // Enter adds the link instead of closing the dialog
+            if (ToolAdd.IsEnabled) await AddTool();
         };
         ToolEarlier.Click += async (_, _) => await MoveTool(-1);
         ToolLater.Click += async (_, _) => await MoveTool(1);

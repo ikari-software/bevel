@@ -256,7 +256,8 @@ public class StartMenuTests
         var kinds = new List<LogoutKind>();
         var restarts = 0;
         var menu = new StartMenu(quit: () => { }, restart: () => restarts++,
-            session: k => { kinds.Add(k); return Task.CompletedTask; });
+            session: k => { kinds.Add(k); return Task.CompletedTask; })
+        { ConfirmLogOff = () => Task.FromResult(true) };
 
         var logOff = menu.FindControl<Button>("Blue2001LogOffButton")!;
         Assert.True(logOff.IsEnabled);
@@ -264,6 +265,25 @@ public class StartMenuTests
 
         Assert.Equal(new[] { LogoutKind.LogOut }, kinds);
         Assert.Equal(0, restarts);   // the old bug: Luna "Log Off" restarted Bevel
+    }
+
+    [AvaloniaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Log_off_waits_for_a_yes_and_a_no_keeps_the_session(bool luna)
+    {
+        var kinds = new List<LogoutKind>();
+        var answer = new TaskCompletionSource<bool>();
+        var menu = new StartMenu(session: k => { kinds.Add(k); return Task.CompletedTask; });
+        Assert.Equal(OperatingSystem.IsMacOS(), menu.ConfirmLogOff is null);   // macOS asks by itself
+        menu.ConfirmLogOff = () => answer.Task;
+
+        if (luna) menu.FindControl<Button>("Blue2001LogOffButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        else menu.FindControl<MenuItem>("LogOffItem")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        Assert.Empty(kinds);
+        answer.SetResult(false);
+        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+        Assert.Empty(kinds);
     }
 
     [AvaloniaFact]
@@ -284,7 +304,8 @@ public class StartMenuTests
     public void Classic_log_off_and_shut_down_are_wired()
     {
         var kinds = new List<LogoutKind>();
-        var menu = new StartMenu(session: k => { kinds.Add(k); return Task.CompletedTask; });
+        var menu = new StartMenu(session: k => { kinds.Add(k); return Task.CompletedTask; })
+        { ConfirmLogOff = () => Task.FromResult(true) };
         var opened = 0;
         menu.ShutDownDialogRequested = () => opened++;
 
@@ -293,6 +314,17 @@ public class StartMenuTests
 
         menu.FindControl<MenuItem>("ShutDownItem")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         Assert.Equal(1, opened);                            // was a dead Close()
+    }
+
+    [AvaloniaFact]
+    public void A_lock_that_fails_is_reported()
+    {
+        var menu = new StartMenu(session: _ => Task.FromException(new InvalidOperationException("no permission")));
+        var said = "";
+        menu.ReportFailure = (title, message) => said = $"{title}: {message}";
+        menu.HandleShutDownChoice(ShutDownAction.Lock);
+        Assert.StartsWith("Lock: The computer is not locked.", said);
+        Assert.Contains("no permission", said);
     }
 
     [AvaloniaFact]

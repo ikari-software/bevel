@@ -32,6 +32,7 @@ internal sealed class RoleProcessSupervisor : IAsyncDisposable
     private readonly Func<CancellationToken, Task>? _coreReadyProbe;
     private readonly Func<CancellationToken, Task<bool>>? _coreHealthyProbe;
     private readonly Func<bool>? _quitRequested;
+    private readonly Action? _onQuitRequested;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly Action<string>? _log;
     private readonly ShellHealthMonitor? _health;
@@ -74,7 +75,8 @@ internal sealed class RoleProcessSupervisor : IAsyncDisposable
         Func<ShellRole, RoleHeartbeat?>? heartbeat = null,
         Action<HealthVerdict>? onAlert = null,
         Action? onLauncherStale = null,
-        Func<bool>? launcherIsStale = null)
+        Func<bool>? launcherIsStale = null,
+        Action? onQuitRequested = null)
     {
         if (processes.Count == 0) throw new ArgumentException("Supervise at least one process.", nameof(processes));
         _processes = processes.ToList(); // own a private, mutable copy — runtime add/remove edits this list, not the caller's
@@ -82,6 +84,7 @@ internal sealed class RoleProcessSupervisor : IAsyncDisposable
         _coreReadyProbe = coreReadyProbe;
         _coreHealthyProbe = coreHealthyProbe;
         _quitRequested = quitRequested;
+        _onQuitRequested = onQuitRequested;
         _delay = delay ?? Task.Delay;
         _maxBackoff = maxBackoff ?? TimeSpan.FromSeconds(30);
         _log = log;
@@ -354,7 +357,10 @@ internal sealed class RoleProcessSupervisor : IAsyncDisposable
                 // user asked to quit must not come back, even if RequestStop raced this tick.
                 if (_quitRequested?.Invoke() == true)
                 {
+                    _log?.Invoke("supervisor: quit marker found — stopping the shell");
                     RequestStop();
+                    // The control message that normally ends the launcher may have been lost.
+                    _onQuitRequested?.Invoke();
                     break;
                 }
 

@@ -12,6 +12,9 @@
            size. Geometry edge-crispness (window bevels) is a separate axis (RenderOptions.EdgeMode). -->
       <system:Boolean x:Key="{x:Static common:SystemParameters.FontAliasingKey}">False</system:Boolean>
 
+      <!-- Bevel: strength of the light edge under disabled text. High contrast schemes turn it off. -->
+      <system:Double x:Key="Bevel.Metric.DisabledEmboss">1</system:Double>
+
       <VisualBrush x:Key="DiagonalBrushLight" TileMode="Tile" SourceRect="0,0,2,2" DestinationRect="0,0,2,2">
         <VisualBrush.Visual>
           <Canvas Width="2" Height="2" Background="{StaticResource {x:Static common:SystemColors.ControlLightBrushKey}}">
@@ -46,14 +49,14 @@
     <Setter Property="Foreground"
             Value="{DynamicResource {x:Static common:SystemColors.GrayTextBrushKey}}"/>
     <Setter Property="Effect">
-      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="1" />
+      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="{DynamicResource Bevel.Metric.DisabledEmboss}" />
     </Setter>
   </Style>
 
   <Style Selector="Path:disabled">
     <Setter Property="Fill" Value="{DynamicResource {x:Static common:SystemColors.GrayTextBrushKey}}" />
     <Setter Property="Effect">
-      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="1" />
+      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="{DynamicResource Bevel.Metric.DisabledEmboss}" />
     </Setter>
   </Style>
 
@@ -64,7 +67,7 @@
   <!-- somehow the shadow color is always black (resource key not found) when the style below was directly in ControlTheme of MenuItem -->
   <Style Selector="MenuItem:disabled /template/ TextBlock#PART_InputGestureText">
     <Setter Property="Effect">
-      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="1" />
+      <DropShadowEffect OffsetX="1" OffsetY="1" Color="{DynamicResource {x:Static common:SystemColors.ControlLightLightColorKey}}" BlurRadius="0" Opacity="{DynamicResource Bevel.Metric.DisabledEmboss}" />
     </Setter>
   </Style>
 </Styles>

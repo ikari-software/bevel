@@ -234,11 +234,11 @@ public sealed class TaskbarItemsProjector : IDisposable
     /// <summary>A group always has windows, so only a single app-presence button counts as windowless.</summary>
     private static bool IsWindowless(ITaskbarItem it) => it is TaskItemViewModel { IsAppPresence: true };
 
-    /// <summary>App name for the Name sort — the friendly AppId, falling back to a window's title.</summary>
+    /// <summary>App name for the Name sort, falling back to a window's title.</summary>
     private static string SortName(ITaskbarItem it) => it switch
     {
-        TaskGroupViewModel g => g.AppId ?? string.Empty,
-        TaskItemViewModel t => (string.IsNullOrEmpty(t.AppId) ? t.Title : t.AppId) ?? string.Empty,
+        TaskGroupViewModel g => g.DisplayName,
+        TaskItemViewModel t => string.IsNullOrEmpty(t.AppId) ? t.Title : t.AppName,
         _ => string.Empty,
     };
 
@@ -327,6 +327,8 @@ public sealed class TaskbarItemsProjector : IDisposable
     private void OnItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (_sort == TaskbarWindowSort.Colour && e.PropertyName == nameof(TaskItemViewModel.IconSource))
+            RePlan();
+        if (_sort == TaskbarWindowSort.Name && e.PropertyName == nameof(TaskItemViewModel.AppName))
             RePlan();
         // bevel-jt30: a window that moved spaces appears/vanishes from the strip (when filtering).
         if (_displayFilter != null && e.PropertyName == nameof(TaskItemViewModel.Bounds))

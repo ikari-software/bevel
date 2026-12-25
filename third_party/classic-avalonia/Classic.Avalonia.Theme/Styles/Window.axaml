@@ -36,10 +36,10 @@
           <!-- Backdrop fill. Rounded top under Luna (CornerRadius token 8,8,0,0) so it does NOT paint the
                triangles outside the caption's rounded corners — with a transparent Luna window surface those
                corners then show the desktop through. Win2000 radius is 0, so this stays a square fill. -->
-          <Border Background="{DynamicResource {x:Static common:SystemColors.ControlBrushKey}}"
+          <Border Name="PART_Backdrop" Background="{DynamicResource {x:Static common:SystemColors.ControlBrushKey}}"
                   IsHitTestVisible="False"
                   CornerRadius="{DynamicResource Bevel.Metric.CornerRadius}"
-                  Margin="2" />
+                  />
 
           <Border Margin="{TemplateBinding OffScreenMargin}">
             <!-- The caption docks full-width at the very top so its rounded top corners ARE the window's
@@ -98,7 +98,15 @@
       <Setter Property="BorderThickness" Value="2"/>
     </Style>
 
+    <Style Selector="^ /template/ Border#PART_Backdrop">
+      <Setter Property="Margin" Value="2"/>
+    </Style>
+
     <Style Selector="^[WindowState=Maximized]">
+      <!-- No frame to stay inside of: the 2px would show what is behind the window. -->
+      <Style Selector="^ /template/ Border#PART_Backdrop">
+        <Setter Property="Margin" Value="0"/>
+      </Style>
       <Style Selector="^ /template/ DockPanel#RootLayout">
         <Setter Property="Margin" Value="{Binding $parent[Window].OffScreenMargin}"/>
       </Style>

@@ -24,7 +24,7 @@
             <cc:ToolBarButton x:Name="CopyBtn" ToolTip.Tip="Copy (Ctrl+C)" />
             <cc:ToolBarButton x:Name="PasteBtn" ToolTip.Tip="Paste (Ctrl+V)" />
             <Separator />
-            <cc:ToolBarButton x:Name="UndoBtn" ToolTip.Tip="Undo (Ctrl+Z)" />
+            <cc:ToolBarButton x:Name="UndoBtn" ToolTip.Tip="Undo (Ctrl+Z)" IsEnabled="False" />
             <Separator />
             <cc:ToolBarButton x:Name="DeleteBtn" ToolTip.Tip="Delete (Del)" />
             <cc:ToolBarButton x:Name="PropertiesBtn" ToolTip.Tip="Properties (Alt+Enter)" />
@@ -32,11 +32,11 @@
             <cc:ToolBarButton x:Name="ViewsBtn" ToolTip.Tip="Views" IsToggleButton="True">
                 <cc:ToolBarButton.Flyout>
                     <MenuFlyout>
-                        <MenuItem Header="Large Icons" x:Name="MenuViewLargeIcons" />
-                        <MenuItem Header="Small Icons" x:Name="MenuViewSmallIcons" />
-                        <MenuItem Header="List" x:Name="MenuViewList" />
-                        <MenuItem Header="Details" x:Name="MenuViewDetails" />
-                        <MenuItem Header="Thumbnails" x:Name="MenuViewThumbnails" />
+                        <MenuItem Header="Large Icons" ToggleType="Radio" x:Name="MenuViewLargeIcons" />
+                        <MenuItem Header="Small Icons" ToggleType="Radio" x:Name="MenuViewSmallIcons" />
+                        <MenuItem Header="List" ToggleType="Radio" x:Name="MenuViewList" />
+                        <MenuItem Header="Details" ToggleType="Radio" x:Name="MenuViewDetails" />
+                        <MenuItem Header="Thumbnails" ToggleType="Radio" x:Name="MenuViewThumbnails" />
                     </MenuFlyout>
                 </cc:ToolBarButton.Flyout>
             </cc:ToolBarButton>

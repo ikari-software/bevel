@@ -205,6 +205,55 @@ jobs:
             fi
           fi
 
+  # ── Install, update, uninstall ──────────────────────────────────────────────
+  #
+  #  Packs two versions, installs the older one, lets it update itself from a local feed, uninstalls it, and
+  #  fails when anything is left behind. It needs a machine that is thrown away afterwards.
+
+  install-cycle:
+    name: Install, update, uninstall (${{ matrix.os }})
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Install Velopack CLI
+        run: dotnet tool install --global vpk --version 1.2.161
+
+      - name: Pack 0.9.1 and 0.9.2 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          for v in 0.9.1 0.9.2; do
+            VERSION=$v packaging/windows/publish.sh
+            packaging/windows/package.sh "$v"
+            packaging/windows/velopack.sh "$v" "dist/Bevel-$v-win-x64" "$PWD/dist/v-$v"
+          done
+
+      # Unsigned: the signing keys exist only in the release lane.
+      - name: Pack 0.9.1 and 0.9.2 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          for v in 0.9.1 0.9.2; do
+            VERSION=$v packaging/macos/build-app.sh
+            vpk pack --packId BevelDesktop --packVersion "$v" --packDir dist/Bevel.app --mainExe Bevel \
+              --packTitle "Bevel Desktop" --icon branding/bevel.icns --channel osx-arm64-stable --noInst \
+              --outputDir "dist/v-$v"
+          done
+
+      - name: Install, update, uninstall
+        shell: pwsh
+        run: packaging/test-install.ps1 -Old dist/v-0.9.1 -New dist/v-0.9.2
+
   # ── Swift native helper build (macOS only) ──────────────────────────────────
 
   swift:

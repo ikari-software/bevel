@@ -31,7 +31,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         Available: true,
         TrayMode: TrayCapability.Authoritative,
         Notes: new[] { "windows-window-manager: EnumWindows + SetWinEventHook" },
-        SupportsReposition: true);
+        SupportsReposition: true,
+        SupportsAttention: true);
 
     public Capabilities Capabilities => OperatingSystem.IsWindows() ? WindowsCapabilities : Capabilities.None;
 
@@ -69,6 +70,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private Thread? _pumpThread;
     private uint _pumpThreadId;
     private WinEventDelegate? _winEventProc;   // rooted delegate
+    private readonly WindowsFlashWatcher _flashes = new();
     private bool _pumpStarted;
     private bool _disposed;
 
@@ -241,7 +243,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     // ── Enumeration + identity (Windows-only) ───────────────────────────
 
     [SupportedOSPlatform("windows")]
-    private static IReadOnlyList<ForeignWindow> EnumerateCore()
+    private IReadOnlyList<ForeignWindow> EnumerateCore()
     {
         var list = new List<ForeignWindow>();
         // The callback is kept alive on the stack for the (synchronous) duration of EnumWindows.
@@ -277,11 +279,12 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     }
 
     [SupportedOSPlatform("windows")]
-    private static ForeignWindow BuildForeignWindow(IntPtr hwnd)
+    private ForeignWindow BuildForeignWindow(IntPtr hwnd)
     {
         var title = GetWindowTitle(hwnd);
-        var bounds = GetPhysicalBounds(hwnd);
         var minimized = IsIconic(hwnd);
+        // A minimized window is parked far off screen. Report where it will come back.
+        var bounds = minimized ? RestoredBounds(hwnd) : GetPhysicalBounds(hwnd);
         var focused = GetForegroundWindow() == hwnd;
         var (bundleId, appId, exePath) = ResolveIdentity(hwnd);
 
@@ -298,7 +301,46 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             // The exe path is the Windows analogue of the bundle path — "Show in Finder" reveals it
             // (bevel-4nct). Null when identity resolution found no exe; whitespace is as dead as empty.
             BundlePath: string.IsNullOrWhiteSpace(exePath) ? null : exePath,
+            IsFullscreen: !minimized && IsFullscreen(hwnd),
+            AttentionAt: _flashes.AttentionAt(hwnd),
             Pid: (int)TerminationPid(hwnd));
+    }
+
+    /// <summary>
+    /// A window that covers its whole monitor and has dropped its title bar: F11 in a browser,
+    /// full-screen video, a borderless game. A MAXIMIZED window can also cover the monitor (its frame
+    /// overhangs the edges, and with the native taskbar gone the work area is the monitor), so the
+    /// caption is what tells the two apart. The desktop itself also fits the description and is not
+    /// an app.
+    /// </summary>
+    [SupportedOSPlatform("windows")]
+    internal static bool IsFullscreen(IntPtr hwnd)
+    {
+        if ((GetWindowLongPtrSafe(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+        if (!GetWindowRect(hwnd, out RECT r)) return false;
+        var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
+        if (!GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), ref info)) return false;
+        var m = info.rcMonitor;
+        if (r.Left > m.Left || r.Top > m.Top || r.Right < m.Right || r.Bottom < m.Bottom) return false;
+        return !IsDesktop(hwnd);
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static bool IsDesktop(IntPtr hwnd)
+    {
+        if (hwnd == GetShellWindow()) return true;
+        var name = new StringBuilder(16);
+        GetClassName(hwnd, name, name.Capacity);
+        return name.ToString() is "WorkerW" or "Progman";
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static PalRect RestoredBounds(IntPtr hwnd)
+    {
+        var placement = new WINDOWPLACEMENT { length = Marshal.SizeOf<WINDOWPLACEMENT>() };
+        if (!GetWindowPlacement(hwnd, ref placement)) return default;
+        var r = placement.rcNormalPosition;
+        return new PalRect(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
     }
 
     [SupportedOSPlatform("windows")]
@@ -327,7 +369,10 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     ///
     /// ExePath is reported SEPARATELY from BundleId because for a packaged app the bundle id is an
     /// AUMID, not a path, and the icon fallback needs a real file to extract from — the hosted app's
-    /// own exe, never AFH's.</summary>
+    /// own exe, never AFH's.
+    ///
+    /// A packaged desktop app (Terminal, Notepad, Paint) owns its windows but is installed under an
+    /// AUMID, so it reports that too: it is the key its Start menu entry and pin use.</summary>
     [SupportedOSPlatform("windows")]
     private static (string? BundleId, string? AppId, string? ExePath) ResolveIdentity(IntPtr hwnd)
     {
@@ -335,9 +380,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         if (pid == 0) return (null, null, null);
 
         var exePath = GetProcessImagePath(pid);
-        var exeName = exePath is null ? null : Path.GetFileName(exePath);
-
-        if (exeName is not null && exeName.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+        if (IsFrameHost(exePath))
         {
             var core = FindWindowEx(hwnd, IntPtr.Zero, "Windows.UI.Core.CoreWindow", null);
             if (core != IntPtr.Zero)
@@ -350,16 +393,60 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
                     var coreExe = GetProcessImagePath(corePid);
                     var aumid = GetAumid(corePid);
                     if (!string.IsNullOrEmpty(aumid))
+                    {
+                        FrameOwners[hwnd] = new(aumid, corePid, coreExe);
                         return (aumid, aumid, coreExe);
+                    }
                     // Fall back to the CoreWindow's own exe if AUMID is unavailable.
                     if (coreExe is not null)
                         return (coreExe, Path.GetFileNameWithoutExtension(coreExe), coreExe);
                 }
             }
+            return FrameIdentity(hwnd, WindowAumid(hwnd), FrameOwners.GetValueOrDefault(hwnd));
         }
 
         if (exePath is null) return (null, null, null);
-        return (exePath, Path.GetFileNameWithoutExtension(exePath), exePath);
+        var id = IsPackagedExe(exePath) && GetAumid(pid) is { Length: > 0 } packaged ? packaged : exePath;
+        return (id, Path.GetFileNameWithoutExtension(exePath), exePath);
+    }
+
+    /// <summary>The app last seen inside each Store app frame. A minimized or suspended one can lose its
+    /// CoreWindow child, and the frame's own process hosts every Store app.</summary>
+    private static readonly ConcurrentDictionary<IntPtr, FrameOwner> FrameOwners = new();
+    internal sealed record FrameOwner(string Aumid, uint Pid, string? ExePath);
+
+    /// <summary>Who an empty Store app frame belongs to. Never ApplicationFrameHost itself: Quit or Hide
+    /// on that would act on every Store app. With no answer the window is an app of its own.</summary>
+    internal static (string BundleId, string? AppId, string? ExePath) FrameIdentity(
+        IntPtr hwnd, string? windowAumid, FrameOwner? last)
+    {
+        var aumid = windowAumid ?? last?.Aumid;
+        return aumid is null ? ($"window:{hwnd}", null, null)
+            : (aumid, aumid, last?.Aumid == aumid ? last.ExePath : null);
+    }
+
+    private static bool IsFrameHost(string? exePath) =>
+        string.Equals(Path.GetFileName(exePath), "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Installed as a package. A classic app can also carry a package identity (for its context
+    /// menu, say), but its Start menu entry is a shortcut to the exe, so it keeps the exe as its key.</summary>
+    internal static bool IsPackagedExe(string exePath) =>
+        exePath.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The app id a window carries itself (PKEY_AppUserModel_ID), or null.</summary>
+    [SupportedOSPlatform("windows")]
+    internal static string? WindowAumid(IntPtr hwnd)
+    {
+        var iid = typeof(IPropertyStore).GUID;
+        if (SHGetPropertyStoreForWindow(hwnd, ref iid, out var store) != 0) return null;
+        try
+        {
+            var key = AppUserModelId;
+            if (store.GetValue(ref key, out var value) != 0) return null;
+            try { return value.Type == VT_LPWSTR && Marshal.PtrToStringUni(value.Pointer) is { Length: > 0 } id ? id : null; }
+            finally { PropVariantClear(ref value); }
+        }
+        finally { Marshal.ReleaseComObject(store); }
     }
 
     /// <summary>PID to terminate for a top-level HWND. UWP windows are hosted by
@@ -375,6 +462,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             GetWindowThreadProcessId(core, out uint corePid);
             if (corePid != 0) return corePid;
         }
+        // The process may be gone and its number reused, so it must still be the same app.
+        if (FrameOwners.TryGetValue(hwnd, out var owner) && GetAumid(owner.Pid) == owner.Aumid) return owner.Pid;
         return pid;
     }
 
@@ -635,17 +724,16 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         EnumWindows(cb, IntPtr.Zero);
         GC.KeepAlive(cb);
 
-        if (!force)
-        {
-            // Graceful: ask each window to close (may prompt to save).
-            foreach (var hwnd in matches)
-                if (IsWindow(hwnd))
-                    PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-            return;
-        }
+        // Graceful: ask each window to close (may prompt to save). A frame whose app is unknown has no
+        // process of its own to end, so Force Quit can only ask it too.
+        foreach (var hwnd in matches)
+            if (IsWindow(hwnd) && (!force || IsFrameHost(GetProcessImagePath(TerminationPid(hwnd)))))
+                PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+        if (!force) return;
 
         foreach (var pid in pids)
         {
+            if (IsFrameHost(GetProcessImagePath(pid))) continue;   // hosts every Store app
             IntPtr h = OpenProcess(PROCESS_TERMINATE, false, pid);
             if (h == IntPtr.Zero) continue;
             try { TerminateProcess(h, 1); }
@@ -687,7 +775,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     [SupportedOSPlatform("windows")]
     private static byte[]? CaptureCore(IntPtr hwnd, int maxWidth, int maxHeight)
     {
-        if (!IsWindow(hwnd)) return null;
+        // A minimized window is a tiny parked caption. Null keeps the last good preview.
+        if (!IsWindow(hwnd) || IsIconic(hwnd)) return null;
         if (!GetWindowRect(hwnd, out RECT r)) return null;
         int w = r.Right - r.Left, h = r.Bottom - r.Top;
         if (w <= 0 || h <= 0) return null;
@@ -913,20 +1002,23 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
             hooks.Add(SetWinEventHook(min, max, IntPtr.Zero, _winEventProc, 0, 0, WINEVENT_OUTOFCONTEXT));
 
         Hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND);                 // 0x0003
+        Hook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND);               // 0x000B
         Hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND);             // 0x0016–0x0017
         Hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE);                          // 0x8001–0x8003 (DESTROY/SHOW/HIDE)
-        Hook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE);                 // 0x800C
+        Hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE);             // 0x800B–0x800C
         Hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED);                     // 0x8017–0x8018
-        FollowMoves(GetForegroundWindow());
+
+        _flashes.Start();
 
         try
         {
             // Standard message loop drives out-of-context WinEvent delivery on this thread.
             while (GetMessage(out MSG msg, IntPtr.Zero, 0, 0) > 0)
             {
-                if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero && _moveTimer != 0 && msg.wParam == (nint)_moveTimer)
+                if (_flashes.IsFlash(msg.hwnd, msg.message, msg.wParam)) OnFlash(msg.lParam);
+                if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero)
                 {
-                    ReportSettledMove();
+                    ReportMoved();
                     continue;
                 }
                 TranslateMessage(ref msg);
@@ -935,48 +1027,46 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
         }
         finally
         {
+            _flashes.Stop();
             foreach (var hook in hooks)
                 if (hook != IntPtr.Zero) UnhookWinEvent(hook);
-            FollowMoves(IntPtr.Zero);
-            StopMoveTimer();
         }
     }
 
-    // ── Foreground moves (pump thread only) ─────────────────────────────
-    // F11 and Alt+Enter resize a window that already has focus, which none of the hooks above report.
-    // EVENT_OBJECT_LOCATIONCHANGE does, but it also fires for every caret and cursor move, so the
-    // hook follows the foreground window's thread instead of listening to the whole desktop.
-    private const uint MoveSettleMs = 150;
-    private IntPtr _moveHook, _movedHwnd;
-    private nuint _moveTimer;
-
     [SupportedOSPlatform("windows")]
-    private void FollowMoves(IntPtr foreground)
+    private void OnFlash(IntPtr hwnd)
     {
-        if (_moveHook != IntPtr.Zero) UnhookWinEvent(_moveHook);
-        _moveHook = IntPtr.Zero;
-        if (foreground == IntPtr.Zero) return;
-        uint thread = GetWindowThreadProcessId(foreground, out uint pid);
-        if (thread != 0)
-            _moveHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
-                IntPtr.Zero, _winEventProc!, pid, thread, WINEVENT_OUTOFCONTEXT);
-    }
-
-    /// <summary>One report after the frame stops changing, so a drag is not a stream of updates.</summary>
-    [SupportedOSPlatform("windows")]
-    private void ReportSettledMove()
-    {
-        StopMoveTimer();
-        var hwnd = _movedHwnd;
-        if (IsWindow(hwnd) && IsRealAppWindow(hwnd))
+        hwnd = GetAncestor(hwnd, GA_ROOTOWNER);   // a flashing dialog has no button; its owner does
+        if (hwnd == IntPtr.Zero || hwnd == GetAncestor(GetForegroundWindow(), GA_ROOTOWNER)) return;
+        if (_flashes.Blink(hwnd, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) && IsRealAppWindow(hwnd))
             _windowChanged?.Invoke(this, BuildForeignWindow(hwnd));
     }
 
+    // Windows that moved or resized since the last report. Pump thread only. A drag raises one event
+    // per frame, so they are collected and each window is reported once per interval.
+    private readonly HashSet<IntPtr> _moved = new();
+    private UIntPtr _movedTimer;
+    private const uint MovedIntervalMs = 150;
+
     [SupportedOSPlatform("windows")]
-    private void StopMoveTimer()
+    private void QueueMoved(IntPtr hwnd)
     {
-        if (_moveTimer != 0) KillTimer(IntPtr.Zero, _moveTimer);
-        _moveTimer = 0;
+        if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;   // child windows move all the time
+        _moved.Add(hwnd);
+        if (_movedTimer == UIntPtr.Zero)
+            _movedTimer = SetTimer(IntPtr.Zero, UIntPtr.Zero, MovedIntervalMs, IntPtr.Zero);
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void ReportMoved()
+    {
+        if (_movedTimer != UIntPtr.Zero) KillTimer(IntPtr.Zero, _movedTimer);
+        _movedTimer = UIntPtr.Zero;
+        var moved = _moved.ToArray();
+        _moved.Clear();
+        foreach (var hwnd in moved)
+            if (IsWindow(hwnd) && IsRealAppWindow(hwnd))
+                _windowChanged?.Invoke(this, BuildForeignWindow(hwnd));
     }
 
     [SupportedOSPlatform("windows")]
@@ -995,6 +1085,8 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
                 break;
 
             case EVENT_OBJECT_DESTROY:
+                _flashes.Clear(hwnd);
+                FrameOwners.TryRemove(hwnd, out _);
                 // Window's gone — emit a minimal close keyed by id; the taskbar reconciles by id.
                 _windowClosed?.Invoke(this, ClosedShell(hwnd));
                 break;
@@ -1006,21 +1098,21 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
                     _windowClosed?.Invoke(this, ClosedShell(hwnd));
                 break;
 
-            case EVENT_OBJECT_LOCATIONCHANGE:
-                if (hwnd != GetForegroundWindow()) break;
-                _movedHwnd = hwnd;
-                // Passing the live id restarts that timer. Zero creates one.
-                _moveTimer = SetTimer(IntPtr.Zero, _moveTimer, MoveSettleMs, IntPtr.Zero);
-                break;
-
             case EVENT_SYSTEM_FOREGROUND:
-                FollowMoves(hwnd);
+                _flashes.Clear(GetAncestor(hwnd, GA_ROOTOWNER));
                 if (IsRealAppWindow(hwnd))
                 {
                     var w = BuildForeignWindow(hwnd);
                     _windowChanged?.Invoke(this, w);
                     _foregroundChanged?.Invoke(this, w);
                 }
+                else if (IsDesktop(hwnd))
+                    _foregroundChanged?.Invoke(this, ForeignWindow.None);
+                break;
+
+            case EVENT_OBJECT_LOCATIONCHANGE:
+            case EVENT_SYSTEM_MOVESIZEEND:
+                QueueMoved(hwnd);
                 break;
 
             case EVENT_SYSTEM_MINIMIZESTART:
@@ -1067,11 +1159,18 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
 
     // ── Win32 constants ─────────────────────────────────────────────────
 
+    private const int GWL_STYLE = -16;
+    private const long WS_CAPTION = 0x00C00000;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const uint WM_TIMER = 0x0113;
     private const int GWL_EXSTYLE = -20;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
     private const long WS_EX_APPWINDOW = 0x00040000;
     private const uint GW_OWNER = 4;
     private const uint GA_ROOT = 2;
+    private const uint GA_ROOTOWNER = 3;
+    private const ushort VT_LPWSTR = 31;
+    private static readonly PROPERTYKEY AppUserModelId = new() { Format = new("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3"), Id = 5 };
     private const int DWMWA_CLOAKED = 14;
 
     private const int SW_MINIMIZE = 6;
@@ -1082,7 +1181,6 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const uint WM_CLOSE = 0x0010;
     private const uint WM_QUIT = 0x0012;
     private const uint WM_GETICON = 0x007F;
-    private const uint WM_TIMER = 0x0113;
 
     private const int ICON_SMALL = 0;
     private const int ICON_BIG = 1;
@@ -1102,6 +1200,7 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private const int CHILDID_SELF = 0;
 
     private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    private const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
     private const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     private const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     private const uint EVENT_OBJECT_DESTROY = 0x8001;
@@ -1130,12 +1229,60 @@ public sealed class WindowsWindowManager : IWindowManager, IDisposable
     private struct RECT { public int Left, Top, Right, Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X, Y; }
+    private struct WINDOWPLACEMENT
+    {
+        public int length, flags, showCmd, minX, minY, maxX, maxY;
+        public RECT rcNormalPosition;
+    }
 
     [DllImport("user32.dll")]
-    private static extern nuint SetTimer(IntPtr hWnd, nuint nIDEvent, uint uElapse, IntPtr lpTimerFunc);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT placement);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct PROPERTYKEY { public Guid Format; public uint Id; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROPVARIANT { public ushort Type, R1, R2, R3; public IntPtr Pointer, Rest; }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out uint count);
+        [PreserveSig] int GetAt(uint index, out PROPERTYKEY key);
+        [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT value);
+    }
+
+    [DllImport("shell32.dll")]
+    private static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, out IPropertyStore store);
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PROPVARIANT value);
+
     [DllImport("user32.dll")]
-    private static extern bool KillTimer(IntPtr hWnd, nuint uIDEvent);
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+
+    [DllImport("user32.dll", EntryPoint = "GetClassNameW", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern UIntPtr SetTimer(IntPtr hwnd, UIntPtr id, uint elapse, IntPtr proc);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr hwnd, UIntPtr id);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSG

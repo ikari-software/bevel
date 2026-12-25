@@ -42,7 +42,7 @@ public partial class TaskbarView
         TrayDivider.IsVisible = !side;
         TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;
         TrayArea.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
-        TrayArea.Margin = side ? new Thickness(0, 3) : new Thickness(0, 1, 2, 1);
+        TrayArea.Margin = side ? new Thickness(0, 3) : new Thickness(7, 1, 2, 1);   // 7 clears the divider
         ShowDesktopButton.Width = side ? 60 : 10;
         ShowDesktopButton.Height = side ? Metrics.ButtonHeight : double.NaN;
         ShowDesktopSideLabel.IsVisible = side;
@@ -114,11 +114,22 @@ public partial class TaskbarView
         PointerExited += (_, _) => ArmConceal();
         DragDrop.SetAllowDrop(this, true);
         // Avalonia drag events bubble. Keep listening when a task button rejects the drop.
-        AddHandler(DragDrop.DragOverEvent, (_, _) => Reveal(), RoutingStrategies.Bubble, true);
+        AddHandler(DragDrop.DragOverEvent, (_, e) => { Reveal(); RefuseDrop(e); }, RoutingStrategies.Bubble, true);
         AddHandler(DragDrop.DragLeaveEvent, (_, _) => ArmConceal(), RoutingStrategies.Bubble, true);
-        AddHandler(DragDrop.DropEvent, (_, _) => ArmConceal(), RoutingStrategies.Bubble, true);
+        AddHandler(DragDrop.DropEvent, (_, e) => { ArmConceal(); RefuseDrop(e); }, RoutingStrategies.Bubble, true);
         WireFlyoutScope(RootGrid.ContextFlyout);
         WireFlyoutScope(StartButton.ContextFlyout);
+        WireFlyoutScope(Clock.ContextFlyout);
+        WireFlyoutScope(FlyoutBase.GetAttachedFlyout(DisconnectedIndicator));
+    }
+
+    /// <summary>DragEffects starts as everything the source offers, so a drop nobody took must say None,
+    /// or the source believes a move succeeded.</summary>
+    private static void RefuseDrop(DragEventArgs e)
+    {
+        if (e.Handled) return;
+        e.DragEffects = DragDropEffects.None;
+        e.Handled = true;
     }
 
     internal void Reveal()
@@ -135,7 +146,7 @@ public partial class TaskbarView
 
     internal void ConcealIfIdle()
     {
-        if (_window?.AutoHide != true || IsPointerOver || _keyboardActive || _menuScopeDepth != 0 ||
+        if (_window?.AutoHide != true || IsPointerOver || _pointerOverPreview || _keyboardActive || _menuScopeDepth != 0 ||
             _pinDrag != null || _resizing || _startMenu?.IsOpen == true) return;
         HideTaskbarTooltip();
         _window.SetConcealed(true);

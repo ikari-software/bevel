@@ -25,6 +25,9 @@ public sealed class TaskbarDisplays : IDisposable
     private Dictionary<PixelRect, string> _fullscreenOwners = new();
     /// <summary>Whether the process hid the app (Cmd-H). Its windows stay listed with their old frame.</summary>
     internal Func<int, bool> IsAppHidden { get; init; } = TaskbarNative.IsAppHidden;
+    /// <summary>On macOS a fullscreen window is alone on its Space, so it needs no focus to own the display.
+    /// On Windows it shares the desktop and other windows can cover it.</summary>
+    internal bool FullscreenHasOwnSpace { get; init; } = OperatingSystem.IsMacOS();
     internal bool WatchesFullscreen => _fullscreenTimer.IsEnabled;
     public event Action? Changed;
 
@@ -150,10 +153,10 @@ public sealed class TaskbarDisplays : IDisposable
         if (!vm.IsDisconnected) _fullscreenOwners = owners;
     }
 
-    private static bool OwnsDisplay(TaskItemViewModel window, int screen, PalRect[] screens,
+    private bool OwnsDisplay(TaskItemViewModel window, int screen, PalRect[] screens,
         TaskItemViewModel? focused, string? previousOwner)
     {
-        if (window.IsFullscreen)
+        if (window.IsFullscreen && FullscreenHasOwnSpace)
             return TaskbarPlacement.DisplayFor(window.Bounds, screens) == screen &&
                 TaskbarPlacement.FillsFullscreenSpace(window.Bounds, screens[screen]);
         if (!TaskbarPlacement.CoversDisplay(window.Bounds, screens[screen])) return false;

@@ -181,18 +181,18 @@
                     </Canvas>
                 </Border>
                 <StackPanel Grid.Row="1" Margin="0,-2,0,0" Spacing="0">
-                    <TextBlock x:Name="TitleLabel" Margin="12,0,0,0" FontFamily="Tahoma, sans-serif"
+                    <TextBlock x:Name="TitleLabel" Margin="12,0,0,0"
                                FontSize="18" FontWeight="Bold" Foreground="#111111" TextWrapping="Wrap" />
                     <Border Height="2" Background="#5794D7" />
                 </StackPanel>
-                <TextBlock Grid.Row="2" x:Name="InstructionLabel" Margin="12,16,12,4" FontFamily="Tahoma, sans-serif" FontSize="11"
+                <TextBlock Grid.Row="2" x:Name="InstructionLabel" Margin="12,16,12,4" FontSize="11"
                            Text="Select an item to view its description." TextWrapping="Wrap" />
                 <Border Grid.Row="3" Margin="12,0,0,6" Padding="1,1" Background="#FFFFE1"
                         BorderBrush="#D3D3D3" BorderThickness="1">
-                    <TextBlock x:Name="DescriptionLabel" FontFamily="Tahoma, sans-serif" FontSize="11" TextWrapping="Wrap" LineHeight="13" />
+                    <TextBlock x:Name="DescriptionLabel" FontSize="11" TextWrapping="Wrap" LineHeight="13" />
                 </Border>
                 <StackPanel Grid.Row="4" Margin="12,2,12,0" Spacing="2">
-                    <TextBlock Text="See also:" FontFamily="Tahoma, sans-serif" FontSize="11" Foreground="#202020" />
+                    <TextBlock Text="See also:" FontSize="11" Foreground="#202020" />
                     <StackPanel x:Name="SeeAlsoPanel" Spacing="1" />
                 </StackPanel>
                 <!-- Object count already lives in FileManager's real status bar, as it did in Filer. -->

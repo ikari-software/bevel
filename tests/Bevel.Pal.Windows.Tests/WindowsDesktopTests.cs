@@ -91,6 +91,42 @@ public class WindowsDesktopTests
     }
 
     [Fact]
+    public async Task Watcher_window_hears_display_changes_and_a_new_native_taskbar()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+        using var first = new WindowsDesktopEnvironment();
+        first.MonitorsChanged += (_, _) => { };
+        using var de = new WindowsDesktopEnvironment();   // a second one must get its own messages
+        using var monitors = new SemaphoreSlim(0);
+        using var taskbars = new SemaphoreSlim(0);
+        de.MonitorsChanged += (_, _) => monitors.Release();
+        de.NativeTaskbarsChanged += () => taskbars.Release();
+        for (int i = 0; de.WatcherWindow == IntPtr.Zero && i < 100; i++) await Task.Delay(50);
+
+        // Top-level: broadcasts skip a message-only window, whose parent is not the desktop.
+        Assert.NotEqual(IntPtr.Zero, de.WatcherWindow);
+        Assert.Equal(GetDesktopWindow(), GetAncestor(de.WatcherWindow, 1 /* GA_PARENT */));
+
+        // Sent to our own window only, never broadcast.
+        PostMessage(de.WatcherWindow, 0x007E /* WM_DISPLAYCHANGE */, 0, 0);
+        Assert.True(await monitors.WaitAsync(5_000));
+        Assert.True(await taskbars.WaitAsync(5_000));   // a new monitor brings a new native taskbar
+        PostMessage(de.WatcherWindow, RegisterWindowMessage("TaskbarCreated"), 0, 0);
+        Assert.True(await taskbars.WaitAsync(5_000));
+        Assert.Equal(0, monitors.CurrentCount);
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetDesktopWindow();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hwnd, uint message, nint w, nint l);
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string name);
+
+    [Fact]
     public async Task Reserve_then_reset_restores_full_work_area_on_windows()
     {
         if (!OperatingSystem.IsWindows())

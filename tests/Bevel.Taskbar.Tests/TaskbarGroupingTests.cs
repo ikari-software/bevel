@@ -23,9 +23,12 @@ public class TaskbarGroupingTests
     [InlineData("com.google.Chrome", "Chrome")]
     [InlineData("com.apple.finder", "Finder")]
     [InlineData("Slack", "Slack")]
+    [InlineData("msedge", "Msedge")]
+    [InlineData("Paint.NET", "Paint.NET")]
+    [InlineData("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "WindowsCalculator")]
     [InlineData(null, "App")]
     [InlineData("", "App")]
-    public void DisplayName_takes_the_last_dot_segment_title_cased(string? appId, string expected)
+    public void DisplayName_takes_the_last_dot_segment_of_an_id_and_keeps_a_name(string? appId, string expected)
         => Assert.Equal(expected, TaskbarGrouping.DisplayName(appId));
 
     // ── Plan ──
@@ -178,17 +181,19 @@ public class TaskbarGroupingTests
     }
 
     [Fact]
-    public void MinimizeAll_and_RestoreAll_act_on_all_windows()
+    public void MinimizeAll_acts_on_all_windows_and_RestoreAll_only_on_minimized_ones()
     {
         var rec = new RecordingWm();
         var group = new TaskGroupViewModel("com.apple.finder");
-        group.SyncChildren(new[] { FinderWin("f1", rec), FinderWin("f2", rec) });
+        var hidden = FinderWin("f2", rec);
+        hidden.Update(new ForeignWindow(new("f2"), "f2", "com.apple.finder", true, false, default));
+        group.SyncChildren(new[] { FinderWin("f1", rec), hidden });
 
         group.MinimizeAllCommand.Execute(null);
         group.RestoreAllCommand.Execute(null);
 
         Assert.Equal(new[] { "f1", "f2" }, rec.Minimized);
-        Assert.Equal(new[] { "f1", "f2" }, rec.Restored);
+        Assert.Equal(new[] { "f2" }, rec.Restored);
     }
 
     private sealed class RecordingWm : IWindowManager

@@ -26,6 +26,24 @@ internal static class FileOpHelpers
         }
     }
 
+    /// <summary>True when <paramref name="path"/> is a symlink or junction to a folder.</summary>
+    public static bool IsFolderLink(VfsRoot vfs, VfsPath path)
+        => vfs.GetProvider(path).ResolveEffectivePath(path) is { } native && FolderLink.TargetOf(native) is not null;
+
+    /// <summary>What to tell the user when items were left undone, or null when there is nothing to say.
+    /// A cancel the user asked for carries no per-item message, so it stays quiet.</summary>
+    public static string? BuildErrorMessage(IReadOnlyList<FileItemResult> results)
+    {
+        const int shown = 5;
+        var problems = results.Where(r => r.ErrorMessage is not null).ToList();
+        if (problems.Count == 0) return null;
+
+        var lines = problems.Take(shown).Select(r => $"{r.Source.FileName}: {r.ErrorMessage}").ToList();
+        if (problems.Count > shown) lines.Add($"…and {problems.Count - shown} more.");
+        var undone = results.Count(r => r.Status is FileItemResultStatus.Failed or FileItemResultStatus.Cancelled);
+        return $"{undone} item{(undone == 1 ? " was" : "s were")} not completed.\n\n{string.Join("\n", lines)}";
+    }
+
     /// <summary>Rolls per-item results up into one operation status.</summary>
     public static FileOpStatus BuildFinalStatus(IReadOnlyList<FileItemResult> results)
     {
@@ -33,7 +51,7 @@ internal static class FileOpHelpers
             return FileOpStatus.Completed;
         if (results.All(r => r.Status is FileItemResultStatus.Cancelled or FileItemResultStatus.Skipped))
             return FileOpStatus.Cancelled;
-        if (results.Any(r => r.Status == FileItemResultStatus.Failed))
+        if (results.Any(r => r.Status is FileItemResultStatus.Failed or FileItemResultStatus.Cancelled))
             return FileOpStatus.PartiallyCompleted;
         return FileOpStatus.Completed;
     }

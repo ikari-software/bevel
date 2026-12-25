@@ -22,7 +22,7 @@ public sealed class FileManagerController : IDisposable
     private readonly NavigationStack _nav = new();
 
     private IReadOnlyList<VfsPath> _selection = Array.Empty<VfsPath>();
-    private (IReadOnlyList<VfsPath> Paths, bool IsCut)? _clipboard;
+
 
     public FileManagerController(VfsRoot vfs, FileOperationService fileOps)
     {
@@ -53,8 +53,13 @@ public sealed class FileManagerController : IDisposable
     public int HistoryPosition => _nav.Position;
 
     public IReadOnlyList<VfsPath> Selection => _selection;
-    public bool HasClipboard => _clipboard is { Paths.Count: > 0 };
+    /// <summary>Where cut and copied files go. The view replaces it with the system clipboard.</summary>
+    public IFileClipboard Clipboard { get; set; } = new MemoryFileClipboard();
+    public bool HasClipboard => Clipboard.HasFiles;
     public bool CanUndo => _fileOps.Undo.CanUndo;
+
+    /// <summary>What the next undo reverses, for its menu label; null when there is nothing to undo.</summary>
+    public FileOpKind? UndoKind => _fileOps.Undo.Peek()?.OriginalKind;
 
     /// <summary>Live progress of the running operation — the view subscribes for its progress dialog.</summary>
     public IObservable<FileOpProgress> Progress => _fileOps.Progress;
@@ -94,6 +99,23 @@ public sealed class FileManagerController : IDisposable
         Arrived(path);
     }
 
+    /// <summary>Makes <paramref name="path"/> the first entry of a fresh history, for a prepared window that is
+    /// now given to the user.</summary>
+    public void StartAt(VfsPath path)
+    {
+        if (_nav.Count > 0 && _nav.Current == path) return;
+        _nav.Clear();
+        NavigateTo(path);
+    }
+
+    /// <summary>A folder was renamed: follow it, in the current location and in the history.</summary>
+    public void Repoint(VfsPath from, VfsPath to)
+    {
+        var before = _nav.Current;
+        _nav.Repoint(from, to);
+        if (_nav.Current != before) Arrived(_nav.Current);
+    }
+
     public void GoBack() { if (_nav.GoBack() is { } p) Arrived(p); }
     public void GoForward() { if (_nav.GoForward() is { } p) Arrived(p); }
 
@@ -118,10 +140,13 @@ public sealed class FileManagerController : IDisposable
     }
 
     // ── Clipboard ──────────────────────────────────────────────────────
-    public void CopyToClipboard(IReadOnlyList<VfsPath> paths) => _clipboard = (paths.ToArray(), false);
-    public void CutToClipboard(IReadOnlyList<VfsPath> paths) => _clipboard = (paths.ToArray(), true);
-    public void CopySelectionToClipboard() => CopyToClipboard(_selection);
-    public void CutSelectionToClipboard() => CutToClipboard(_selection);
+    // With nothing selected, whatever is on the clipboard stays there.
+    public Task CopyToClipboard(IReadOnlyList<VfsPath> paths) =>
+        paths.Count == 0 ? Task.CompletedTask : Clipboard.SetAsync(new(paths.ToArray(), IsCut: false));
+    public Task CutToClipboard(IReadOnlyList<VfsPath> paths) =>
+        paths.Count == 0 ? Task.CompletedTask : Clipboard.SetAsync(new(paths.ToArray(), IsCut: true));
+    public Task CopySelectionToClipboard() => CopyToClipboard(_selection);
+    public Task CutSelectionToClipboard() => CutToClipboard(_selection);
 
     // ── Mutations (delegate to FileOperationService) ───────────────────
     public Task<FileOpResult> CopyAsync(IReadOnlyList<VfsPath> sources, VfsPath destination, CancellationToken ct = default)
@@ -173,12 +198,23 @@ public sealed class FileManagerController : IDisposable
     /// because the items are already in the Trash. Returns the op result; reachable by an agent too.</summary>
     public async Task<FileOpResult> EmptyTrashAsync(CancellationToken ct = default)
     {
+        return await DeleteAsync(await TrashItemsAsync(ct), toTrash: false, ct);
+    }
+
+    /// <summary>Sorts deleted items by the folder they came from. Items nobody kept a record of are
+    /// under null, and the user has to choose where they go.</summary>
+    public Task<ILookup<VfsPath?, VfsPath>> OriginalFoldersAsync(IReadOnlyList<VfsPath> paths) => Task.Run(() =>
+        paths.ToLookup(p => _vfs.GetProvider(p) is TrashProvider trash ? trash.OriginalOf(p)?.Parent : null));
+
+    /// <summary>Everything in the Trash, hidden entries included. Listed off the caller's thread.</summary>
+    public Task<IReadOnlyList<VfsPath>> TrashItemsAsync(CancellationToken ct = default) => Task.Run(async () =>
+    {
         var paths = new List<VfsPath>();
         await foreach (var node in _vfs.EnumerateAsync(VfsPath.Root("trash"),
             new EnumerateOptions { IncludeHidden = true }, ct))
             paths.Add(node.Path);
-        return await DeleteAsync(paths, toTrash: false, ct);
-    }
+        return (IReadOnlyList<VfsPath>)paths;
+    }, ct);
 
     public Task<FileOpResult> RenameAsync(VfsPath path, string newName, CancellationToken ct = default)
         => RunAsync(new RenameRequest { Timestamp = DateTimeOffset.UtcNow, Path = path, NewName = newName }, ct);
@@ -200,11 +236,12 @@ public sealed class FileManagerController : IDisposable
     /// </summary>
     public async Task<FileOpResult?> PasteAsync(CancellationToken ct = default)
     {
-        if (_clipboard is not { Paths.Count: > 0 } clip) return null;
+        var destination = CurrentDirectory;   // reading the clipboard takes a moment; the user may move on
+        if (await Clipboard.GetAsync() is not { } clip) return null;
         var result = clip.IsCut
-            ? await MoveAsync(clip.Paths, CurrentDirectory, ct)
-            : await CopyAsync(clip.Paths, CurrentDirectory, ct);
-        if (clip.IsCut) _clipboard = null;
+            ? await MoveAsync(clip.Paths, destination, ct)
+            : await CopyAsync(clip.Paths, destination, ct);
+        if (clip.IsCut) await Clipboard.ClearAsync();
         return result;
     }
 

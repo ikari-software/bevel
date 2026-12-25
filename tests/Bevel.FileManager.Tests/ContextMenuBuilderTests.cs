@@ -24,9 +24,9 @@ public sealed class ContextMenuBuilderTests
     {
         var menu = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"), new ContextMenuActions());
 
-        Assert.Equal(KeyGesture.Parse("Ctrl+X"), Item(menu, "Cu_t").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+C"), Item(menu, "_Copy").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Delete"), Item(menu, "_Delete").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+X")), Item(menu, "Cu_t").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+C")), Item(menu, "_Copy").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Delete")), Item(menu, "_Delete").InputGesture);
         Assert.Equal(KeyGesture.Parse("F2"), Item(menu, "R_name").InputGesture);
         Assert.Equal(KeyGesture.Parse("Alt+Enter"), Item(menu, "Propertie_s").InputGesture);
         Assert.Null(Item(menu, "Create _Shortcut").InputGesture); // no accelerator in Win2000
@@ -38,8 +38,8 @@ public sealed class ContextMenuBuilderTests
         var menu = ContextMenuBuilder.BuildFolderBackgroundMenu(new ContextMenuActions());
 
         Assert.Equal(KeyGesture.Parse("F5"), Item(menu, "_Refresh").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+V"), Item(menu, "_Paste").InputGesture);
-        Assert.Equal(KeyGesture.Parse("Ctrl+Z"), Item(menu, "_Undo").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+V")), Item(menu, "_Paste").InputGesture);
+        Assert.Equal(Bevel.UI.CommandKey.Gesture(KeyGesture.Parse("Ctrl+Z")), Item(menu, "_Undo").InputGesture);
     }
 
     // ── Open With / Reveal (bevel-wxt) ─────────────────────────────────
@@ -156,18 +156,29 @@ public sealed class ContextMenuBuilderTests
         Assert.False(openWith.IsEnabled);
     }
 
-    [AvaloniaFact]
-    public void Reveal_and_open_in_finder_are_enabled_only_when_wired()
+    [AvaloniaTheory]
+    [InlineData("Finder")]
+    [InlineData("File Explorer")]
+    public void Reveal_and_open_name_the_system_browser_and_are_enabled_only_when_wired(string browser)
     {
         var wired = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"),
-            new ContextMenuActions { RevealInFinder = () => { } });
-        Assert.True(Item(wired, "Reveal in _Finder").IsEnabled);
+            new ContextMenuActions { FileBrowserName = browser, RevealInFileBrowser = () => { } });
+        Assert.True(Item(wired, $"Reveal in _{browser}").IsEnabled);
 
-        var bare = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"), new ContextMenuActions());
-        Assert.False(Item(bare, "Reveal in _Finder").IsEnabled);
+        var bare = ContextMenuBuilder.BuildItemMenu(FakeNode.File("a.txt"),
+            new ContextMenuActions { FileBrowserName = browser });
+        Assert.False(Item(bare, $"Reveal in _{browser}").IsEnabled);
 
         var folder = ContextMenuBuilder.BuildFolderBackgroundMenu(
-            new ContextMenuActions { OpenLocationInFinder = () => { } });
-        Assert.True(Item(folder, "_Open in Finder").IsEnabled);
+            new ContextMenuActions { FileBrowserName = browser, OpenLocationInFileBrowser = () => { } });
+        Assert.True(Item(folder, $"_Open in {browser}").IsEnabled);
+    }
+
+    [Fact]
+    public void Each_platform_names_the_browser_it_opens()
+    {
+        IFileOpener windows = new Bevel.Pal.Windows.WindowsFileOpener(), mac = new Bevel.Pal.MacOS.MacOSFileOpener();
+        Assert.Equal("File Explorer", windows.FileBrowserName);
+        Assert.Equal("Finder", mac.FileBrowserName);
     }
 }

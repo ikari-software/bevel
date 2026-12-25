@@ -434,11 +434,13 @@ public sealed class MacOSAppEnvironment : IAppEnvironment, IDisposable
                 if (name.StartsWith('.') && !directory.StartsWith("/System", StringComparison.OrdinalIgnoreCase))
                     continue;
 
+                var plist = ReadInfoPlist(entry);
                 result.Add(new InstalledApp(
                     AppId: entry,
                     DisplayName: name,
                     IconPath: entry,
-                    Subtitle: ReadAppCategory(entry)));
+                    Subtitle: AppCategory(plist),
+                    WindowAppId: InfoPlist.BundleIdentifier(plist)));
                 continue;   // never descend INTO a bundle
             }
 
@@ -457,24 +459,23 @@ public sealed class MacOSAppEnvironment : IAppEnvironment, IDisposable
         }
     }
 
-    /// <summary>Reads the app's LSApplicationCategoryType from its Info.plist and maps it to a short,
-    /// user-friendly label ("Developer Tools"), or null if it declares none. The value is a literal
-    /// "public.app-category.X" string in the plist (XML or binary alike), so a byte-scan reads it without a
-    /// plist parser or native interop; Info.plists are small, so the per-app read is cheap.</summary>
-    private static string? ReadAppCategory(string appPath)
+    /// <summary>The app's Info.plist, empty when it cannot be read: that never breaks enumeration.
+    /// Info.plists are small, so the per-app read is cheap.</summary>
+    private static byte[] ReadInfoPlist(string appPath)
     {
-        try
-        {
-            var plist = Path.Combine(appPath, "Contents", "Info.plist");   // missing → throws into the catch
-            // ASCII suffices — the category token is ASCII; any other bytes decode to harmless chars.
-            var text = System.Text.Encoding.ASCII.GetString(File.ReadAllBytes(plist));
-            var m = System.Text.RegularExpressions.Regex.Match(text, @"public\.app-category\.([a-z-]+)");
-            return m.Success ? FriendlyCategory(m.Groups[1].Value) : null;
-        }
-        catch
-        {
-            return null; // unreadable plist → no subtitle, never break enumeration
-        }
+        try { return File.ReadAllBytes(Path.Combine(appPath, "Contents", "Info.plist")); }
+        catch { return []; }
+    }
+
+    /// <summary>Maps the app's LSApplicationCategoryType to a short, user-friendly label ("Developer Tools"),
+    /// or null if it declares none. The value is a literal "public.app-category.X" string in the plist (XML or
+    /// binary alike), so a byte-scan finds it.</summary>
+    private static string? AppCategory(byte[] plist)
+    {
+        // ASCII suffices — the category token is ASCII; any other bytes decode to harmless chars.
+        var text = System.Text.Encoding.ASCII.GetString(plist);
+        var m = System.Text.RegularExpressions.Regex.Match(text, @"public\.app-category\.([a-z-]+)");
+        return m.Success ? FriendlyCategory(m.Groups[1].Value) : null;
     }
 
     private static string FriendlyCategory(string token) => token switch

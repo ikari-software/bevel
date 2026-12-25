@@ -119,6 +119,30 @@ public static class BevelCtlParser
         }
     }
 
+    /// <summary>The same arguments with every path made absolute against the caller's folder. The shell
+    /// parses them again in its own process, where "." would mean Bevel's install folder.</summary>
+    public static string[] WithAbsolutePaths(IReadOnlyList<string> args, string workingDirectory)
+    {
+        var result = args.ToArray();
+        if (result.Length == 0 || result[0].ToLowerInvariant() is not
+            ("reveal" or "open" or "select" or "mkdir" or "delete" or "duplicate" or "move")) return result;
+        for (var i = 1; i < result.Length; i++)
+        {
+            if (string.Equals(result[i], "--view", StringComparison.OrdinalIgnoreCase)) { i++; continue; }
+            if (result[i].StartsWith("--", StringComparison.Ordinal))
+            {
+                if (!string.Equals(result[i], "--to", StringComparison.OrdinalIgnoreCase) || ++i >= result.Length) continue;
+            }
+            result[i] = Path.GetFullPath(ExpandHome(result[i]), workingDirectory);
+        }
+        return result;
+    }
+
+    private static string ExpandHome(string s) =>
+        s == "~" ? Home
+        : s.StartsWith("~/", StringComparison.Ordinal) || (OperatingSystem.IsWindows() && s.StartsWith(@"~\", StringComparison.Ordinal))
+            ? Path.Combine(Home, s[2..]) : s;
+
     internal static ViewMode? ParseView(string? v) => v?.ToLowerInvariant() switch
     {
         "icons" => ViewMode.Icons,
@@ -131,8 +155,7 @@ public static class BevelCtlParser
 
     private static VfsPath PathArg(string s)
     {
-        if (s == "~") s = Home;
-        else if (s.StartsWith("~/", StringComparison.Ordinal)) s = Path.Combine(Home, s[2..]);
+        s = ExpandHome(s);
         // Absolutize only RELATIVE inputs. Path.GetFullPath on an already-rooted path is a no-op on POSIX
         // but prepends the current drive on Windows ('/dst' → 'D:\\dst'), mangling a caller's absolute path.
         return new VfsPath("file", Path.IsPathRooted(s) ? s : Path.GetFullPath(s));

@@ -83,6 +83,6 @@ if [ "${OS:-}" = "Windows_NT" ] || [[ "$(uname -s 2>/dev/null)" == MINGW* || "$(
 fi
 
 echo "Done. Launch:  $OUT/Bevel.App.exe            (default → --role=launcher)"
-echo "         or:   $OUT/Bevel.App.exe --pal=fake (safe UI-only demo)"
+echo "         or:   $OUT/Bevel.App.exe --pal=fake (demo: made-up windows, but real files)"
 echo "Stage:        packaging/windows/package.sh $VERSION"
 echo "Velopack:     packaging/windows/velopack.sh $VERSION"

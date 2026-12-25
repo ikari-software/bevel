@@ -41,7 +41,7 @@ public sealed class WindowLayouts : ObservableObject
     public AsyncRelayCommand RecallCommand { get; }
 
     internal static bool Eligible(TaskItemViewModel item) =>
-        item.IsLocalWindow && !item.ObservedMinimized && !item.IsMinimized &&
+        item.IsLocalWindow && !item.IsFullscreen && !item.ObservedMinimized && !item.IsMinimized &&
         item.Bounds is { Width: > 0, Height: > 0 } && (item.Pid > 0 || !string.IsNullOrEmpty(item.BundleId));
 
     internal Task ApplyAsync(IEnumerable<TaskItemViewModel> selected, Func<PalRect, int, IReadOnlyList<PalRect>> layout)

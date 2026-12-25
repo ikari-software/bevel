@@ -128,7 +128,14 @@ public class WindowsFileStackTests
             // this volume — the documented network/removable downgrade), it is gone from its path.
             Assert.False(File.Exists(victim), "the file should be gone from its original path after a Trash delete");
         }
-        finally { try { Directory.Delete(dir, recursive: true); } catch { } }
+        finally
+        {
+            // Don't fill the developer's own Recycle Bin, one file per run.
+            var bin = new WindowsRecycleBin();
+            foreach (var item in bin.List().Where(i => string.Equals(i.OriginalPath, victim, StringComparison.OrdinalIgnoreCase)))
+                bin.Delete(item);
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
     }
 
     [Fact]
@@ -165,6 +172,52 @@ public class WindowsFileStackTests
     }
 
     [Fact]
+    public void Paths_reach_the_shell_with_backslashes()
+    {
+        if (!OperatingSystem.IsWindows()) return;   // a drive path is only absolute there
+        Assert.Equal(@"/select,""C:\Users\me\My Files\a.pdf""", WindowsFileOpener.RevealArguments("C:/Users/me/My Files/a.pdf"));
+        Assert.Equal(@"\\server\share\a.txt", WindowsFileOpener.Native("//server/share/a.txt"));
+        Assert.Equal("https://bevel.run/a", WindowsFileOpener.Native("https://bevel.run/a"));
+    }
+
+    [Theory]
+    [InlineData(1223, true, "Ignore")]       // No at the UAC prompt
+    [InlineData(1155, true, "ChooseApp")]    // no associated program
+    [InlineData(1155, false, "Report")]      // a web address has no file to choose an app for
+    [InlineData(5, true, "Report")]
+    public void A_failed_open_is_silent_or_offers_apps_or_says_why(int error, bool isFile, string expected) =>
+        Assert.Equal(expected, WindowsFileOpener.AfterFailure(error, isFile).ToString());
+
+    [Fact]
+    public async Task Windows_open_of_a_missing_file_gives_windows_own_reason()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var missing = Path.Combine(Path.GetTempPath(), "bevel-" + Guid.NewGuid().ToString("N") + ".txt");
+        var ex = await Assert.ThrowsAsync<System.ComponentModel.Win32Exception>(() => new WindowsFileOpener().OpenPathAsync(missing));
+        Assert.Equal(new System.ComponentModel.Win32Exception(2).Message, ex.Message);
+    }
+
+    [Fact]
+    public async Task Windows_can_hand_a_file_to_an_app_that_has_no_path()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var h in await new WindowsFileOpener().GetHandlersAsync(@"C:\x\a.mp4"))
+            Assert.Equal(Path.IsPathFullyQualified(h.AppPath) ? null : h.AppPath, h.BundleId);
+
+        var file = Path.GetTempFileName();
+        try
+        {
+            var data = IntPtr.Zero;
+            await WindowsShellStaThread.Instance.Run(() => WindowsFileOpener.WithDataObject(file, d => data = d));
+            Assert.NotEqual(IntPtr.Zero, data);
+        }
+        finally { File.Delete(file); }
+
+        // An app that is gone says so, and starts nothing.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => new WindowsFileOpener().OpenWithAsync(@"C:\x\a.txt", "No Such App"));
+    }
+
+    [Fact]
     public async Task Windows_get_handlers_for_txt_is_best_effort_non_throwing()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -172,5 +225,20 @@ public class WindowsFileStackTests
         var opener = new WindowsFileOpener();
         var handlers = await opener.GetHandlersAsync("C:\\some\\file.txt");
         Assert.NotNull(handlers);   // best-effort: may be empty on a bare box, but never null / throwing
+    }
+    [Fact]
+    public async Task Shortcut_file_points_at_its_target()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("bevel-lnk-").FullName;
+        try
+        {
+            var target = Path.Combine(dir, "report.txt");
+            File.WriteAllText(target, "x");
+            var link = Path.Combine(dir, "report.txt - Shortcut.lnk");
+            await new WindowsFileOpener().CreateShortcutAsync(target, link);
+            Assert.Contains("report.txt", System.Text.Encoding.Latin1.GetString(File.ReadAllBytes(link)));
+        }
+        finally { Directory.Delete(dir, true); }
     }
 }

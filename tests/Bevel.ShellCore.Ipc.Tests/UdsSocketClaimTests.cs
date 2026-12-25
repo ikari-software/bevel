@@ -36,6 +36,22 @@ public sealed class UdsSocketClaimTests
     }
 
     [Fact]
+    public async Task A_failed_accept_does_not_end_the_loop()
+    {
+        using var expected = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+        using var stop = new CancellationTokenSource();
+        var calls = 0;
+        ValueTask<Socket> Accept(CancellationToken ct) => ++calls switch
+        {
+            1 => ValueTask.FromException<Socket>(new SocketException((int)SocketError.ConnectionReset)),
+            2 => ValueTask.FromResult(expected),
+            _ => ValueTask.FromException<Socket>(new ObjectDisposedException("listener")),
+        };
+        Assert.Same(expected, await UdsSocketClaim.AcceptAsync(Accept, stop.Token));
+        Assert.Null(await UdsSocketClaim.AcceptAsync(Accept, stop.Token));
+    }
+
+    [Fact]
     public async Task Second_server_on_a_live_path_stands_down_and_the_first_keeps_serving()
     {
         var path = NewSocketPath();

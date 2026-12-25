@@ -99,6 +99,9 @@ public sealed class TaskbarWindow : BevelWindow
         TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
         ExtendClientAreaToDecorationsHint = true;
         ExtendClientAreaChromeHints = Avalonia.Platform.ExtendClientAreaChromeHints.NoChrome;
+        // Linux: as a dock the bar takes the first click; as a normal window that click would only focus it.
+        if (OperatingSystem.IsLinux())
+            X11Properties.SetNetWmWindowType(this, Avalonia.Controls.Platform.X11NetWmWindowType.Dock);
 
         // The inherited ClassicWindow template paints an OPAQUE ControlBrushKey (button-face grey) fill
         // behind the content (Classic's Window.axaml), independent of Window.Background — so a translucent
@@ -190,8 +193,11 @@ public sealed class TaskbarWindow : BevelWindow
     private bool _replaceExplorer, _opened;
     private bool KeepNativeTray => OperatingSystem.IsWindows() && !_replaceExplorer;
     public bool IsSecondary => _secondary != null;
-    internal TaskbarDisplay? Display => _secondary ??
-        ((Screens?.Primary ?? Screens?.All.FirstOrDefault()) is { } primary ? TaskbarDisplay.FromScreen(primary) : null);
+    /// <summary>A secondary bar finds its screen by its bounds each time: the rest of the captured record
+    /// (work area, scale) goes stale when Explorer's taskbar or the menu bar changes.</summary>
+    internal TaskbarDisplay? Display => _secondary is { } own
+        ? Screens?.All.FirstOrDefault(s => s.Bounds == own.Bounds) is { } live ? TaskbarDisplay.FromScreen(live) : own
+        : ((Screens?.Primary ?? Screens?.All.FirstOrDefault()) is { } primary ? TaskbarDisplay.FromScreen(primary) : null);
     internal TaskbarEdge Edge { get; private set; }
     internal bool IsVertical => TaskbarPlacement.Vertical(Edge);
     internal bool AutoHide { get; private set; }
@@ -242,7 +248,8 @@ public sealed class TaskbarWindow : BevelWindow
             ShowActivated = false;
             try { Show(); }
             finally { ShowActivated = activate; }
-            PositionOnDisplay(preserveZOrder: true);
+            PositionOnDisplay();
+            if (OperatingSystem.IsWindows()) ApplyWindowsOrder();   // showing can raise it over the app
         }
 
         if (slide)
@@ -300,7 +307,8 @@ public sealed class TaskbarWindow : BevelWindow
     }
 
     private TaskbarPlacement Placement(TaskbarDisplay target) =>
-        TaskbarPlacement.Compute(target, Edge, ThicknessDip, AutoHide || IsFullscreenSuppressed, OperatingSystem.IsWindows(), KeepNativeTray);
+        // Linux takes the space that the bar itself reserves out of the work area. A top bar would follow it down.
+        TaskbarPlacement.Compute(OperatingSystem.IsLinux() && Edge == TaskbarEdge.Top ? target with { Work = target.Bounds } : target, Edge, ThicknessDip, AutoHide || IsFullscreenSuppressed, OperatingSystem.IsWindows(), KeepNativeTray);
 
     protected override void OnApplyTemplate(TemplateAppliedEventArgs e)
     {
@@ -333,8 +341,7 @@ public sealed class TaskbarWindow : BevelWindow
         // the bottom edge but neither Avalonia nor the OS re-anchors our borderless bar, and no
         // window emits a move event — so re-anchor the bar, refresh the band, and re-nudge here.
         // On Windows, Screens.Changed often misses work-area-only updates; also listen to the
-        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr). Work-area-only updates are delivered to
-        // Screens.Changed by the Win32Properties hook installed above (bevel-897a).
+        // PAL's WM_DISPLAYCHANGE watcher (bevel-h0sr). The timer below catches work-area-only updates.
         if (Screens is not null)
             Screens.Changed += OnScreensChanged;
         if (_desktop is not null)
@@ -346,6 +353,9 @@ public sealed class TaskbarWindow : BevelWindow
         _workAreaTimer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _workAreaTimer.Tick += (_, _) =>
         {
+            if (Content is TaskbarView view) view.ClockControl.CatchUp();
+            if (OperatingSystem.IsWindows() && _onTop && _fullscreenApp == IntPtr.Zero)
+                WindowsTaskbarNative.KeepOnTop(WindowsTaskbarNative.HandleOf(this));
             if (!RefreshWorkArea()) return;
             PositionOnDisplay();
             WorkAreaChanged?.Invoke();
@@ -354,14 +364,13 @@ public sealed class TaskbarWindow : BevelWindow
     }
 
     private Avalonia.Threading.DispatcherTimer? _workAreaTimer;
-    private IDisposable? _screenRefreshHook;
 
     protected override void OnClosed(EventArgs e)
     {
-        _screenRefreshHook?.Dispose();
+        _fullscreen?.Dispose();
+        _fullscreen = null;
         _opened = false;
         _fullscreenSlideTimer.Stop();
-        _screenRefreshHook = null;
         _workAreaTimer?.Stop();
         if (Screens is not null)
             Screens.Changed -= OnScreensChanged;
@@ -425,6 +434,7 @@ public sealed class TaskbarWindow : BevelWindow
     private PalRect _displayBounds;
     private PalRect? _workAreaBand;
     private PalRect? _zoomArea, _available;
+    private double _pixelScale = 1;
     public PalRect? AvailableArea()
     {
         lock (_bandLock) return _available;
@@ -434,7 +444,7 @@ public sealed class TaskbarWindow : BevelWindow
     {
         lock (_bandLock)
             return _workAreaBand is { } band && _zoomArea is { } zoom
-                ? new TaskbarReservation(band, zoom, Edge, _displayBounds) : null;
+                ? new TaskbarReservation(band, zoom, Edge, _displayBounds, _pixelScale) : null;
     }
 
     /// <summary>
@@ -471,6 +481,16 @@ public sealed class TaskbarWindow : BevelWindow
         lock (_bandLock) _zoomArea = new PalRect(-1, -1, 1, 1);
     }
 
+    private int[] _strut = [];
+
+    private void ReserveSpace(PixelRect frame)
+    {
+        var strut = AutoHide || IsFullscreenSuppressed ? new int[12] : LinuxTaskbarNative.Strut(frame, Edge, Screens.All.Select(s => s.Bounds).ToList());
+        if (strut.AsSpan().SequenceEqual(_strut)) return;
+        _strut = strut;
+        LinuxTaskbarNative.Reserve(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, strut);
+    }
+
     private void RecomputeWorkAreaBand()
     {
         ScreenRefresh.Invalidate(Screens);
@@ -482,7 +502,9 @@ public sealed class TaskbarWindow : BevelWindow
             _workAreaBand = AutoHide || IsFullscreenSuppressed ? null : layout.Band;
             _zoomArea = layout.Zoom;
             _available = layout.Available;
+            _pixelScale = OperatingSystem.IsWindows() ? target.Scale : 1;
         }
+        if (OperatingSystem.IsLinux() && _opened) ReserveSpace(layout.Frame);
     }
 
     /// <summary>
@@ -527,6 +549,14 @@ public sealed class TaskbarWindow : BevelWindow
         if (OperatingSystem.IsWindows())
         {
             WindowsTaskbarNative.ApplyToolWindowStyles(this);
+            ApplyWindowsOrder();
+            if (_fullscreen is null && WindowsTaskbarNative.HandleOf(this) is var hwnd && hwnd != IntPtr.Zero)
+                _fullscreen = new WindowsFullscreenWatcher(hwnd, cover => Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_opened) return;
+                    _fullscreenApp = cover;
+                    ApplyWindowsOrder();
+                }));
             return;
         }
 
@@ -536,8 +566,7 @@ public sealed class TaskbarWindow : BevelWindow
         var handle = TryGetNativeHandle();
         if (handle == IntPtr.Zero) return;
 
-        // kCGMainMenuWindowLevel = 24; taskbar sits just below the menu bar.
-        MacObjC.SetWindowLevel(handle, TaskbarNative.CGMainMenuWindowLevel - 1);
+        MacObjC.SetWindowLevel(handle, MacLevel(_onTop));
         TaskbarNative.SetCanBecomeKeyWindow(handle, false);
         TaskbarNative.SetAcceptsMouseMovedEvents(handle, true);
         PopupHoverEnabler.Install();   // the bar's popups are separate NSWindows and need the same opt-in
@@ -548,20 +577,34 @@ public sealed class TaskbarWindow : BevelWindow
             MacObjC.NSWindowCollectionBehaviorFullScreenAuxiliary);
     }
 
-    /// <summary>Toggles the taskbar's always-on-top level live (bevel-cust.behavior). On → just below
-    /// the menu bar (the default set in <see cref="ApplyTaskbarBehaviors"/>); off → the normal window
-    /// level, so ordinary windows can cover it.</summary>
+    private WindowsFullscreenWatcher? _fullscreen;
+    private IntPtr _fullscreenApp;
+    private bool _onTop = true;
+
+    /// <summary>The one place that decides where the bar sits among other windows on Windows. It steps
+    /// behind a full-screen app, but not while the user is in one of its menus.</summary>
+    private void ApplyWindowsOrder() =>
+        WindowsTaskbarNative.SetOrder(this, _onTop || IsKeyFocusAllowed,
+            IsKeyFocusAllowed ? IntPtr.Zero : _fullscreenApp);
+
+    /// <summary>On → just below the menu bar (kCGMainMenuWindowLevel); off → the normal window level, so
+    /// ordinary windows can cover the bar.</summary>
+    internal static int MacLevel(bool onTop) => onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0;
+
+    /// <summary>Toggles the taskbar's always-on-top level live (bevel-cust.behavior). Remembered, because
+    /// <see cref="ApplyTaskbarBehaviors"/> runs again after the Dock is claimed.</summary>
     public void SetAlwaysOnTop(bool onTop)
     {
+        _onTop = onTop;
         if (OperatingSystem.IsWindows())
         {
-            WindowsTaskbarNative.SetAlwaysOnTop(this, onTop);
+            ApplyWindowsOrder();
             return;
         }
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
         if (handle == IntPtr.Zero) return;
-        MacObjC.SetWindowLevel(handle, onTop ? TaskbarNative.CGMainMenuWindowLevel - 1 : 0);
+        MacObjC.SetWindowLevel(handle, MacLevel(onTop));
     }
 
     // ── Menu-scoped key focus (bevel-vk4n) ───────────────────────────────
@@ -588,6 +631,12 @@ public sealed class TaskbarWindow : BevelWindow
     public bool HasNativeWindow =>
         RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && TryGetNativeHandle() != IntPtr.Zero;
 
+    /// <summary>The Windows twin of <see cref="HasNativeWindow"/>.</summary>
+    internal bool HasWindowsHandle => WindowsTaskbarNative.HandleOf(this) != IntPtr.Zero;
+
+    /// <summary>The user chose to have this bar instead of Explorer's, so Explorer's is hidden.</summary>
+    internal bool ReplacesExplorer => _replaceExplorer;
+
     /// <summary>Allows or forbids the taskbar becoming the key window, for the lifetime of an open menu.
     /// On allow: capture the frontmost app (to restore later), set <c>canBecomeKeyWindow</c> true, and make
     /// the bar key so its popups get keystrokes. On forbid: set it false again and re-activate the captured
@@ -599,9 +648,17 @@ public sealed class TaskbarWindow : BevelWindow
         IsKeyFocusAllowed = allowed;
         if (OperatingSystem.IsWindows())
         {
+            if (_fullscreenApp != IntPtr.Zero || !_onTop) ApplyWindowsOrder();
             WindowsTaskbarNative.SetKeyFocus(this, allowed, ref _priorHwnd);
             return;
         }
+
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxTaskbarNative.SetKeyFocus(TryGetPlatformHandle()?.Handle ?? IntPtr.Zero, allowed);
+            return;
+        }
+
 
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.OSX)) return;
         var handle = TryGetNativeHandle();
@@ -665,7 +722,7 @@ public sealed class TaskbarWindow : BevelWindow
     /// <summary>
     /// Apply the edge, display scale and current thickness together, including the reveal strip.
     /// </summary>
-    private void PositionOnDisplay(bool preserveZOrder = false)
+    private void PositionOnDisplay()
     {
         if (Display is not { } target) return;
         var placement = Placement(target);
@@ -695,7 +752,7 @@ public sealed class TaskbarWindow : BevelWindow
         else MinWidth = MaxWidth = width;
         Position = frame.Position;
         if (!IsFullscreenSuppressed)
-            WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height, preserveZOrder);
+            WindowsTaskbarNative.PlaceAt(this, Position, frame.Width, frame.Height);
     }
 
     private IntPtr TryGetNativeHandle()
@@ -886,12 +943,11 @@ internal static class TaskbarNative
     /// <c>[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion</c> (bevel-qb19: forces
     /// the taskbar attention animation to tint-only). Fails CLOSED (bevel-qb19 review): any failed
     /// lookup on macOS reports reduce-motion ON — animating when the flag is unknown is the
-    /// accessibility harm, a spurious tint-only is only cosmetic. Windows reports its "Animation
-    /// effects" setting. Other platforms have no such setting and report false (no lookup was
-    /// attempted — that is not a failure).</summary>
+    /// accessibility harm, a spurious tint-only is only cosmetic. Windows has the same choice as
+    /// "Animation effects". Linux desktops share no such setting, so it reports false there.</summary>
     public static bool ReduceMotionOn()
     {
-        if (OperatingSystem.IsWindows()) return !WindowsTaskbarNative.ClientAnimationsEnabled();
+        if (OperatingSystem.IsWindows()) return WindowsTaskbarNative.AnimationsOff();
         if (!OperatingSystem.IsMacOS()) return false;
         var classFound = cls_NSWorkspace != IntPtr.Zero;
         var ws = classFound ? MacObjC.SendIntPtr(cls_NSWorkspace, sel_sharedWorkspace) : IntPtr.Zero;

@@ -46,7 +46,8 @@ public sealed class ParkedFilerWindowHost : IParkedFilerWindowHost
             // automation surface) only ever saw filers with a visible window, so a parked window
             // never showed up as a phantom window the user can't see.
             _registry.Register(window);
-            window.ActiveController?.NavigateTo(new VfsPath("file", openPath));
+            window.ReapplySettings();
+            window.ActiveController?.StartAt(Program.ParseOpenPath(openPath));
             if (search) window.BeginSearch();                                   // bevel-x6pv
             if (!string.IsNullOrEmpty(selectPath))
                 window.SelectAfterLoad(new[] { new VfsPath("file", selectPath) }); // bevel-e7a7

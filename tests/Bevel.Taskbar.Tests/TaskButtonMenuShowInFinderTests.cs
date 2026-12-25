@@ -7,7 +7,7 @@ using Xunit;
 namespace Bevel.Taskbar.Tests;
 
 /// <summary>
-/// bevel-4nct: the task-button context menu's "Show in Finder" verb. It appears only when the
+/// bevel-4nct: the task-button context menu's "Show in Filer" verb. It appears only when the
 /// window carried an app bundle path (<see cref="ForeignWindow.BundlePath"/>) AND the caller wired
 /// a reveal hook, sits directly above Quit, and invokes the hook with exactly that path. A group
 /// button takes the first member's path, and <see cref="TaskItemViewModel.Update"/> keeps the path
@@ -21,14 +21,14 @@ public class TaskButtonMenuShowInFinderTests
 
     private static MenuItem? ShowInFinderItem(MenuFlyout? flyout) =>
         (flyout?.ItemsSource as IEnumerable<object>)?.OfType<MenuItem>()
-            .FirstOrDefault(m => (m.Header as string) == "Show in _Finder");
+            .FirstOrDefault(m => (m.Header as string) == "Show in _Filer");
 
     [AvaloniaFact]
     public void Item_appears_when_bundle_path_known_and_invokes_hook_with_exact_path()
     {
         string? revealed = null;
         var flyout = TaskButtonMenu.Build(Vm("/Applications/Fake.app"), null, null,
-            onShowInFinder: p => revealed = p);
+            onShowInFiler: p => revealed = p);
 
         var item = ShowInFinderItem(flyout);
         Assert.NotNull(item);
@@ -39,7 +39,7 @@ public class TaskButtonMenuShowInFinderTests
         // menu opens on macOS relabels that entry "_Force Quit", so accept either.
         var headers = (flyout!.ItemsSource as IEnumerable<object>)
             .OfType<MenuItem>().Select(m => m.Header as string).ToList();
-        Assert.Contains(headers[headers.IndexOf("Show in _Finder") + 1], new[] { "_Hide", "_Quit", "_Force Quit" });
+        Assert.Contains(headers[headers.IndexOf("Show in _Filer") + 1], new[] { "_Hide", "_Quit", "_Force Quit" });
 
         item!.Command!.Execute(null);
         Assert.Equal("/Applications/Fake.app", revealed);
@@ -49,7 +49,7 @@ public class TaskButtonMenuShowInFinderTests
     public void Item_omitted_when_bundle_path_unknown()
     {
         // No path on the window → no verb: never guessed from the bundle id alone.
-        var flyout = TaskButtonMenu.Build(Vm(null), null, null, onShowInFinder: _ => { });
+        var flyout = TaskButtonMenu.Build(Vm(null), null, null, onShowInFiler: _ => { });
         Assert.Null(ShowInFinderItem(flyout));
     }
 
@@ -71,7 +71,7 @@ public class TaskButtonMenuShowInFinderTests
         g.Windows.Add(Vm("/Applications/Fake.app", "w2"));
 
         string? revealed = null;
-        var flyout = TaskButtonMenu.Build(g, null, null, onShowInFinder: p => revealed = p);
+        var flyout = TaskButtonMenu.Build(g, null, null, onShowInFiler: p => revealed = p);
 
         ShowInFinderItem(flyout)!.Command!.Execute(null);
         Assert.Equal("/Applications/First.app", revealed);
@@ -84,7 +84,7 @@ public class TaskButtonMenuShowInFinderTests
         g.Windows.Add(Vm(null, "w1"));
         g.Windows.Add(Vm(null, "w2"));
 
-        var flyout = TaskButtonMenu.Build(g, null, null, onShowInFinder: _ => { });
+        var flyout = TaskButtonMenu.Build(g, null, null, onShowInFiler: _ => { });
         Assert.Null(ShowInFinderItem(flyout));
     }
 

@@ -21,17 +21,24 @@ path, version = sys.argv[1:3]
 with open(path, encoding="utf-8") as f:
     html = f.read()
 
+# A pattern that matches nothing means the page has changed, and it would go stale without a word.
+def bump(pattern, text):
+    global html
+    html, count = re.subn(pattern, text, html)
+    if not count:
+        sys.exit(f"{path}: nothing matches {pattern}")
+
 # every GitHub release URL
-html = re.sub(r"releases/download/v[^/]+/", f"releases/download/v{version}/", html)
-html = re.sub(r"releases/tag/v[^\"]+", f"releases/tag/v{version}", html)
+bump(r"releases/download/v[^/]+/", f"releases/download/v{version}/")
+bump(r"releases/tag/v[^\"]+", f"releases/tag/v{version}")
 
 # versioned artifact names
-html = re.sub(r"Bevel-\d[\d.]*\.dmg", f"Bevel-{version}.dmg", html)
-html = re.sub(r"Bevel-\d[\d.]*-linux-x64\.(?:zip|tar\.gz)",
-              f"Bevel-{version}-linux-x64.tar.gz", html)
+bump(r"Bevel-\d[\d.]*\.dmg", f"Bevel-{version}.dmg")
+bump(r"Bevel-\d[\d.]*-linux-x64\.(?:zip|tar\.gz)", f"Bevel-{version}-linux-x64.tar.gz")
 
-# the "vX.Y.Z —" line in the download intro
-html = re.sub(r"\bv\d[\d.]* —", f"v{version} —", html)
+# the "vX.Y.Z —" line in the download intro, and the one under the headline
+bump(r"\bv\d[\d.]* —", f"v{version} —")
+bump(r"\bv\d[\d.]* &nbsp;·", f"v{version} &nbsp;·")
 
 with open(path, "w", encoding="utf-8", newline="") as f:
     f.write(html)

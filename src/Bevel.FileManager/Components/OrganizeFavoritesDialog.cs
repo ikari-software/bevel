@@ -1,6 +1,12 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Threading;
 using Bevel.Core;
+using Bevel.Core.Vfs;
+using Bevel.FileManager.Navigation;
 using Bevel.UI;
 
 namespace Bevel.FileManager.Components;
@@ -21,10 +27,23 @@ public sealed class OrganizeFavoritesDialog : BevelWindow
     private readonly Button _up;
     private readonly Button _down;
     private readonly Button _remove;
+    private readonly TextBlock _problem = new()
+    {
+        Text = "Your change could not be saved. Try again in a moment.",
+        TextWrapping = TextWrapping.Wrap,
+        Margin = new Thickness(12, 4),
+        IsVisible = false,
+    };
+
+    // In a Filer process the settings live in the core, and Current changes only when the core answers. The
+    // list shows each edit at once, so the next click acts on what the user sees.
+    private string[] _shown;
+    private string[] _stored;
 
     public OrganizeFavoritesDialog(ISettingsService settings)
     {
         _settings = settings;
+        _shown = _stored = settings.Current.FilerFavorites.ToArray();
         Title = "Organize Favorites";
         Width = 440;
         Height = 340;
@@ -32,7 +51,7 @@ public sealed class OrganizeFavoritesDialog : BevelWindow
         MinHeight = 220;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
-        _list = new ListBox();
+        _list = new ListBox { ItemTemplate = new FuncDataTemplate<string>((stored, _) => BuildRow(stored)) };
         _list.SelectionChanged += (_, _) => UpdateButtons();
 
         _up = new Button { Content = "Move _Up", MinWidth = 90 };
@@ -40,58 +59,85 @@ public sealed class OrganizeFavoritesDialog : BevelWindow
         _remove = new Button { Content = "_Remove", MinWidth = 90 };
         var close = new Button { Content = "_Close", MinWidth = 90, IsCancel = true };
 
-        _up.Click += (_, _) => Apply(FilerFavorites.Move(Current, Selected, Selected - 1), Selected - 1);
-        _down.Click += (_, _) => Apply(FilerFavorites.Move(Current, Selected, Selected + 1), Selected + 1);
-        _remove.Click += (_, _) => Apply(FilerFavorites.Remove(Current, Current[Selected]), Math.Max(0, Selected - 1));
+        _up.Click += (_, _) => _ = ApplyAsync(FilerFavorites.Move(_shown, Selected, Selected - 1), Selected - 1);
+        _down.Click += (_, _) => _ = ApplyAsync(FilerFavorites.Move(_shown, Selected, Selected + 1), Selected + 1);
+        _remove.Click += (_, _) => _ = ApplyAsync(FilerFavorites.Remove(_shown, _shown[Selected]), Selected);
         close.Click += (_, _) => Close();
 
         var buttons = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 8,
-            Margin = new Avalonia.Thickness(12, 4, 12, 12),
+            Margin = new Thickness(12, 4, 12, 12),
             HorizontalAlignment = HorizontalAlignment.Right,
             Children = { _up, _down, _remove, close },
         };
 
-        var root = new DockPanel { Margin = new Avalonia.Thickness(0, 12, 0, 0) };
+        var root = new DockPanel { Margin = new Thickness(0, 12, 0, 0) };
         DockPanel.SetDock(buttons, Dock.Bottom);
+        DockPanel.SetDock(_problem, Dock.Bottom);
         root.Children.Add(buttons);
+        root.Children.Add(_problem);
         root.Children.Add(_list);
         Content = root;
 
-        Refresh();
+        Show(_shown, -1);
+        settings.Changed += OnSettingsChanged;
+        Closed += (_, _) => settings.Changed -= OnSettingsChanged;
     }
 
-    private string[] Current => _settings.Current.FilerFavorites;
     private int Selected => _list.SelectedIndex;
 
-    private void Apply(string[] next, int select)
+    private async Task ApplyAsync(string[] next, int select)
     {
-        _ = _settings.UpdateAsync(s => s.FilerFavorites = next);
-        Refresh();
-        if (_list.ItemCount > 0)
-            _list.SelectedIndex = Math.Clamp(select, 0, _list.ItemCount - 1);
+        _problem.IsVisible = false;
+        Show(next, select);
+        try { await _settings.UpdateAsync(s => s.FilerFavorites = next); }
+        catch (Exception)
+        {
+            Show(_settings.Current.FilerFavorites, Selected);
+            _problem.IsVisible = true;
+        }
+    }
+
+    private void OnSettingsChanged() => Dispatcher.UIThread.Post(() =>
+    {
+        // Any setting raises this. Only a list that differs from the last stored one is news.
+        var current = _settings.Current.FilerFavorites;
+        if (current.AsSpan().SequenceEqual(_stored)) return;
+        _stored = current.ToArray();
+        if (!current.AsSpan().SequenceEqual(_shown)) Show(current, Selected);
+    });
+
+    private void Show(string[] favorites, int select)
+    {
+        _shown = favorites.ToArray();
+        _list.ItemsSource = _shown;
+        _list.SelectedIndex = select < 0 ? -1 : Math.Min(select, _shown.Length - 1);
         UpdateButtons();
     }
 
-    private void Refresh()
+    private static Control BuildRow(string? stored)
     {
-        _list.ItemsSource = Current
-            .Select(p => Core.Vfs.VfsPath.TryParse(p, out var path)
-                ? Navigation.HistoryEntry.LabelFor(path)
-                : null)
-            .Where(label => label is not null)
-            .ToList();
-        UpdateButtons();
+        if (!VfsPath.TryParse(stored, out var path)) return new TextBlock { Text = stored };
+        var full = new TextBlock
+        {
+            Text = FilerPaths.Full(path),
+            Opacity = 0.65,
+            Margin = new Thickness(12, 0, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var row = new DockPanel { Children = { new TextBlock { Text = HistoryEntry.LabelFor(path) }, full } };
+        ToolTip.SetTip(row, full.Text);
+        Avalonia.Automation.AutomationProperties.SetName(row, $"{HistoryEntry.LabelFor(path)}, {full.Text}");
+        return row;
     }
 
     private void UpdateButtons()
     {
-        var n = Current.Length;
         var i = Selected;
         _up.IsEnabled = i > 0;
-        _down.IsEnabled = i >= 0 && i < n - 1;
-        _remove.IsEnabled = i >= 0 && i < n;
+        _down.IsEnabled = i >= 0 && i < _shown.Length - 1;
+        _remove.IsEnabled = i >= 0;
     }
 }

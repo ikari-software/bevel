@@ -62,6 +62,8 @@ public class FilerSpawnArgsTests
         var startInfo = Program.CreateRoleStartInfo(ShellRole.Taskbar, parent, env);
         AssertArgsSuffix(startInfo, new[] { "--pal=macos", "--role=taskbar" });
         Assert.Equal("1", startInfo.Environment["BEVEL_TEST_ENV"]);
+        if (OperatingSystem.IsWindows())   // running from the install folder would block updates
+            Assert.Equal(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), startInfo.WorkingDirectory);
 
         // The supervised filer spawn (bevel-t48y): extras land after the role arg, in order.
         var filer = Program.CreateRoleStartInfo(ShellRole.Filer, parent, env,

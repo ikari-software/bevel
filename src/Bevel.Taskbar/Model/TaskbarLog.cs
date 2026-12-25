@@ -92,10 +92,48 @@ internal static class TaskbarLog
     /// <summary>Always-on (not debug-gated) line for a state the user can SEE but cannot explain from
     /// the bar alone — e.g. the tray drawing placeholders because no icon arrived (bevel-yduf). Callers
     /// must rate-limit themselves (log on change, not per poll); this is stderr, the process log.</summary>
+    /// <remarks>Does FILE I/O when BEVEL_DEBUG_TASKBAR=1 (see <see cref="WriteToFile"/>), so a caller
+    /// that may be on the UI thread must use <see cref="InfoOffThread"/> instead.</remarks>
     public static void Info(string message)
     {
         var line = $"[TASKBAR {DateTime.Now:HH:mm:ss.fff}] {message}";
         Console.Error.WriteLine(line);
         WriteToFile(line);   // always-on lines matter MOST in a Finder launch, where stderr is discarded
+    }
+
+    /// <summary>
+    /// <see cref="Info"/> for a caller that may be running on the UI thread (stacks-switchover Task
+    /// 6b fix round 4, finding O). <see cref="Info"/> appends to the process log under
+    /// BEVEL_DEBUG_TASKBAR=1, and "never block the Avalonia UI thread" is not qualified by whether
+    /// an env var happens to be set — a diagnostic must not be able to turn into a UI stall on the
+    /// one machine where someone is diagnosing. The message is FORMATTED on the caller's thread (so
+    /// it captures the state at the moment it describes, not whenever the pool gets to it) and only
+    /// the write is handed off.
+    ///
+    /// <para>Fire-and-forget, and swallowing its own faults: a logger that can throw into an
+    /// unobserved task is worse than a missing line. Ordering between two lines reported this way is
+    /// not guaranteed, which is acceptable for states that are rare by construction and carry their
+    /// own identifiers.</para>
+    /// </summary>
+    public static void InfoOffThread(string message)
+    {
+        var line = $"[TASKBAR {DateTime.Now:HH:mm:ss.fff}] {message}";
+        try
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    Console.Error.WriteLine(line);
+                    WriteToFile(line);
+                }
+                catch { /* a diagnostic must never be the thing that takes the shell down */ }
+            });
+        }
+        catch
+        {
+            // The pool refused the work (shutdown). stderr alone, inline: cheap, no file handle.
+            try { Console.Error.WriteLine(line); } catch { }
+        }
     }
 }

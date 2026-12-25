@@ -221,7 +221,7 @@ public interface IThumbnailProvider
     bool CanPreview(string path);
 }
 
-/// <summary>No-preview backend for platforms with no thumbnail engine wired yet (Windows today).
+/// <summary>No-preview backend for platforms with no thumbnail engine wired yet.
 /// Mirrors <see cref="NullAppBadgeSource"/>: an explicit null object registered in the container beats
 /// leaving the capability unregistered and relying on an optional constructor parameter resolving to
 /// null, which makes "no previews here" an accident of DI rather than a stated fact. Consumers already
@@ -273,6 +273,20 @@ public interface IFileOpener
     /// <summary>Reveals <paramref name="path"/> in the system file browser (Finder), selecting it —
     /// <c>open -R</c>. Falls back to opening the path if the backend can't reveal.</summary>
     Task RevealAsync(string path, CancellationToken ct = default) => OpenPathAsync(path, ct);
+
+    /// <summary>What the user calls the browser <see cref="RevealAsync"/> opens, for menu labels.
+    /// Names the system's browser, never Bevel's own Filer.</summary>
+    string FileBrowserName => "File Browser";
+
+    /// <summary>What a shortcut file's name ends with: ".lnk" on Windows. Empty where a shortcut is a symlink.</summary>
+    string ShortcutExtension => "";
+
+    /// <summary>Creates a shortcut at <paramref name="shortcutPath"/> that opens <paramref name="target"/>.</summary>
+    Task CreateShortcutAsync(string target, string shortcutPath, CancellationToken ct = default) => Task.Run(() =>
+    {
+        if (Directory.Exists(target)) Directory.CreateSymbolicLink(shortcutPath, target);
+        else File.CreateSymbolicLink(shortcutPath, target);
+    }, ct);
 
     /// <summary>Enumerates the applications that can open <paramref name="path"/> (LaunchServices),
     /// default handler first. Empty when the backend can't enumerate (Fake PAL, headless).</summary>

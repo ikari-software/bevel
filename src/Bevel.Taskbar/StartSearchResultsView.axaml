@@ -1,17 +1,71 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:search="using:Bevel.Core.Search"
+             xmlns:tb="using:Bevel.Taskbar"
              x:Class="Bevel.Taskbar.StartSearchResultsView">
     <!-- bevel-6sk6: the Start menu's sectioned results panel, shown in place of the menu body while a
          search is active. A virtualized ListBox over header + hit rows; all brushes are theme tokens so
          both layouts recolour live. -->
+    <UserControl.Styles>
+        <Style Selector="Button.hit">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="CornerRadius" Value="0" />
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template">
+                <ControlTemplate TargetType="Button">
+                    <Border Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"
+                            CornerRadius="{TemplateBinding CornerRadius}">
+                        <ContentPresenter Content="{TemplateBinding Content}" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="tb|StartSearchResultsView.luna Button.hit">
+            <Setter Property="CornerRadius" Value="{DynamicResource Bevel.Metric.StartMenuRowCornerRadius}" />
+        </Style>
+        <Style Selector="Button.hit TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.MenuText}" />
+        </Style>
+        <!-- The selected row is the one that Enter launches. -->
+        <Style Selector="ListBoxItem:selected Button.hit">
+            <Setter Property="Background" Value="{DynamicResource Bevel.Brush.Highlight}" />
+        </Style>
+        <Style Selector="ListBoxItem:selected Button.hit TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource Bevel.Brush.HighlightText}" />
+        </Style>
+    </UserControl.Styles>
     <ListBox x:Name="ResultsList"
              MinWidth="180"
-             Background="{DynamicResource Bevel.Brush.Menu}"
+             Focusable="False"
              ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+        <!-- No list box frame: the rows lie on the menu itself. -->
+        <ListBox.Template>
+            <ControlTemplate TargetType="ListBox">
+                <ScrollViewer Name="PART_ScrollViewer"
+                              HorizontalScrollBarVisibility="{TemplateBinding (ScrollViewer.HorizontalScrollBarVisibility)}">
+                    <ItemsPresenter Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                </ScrollViewer>
+            </ControlTemplate>
+        </ListBox.Template>
+        <!-- Focus stays in the search field, so the rows take none. -->
+        <ListBox.ItemContainerTheme>
+            <ControlTheme TargetType="ListBoxItem">
+                <Setter Property="Focusable" Value="False" />
+                <Setter Property="AutomationProperties.Name" Value="{ReflectionBinding Title}" />
+                <Setter Property="Template">
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <ContentPresenter Name="PART_ContentPresenter"
+                                          Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" />
+                    </ControlTemplate>
+                </Setter>
+            </ControlTheme>
+        </ListBox.ItemContainerTheme>
         <ListBox.DataTemplates>
             <DataTemplate DataType="search:SearchSectionHeader">
                 <TextBlock Text="{Binding Title}"
+                           IsHitTestVisible="False"
                            FontFamily="{DynamicResource Bevel.Font.UI}"
                            FontSize="11"
                            FontWeight="Bold"
@@ -19,9 +73,9 @@
                            Margin="8,6,4,2" />
             </DataTemplate>
             <DataTemplate DataType="search:SearchHit">
-                <Button Click="OnHitClick" ToolTip.Tip="{Binding Subtitle}"
-                        HorizontalContentAlignment="Stretch"
-                        Padding="6,3">
+                <Button Classes="hit" Click="OnHitClick" PointerMoved="OnHitPointerMoved"
+                        ToolTip.Tip="{Binding Subtitle}" AutomationProperties.Name="{Binding Title}"
+                        HorizontalAlignment="Stretch">
                     <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                         <!-- Tag is object? (the source VM); compiled bindings can't see through it, so the
                              icon slot uses a reflection binding. -->
@@ -30,7 +84,6 @@
                         <TextBlock Text="{Binding Title}"
                                    FontFamily="{DynamicResource Bevel.Font.UI}"
                                    FontSize="11"
-                                   Foreground="{DynamicResource Bevel.Brush.MenuText}"
                                    VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>

@@ -33,6 +33,16 @@ public partial class PermissionRow : UserControl
         GrantBtn.Click += (_, _) => GrantRequested?.Invoke(this, EventArgs.Empty);
     }
 
+    /// <summary>The name macOS gives the permission in System Settings.</summary>
+    private string PermissionName => Permission switch
+    {
+        ShellPermission.ScreenRecording => "Screen Recording",
+        ShellPermission.FullDiskAccess => "Full Disk Access",
+        ShellPermission.AppleEvents => "Automation",
+        ShellPermission.InputMonitoring => "Input Monitoring",
+        _ => Permission.ToString(),
+    };
+
     /// <summary>Applies a probed state: dot colour + glyph + label + button visibility + hint.</summary>
     public void ApplyState(PermissionState state, string grantedHint, string deniedHint)
     {
@@ -41,21 +51,21 @@ public partial class PermissionRow : UserControl
             case PermissionState.Granted:
                 StatusDot.Background = new SolidColorBrush(Color.Parse("#3FA23F"));
                 StatusGlyph.Data = Geometry.Parse("M0,3.5 L2.6,6 L7,0.5");   // check
-                StatusText.Text = "Granted";
+                StatusText.Text = $"{PermissionName}: granted";
                 GrantBtn.IsVisible = false;
                 RowHint.Text = grantedHint;
                 break;
             case PermissionState.Denied:
                 StatusDot.Background = new SolidColorBrush(Color.Parse("#E24A2E"));
                 StatusGlyph.Data = Geometry.Parse("M0,0 L6,6 M6,0 L0,6");     // cross
-                StatusText.Text = "Not Granted";
+                StatusText.Text = $"{PermissionName}: not granted";
                 GrantBtn.IsVisible = true;
                 RowHint.Text = deniedHint;
                 break;
             default:
                 StatusDot.Background = new SolidColorBrush(Color.Parse("#9AA0A6"));
                 StatusGlyph.Data = Geometry.Parse("M0,3 L7,3");                // dash
-                StatusText.Text = "Unknown";
+                StatusText.Text = $"{PermissionName}: unknown";
                 GrantBtn.IsVisible = true;
                 RowHint.Text = "Checking permission status...";
                 break;

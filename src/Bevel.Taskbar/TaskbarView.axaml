@@ -13,6 +13,10 @@
             <ResourceDictionary.MergedDictionaries>
                 <!-- The unread/attention pill on a task button (bevel-ijln) — theme-tokened, code-drawn. -->
                 <ResourceInclude Source="avares://Bevel.Taskbar/TaskBadge.axaml" />
+                <!-- The component vocabulary's boolean attention cue (bevel-k3pr / Task 3) — theme-tokened,
+                     code-drawn; see TaskAttention.axaml for why its shape deliberately differs from the
+                     count pill above. -->
+                <ResourceInclude Source="avares://Bevel.Taskbar/TaskAttention.axaml" />
             </ResourceDictionary.MergedDictionaries>
             <!-- Task-button glyph edge in logical px (bevel-c54t). Declared here as the Normal-tier default
                  and REPLACED at runtime from TaskbarTheme.TaskIconSize (see ApplyTaskIconMetric) whenever
@@ -20,30 +24,8 @@
                  re-sizes already-realized buttons without rebuilding them. Anything that must sit relative
                  to the task icon (e.g. the badge above) should read THIS token, never a hardcoded 16. -->
             <x:Double x:Key="Bevel.Metric.TaskbarIconSize">16</x:Double>
-            <DataTemplate x:Key="StackButtonTemplate" x:DataType="tb:StackViewModel">
-                <Button Padding="1" Background="Transparent" BorderThickness="0"
-                        Focusable="True" ToolTip.Tip="{Binding Name}"
-                        AutomationProperties.Name="{Binding Name}"
-                        Click="OnStackButtonClick">
-                    <Grid Width="16" Height="16">
-                        <Image Source="{Binding FolderIcon}" Width="16" Height="16" />
-                        <!-- New-item cue: a coloured dot for sighted users, with a text alternative
-                             (AutomationProperties.Name + tooltip) so AT announces "New items" too. -->
-                        <Ellipse Width="6" Height="6" Fill="#2E86D8" Stroke="White" StrokeThickness="1"
-                                 HorizontalAlignment="Right" VerticalAlignment="Top"
-                                 ToolTip.Tip="New items"
-                                 AutomationProperties.Name="New items"
-                                 IsVisible="{Binding HasNew}" />
-                    </Grid>
-                    <Button.Flyout>
-                        <!-- The flyout's whole content lives in StackFlyoutView (bevel-9elh):
-                             a macOS-style grid of content previews + the "Open folder" row. -->
-                        <Flyout Placement="Top">
-                            <tb:StackFlyoutView />
-                        </Flyout>
-                    </Button.Flyout>
-                </Button>
-            </DataTemplate>
+            <!-- Text size on the bar, replaced at runtime by the Font size setting. -->
+            <x:Double x:Key="Bevel.Metric.TaskbarFontSize">11</x:Double>
         </ResourceDictionary>
     </UserControl.Resources>
     <UserControl.Styles>
@@ -123,7 +105,7 @@
                 <MenuItem Header="Raise arranged windows" Click="OnRecallLayout" IsVisible="{Binding Layouts.CanReverse}" />
                 <MenuItem x:Name="MenuWindows" Header="Focus _windows" Click="OnFocusWindows" />
                 <MenuItem x:Name="MenuTray" Header="Focus _notification area" Click="OnFocusTray" />
-                <MenuItem Header="_Task Manager…" Click="OnTaskManagerClick" />
+                <MenuItem x:Name="MenuTaskManager" Header="_Task Manager…" Click="OnTaskManagerClick" />
                 <Separator />
                 <MenuItem x:Name="LockMenuItem" Header="_Lock the Taskbar" Click="OnLockTaskbarClick" />
                 <MenuItem Header="P_roperties…" Click="OnPropertiesClick" />
@@ -237,7 +219,7 @@
                                       Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       FontWeight="{Binding TitleWeight}"
                                       MinWidth="0"
-                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
+                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}"
                                       HorizontalContentAlignment="Stretch"
                                       VerticalContentAlignment="Center"
                                       ClipToBounds="True"
@@ -325,7 +307,7 @@
                                       AutomationProperties.HelpText="{Binding StatusText}"
                                       Closing="{Binding IsClosing}" Width="0" Opacity="0"
                                       MinWidth="0"
-                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="11"
+                                      Height="24" Margin="1,2,0,2" Padding="4,0" FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}"
                                       HorizontalContentAlignment="Stretch"
                                       VerticalContentAlignment="Center"
                                       ClipToBounds="True"
@@ -430,7 +412,7 @@
 
         <!-- Divider before system tray area (full height) -->
         <Border x:Name="TrayDivider" Grid.Column="2" Width="2" Margin="2,1,0,1"
-                VerticalAlignment="Stretch"
+                HorizontalAlignment="Left" VerticalAlignment="Stretch"
                 Background="{DynamicResource Bevel.Brush.TaskbarDividerLight}"
                 BorderBrush="{DynamicResource Bevel.Brush.TaskbarDividerDark}"
                 BorderThickness="0,0,1,0" />
@@ -441,10 +423,11 @@
         <StackPanel x:Name="TrayArea" Grid.Column="2"
                     Orientation="Horizontal"
                     VerticalAlignment="Stretch"
-                    Margin="0,1,2,1">
+                    Margin="7,1,2,1">
             <Button x:Name="ActivityAlert" IsVisible="False" VerticalAlignment="Center" Focusable="True"
                     MaxWidth="125" Padding="4,1" Margin="0,0,3,0" Click="OnActivities">
-                <TextBlock x:Name="ActivityText" TextTrimming="CharacterEllipsis" FontSize="11" />
+                <TextBlock x:Name="ActivityText" TextTrimming="CharacterEllipsis"
+                           FontSize="{DynamicResource Bevel.Metric.TaskbarFontSize}" />
             </Button>
             <Button x:Name="WindowOverviewButton" IsVisible="False"
                     AutomationProperties.Name="Find a window" ToolTip.Tip="Find a window (Ctrl+F on the taskbar)"

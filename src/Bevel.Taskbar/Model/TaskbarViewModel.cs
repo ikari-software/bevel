@@ -51,8 +51,14 @@ public sealed class TaskbarViewModel : ObservableObject, IDisposable
         startMenu.WindowSource = () => _disposed || IsDisconnected ? [] : VisibleWindows();
         Tray = new TrayViewModel(tray, model.SharedTray(tray));
         Tray.Start();
-        Stacks = new StacksViewModel(
-            settings?.Current.TaskbarStacks ?? Enumerable.Empty<string>(), appEnv, icons, thumbnails, openFolder);
+        // EMPTY, deliberately (stacks-switchover Task 7): the taskbar's stacks are components now —
+        // composed from BevelSettings.TaskbarComponents by TaskbarView.ApplyComponentRegion and
+        // rendered from StackComponentManifest — so nothing binds Stacks any more, and seeding it
+        // from settings.TaskbarStacks would build a second, invisible StackViewModel per folder,
+        // each with its own FileSystemWatcher and icon/preview loaders. Kept rather than deleted
+        // because bevel-3yf7 retires the whole legacy machinery (this property, StacksViewModel,
+        // StackFlyoutView) as its own purely-subtractive change.
+        Stacks = new StacksViewModel(Enumerable.Empty<string>(), appEnv, icons, thumbnails);
         if (connection is not null)
         {
             // Subscribe BEFORE reading IsConnected (same discipline as App.axaml.cs's settings.Changed

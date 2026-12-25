@@ -69,9 +69,23 @@ public partial class FolderOptionsWindow : UI.BevelWindow
         return 0;
     }
 
-    private async void OnOk(object? sender, RoutedEventArgs e) { await SaveAsync(); Close(); }
+    private async void OnOk(object? sender, RoutedEventArgs e) { if (await TrySaveAsync()) Close(); }
     private void OnCancel(object? sender, RoutedEventArgs e) => Close();
-    private async void OnApply(object? sender, RoutedEventArgs e) => await SaveAsync();
+    private async void OnApply(object? sender, RoutedEventArgs e) => await TrySaveAsync();
+
+    /// <summary>Saves, or says that it did not work and leaves the dialog open. The core may be restarting.</summary>
+    private async System.Threading.Tasks.Task<bool> TrySaveAsync()
+    {
+        try { await SaveAsync(); return true; }
+        catch (System.Exception ex)
+        {
+            System.Diagnostics.Trace.TraceWarning($"folder options not saved: {ex.GetType().Name}: {ex.Message}");
+            if (IsVisible)
+                await new Components.MessageDialog("Folder Options",
+                    "Your settings could not be saved. Try again in a moment.").ShowDialog(this);
+            return false;
+        }
+    }
 
     private async System.Threading.Tasks.Task SaveAsync()
     {

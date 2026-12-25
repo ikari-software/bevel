@@ -25,22 +25,37 @@ public sealed partial class ActivityCenter
     internal int Waiting => _pending.Count;
     private const int PendingLimit = 5;
 
-    public void RepairRequested(bool accepted)
+    public void RepairRequested(bool accepted) =>
+        Report(accepted ? "Reconnecting to Bevel services…" : "Couldn’t restart Bevel services.", !accepted);
+
+    public void Report(string message, bool problem)
     {
         if (_disposed) return;
-        Add(accepted ? "Reconnecting to Bevel services…" : "Couldn’t restart Bevel services.", !accepted, false);
+        Add(message, problem, false);
         Changed?.Invoke();
     }
     internal ActivityNotice? Preview { get; private set; }
+
+    /// <summary>True the first time a finished operation is met.</summary>
+    private bool FirstSight(FileActivity item)
+    {
+        if (item.Active || !_seen.Add(item.Id)) return false;
+        _order.Enqueue(item.Id);
+        // More than the core's entire replay window. Dismiss and Clear must survive a resync.
+        if (_order.Count > 256) _seen.Remove(_order.Dequeue());
+        return true;
+    }
+
+    partial void MarkSeen(FileActivity[] snapshot)
+    {
+        foreach (var item in snapshot) FirstSight(item);
+    }
 
     partial void RecordOutcomes(FileActivity[] snapshot)
     {
         foreach (var item in snapshot)
         {
-            if (item.Active || !_seen.Add(item.Id)) continue;
-            _order.Enqueue(item.Id);
-            // More than the core's entire replay window. Dismiss and Clear must survive a resync.
-            if (_order.Count > 256) _seen.Remove(_order.Dequeue());
+            if (!FirstSight(item)) continue;
             string status = item.State switch
             {
                 FileActivityState.Completed => "completed",

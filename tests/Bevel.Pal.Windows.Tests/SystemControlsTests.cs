@@ -22,4 +22,21 @@ public sealed class SystemControlsTests
     [InlineData(255, 255, 255, null)]
     public void Power_skips_unknown_or_missing_battery(byte ac, byte flags, byte percent, string? expected) =>
         Assert.Equal(expected, WindowsSystemControls.PowerText(ac, flags, percent));
+
+    [Theory]
+    [InlineData(0x40, true, true)]      // IPv4 internet
+    [InlineData(0x400, false, true)]    // IPv6 internet over a link with no gateway
+    [InlineData(0x22, true, true)]      // a LAN with a router but no internet
+    [InlineData(0x22, false, false)]    // only a WSL or Hyper-V switch is up
+    [InlineData(0, true, false)]
+    [InlineData(null, false, false)]    // Windows did not answer
+    [InlineData(null, true, true)]
+    public void A_virtual_switch_alone_is_offline(int? connectivity, bool gateway, bool online) =>
+        Assert.Equal(online, WindowsSystemControls.IsOnline(connectivity, gateway));
+
+    [Fact]
+    public void Windows_answers_the_connectivity_question()
+    {
+        if (OperatingSystem.IsWindows()) Assert.NotNull(WindowsSystemControls.Connectivity());
+    }
 }

@@ -22,7 +22,18 @@ public sealed class FakeWindowManager : IWindowManager
     // correction took, so a Reposition that silently did nothing made the whole Nudge strategy
     // untestable — and invisible under --pal=fake (bevel-yv2m). Ordering is preserved (the
     // taskbar's window strip is order-sensitive), so this is a list, not a dictionary.
-    private readonly List<ForeignWindow> _windows = new()
+    private readonly List<ForeignWindow> _windows;
+
+    public FakeWindowManager() : this(Scripted) { }
+
+    /// <param name="windows">An empty list stands for a platform whose windows Bevel cannot see.</param>
+    public FakeWindowManager(IReadOnlyList<ForeignWindow> windows)
+    {
+        _windows = [.. windows];
+        Capabilities = windows.Count > 0 ? FakeData.Caps : Capabilities.None;
+    }
+
+    private static readonly ForeignWindow[] Scripted =
     {
         new ForeignWindow(new ForeignWindowId("w1"), "Untitled - Notepad", "fake.notepad", false, true, new PalRect(100, 100, 800, 600)),
         new ForeignWindow(new ForeignWindowId("w2"), "My Computer", "fake.filer", false, false, new PalRect(200, 200, 1024, 768)),
@@ -31,7 +42,7 @@ public sealed class FakeWindowManager : IWindowManager
         new ForeignWindow(new ForeignWindowId("w3"), "Welcome — Fake Browser", FakeTabProvider.TabApp, false, false, new PalRect(300, 150, 1200, 800)),
     };
 
-    public Capabilities Capabilities => FakeData.Caps;
+    public Capabilities Capabilities { get; }
 
     public ValueTask<IReadOnlyList<ForeignWindow>> EnumerateAsync(CancellationToken ct = default)
     {
@@ -71,18 +82,19 @@ public sealed class FakeWindowManager : IWindowManager
     public event EventHandler<ForeignWindow>? ForegroundChanged;
 }
 
-public sealed class FakeSystemTrayHost : ISystemTrayHost
+/// <param name="items">An empty list stands for a platform whose tray icons Bevel cannot see.</param>
+public sealed class FakeSystemTrayHost(IReadOnlyList<TrayItem>? items = null, Capabilities? capabilities = null) : ISystemTrayHost
 {
-    private static readonly IReadOnlyList<TrayItem> Items = new[]
+    private static readonly TrayItem[] Scripted =
     {
         new TrayItem(new TrayItemId("t1"), "Volume"),
         new TrayItem(new TrayItemId("t2"), "Network"),
     };
 
-    public Capabilities Capabilities => FakeData.Caps;
+    public Capabilities Capabilities { get; } = capabilities ?? FakeData.Caps;
 
     public ValueTask<IReadOnlyList<TrayItem>> GetItemsAsync(CancellationToken ct = default)
-        => ValueTask.FromResult(Items);
+        => ValueTask.FromResult(items ?? Scripted);
 
     public Task SetNativeTrayHiddenAsync(bool hidden, CancellationToken ct = default) => Task.CompletedTask;
 
@@ -151,7 +163,8 @@ public sealed class FakeDesktopEnvironment : IDesktopEnvironment
 
 public sealed class FakeShellSession : IShellSession
 {
-    public Capabilities Capabilities => FakeData.Caps;
+    /// <summary>It cannot lock or shut down, so the UI must not offer to.</summary>
+    public Capabilities Capabilities => Capabilities.None;
 
     public ValueTask<bool> IsRegisteredAsShellAsync(CancellationToken ct = default) => ValueTask.FromResult(false);
     public Task RegisterAsShellAsync(CancellationToken ct = default) => Task.CompletedTask;
@@ -226,8 +239,11 @@ public sealed class FakeThumbnailProvider : IThumbnailProvider
     }
 }
 
-public sealed class FakeAppEnvironment : IAppEnvironment
+/// <param name="open">Opens a real file or folder. Without it, launching does nothing.</param>
+public sealed class FakeAppEnvironment(Func<string, CancellationToken, Task>? open) : IAppEnvironment
 {
+    public FakeAppEnvironment() : this(null) { }
+
     private static readonly IReadOnlyList<RunningApp> Running = new[]
     {
         new RunningApp("fake.notepad", "Notepad", 1001),
@@ -245,21 +261,22 @@ public sealed class FakeAppEnvironment : IAppEnvironment
     public ValueTask<IReadOnlyList<InstalledApp>> EnumerateInstalledAppsAsync(CancellationToken ct = default)
         => ValueTask.FromResult(Installed);
 
-    public Task LaunchAsync(string appIdOrPath, CancellationToken ct = default) => Task.CompletedTask;
+    public Task LaunchAsync(string appIdOrPath, CancellationToken ct = default) =>
+        open is not null && Path.IsPathRooted(appIdOrPath) ? open(appIdOrPath, ct) : Task.CompletedTask;
 
     public event EventHandler<RunningApp>? AppLaunched;
     public event EventHandler<RunningApp>? AppTerminated;
     public event EventHandler<IReadOnlyList<InstalledApp>>? InstalledAppsChanged;
 }
 
-public sealed class FakePermissionBroker : IPermissionBroker
+public sealed class FakePermissionBroker(PermissionState initial = PermissionState.Granted) : IPermissionBroker
 {
     // The fake environment grants everything so zero-permission code paths and
     // granted code paths both exercise cleanly.
     private readonly Dictionary<ShellPermission, PermissionState> _states = new();
 
     public ValueTask<PermissionState> GetStateAsync(ShellPermission permission, CancellationToken ct = default)
-        => ValueTask.FromResult(_states.TryGetValue(permission, out var state) ? state : PermissionState.Granted);
+        => ValueTask.FromResult(_states.TryGetValue(permission, out var state) ? state : initial);
 
     /// <summary>bevel-sdss: flips a permission state and raises <see cref="PermissionChanged"/>,
     /// so consumers of the live-update contract are testable through the fake.</summary>
@@ -270,7 +287,7 @@ public sealed class FakePermissionBroker : IPermissionBroker
     }
 
     public Task<PermissionState> RequestAsync(ShellPermission permission, CancellationToken ct = default)
-        => Task.FromResult(PermissionState.Granted);
+        => Task.FromResult(initial);
 
     public event EventHandler<ShellPermission>? PermissionChanged;
 }
@@ -283,9 +300,9 @@ public sealed class FakeAudioPlayback : IAudioPlayback
     public Task PlayAsync(string wavPath, CancellationToken ct = default) => Task.CompletedTask;
 }
 
-public sealed class FakeDockController : IDockController
+public sealed class FakeDockController(Capabilities? capabilities = null) : IDockController
 {
-    public Capabilities Capabilities => FakeData.Caps;
+    public Capabilities Capabilities { get; } = capabilities ?? FakeData.Caps;
 
     public Task SetAutoHideAsync(bool enabled, CancellationToken ct = default) => Task.CompletedTask;
 }

@@ -299,14 +299,43 @@ public class StackTests : IDisposable
         Assert.Equal(0, changes);
     }
 
-    private static async Task<bool> WaitUntil(Func<bool> cond)
+    private static async Task<bool> WaitUntil(Func<bool> cond, int tries = 400)
     {
-        for (var i = 0; i < 400 && !cond(); i++)
+        for (var i = 0; i < tries && !cond(); i++)
         {
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(10);
         }
         return cond();
+    }
+
+    [AvaloniaFact]
+    public async Task Hidden_files_do_not_raise_the_new_items_cue_but_a_visible_one_does()
+    {
+        using var stack = new StackViewModel(_dir, appEnv: null, icons: null);
+        Assert.True(await WaitUntil(() => stack.IsWatching));
+        File(".DS_Store", 0);
+        await WaitUntil(() => stack.HasNew, 50);
+        Assert.False(stack.HasNew);
+        File("report.pdf", 0);
+        Assert.True(await WaitUntil(() => stack.HasNew));
+    }
+
+    [AvaloniaFact]
+    public async Task A_folder_that_comes_back_is_watched_again_after_a_refresh()
+    {
+        var folder = Path.Combine(_dir, "usb");
+        using var stack = new StackViewModel(folder, appEnv: null, icons: null);
+        await stack.RefreshAsync();
+        Assert.False(stack.IsWatching);
+
+        Directory.CreateDirectory(folder);
+        await stack.RefreshAsync();
+        Assert.True(stack.IsWatching);
+
+        Directory.Delete(folder);
+        await stack.RefreshAsync();
+        Assert.False(stack.IsWatching);
     }
 
     [AvaloniaFact]
@@ -322,147 +351,5 @@ public class StackTests : IDisposable
 
         Assert.False(gone.IsWatching, "a removed stack must release its watcher");
         Assert.True(kept.IsWatching, "a surviving stack keeps its watcher");
-    }
-
-    private static (TaskbarView View, TaskbarViewModel Vm, TaskbarWindow Window) Bar(bool show = true)
-    {
-        var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
-        var vm = new TaskbarViewModel(model, new StartMenuViewModel(model));
-        var view = new TaskbarView { DataContext = vm };
-        var window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
-        if (show)
-        {
-            window.Show();
-            Dispatcher.UIThread.RunJobs();
-        }
-        return (view, vm, window);
-    }
-
-    private static Bevel.Core.BevelSettings Stacks(params string[] folders) =>
-        new() { TaskbarStacks = folders };
-
-    [AvaloniaFact]
-    public void ApplyLiveSettings_reconciles_the_stacks_and_leaves_survivors_alone()
-    {
-        var a = Folder("a"); var b = Folder("b");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-
-        view.ApplyLiveSettings(Stacks(a));
-        Assert.Equal(new[] { a }, Paths(vm.Stacks));
-        var survivor = vm.Stacks.Stacks[0];
-
-        view.ApplyLiveSettings(Stacks(b, a));
-        Assert.Equal(new[] { b, a }, Paths(vm.Stacks));
-        Assert.Same(survivor, vm.Stacks.Stacks[1]);
-
-        view.ApplyLiveSettings(Stacks());
-        Assert.Empty(vm.Stacks.Stacks);
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public void An_unchanged_stacks_list_leaves_the_strip_untouched()
-    {
-        var a = Folder("a"); var b = Folder("b");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-        view.ApplyLiveSettings(Stacks(a, b));
-        var before = vm.Stacks.Stacks.ToArray();
-        var changes = 0;
-        vm.Stacks.Stacks.CollectionChanged += (_, _) => changes++;
-
-        // Same list again (a fresh array), and an unrelated setting changing alongside it.
-        var next = Stacks(a, b);
-        next.TaskbarStartLabel = "Go";
-        view.ApplyLiveSettings(next);
-
-        Assert.Equal(0, changes);
-        Assert.Equal(before, vm.Stacks.Stacks.ToArray());   // element-wise reference equality
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public void A_stacks_change_that_arrives_before_the_bar_loads_is_applied_on_load()
-    {
-        var a = Folder("a"); var b = Folder("b");
-        var (view, vm, window) = Bar(show: false);
-        using var _ = vm.Stacks;
-
-        view.ApplyLiveSettings(Stacks(a, b));   // _vm is not wired yet: nothing to reconcile into
-        Assert.Empty(vm.Stacks.Stacks);
-
-        window.Show();
-        Dispatcher.UIThread.RunJobs();
-
-        Assert.Equal(new[] { a, b }, Paths(vm.Stacks));
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public void A_duplicate_path_in_the_setting_yields_one_stack()
-    {
-        var a = Folder("a"); var b = Folder("b");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-
-        view.ApplyLiveSettings(Stacks(a, a, b));
-
-        Assert.Equal(new[] { a, b }, Paths(vm.Stacks));
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public async Task A_stack_removed_and_re_added_comes_back_as_a_fresh_working_stack()
-    {
-        var a = Folder("a");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-        view.ApplyLiveSettings(Stacks(a));
-        var first = vm.Stacks.Stacks[0];
-        Assert.True(await WaitUntil(() => first.IsWatching));
-
-        view.ApplyLiveSettings(Stacks());
-        Assert.False(first.IsWatching);
-        view.ApplyLiveSettings(Stacks(a));
-
-        var second = Assert.Single(vm.Stacks.Stacks);
-        Assert.NotSame(first, second);
-        Assert.True(await WaitUntil(() => second.IsWatching), "the re-added stack must arm its own watcher");
-        Assert.False(first.IsWatching, "the old instance stays disposed");
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public void One_update_that_reorders_keeps_every_instance_and_follows_the_new_order()
-    {
-        var a = Folder("a"); var b = Folder("b"); var c = Folder("c");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-        view.ApplyLiveSettings(Stacks(a, b, c));
-        var byPath = vm.Stacks.Stacks.ToDictionary(s => s.FolderPath);
-
-        view.ApplyLiveSettings(Stacks(c, a, b));
-
-        Assert.Equal(new[] { c, a, b }, Paths(vm.Stacks));
-        foreach (var s in vm.Stacks.Stacks) Assert.Same(byPath[s.FolderPath], s);
-        window.Close();
-    }
-
-    [AvaloniaFact]
-    public void One_update_that_removes_one_and_adds_another_keeps_the_survivors_in_order()
-    {
-        var a = Folder("a"); var b = Folder("b"); var c = Folder("c"); var d = Folder("d");
-        var (view, vm, window) = Bar();
-        using var _ = vm.Stacks;
-        view.ApplyLiveSettings(Stacks(a, b, c));
-        var sa = vm.Stacks.Stacks[0]; var sc = vm.Stacks.Stacks[2];
-
-        view.ApplyLiveSettings(Stacks(a, d, c));   // b out, d in, in the same update
-
-        Assert.Equal(new[] { a, d, c }, Paths(vm.Stacks));
-        Assert.Same(sa, vm.Stacks.Stacks[0]);
-        Assert.Same(sc, vm.Stacks.Stacks[2]);
-        window.Close();
     }
 }

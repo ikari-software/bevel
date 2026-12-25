@@ -1,4 +1,5 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
@@ -35,6 +36,7 @@ public partial class StartMenu : UserControl
     private readonly Action _restart;
     private readonly Func<Task<(bool Available, string? Version, bool Ready)>>? _queryUpdate;
     private readonly Action? _applyUpdate;
+    private readonly Func<bool>? _updateNeedsAdministrator;
     private readonly Action<string?>? _updateBadgeChanged;
     private bool _refreshingUpdate;
     private string? _updateVersion;
@@ -75,8 +77,10 @@ public partial class StartMenu : UserControl
         Func<Task<(bool Available, string? Version, bool Ready)>>? queryUpdate = null,
         // bevel-ym0: apply the downloaded package and restart the shell.
         Action? applyUpdate = null,
-        Action<string?>? updateBadgeChanged = null)
+        Action<string?>? updateBadgeChanged = null,
+        Func<bool>? updateNeedsAdministrator = null)
     {
+        _updateNeedsAdministrator = updateNeedsAdministrator;
         InitializeComponent();
         _programsVm = programs;
         // bevel-pr4l: the search feature is extracted; the host hands over the controls it swaps between
@@ -104,6 +108,7 @@ public partial class StartMenu : UserControl
             warmTabs: warmTabs,
             tabProvider: tabProvider,
             refocusMenu: () => FocusFirstItem(NavigationMethod.Tab));
+        _searchInput.QueryChanged += () => _allProgramsFlyout?.Hide();   // typing over the open list starts a search
         _quit = quit ?? RequestQuit;
         _restart = restart ?? (() => { });
         _queryUpdate = queryUpdate;
@@ -122,13 +127,7 @@ public partial class StartMenu : UserControl
         // dialog — its Bevel entries work without a session and its OS entries disable inside.
         LogOffItem.IsEnabled = session is not null;
         Blue2001LogOffButton.IsEnabled = session is not null;
-        // No host wiring for the desktop toggle (parameterless test construction / all-in-one) → disable
-        // the item so it never looks live-but-dead: it degrades to a visibly-disabled entry, not a no-op.
-        if (toggleDesktop is null)
-        {
-            DesktopItem.IsEnabled = false;
-            Blue2001DesktopButton.IsEnabled = false;
-        }
+        Blue2001SettingsButton.IsEnabled = SystemOpen.For(SystemOpen.Place.Settings) is not null;
         BuildStaticSubmenus();
         WireFixedItemIcons();
         WireHoverToOpen();
@@ -159,7 +158,7 @@ public partial class StartMenu : UserControl
         ApplyThemeLayout();
         _searchInput.ClearSearch();   // every open starts on the unfiltered menu (bevel-cezo)
         _searchInput.WarmTabs();      // bevel-vtc6: hot tab cache before the first keystroke
-        RefreshDesktopLabel();
+        RefreshDesktopItem();
         MenuPopup.PlacementTarget = placementTarget;
         MenuPopup.Placement = placementTarget.FindAncestorOfType<TaskbarView>()?.PopupDirection ?? PlacementMode.Top;
         _ = RefreshUpdateBadgeAsync();
@@ -243,8 +242,7 @@ public partial class StartMenu : UserControl
     /// <summary>Attaches a plain Flyout to the Luna "All Programs" row, with content built entirely in
     /// code. A MenuFlyout's items and an inline-XAML flyout both came up 0×0 in this popup (its items
     /// don't pick up Blue2001Layout's row styles or the app MenuItem theme, and popups don't inherit the
-    /// menu's DataContext) — so every row here carries its own explicit size, brushes and hover, with
-    /// no reliance on outside styles.</summary>
+    /// menu's DataContext) — so the flyout brings its own copy of the shared row styles.</summary>
     private void WireAllProgramsFlyout()
     {
         if (_programsVm is null) return;
@@ -263,10 +261,19 @@ public partial class StartMenu : UserControl
             MinWidth = 200,
             Child = scroll,
         };
+        frame.Styles.Add(new StartMenuRowStyles());
+        XYFocus.SetNavigationModes(frame, XYFocusNavigationModes.Keyboard);
+        _searchInput.Attach(frame);   // keys typed here do not bubble to the menu
         // Chrome from the Luna theme tokens (resolved live), not literals — see Blue2001Theme.axaml.
         frame[!Border.BackgroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPinnedColumn");
         frame[!Border.BorderBrushProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceIconBorder");
         _allProgramsFlyout = new Flyout { Content = frame, Placement = PlacementMode.RightEdgeAlignedBottom };
+        // Arrow keys must work as soon as the list is open. The selection only shows if the keyboard opened it.
+        _allProgramsFlyout.Opened += (_, _) =>
+        {
+            var how = Blue2001AllProgramsButton.Classes.Contains(":focus-visible") ? NavigationMethod.Tab : NavigationMethod.Pointer;
+            Dispatcher.UIThread.Post(() => _allProgramsList?.Children.FirstOrDefault()?.Focus(how), DispatcherPriority.Loaded);
+        };
         Blue2001AllProgramsButton.Flyout = _allProgramsFlyout;
 
         RebuildAllProgramsList();
@@ -297,8 +304,9 @@ public partial class StartMenu : UserControl
         for (int i = 0; i < desired.Count; i++)
         {
             var p = desired[i];
-            if (!_allProgramsRows.TryGetValue(p.AppId, out var row))
+            if (!_allProgramsRows.TryGetValue(p.AppId, out var row) || row.DataContext != p)
             {
+                if (row != null) children.Remove(row);   // the app was updated: its name or icon changed
                 row = BuildAllProgramsRow(p);
                 row.Tag = p.AppId;
                 _allProgramsRows[p.AppId] = row;
@@ -316,43 +324,23 @@ public partial class StartMenu : UserControl
         RenderOptions.SetBitmapInterpolationMode(icon, BitmapInterpolationMode.HighQuality);
         Bevel.UI.InpcBind.Attach(icon, p, nameof(ProgramItemViewModel.IconSource), () => icon.Source = p.IconSource);   // AOT-safe (bevel-gww.9)
         p.EnsureIcon();   // every row must kick its own load — without this only pre-loaded icons showed
-        var label = new TextBlock
-        {
-            Text = p.DisplayName,
-            VerticalAlignment = VerticalAlignment.Center,
-            FontSize = 13,
-        };
-        label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceText");
+        var label = new TextBlock { Text = p.DisplayName, Classes = { "place" } };
         var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         content.Children.Add(icon);
         content.Children.Add(label);
-        var row = new Border
+        var row = new Button
         {
-            Background = Brushes.Transparent,
+            Classes = { "lunarow" },
             Padding = new Thickness(8, 5),
-            CornerRadius = new CornerRadius(3),
-            Cursor = new Cursor(StandardCursorType.Hand),
-            Child = content,
+            Content = content,
+            DataContext = p,
+            Command = p.LaunchCommand,
         };
-        // Full-row Luna selection on hover; colours come from the theme tokens (resolved live), matching
-        // the XAML Button.lunarow hover. Re-apply the themed foreground binding on exit.
-        row.PointerEntered += (_, _) => { row.Background = ThemedBrush(Bevel.UI.ThemeTokens.BrushHighlight, Brushes.RoyalBlue); label.Foreground = Brushes.White; };
-        row.PointerExited += (_, _) => { row.Background = Brushes.Transparent; label[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("Bevel.Brush.StartMenuPlaceText"); };
-        row.DataContext = p;
+        AutomationProperties.SetName(row, p.DisplayName);
         row.ContextRequested += OnProgramPinMenu;
-        row.PointerPressed += (_, e) =>
-        {
-            if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
-            if (p.LaunchCommand?.CanExecute(null) == true) p.LaunchCommand.Execute(null);
-            Close();
-        };
+        row.Click += OnBlue2001ProgramClick;
         return row;
     }
-
-    /// <summary>Resolves a themed brush from the active theme's resources — the flyout is Luna-only and is
-    /// attached by the time a row can be hovered — falling back only if the key is somehow absent.</summary>
-    private IBrush ThemedBrush(string key, IBrush fallback)
-        => this.TryFindResource(key, out var v) && v is IBrush b ? b : fallback;
 
     private static string CurrentUserDisplayName()
     {
@@ -365,6 +353,7 @@ public partial class StartMenu : UserControl
     public void Close()
     {
         _searchInput.ClearSearch();
+        _allProgramsFlyout?.Hide();
         MenuPopup.IsOpen = false;
     }
 
@@ -382,22 +371,15 @@ public partial class StartMenu : UserControl
     /// <summary>The program results, best first. The visible count also includes windows and tabs.</summary>
     public IReadOnlyList<ProgramItemViewModel> SearchResults => _searchInput.SearchResults;
 
+    /// <summary>The result that Enter launches.</summary>
+    internal Bevel.Core.Search.SearchHit? SelectedHit => _searchInput.SelectedHit;
+
     /// <summary>
     /// Escape's first meaning while searching: drop the query and restore the full menu. Returns false when
     /// no search is running, which is the host's cue to close the menu instead (see
     /// <c>TaskbarView.OnTaskbarKeyDown</c>) — so one Escape clears, the next closes.
     /// </summary>
     public bool ClearSearchIfActive() => _searchInput.ClearSearchIfActive();
-
-    /// <summary>
-    /// Enter's rule while a search is running: launch the top match — UNLESS the keystroke came from a row
-    /// that is itself one of the matches, i.e. the user arrowed focus onto it, in which case that row's own
-    /// activation is the right thing and the search stays out of the way.
-    ///
-    /// Public because it is the only honestly testable form of the rule: headless Avalonia never realizes a
-    /// submenu's containers, so no test can produce a focused cascade row to raise the key from.
-    /// </summary>
-    public bool EnterShouldLaunchTopMatch(object? keySource) => _searchInput.EnterShouldLaunchTopMatch(keySource);
 
     // ── Hover-to-open ──────────────────────────────────────────────────
 
@@ -462,17 +444,17 @@ public partial class StartMenu : UserControl
         DocumentsItem.Items.Add(Disabled("(No recent documents)"));
 
         // Every leaf routes to a REAL action (bevel-x6pv) — nothing here is a dead no-op or hidden:
-        // Control Panel + Taskbar open Bevel Settings; Network/Printers launch the matching macOS
-        // settings pane; Search opens Filer's Find or the browser. (Log Off / Shut Down are owned by
-        // bevel-4vce — the shell-action semantics decision.)
-        AddLeaf(SettingsItem, "Control Panel", () => { Close(); OpenSystemSettings(); });   // the OS's own settings
+        // Control Panel, Network and Printers open the host's own settings, and are greyed out where it
+        // has no single place for them; Search opens Filer's Find or the browser. (Log Off / Shut Down
+        // are owned by bevel-4vce — the shell-action semantics decision.)
+        AddPlace(SettingsItem, "Control Panel", SystemOpen.Place.Settings);                  // the OS's own settings
         AddLeaf(SettingsItem, "Bevel Settings", () => { Close(); _openSettings(); });        // Bevel's own settings
-        AddLeaf(SettingsItem, "Network and Dial-up Connections", () => { Close(); LaunchUrl("x-apple.systempreferences:com.apple.Network-Settings.extension"); });
-        AddLeaf(SettingsItem, "Printers", () => { Close(); LaunchUrl("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension"); });
+        AddPlace(SettingsItem, "Network and Dial-up Connections", SystemOpen.Place.Network);
+        AddPlace(SettingsItem, "Printers", SystemOpen.Place.Printers);
         AddLeaf(SettingsItem, "Taskbar and Start Menu…", () => { Close(); _openSettings(); });
 
         AddLeaf(SearchItem, "For Files or Folders…", () => { Close(); _openSearch(); });
-        AddLeaf(SearchItem, "On the Internet…", () => { Close(); LaunchUrl("https://duckduckgo.com"); });
+        AddLeaf(SearchItem, "On the Internet…", () => { Close(); Open(SystemOpen.Url("https://duckduckgo.com"), "duckduckgo.com"); });
     }
 
     // ── Bound Programs ─────────────────────────────────────────────────
@@ -588,53 +570,73 @@ public partial class StartMenu : UserControl
     private void OnHelpClick(object? sender, RoutedEventArgs e) { Close(); ShowHelp(); }
     private void OnRunClick(object? sender, RoutedEventArgs e) { Close(); ShowRun(); }
     // bevel-4vce: every shell-management item now does what its label says. "Log Off" is the OS
-    // logout (the OS shows its own confirmation); "Shut Down…"/"Turn Off" open the ShutDownDialog.
+    // logout; "Shut Down…"/"Turn Off" open the ShutDownDialog.
     private void OnLogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
+        _ = LogOffAsync();
+    }
+
+    /// <summary>Asks before logging off. Null where the OS asks by itself (macOS). Tests replace it.</summary>
+    internal Func<Task<bool>>? ConfirmLogOff { get; set; } = OperatingSystem.IsMacOS() ? null : () =>
+        new ConfirmDialog("Log Off", "Are you sure you want to log off? Programs that are still open will close.",
+            "Log Off").ConfirmAsync(null);
+
+    private async Task LogOffAsync()
+    {
+        if (_session is null) return;
+        if (ConfirmLogOff is { } confirm && !await confirm()) return;
         RunSession(LogoutKind.LogOut);
     }
 
     /// <summary>Fires an OS session action (bevel-4vce); a no-op without a session seam (tests, no PAL).</summary>
     private void RunSession(LogoutKind kind)
     {
-        if (_session is not null) _ = _session(kind);
+        if (_session is not null) _ = RunSessionAsync(_session, kind);
+    }
+
+    /// <summary>Tells the user that an action failed. Tests replace it.</summary>
+    internal Action<string, string> ReportFailure { get; set; } = (title, message) =>
+        _ = new ConfirmDialog(title, message, "OK", notice: true).ConfirmAsync(null);
+
+    private async Task RunSessionAsync(Func<LogoutKind, Task> session, LogoutKind kind)
+    {
+        try { await session(kind); }
+        catch (Exception ex)
+        {
+            var (title, what) = kind switch
+            {
+                LogoutKind.Lock => ("Lock", "The computer is not locked."),
+                LogoutKind.LogOut => ("Log Off", "You could not be logged off."),
+                LogoutKind.Restart => ("Restart", "The computer could not be restarted."),
+                _ => ("Shut Down", "The computer could not be shut down."),
+            };
+            ReportFailure(title, $"{what}\n\n{ex.Message}");
+        }
     }
 
     private void OnShutDownClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }
 
     // ── Real actions for the former dead items (bevel-x6pv) ────────────
 
-    /// <summary>Opens a URL / macOS settings-pane / resource via the OS handler — same mechanism the
-    /// clock and onboarding use. Backs the Network / Printers / "Search on the Internet" leaves.</summary>
-    private static void LaunchUrl(string url)
+    /// <summary>Opens something through the host. A failure goes to the taskbar log.</summary>
+    private static async void Open(System.Diagnostics.ProcessStartInfo what, string name)
     {
-        if (!OperatingSystem.IsMacOS()) return;
-        try
-        {
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = "open",
-                Arguments = url,
-                UseShellExecute = true,
-            });
-        }
-        catch { /* nothing to open */ }
+        if (await SystemOpen.StartAsync(what, name) is { } problem) TaskbarLog.Debug($"OPEN {name}: {problem}");
     }
 
-    /// <summary>Opens the OS's own settings — macOS System Settings — for the "Control Panel" entry.
-    /// (Bevel's own settings are a separate "Bevel Settings" entry via <see cref="_openSettings"/>.)</summary>
+    /// <summary>A leaf for one of the OS's own settings pages. (Bevel's own settings are a separate
+    /// "Bevel Settings" entry via <see cref="_openSettings"/>.)</summary>
+    private void AddPlace(MenuItem parent, string header, SystemOpen.Place place)
+    {
+        if (SystemOpen.For(place) is { } what) AddLeaf(parent, header, () => { Close(); Open(what, header); });
+        else parent.Items.Add(Disabled(header));
+    }
+
+    /// <summary>The two-column layout's "Control Panel" row.</summary>
     private static void OpenSystemSettings()
     {
-        if (!OperatingSystem.IsMacOS()) return;
-        try
-        {
-            var psi = new System.Diagnostics.ProcessStartInfo("/usr/bin/open") { UseShellExecute = false };
-            psi.ArgumentList.Add("-b");
-            psi.ArgumentList.Add("com.apple.systempreferences");
-            System.Diagnostics.Process.Start(psi);
-        }
-        catch { /* System Settings unavailable */ }
+        if (SystemOpen.For(SystemOpen.Place.Settings) is { } what) Open(what, "Control Panel");
     }
 
     private void ShowHelp() => new AboutDialog().Show();
@@ -663,11 +665,11 @@ public partial class StartMenu : UserControl
         Close();
     }
 
-    /// <summary>Maps a place row's Tag to the folder Bevel Filer should open. "computer" opens the
-    /// filesystem root; the rest resolve to the user's known folders.</summary>
+    /// <summary>Maps a place row's Tag to the location Bevel Filer should open. "computer" is the list of
+    /// drives; the rest resolve to the user's known folders.</summary>
     private static VfsPath ResolvePlace(string tag) => tag switch
     {
-        "computer" => new VfsPath("file", "/"),
+        "computer" => VfsPath.Root("computer"),
         "pictures" => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures)),
         "music"    => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyMusic)),
         "documents" => new VfsPath("file", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
@@ -681,7 +683,7 @@ public partial class StartMenu : UserControl
     private void OnBlue2001LogOffClick(object? sender, RoutedEventArgs e)
     {
         Close();
-        RunSession(LogoutKind.LogOut);   // bevel-4vce: was _restart() — a lie
+        _ = LogOffAsync();   // bevel-4vce: was _restart() — a lie
     }
 
     private void OnBlue2001TurnOffClick(object? sender, RoutedEventArgs e) { Close(); OpenShutDownDialog(); }
@@ -709,11 +711,13 @@ public partial class StartMenu : UserControl
 
         if (_updateVersion == version) return;
         _updateVersion = version;
-        RestartItem.Header = version is null ? "_Restart Bevel" : $"Restart to _update (v{version})";
-        Blue2001RestartText.Text = version is null ? "Restart Bevel" : $"Restart to update (v{version})";
+        var admin = version is not null && _updateNeedsAdministrator?.Invoke() == true;
+        var label = $"(v{version}{(admin ? ", needs administrator" : "")})";
+        RestartItem.Header = version is null ? "_Restart Bevel" : $"Restart to _update {label}";
+        Blue2001RestartText.Text = version is null ? "Restart Bevel" : $"Restart to update {label}";
         Blue2001UpdateBadge.IsVisible = version is not null;
-        UpdateTip.Set(RestartItem, version);
-        UpdateTip.Set(Blue2001RestartButton, version);
+        UpdateTip.Set(RestartItem, version, needsAdministrator: admin);
+        UpdateTip.Set(Blue2001RestartButton, version, needsAdministrator: admin);
         _updateBadgeChanged?.Invoke(version);
         SizeUpdateColumn();
     }
@@ -753,39 +757,26 @@ public partial class StartMenu : UserControl
         else _restart();
     }
 
-    /// <summary>Start ▸ Show/Hide Desktop (bevel-gdie). Shared by the Win2000 leaf and the Luna row: close
+    /// <summary>Start ▸ Hide Bevel Desktop (bevel-gdie). Shared by the Win2000 leaf and the Luna row: close
     /// the menu, then flip the desktop child via the host callback (which does the launcher round-trip off
-    /// the UI thread). The label refreshes on the NEXT open — a single toggle can't know the new state
-    /// synchronously (the process spawn/kill is async under the launcher).</summary>
+    /// the UI thread).</summary>
     private void OnToggleDesktopClick(object? sender, RoutedEventArgs e)
     {
         Close();
         _toggleDesktop();
     }
 
-    /// <summary>Sets the "Show Desktop" / "Hide Desktop" label on both layouts to match the launcher's
-    /// current state, computed at open-time (not cached) so a RestartAll or a desktop crash can't leave a
-    /// stale label. The query is a bounded UDS round-trip, so it runs OFF the UI thread and the result is
-    /// posted back; until it lands the label defaults to "Show Desktop" (the desktop is OFF by default).
-    /// Unsupervised (query is null / returns null) keeps the default — the item is already disabled.</summary>
-    private void RefreshDesktopLabel()
+    /// <summary>Shows "Hide Bevel Desktop" on both layouts only while the launcher runs the desktop surface.
+    /// Asked on every open, so a desktop crash can't leave a stale row. The query is a bounded UDS
+    /// round-trip, so it runs OFF the UI thread and the result is posted back.</summary>
+    private void RefreshDesktopItem()
     {
-        SetDesktopLabel(false); // safe default while the async probe is in flight (desktop is off by default)
-        var query = _desktopRunning;
-        if (query is null) return;
+        if (_desktopRunning is not { } query) return;
         Task.Run(() =>
         {
-            var running = query();   // bounded off-UI-thread launcher probe; null when unreachable
-            if (running is not bool r) return;
-            Dispatcher.UIThread.Post(() => SetDesktopLabel(r));
+            var running = query() == true;   // null when the launcher is unreachable
+            Dispatcher.UIThread.Post(() => DesktopItem.IsVisible = Blue2001DesktopButton.IsVisible = running);
         });
-    }
-
-    private void SetDesktopLabel(bool running)
-    {
-        var text = running ? "Hide Desktop" : "Show Desktop";
-        DesktopItem.Header = running ? "Hide _Desktop" : "Show _Desktop";
-        Blue2001DesktopText.Text = text;
     }
 
     /// <summary>bevel-4vce test seam: when set, called INSTEAD of really opening the ShutDownDialog
