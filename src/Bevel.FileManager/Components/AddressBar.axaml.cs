@@ -46,12 +46,15 @@ public partial class AddressBar : UserControl
     /// <summary>The VFS completion reads from (bevel-c11a). Null disables the popup.</summary>
     public void SetVfsRoot(VfsRoot? root) => _vfsRoot = root;
 
-    /// <summary>The path currently shown. Set by the window on every navigation; drives breadcrumbs.</summary>
+    /// <summary>The location currently shown. Set by the window on every navigation; drives breadcrumbs.</summary>
+    public void SetAddress(VfsPath path) => SetAddress(FilerPaths.Address(path));
+
+    /// <summary>As above, for a disk path or a <c>vfs://</c> location.</summary>
     public void SetAddress(string path)
     {
         _path = path;
         _suppressCompletion = true;
-        try { AddressBox.Text = path; }
+        try { AddressBox.Text = FilerPaths.AddressText(path); }
         finally { _suppressCompletion = false; }
         BuildCrumbs(path);
         if (!_editing) ShowCrumbs();
@@ -64,7 +67,7 @@ public partial class AddressBar : UserControl
         _editing = true;
         CrumbsHost.IsVisible = false;
         EditHost.IsVisible = true;
-        AddressBox.Text = _path;
+        AddressBox.Text = FilerPaths.AddressText(_path);
         AddressBox.Focus();
         AddressBox.SelectAll();
     }
@@ -106,15 +109,33 @@ public partial class AddressBar : UserControl
     }
 
     /// <summary>The breadcrumb segments for <paramref name="path"/>: (label, path it navigates to).
-    /// Pure, internal for tests. Handles POSIX roots, Windows drives and network shares, and relative paths.</summary>
+    /// Pure, internal for tests. Handles POSIX roots, Windows drives and network shares, relative paths, and the
+    /// places that are not on a disk ("vfs://computer/"), which start with the place's name.</summary>
     internal static IReadOnlyList<(string Label, string Path)> SegmentsFor(string? path)
     {
         var result = new List<(string Label, string Path)>();
         if (string.IsNullOrEmpty(path)) return result;
 
+        if (VfsPath.TryParse(path, out var place))
+        {
+            if (place.Scheme == "file") return SegmentsFor(place.Value);
+            var at = VfsPath.Root(place.Scheme);
+            result.Add((HistoryEntry.LabelFor(at), at.ToString()));
+            foreach (var part in place.Value.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                at = VfsPath.Combine(at, part);
+                result.Add((part, at.ToString()));
+            }
+            return result;
+        }
+
         var p = path.Replace('\\', '/');
         var parts = p.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) return result;
+        if (parts.Length == 0)
+        {
+            if (p == "/") result.Add(("/", "/"));
+            return result;
+        }
 
         var start = 0;
         string current;
@@ -327,6 +348,7 @@ public partial class AddressBar : UserControl
         SuggestionsPopup.IsOpen = false;
         var text = AddressBox.Text?.Trim();
         if (string.IsNullOrEmpty(text)) return;
+        text = FilerPaths.FromAddressText(text);
         _path = text;
         BuildCrumbs(text);
         ShowCrumbs();
