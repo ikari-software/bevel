@@ -778,6 +778,7 @@ public sealed class TaskbarDisplayTests
         finally
         {
             bar.Close();
+            settings.Dispose();   // Windows cannot delete the folder while the database is open
             directory.Delete(recursive: true);
         }
     }
