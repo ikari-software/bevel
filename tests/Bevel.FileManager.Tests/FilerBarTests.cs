@@ -95,7 +95,7 @@ public sealed class FilerBarTests : IDisposable
             Assert.True(bar.IsVisible);
             Assert.False(info.IsVisible);
             Assert.Equal("Favorites", bar.Title);
-            Assert.IsType<FavoritesBar>(bar.Content);
+            Assert.IsType<FavoritesBar>(bar.Pane);
 
             var settings = Field<ISettingsService>(win, "_settings");
             DispatcherPump.PumpUntil(() => settings.Current.FilerBar == "Favorites");
@@ -122,11 +122,11 @@ public sealed class FilerBarTests : IDisposable
 
             Toggle(FilerBarKind.Folders);
             Assert.Equal("Folders", bar.Title);
-            Assert.IsType<FolderTreeView>(bar.Content);
+            Assert.IsType<FolderTreeView>(bar.Pane);
 
             Toggle(FilerBarKind.Search);
             Assert.Equal("Search", bar.Title);
-            Assert.IsType<SearchPane>(bar.Content);
+            Assert.IsType<SearchPane>(bar.Pane);
 
             Toggle(FilerBarKind.Search);              // same bar -> back to the info pane
             Assert.False(bar.IsVisible);

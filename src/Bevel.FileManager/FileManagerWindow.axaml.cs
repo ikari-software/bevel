@@ -259,7 +259,7 @@ public partial class FileManagerWindow : BevelWindow
         if (kind != FilerBarKind.None)
         {
             FilerPane.Title = kind.ToString();
-            FilerPane.Content = kind switch
+            FilerPane.Pane = kind switch
             {
                 FilerBarKind.Folders => FolderTree,
                 FilerBarKind.Search => SearchPane,
@@ -971,7 +971,7 @@ public partial class FileManagerWindow : BevelWindow
         _searchActive = false;
         _searchCts?.Cancel();
         UpdateTitle(path);
-        AddressBar.SetAddress(path.Scheme == "file" ? FilerPaths.Native(path.Value) : path.Value);
+        AddressBar.SetAddress(path);
         if (_activeTab is { } tab) TabStrip.SetHeader(tab.StripId, HistoryEntry.LabelFor(path), FilerPaths.Full(path));
         MenuBar.EmptyTrash.IsEnabled = path.Scheme == "trash";   // bevel-j905: only inside the Trash
         FolderTree.SelectPath(path);   // bevel-o6cc child 2: the tree follows navigation

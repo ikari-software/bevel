@@ -244,11 +244,13 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AlignmentCombo.SelectionChanged += OnPlacementChanged;
         DisplayCombo.SelectionChanged += OnPlacementChanged;
         ReplaceExplorerCheck.IsVisible = OperatingSystem.IsWindows();
+        FullscreenHideCheck.IsVisible = !OperatingSystem.IsLinux();   // no window list there yet
         if (OperatingSystem.IsWindows())
             ShortcutHint.Text = "Ctrl+Esc opens Start from any app. When Bevel replaces the Windows taskbar, " +
                 "the Windows key opens Start too, and Windows+T focuses the taskbar. " + ShortcutHint.Text;
         ReplaceExplorerCheck.IsCheckedChanged += OnNavigationChanged;
         AutoHideCheck.IsCheckedChanged += OnNavigationChanged;
+        FullscreenHideCheck.IsCheckedChanged += OnNavigationChanged;
         AnchorPinsCheck.IsCheckedChanged += OnNavigationChanged;
         WheelCycleCheck.IsCheckedChanged += OnNavigationChanged;
         OverviewCheck.IsCheckedChanged += OnNavigationChanged;
@@ -409,6 +411,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         DisplayCombo.SelectedIndex = (int)s.TaskbarDisplayMode;
         ReplaceExplorerCheck.IsChecked = s.TaskbarReplaceExplorer;
         AutoHideCheck.IsChecked = s.TaskbarAutoHide;
+        FullscreenHideCheck.IsChecked = s.TaskbarHideForFullscreen;
         AnchorPinsCheck.IsChecked = s.TaskbarAnchorPins;
         WheelCycleCheck.IsChecked = s.TaskbarWheelCycle;
         OverviewCheck.IsChecked = s.TaskbarShowOverview;
@@ -1127,6 +1130,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
             await PersistAndApply(s => s.TaskbarReplaceExplorer = ReplaceExplorerCheck.IsChecked == true);
         else if (sender == AutoHideCheck)
             await PersistAndApply(s => s.TaskbarAutoHide = AutoHideCheck.IsChecked == true);
+        else if (sender == FullscreenHideCheck)
+            await PersistAndApply(s => s.TaskbarHideForFullscreen = FullscreenHideCheck.IsChecked == true);
         else if (sender == AnchorPinsCheck)
             await PersistAndApply(s => s.TaskbarAnchorPins = AnchorPinsCheck.IsChecked == true);
         else if (sender == WheelCycleCheck)

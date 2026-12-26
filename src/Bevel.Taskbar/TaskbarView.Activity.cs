@@ -1,7 +1,6 @@
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Threading;
 using Bevel.Core.Components;
 using Bevel.Taskbar.Components;
 
@@ -54,7 +53,7 @@ public partial class TaskbarView
 
     private void OnActivities(object? sender, RoutedEventArgs e)
     {
-        if (sender is MenuItem) Dispatcher.UIThread.Post(() => ShowActivity(TrayArea));
+        if (sender is MenuItem) ShowAfterTaskbarMenu(() => ShowActivity(TrayArea));
         else ShowActivity(sender as Control ?? TrayArea);
     }
 

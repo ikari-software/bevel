@@ -695,6 +695,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("taskbarAlignment", _settings.TaskbarAlignment.ToString(), d.TaskbarAlignment.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarDisplayMode", _settings.TaskbarDisplayMode.ToString(), d.TaskbarDisplayMode.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarAutoHide", _settings.TaskbarAutoHide, d.TaskbarAutoHide, SettingsJsonContext.Default.Boolean);
+        SetOrPrune("taskbarHideForFullscreen", _settings.TaskbarHideForFullscreen, d.TaskbarHideForFullscreen, SettingsJsonContext.Default.Boolean);
         if (_settings.TaskbarTrayPolicies.Length == 0) _raw.Remove("taskbarTrayPolicies");
         else _raw["taskbarTrayPolicies"] = JsonSerializer.SerializeToElement(_settings.TaskbarTrayPolicies, SettingsJsonContext.Default.StringArray);
         SetOrPrune("taskbarReplaceExplorer", _settings.TaskbarReplaceExplorer, d.TaskbarReplaceExplorer, SettingsJsonContext.Default.Boolean);
@@ -964,6 +965,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarAlignment = GetEnum<TaskbarAlignment>("taskbarAlignment") ?? TaskbarAlignment.Leading,
             TaskbarDisplayMode = GetEnum<TaskbarDisplayMode>("taskbarDisplayMode") ?? TaskbarDisplayMode.Primary,
             TaskbarAutoHide = GetBool("taskbarAutoHide") ?? false,
+            TaskbarHideForFullscreen = GetBool("taskbarHideForFullscreen") ?? false,
             TaskbarTrayPolicies = TrayPolicy.Sanitize(GetStringArray("taskbarTrayPolicies")),
             TaskbarReplaceExplorer = GetBool("taskbarReplaceExplorer") ?? false,
             TaskbarQuiet = GetBool("taskbarQuiet") ?? false,
@@ -1312,6 +1314,7 @@ public sealed class BevelSettings
     public TaskbarAlignment TaskbarAlignment { get; set; } = TaskbarAlignment.Leading;
     public TaskbarDisplayMode TaskbarDisplayMode { get; set; } = TaskbarDisplayMode.Primary;
     public bool TaskbarAutoHide { get; set; }
+    public bool TaskbarHideForFullscreen { get; set; }
     public string[] TaskbarTrayPolicies { get; set; } = Array.Empty<string>();
     public bool TaskbarReplaceExplorer { get; set; }
     public bool TaskbarQuiet { get; set; }

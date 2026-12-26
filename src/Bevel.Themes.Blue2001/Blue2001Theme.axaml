@@ -205,7 +205,7 @@
                             <Panel>
                                 <Border CornerRadius="2,2,4,4" VerticalAlignment="Top" Height="8" Margin="2,1,2,0"
                                         Background="{DynamicResource Bevel.Brush.CaptionButtonGloss}" />
-                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                                <ContentPresenter Name="PART_ContentPresenter" HorizontalAlignment="Center" VerticalAlignment="Center"
                                                   Content="{TemplateBinding Content}" />
                             </Panel>
                         </Border>
@@ -614,7 +614,7 @@
                             <Border HorizontalAlignment="Left" VerticalAlignment="Top" Margin="9,-7,0,0"
                                     Background="{DynamicResource Bevel.Brush.ButtonFace}" Padding="4,0"
                                     TextElement.Foreground="{DynamicResource Bevel.Brush.WindowText}">
-                                <ContentPresenter Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" />
+                                <ContentPresenter Name="PART_HeaderPresenter" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}" />
                             </Border>
                         </Grid>
                     </ControlTemplate>
@@ -822,7 +822,7 @@
                         <Border Name="Face" Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
                                 CornerRadius="3" Padding="{TemplateBinding Padding}">
-                            <ContentPresenter Content="{TemplateBinding Content}"
+                            <ContentPresenter Name="PART_ContentPresenter" Content="{TemplateBinding Content}"
                                               ContentTemplate="{TemplateBinding ContentTemplate}"
                                               HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />

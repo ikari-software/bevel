@@ -77,7 +77,7 @@ public partial class TaskbarView
     private void OnWindowOverview(object? sender, RoutedEventArgs e)
     {
         if (sender is MenuItem)
-            Dispatcher.UIThread.Post(() => ShowWindowOverview(StartAnchor));
+            ShowAfterTaskbarMenu(() => ShowWindowOverview(StartAnchor));
         else ShowWindowOverview(sender as Button ?? StartAnchor);
     }
 

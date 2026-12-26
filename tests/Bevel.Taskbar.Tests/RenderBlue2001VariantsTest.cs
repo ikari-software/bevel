@@ -185,7 +185,8 @@ public class RenderBlue2001VariantsTest
 
     /// <summary>bevel-quif: the ProgressBar well and the GroupBox frame used to be hardcoded hexes in the
     /// ControlThemes, so they ignored the colour variant. Real pixels: the well (right of the 62% indicator)
-    /// and the group frame's left edge must differ between Blue and Silver once they are variant surfaces.</summary>
+    /// and the group frame's left edge must differ in COLOUR between Blue and Silver once they are variant surfaces
+    /// (not in brightness: light control surfaces keep their lightness in every colourway).</summary>
     [AvaloniaFact]
     public void Progress_well_and_group_frame_follow_the_colour_variant()
     {
@@ -196,15 +197,15 @@ public class RenderBlue2001VariantsTest
             var progress = window.GetVisualDescendants().OfType<ProgressBar>().Single();
             var group = window.GetVisualDescendants().OfType<HeaderedContentControl>().Single();
 
-            (double Well, double Frame) Sample()
+            (byte[] Well, byte[] Frame) Sample()
             {
                 var frame = CaptureStable(window);
                 var pt = progress.TranslatePoint(default, window)!.Value;
                 // right of the 62% indicator, inside the 1px border + 2px padding: pure well background
-                var well = Luminance(frame, (int)(pt.X + progress.Bounds.Width) - 8,
+                var well = Pixel(frame, (int)(pt.X + progress.Bounds.Width) - 8,
                                      (int)(pt.Y + progress.Bounds.Height / 2));
                 var gt = group.TranslatePoint(default, window)!.Value;
-                var framePx = Luminance(frame, (int)Math.Round(gt.X),
+                var framePx = Pixel(frame, (int)Math.Round(gt.X),
                                         (int)(gt.Y + group.Bounds.Height / 2));   // the 1px frame line
                 return (well, framePx);
             }
@@ -214,10 +215,10 @@ public class RenderBlue2001VariantsTest
             Bevel.UI.Blue2001.Blue2001VariantService.Apply("Silver", "Hybrid");
             var silver = Sample();
 
-            Assert.True(Math.Abs(blue.Well - silver.Well) > 4,
-                $"ProgressBar well pixel: Blue {blue.Well:F1} vs Silver {silver.Well:F1} — the well ignores the colour variant");
-            Assert.True(Math.Abs(blue.Frame - silver.Frame) > 4,
-                $"GroupBox frame pixel: Blue {blue.Frame:F1} vs Silver {silver.Frame:F1} — the frame ignores the colour variant");
+            Assert.True(Distance(blue.Well, silver.Well) > 4,
+                $"ProgressBar well pixel: Blue {Convert.ToHexString(blue.Well)} vs Silver {Convert.ToHexString(silver.Well)} — the well ignores the colour variant");
+            Assert.True(Distance(blue.Frame, silver.Frame) > 4,
+                $"GroupBox frame pixel: Blue {Convert.ToHexString(blue.Frame)} vs Silver {Convert.ToHexString(silver.Frame)} — the frame ignores the colour variant");
         }
         finally
         {
@@ -248,13 +249,16 @@ public class RenderBlue2001VariantsTest
         return window.CaptureRenderedFrame()!;
     }
 
-    private static double Luminance(Avalonia.Media.Imaging.WriteableBitmap frame, int x, int y)
+    private static byte[] Pixel(Avalonia.Media.Imaging.WriteableBitmap frame, int x, int y)
     {
         using var buffer = frame.Lock();
         var px = new byte[4];
         System.Runtime.InteropServices.Marshal.Copy(buffer.Address + y * buffer.RowBytes + x * 4, px, 0, 4);
-        return 0.299 * px[2] + 0.587 * px[1] + 0.114 * px[0];   // BGRA
+        return px;
     }
+
+    /// <summary>Largest difference in any one channel (0-255).</summary>
+    private static int Distance(byte[] a, byte[] b) => a.Zip(b, (x, y) => Math.Abs(x - y)).Max();
 
     private static IBrush R(string key)
     {

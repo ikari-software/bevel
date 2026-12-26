@@ -23,6 +23,31 @@ public readonly record struct TaskbarDisplay(PixelRect Bounds, PixelRect Work, d
 
 internal readonly record struct TaskbarPlacement(PixelRect Frame, PalRect Band, PalRect Zoom, PalRect Available)
 {
+    // Borderless fullscreen games often have no native fullscreen marker. Require the complete
+    // display frame instead of the usable work area, which a maximized desktop window fills.
+    public static bool CoversDisplay(PalRect window, PalRect screen) =>
+        window.Width > 0 && window.Height > 0 &&
+        Near(window.X, screen.X) && Near(window.Y, screen.Y) &&
+        Near((long)window.X + window.Width, (long)screen.X + screen.Width) &&
+        Near((long)window.Y + window.Height, (long)screen.Y + screen.Height);
+
+    // A native fullscreen window can be shorter than its display (below a notch or a pinned menu
+    // bar) or narrower (a Split View tile), but it always runs to the bottom edge. The height floor
+    // rejects small windows that belong to every Space, which also report as fullscreen.
+    public static bool FillsFullscreenSpace(PalRect window, PalRect screen) =>
+        Overlap(window, screen) > 0 &&
+        Near((long)window.Y + window.Height, (long)screen.Y + screen.Height) &&
+        window.Height * 4L >= screen.Height * 3L;
+
+    private static bool Near(long a, long b) => Math.Abs(a - b) <= 2;
+
+    private static long Overlap(PalRect a, PalRect b)
+    {
+        long w = Math.Min((long)a.X + a.Width, (long)b.X + b.Width) - Math.Max(a.X, b.X);
+        long h = Math.Min((long)a.Y + a.Height, (long)b.Y + b.Height) - Math.Max(a.Y, b.Y);
+        return w <= 0 || h <= 0 ? 0 : w * h;
+    }
+
     public static bool Vertical(TaskbarEdge edge) => edge is TaskbarEdge.Left or TaskbarEdge.Right;
 
     public static PlacementMode Popup(TaskbarEdge edge) => edge switch
@@ -41,11 +66,9 @@ internal readonly record struct TaskbarPlacement(PixelRect Frame, PalRect Band, 
         long best = 0;
         for (int i = 0; i < displays.Count; i++)
         {
-            var d = displays[i];
-            long w = Math.Min((long)window.X + window.Width, (long)d.X + d.Width) - Math.Max(window.X, d.X);
-            long h = Math.Min((long)window.Y + window.Height, (long)d.Y + d.Height) - Math.Max(window.Y, d.Y);
-            if (w <= 0 || h <= 0 || w * h <= best) continue;
-            best = w * h;
+            long overlap = Overlap(window, displays[i]);
+            if (overlap <= best) continue;
+            best = overlap;
             result = i;
         }
         return result;

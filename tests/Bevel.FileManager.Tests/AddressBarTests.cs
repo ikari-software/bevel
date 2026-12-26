@@ -5,6 +5,7 @@ using Avalonia.Threading;
 using Bevel.Core.Vfs;
 using Bevel.FileManager.Components;
 using Bevel.FileManager.FileOperations;
+using Bevel.FileManager.Navigation;
 using Xunit;
 
 namespace Bevel.FileManager.Tests;
@@ -136,6 +137,60 @@ public sealed class AddressBarTests : IDisposable
             new[] { (@"\\nas\media", "//nas/media"), ("films", "//nas/media/films") },
             AddressBar.SegmentsFor("//nas/media/films"));
     }
+
+    [AvaloniaFact]
+    public void Places_without_folders_still_have_a_segment()
+    {
+        Assert.Equal(new[] { ("/", "/") }, AddressBar.SegmentsFor("/"));
+        Assert.Equal(new[] { ("My Computer", "vfs://computer/") }, AddressBar.SegmentsFor("vfs://computer/"));
+        Assert.Equal(new[] { ("Network", "vfs://net/") }, AddressBar.SegmentsFor("vfs://net/"));
+        Assert.Equal(
+            new[] { (TrashProvider.DisplayName, "vfs://trash/"), ("old", "vfs://trash/old"), ("deep", "vfs://trash/old/deep") },
+            AddressBar.SegmentsFor("vfs://trash/old/deep"));
+    }
+
+    [AvaloniaTheory]
+    [InlineData("computer", "")]
+    [InlineData("net", "")]
+    [InlineData("trash", "")]
+    [InlineData("trash", "old/deep")]
+    [InlineData("file", "/")]
+    [InlineData("file", "/tmp/alpha")]
+    public void Going_to_the_address_as_shown_stays_in_the_same_place(string scheme, string value)
+    {
+        var bar = new AddressBar();
+        var window = new Window { Content = bar, Width = 600, Height = 60 };
+        window.Show();
+        try
+        {
+            var here = new VfsPath(scheme, value);
+            var navigated = new List<string>();
+            bar.AddressNavigated += (_, path) => navigated.Add(path);
+            bar.SetAddress(here);
+            Dispatcher.UIThread.RunJobs();
+
+            var last = bar.Crumbs.Children.OfType<Button>().Last();
+            Assert.True(last.IsEffectivelyVisible && last.Bounds.Width > 0);
+            Assert.Equal(HistoryEntry.LabelFor(here), last.Content);
+            last.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+            bar.BeginEdit();
+            Assert.DoesNotContain("vfs://", bar.AddressBox.Text);
+            bar.AddressBox.RaiseEvent(new KeyEventArgs { Key = Key.Enter, RoutedEvent = InputElement.KeyDownEvent });
+
+            Assert.Equal(2, navigated.Count);
+            Assert.All(navigated, n => Assert.Equal(here, VfsPath.TryParse(n, out var p) ? p : new VfsPath("file", n)));
+        }
+        finally { window.Close(); }
+    }
+
+    [AvaloniaTheory]
+    [InlineData("my computer", "vfs://computer/")]
+    [InlineData("Network", "vfs://net/")]
+    [InlineData("/My Computer", "/My Computer")]
+    [InlineData("Networking", "Networking")]
+    public void Typing_the_name_of_a_place_goes_there(string typed, string address)
+        => Assert.Equal(address, FilerPaths.FromAddressText(typed));
 
     [AvaloniaFact]
     public void Breadcrumb_click_raises_AddressNavigated_with_the_ancestor_path()

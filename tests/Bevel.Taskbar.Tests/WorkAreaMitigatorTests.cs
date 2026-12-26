@@ -51,6 +51,43 @@ public class WorkAreaMitigatorTests
         Assert.Equal(Corrected, target);
     }
 
+    [Fact]
+    public async Task Opt_in_borderless_fullscreen_is_not_nudged_before_the_bar_hides()
+    {
+        var screen = new PalRect(0, 0, 1600, 1000);
+        var wm = new RecordingWindowManager(Win("game", screen) with { IsFocused = true });
+        using var settings = ScratchSettings();
+        settings.Current.TaskbarHideForFullscreen = true;
+        using var mitigator = new WorkAreaMitigator(wm, settings,
+            () => [new TaskbarReservation(Band, screen, TaskbarEdge.Bottom, screen)]);
+
+        Assert.Equal(0, await mitigator.MitigateOnceAsync());
+        Assert.Empty(wm.Repositions);
+
+        settings.Current.TaskbarHideForFullscreen = false;
+        Assert.Equal(1, await mitigator.MitigateOnceAsync());
+        Assert.Single(wm.Repositions);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task Fullscreen_option_spares_only_windows_that_cover_the_display(bool covers, bool focused)
+    {
+        // No menu bar inset here, as on Windows: a borderless game is also zoom-shaped.
+        var screen = new PalRect(0, 0, 1600, 1000);
+        var wm = new RecordingWindowManager(
+            Win("w", covers ? screen : new PalRect(0, 0, 800, 1000)) with { IsFocused = focused });
+        using var settings = ScratchSettings();
+        settings.Current.TaskbarHideForFullscreen = true;
+        using var mitigator = new WorkAreaMitigator(wm, settings,
+            () => [new TaskbarReservation(Band, screen, TaskbarEdge.Bottom, screen)]);
+
+        Assert.Equal(covers ? 0 : 1, await mitigator.MitigateOnceAsync());
+    }
+
     // bevel-u6ue: the engine only ever existed to stop ZOOMED windows going under the bar. It used to
     // shrink anything overlapping the band (a window the user dragged there on purpose, a Filer still
     // opening), which made it erratic. Now it acts on the zoom's footprint only: top just under the

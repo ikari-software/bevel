@@ -21,6 +21,26 @@ public static class FilerPaths
             : path.IsRoot ? HistoryEntry.LabelFor(path)
             : HistoryEntry.LabelFor(VfsPath.Root(path.Scheme)) + Path.DirectorySeparatorChar + Native(path.Value);
 
+    /// <summary>The form the address bar navigates by: a disk path as this system writes it, else "vfs://trash/…".</summary>
+    public static string Address(VfsPath path) => path.Scheme == "file" ? Native(path.Value) : path.ToString();
+
+    /// <summary>What the address bar's text box shows for an <see cref="Address"/>: "My Computer", not "vfs://computer/".</summary>
+    public static string AddressText(string address)
+        => VfsPath.TryParse(address, out var path) && path.Scheme != "file" ? Full(path) : address;
+
+    /// <summary>The <see cref="Address"/> for typed text, so the name of a top-level place leads there.</summary>
+    public static string FromAddressText(string text)
+    {
+        foreach (var scheme in (string[])["computer", "net", "trash"])
+        {
+            var name = HistoryEntry.LabelFor(VfsPath.Root(scheme));
+            if (!text.StartsWith(name, StringComparison.OrdinalIgnoreCase)) continue;
+            var rest = text[name.Length..].Replace(Path.DirectorySeparatorChar, '/');
+            if (rest.Length == 0 || rest[0] == '/') return new VfsPath(scheme, rest.Trim('/')).ToString();
+        }
+        return text;
+    }
+
     /// <summary>The place a location belongs to, for the status bar.</summary>
     public static string ZoneFor(VfsPath path) => path.Scheme switch
     {

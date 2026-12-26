@@ -7,7 +7,7 @@ See [code map format](../../docs/code-maps/FORMAT.md) and the [repo map](../../C
 - The taskbar uses shell-core proxies for live window commands and settings. Opening a document and reading local system controls use direct PAL adapters.
 
 ## Start Here
-- `../Bevel.App/App.axaml.cs` builds each bar with `CreateView`. `TaskbarModule` registers the primary view-model. `TaskbarDisplays` reconciles screens and routes the one Start hotkey.
+- `../Bevel.App/App.axaml.cs` builds each bar with `CreateView`. `TaskbarModule` registers the primary view-model. `TaskbarDisplays` reconciles screens, routes the one Start hotkey and applies the opt-in fullscreen visibility policy.
 - `TaskbarWindow` owns the native frame and host claim. `TaskbarPlacement` translates screen bounds. `WorkAreaMitigator` consumes immutable reservations from all displays.
 - `TaskbarView.axaml.cs` wires realized controls and live settings. Its `.Placement`, `.Keyboard` and `.Pins` partials handle orientation, focus sessions and input.
 - `Model/TaskbarItemsProjector` takes visible windows, capacity and pin order. `TaskbarGrouping` decides what to combine. `TaskButton.Present` owns size and label state for one display.
@@ -17,7 +17,7 @@ See [code map format](../../docs/code-maps/FORMAT.md) and the [repo map](../../C
 
 ## Entrypoints
 - `TaskbarView.Initialize` handles first paint. `ApplyLiveSettings` also handles peer snapshots. `ApplyLocalSettings` fans local edits out to the other bars. `Release` detaches a removed display.
-- `EnterMenuScope` and `ExitMenuScope` manage temporary keyboard focus. `TaskbarFlyout` pairs them for popups. Before activating another app, suppress the usual focus handback.
+- `EnterMenuScope` and `ExitMenuScope` manage temporary keyboard focus. `TaskbarFlyout` pairs them for popups. `ShowAfterTaskbarMenu` keeps the scope open across the context-menu-to-panel handoff. Before activating another app, suppress the usual focus handback.
 - `Model/DesktopToggle` owns reversible Show Desktop across displays. The Start menu's desktop-surface command is independent. `Model/WindowLayouts` keeps selected arrangements per bar.
 - `FileDragReveal` listens for file drags and never opens a file. `TaskbarView.Tools` stages a dropped address and requests explicit confirmation. `Model/ToolbarTarget` checks locations and system handlers.
 
@@ -30,7 +30,7 @@ See [code map format](../../docs/code-maps/FORMAT.md) and the [repo map](../../C
 - Bar-owned behaviour stays out of the contract: the mount carries the "Browse folders and files" menu, and `ArrangeComponents` sets each popup's side from the bar's edge.
 - `PropertySheetEdits` keeps the before and preview values for each changed field. Cancel checks the current value first. Coupled pin and component representations must travel together.
 - `TaskbarView.LayoutButtons` measures the full task strip before allocating room for navigation. Width changes from the overflow controls must never feed back into grouping.
-- `TaskbarDisplay.ToWindowSpace` converts Avalonia pixels to PAL coordinates once. Windows uses physical pixels, macOS uses points. Auto-hide leaves a small inside edge without reserving the full band.
+- `TaskbarDisplay.ToWindowSpace` converts Avalonia pixels to PAL coordinates once. Windows uses physical pixels, macOS uses points. Pointer auto-hide leaves a reveal strip. Fullscreen suppression slides clipped bar contents toward the edge before hiding the native window. Reduced motion skips the slide. Neither mode reserves a band while hidden. `OwnsDisplay` decides who hides a bar: native fullscreen on macOS (its own Space) trusts the PAL flag; a borderless window, and any fullscreen window on Windows, must cover the display and keeps its claim until focus moves on that display. Separate from `WindowsFullscreenWatcher`, which always puts the bar behind a fullscreen app on Windows, whatever the setting.
 
 ## Coupling
 - `../Bevel.Pal.Abstractions/LiveWindowAction.cs` and `../Bevel.App/ShellCore/` carry guarded commands. `ShellCoreClient.SendLiveAsync` bypasses replay. Revalidate the live owner and state at the core.
