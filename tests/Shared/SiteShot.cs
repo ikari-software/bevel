@@ -66,7 +66,7 @@ public static class SiteShot
         return copy;
     }
 
-    private static void SetScale(Window window, double scale)
+    internal static void SetScale(Window window, double scale)
     {
         var impl = window.PlatformImpl!;
         var field = impl.GetType().GetField("<RenderScaling>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)
