@@ -3,9 +3,11 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
+using Bevel.Core.Vfs;
 using Bevel.Pal.Abstractions;
 using Bevel.TestSupport;
 using Xunit;
@@ -88,6 +90,55 @@ public class RenderTaskbarTest
                 Bevel.TestSupport.SiteShot.Save(window, Path.Combine(heroParts, "taskbar.png"));
         }
         finally { Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999); }
+    }
+
+    /// <summary>The landing page's "2020" bar: the real preset over five apps, drawn with Bevel's own glyphs.</summary>
+    [AvaloniaFact]
+    public void Render_2020_taskbar_for_the_site()
+    {
+        TaskbarWindow? window = null;
+        try
+        {
+            Bevel.UI.ThemeService.Apply(ThemeIds.Blue2001);
+            var model = new ShellModel(null, null, null, usage: TestUsage.Scratch());
+            var view = new TaskbarView { DataContext = new TaskbarViewModel(model, new StartMenuViewModel(model)) };
+            window = new TaskbarWindow(null, rows: 1) { Content = view, Width = 900 };
+            window.Show();
+            IconKey[] icons = [IconKey.Folder(), IconKey.Computer(), IconKey.File("txt"), IconKey.Network(), IconKey.Trash()];
+            for (var i = 0; i < icons.Length; i++)
+                model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new($"w{i}"), $"Window {i}", $"App {i}", false, i == 0,
+                    default, BundleId: $"org.example.app{i}", Pid: i + 1), null!) { IconSource = Draw(icons[i]) });
+            var settings = TestSettings.NoStacks(new BevelSettings());
+            TaskbarArrangement.Choices.Single(c => c.Name == "2020").Layout.Write(settings);
+            view.ApplyLiveSettings(settings);
+            Dispatcher.UIThread.RunJobs();   // placing the bar stretches it across the screen
+            window.Width = 720;
+            foreach (var clock in window.GetVisualDescendants().OfType<ClockWidget>())
+                clock.Time = new PinnedClock();   // a live clock would change the shot every minute
+
+            TaskButton[] Buttons() => view.GetVisualDescendants().OfType<TaskButton>().ToArray();
+            SiteShot.CaptureSettled(window, f => f.PixelSize.Width == 720 && Buttons().Length == 5 && Buttons().All(b => b.Width == 56),
+                what: "the 2020 bar").Dispose();
+            Assert.True(view.FindControl<Button>("StartButton")!.TranslatePoint(default, view)!.Value.X > 100);
+            if (Environment.GetEnvironmentVariable("BEVEL_2020_TASKBAR_OUT") is { } path)
+                SiteShot.Save(window, path);
+        }
+        finally
+        {
+            window?.Close();
+            Bevel.UI.ThemeService.Apply(ThemeIds.Industrial1999);
+            TaskbarTheme.Configure(TaskbarButtonSize.Normal);
+        }
+
+        static Bitmap Draw(IconKey key)
+        {
+            var glyph = Bevel.UI.Glyphs.Icon(64, key);
+            glyph.Measure(new Size(64, 64));
+            glyph.Arrange(new Rect(0, 0, 64, 64));
+            var bitmap = new RenderTargetBitmap(new PixelSize(64, 64));
+            bitmap.Render(glyph);
+            return bitmap;
+        }
     }
 
     [AvaloniaFact]

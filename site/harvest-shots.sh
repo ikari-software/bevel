@@ -76,6 +76,11 @@ BEVEL_TASKBAR_SHOTS="$TMP/taskbar" run "$TB" "FullyQualifiedName~RenderTaskbarFe
 cp "$TMP/taskbar/blue2001-calendar.png" "$OUT/taskbar-calendar.png"
 produced "taskbar-calendar.png"
 
+echo "==> 2020 taskbar"
+BEVEL_2020_TASKBAR_OUT="$OUT/taskbar-2020.png" \
+  run "$TB" "FullyQualifiedName~Render_2020_taskbar_for_the_site"
+produced "taskbar-2020.png"
+
 echo "==> flat + pastel skin tiles"
 # The page's two newest tiles were hand-copied out of the design-review renders in 46b8e2d and
 # never wired in, so the audit below has been failing them as UNPRODUCED ever since. They come from
