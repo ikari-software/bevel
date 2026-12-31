@@ -184,7 +184,8 @@ public class RenderBigIconsTaskbarTest
 
             TaskButton[] Buttons() => view.GetVisualDescendants().OfType<TaskButton>().Where(b => b.IsEffectivelyVisible).ToArray();
             var shrinking = Buttons();
-            Assert.Contains(shrinking, b => b.Width > 56);   // still animating down from the labelled width
+            if (!TaskAttentionPolicy.Shared.ReduceMotion)   // the macOS and Windows CI runners ask for reduced motion
+                Assert.Contains(shrinking, b => b.Width > 56);   // still animating down from the labelled width
             Assert.Single(shrinking.Select(b => b.TranslatePoint(default, view)!.Value.Y).Distinct());
 
             using var frame = SiteShot.CaptureSettled(window, _ => Buttons().All(b => b.Width == 56), what: "icon-sized buttons");
