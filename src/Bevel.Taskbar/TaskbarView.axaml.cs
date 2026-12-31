@@ -1839,8 +1839,8 @@ public partial class TaskbarView : UserControl
 
         // A WrapPanel rounds each child's desired width individually. Rounding just the sum
         // can lose a pixel and wrap the last button onto a spurious overflow row.
-        double used = Math.Ceiling(width + 1) * (int)Math.Ceiling(live.Count / (double)rows);
-        double space = available - ReserveOverflow(used > available + .5);
+        double used = ButtonSlot(width) * (int)Math.Ceiling(live.Count / (double)rows);
+        double space = available - ReserveOverflow(used > available + FitSlack);
         // Keep even a fixed-width button usable on a very narrow display.
         width = Math.Min(width, Math.Max(1, space - 1));
         // One row that fits takes the width of its buttons, including while they animate. A fixed target width
@@ -1942,7 +1942,7 @@ public partial class TaskbarView : UserControl
     {
         var sv = WindowButtonScroller;
         var maxY = Math.Max(0, sv.Extent.Height - sv.Viewport.Height);
-        var y = Math.Clamp(sv.Offset.Y + direction * Metrics.RowHeight, 0, maxY);
+        var y = Math.Clamp(sv.Offset.Y + direction * RowSlot, 0, maxY);
         sv.Offset = sv.Offset.WithY(y);   // ScrollChanged re-runs UpdateOverflowChevrons for enabled state
     }
 

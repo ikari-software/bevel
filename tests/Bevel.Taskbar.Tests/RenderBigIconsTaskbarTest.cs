@@ -338,4 +338,57 @@ public class RenderBigIconsTaskbarTest
         }
         finally { window?.Close(); }
     }
+
+    /// <summary>At 150% and 175% every slot is rounded to whole device pixels, so a row that fits on paper
+    /// may not fit on screen. The row must make room for the overflow button, not slide under it.</summary>
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Bottom, TaskbarAlignment.Center, 1.5)]
+    [InlineData(TaskbarEdge.Bottom, TaskbarAlignment.Trailing, 1.5)]
+    [InlineData(TaskbarEdge.Bottom, TaskbarAlignment.Center, 1.75)]
+    [InlineData(TaskbarEdge.Bottom, TaskbarAlignment.Center, 2)]
+    [InlineData(TaskbarEdge.Left, TaskbarAlignment.Center, 1.75)]
+    [InlineData(TaskbarEdge.Left, TaskbarAlignment.Trailing, 1.75)]
+    public void The_last_visible_icon_takes_its_clicks_on_a_scaled_display(TaskbarEdge edge, TaskbarAlignment alignment, double scale)
+    {
+        TaskbarWindow? window = null;
+        try
+        {
+            (window, var view, var model) = BuildBar();
+            for (var i = 5; i < 20; i++)
+                model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new($"w{i}"), $"Window {i}", "App", false, false, default), null!));
+            SiteShot.SetScale(window, scale);
+            view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings
+            {
+                TaskbarEdge = edge, TaskbarAlignment = alignment, TaskbarGrouping = TaskbarGroupingMode.Never,
+                TaskbarButtonLabels = TaskbarButtonLabels.IconOnly, TaskbarButtonWidthMode = TaskbarButtonWidthMode.Fixed,
+            }));
+            bool side = TaskbarPlacement.Vertical(edge);
+            var strip = view.FindControl<Grid>("TaskStrip")!;
+            var scroller = view.FindControl<ScrollViewer>("WindowButtonScroller")!;
+            TaskButton[] Buttons() => view.GetVisualDescendants().OfType<TaskButton>().ToArray();
+            double Along(Rect r) => side ? r.Height : r.Width;
+            Settle.Until(() => Buttons().Length == 20, "twenty buttons");
+            double slot = side ? 28 : 41;   // before rounding
+
+            for (double length = 20 * slot - 2; length <= 20 * slot + 14; length += 2)
+            {
+                for (int pass = 0; pass < 3; pass++)   // the rest of the bar may round differently as it grows
+                {
+                    double more = length - Along(strip.Bounds);
+                    if (side) window.Height = window.Bounds.Height + more; else window.Width = window.Bounds.Width + more;
+                    Dispatcher.UIThread.RunJobs();
+                }
+                SiteShot.CaptureSettled(window).Dispose();
+                Assert.InRange(Along(strip.Bounds), length - 1, length + 1);
+
+                var view0 = new Rect(scroller.Bounds.Size);
+                var last = Buttons().Where(b => view0.Contains(new Rect(b.TranslatePoint(default, scroller)!.Value, b.Bounds.Size).Center))
+                    .MaxBy(b => b.TranslatePoint(default, scroller) is { } at ? side ? at.Y : at.X : 0)!;
+                var hit = window.InputHitTest(last.TranslatePoint(new(last.Bounds.Width / 2, last.Bounds.Height / 2), window)!.Value);
+                Assert.True(ReferenceEquals(last, (hit as Visual)?.FindAncestorOfType<TaskButton>(includeSelf: true)),
+                    $"{(hit as Visual)?.FindAncestorOfType<Button>(includeSelf: true)?.Name ?? hit?.ToString()} covers the last icon of a {length}px strip");
+            }
+        }
+        finally { window?.Close(); }
+    }
 }

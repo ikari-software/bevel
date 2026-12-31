@@ -80,16 +80,40 @@ public partial class TaskbarView
         // Never start a side-button transition at that full display width.
         if (_window is { } bar && width > bar.ThicknessDip) return;
         var height = TaskStrip.Bounds.Height;
-        int perPage = Math.Max(1, (int)Math.Floor(height / Metrics.RowHeight));
+        double row = RowSlot;
+        int perPage = Math.Max(1, (int)Math.Floor(height / row));
         _vm.SetCapacity(perPage);
         var count = _vm.Items.Count(w => !w.IsClosing);
-        double used = count * Metrics.RowHeight;
-        height -= ReserveOverflow(used > height + .5);
+        double used = count * row;
+        height -= ReserveOverflow(used > height + FitSlack);
         AlignStrip(width, used < height ? used : null);
         SetStripFull(used >= height);
         bool label = _buttonLabels == TaskbarButtonLabels.Always ||
             (_buttonLabels != TaskbarButtonLabels.IconOnly && width >= 110);
         foreach (var button in PinButtons()) button.Present(Math.Floor(width - 1), label, immediate: true);
+    }
+
+    /// <summary>Only floating-point noise. A real shortfall can be as small as one device pixel.</summary>
+    private const double FitSlack = .01;
+
+    /// <summary>What a window button takes up along the bar, as layout rounds it: its size up to whole
+    /// device pixels, and its margin to the nearest one. At 150% a 40px button and its 1px margin take 41.33px.</summary>
+    private double ButtonSlot(double width)
+    {
+        double scale = LayoutHelper.GetLayoutScale(this);
+        return LayoutHelper.RoundLayoutSizeUp(new Size(width, 0), scale, scale).Width +
+            LayoutHelper.RoundLayoutThickness(new Thickness(1, 0, 0, 0), scale, scale).Left;
+    }
+
+    /// <summary><see cref="ButtonSlot"/> for the height of a row, with its 2px margins.</summary>
+    private double RowSlot
+    {
+        get
+        {
+            double scale = LayoutHelper.GetLayoutScale(this);
+            var margin = LayoutHelper.RoundLayoutThickness(new Thickness(0, 2), scale, scale);
+            return LayoutHelper.RoundLayoutSizeUp(new Size(0, Metrics.ButtonHeight), scale, scale).Height + margin.Top + margin.Bottom;
+        }
     }
 
     private double ReserveOverflow(bool needed)
