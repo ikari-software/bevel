@@ -139,7 +139,8 @@
              AutomationProperties.Name is the design-time default only: ApplyStart keeps it in step
              with the configured caption, but a view that never applies settings must still carry a
              name, since a null one announces as an unlabelled button. -->
-        <Button x:Name="StartButton" Grid.Column="0"
+        <tb:StartSlot x:Name="StartSlot" Grid.Column="0" ClipToBounds="False">
+        <Button x:Name="StartButton"
                 MinWidth="{DynamicResource Bevel.Metric.StartButtonMinWidth}"
                 Margin="{DynamicResource Bevel.Metric.StartButtonMargin}"
                 Theme="{DynamicResource Bevel.Theme.StartButton}"
@@ -170,6 +171,7 @@
                 <TextBlock x:Name="StartLabelText" Text="Bevel" VerticalAlignment="Center" TextTrimming="None" />
             </StackPanel>
         </Button>
+        </tb:StartSlot>
 
         <!-- Divider after Start (full height). Its left margin is NOT a constant: the Start button
              auto-sizes to its caption (bevel-6x9z), so the margin is pushed from the button's live

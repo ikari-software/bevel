@@ -135,8 +135,8 @@ public partial class TaskbarView
     }
 
     /// <summary>
-    /// Moves Start next to centered or end-aligned window buttons. Start keeps its own space at the
-    /// leading edge and is only drawn further in: giving that space to the strip would change the width
+    /// Moves Start next to centered or end-aligned window buttons. <see cref="StartSlot"/> keeps its
+    /// space at the leading edge and only shows Start further in: giving that space to the strip would change the width
     /// the buttons are laid out against, and so move them again. The buttons start as far into the strip
     /// as Start has to move, which also centers the two together. A full strip has no room to share, only
     /// what rounding leaves over, so Start stays in the corner.
@@ -148,9 +148,8 @@ public partial class TaskbarView
         if (_startBeside && !_stripFull && _alignment != TaskbarAlignment.Leading && StartButton.IsVisible &&
             WindowButtonArea.TranslatePoint(default, TaskStrip) is { } first)
             offset = Math.Max(0, Math.Floor((IsVertical ? first.Y : first.X) - gap));
-        StartButton.RenderTransform = offset == 0 ? null
-            : IsVertical ? new TranslateTransform(0, offset) : new TranslateTransform(offset, 0);
-        StartButton.ZIndex = offset > 0 ? 1 : 0;   // the strip it now overlaps would take its clicks
+        StartSlot.Shift = IsVertical ? new Vector(0, offset) : new Vector(offset, 0);
+        StartSlot.ZIndex = offset > 0 ? 1 : 0;   // the strip it now overlaps would take its clicks
         StartButton.Classes.Set("floating", offset > 0);   // a theme may shape Start for the screen's corner
         SyncStartDivider();
     }

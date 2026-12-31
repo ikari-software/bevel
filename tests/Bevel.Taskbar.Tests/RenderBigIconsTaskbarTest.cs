@@ -391,4 +391,42 @@ public class RenderBigIconsTaskbarTest
         }
         finally { window?.Close(); }
     }
+
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Bottom)]
+    [InlineData(TaskbarEdge.Left)]
+    public void An_open_start_menu_follows_start_when_windows_close(TaskbarEdge edge)
+    {
+        TaskbarWindow? window = null;
+        try
+        {
+            (window, var view, var model) = BuildBar();
+            for (var i = 5; i < 14; i++)
+                model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new($"w{i}"), $"Window {i}", "App", false, false, default), null!));
+            view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings
+            {
+                TaskbarEdge = edge, TaskbarAlignment = TaskbarAlignment.Center, TaskbarStartBesideButtons = true,
+                TaskbarGrouping = TaskbarGroupingMode.Never, TaskbarButtonLabels = TaskbarButtonLabels.IconOnly,
+            }));
+            bool side = TaskbarPlacement.Vertical(edge);
+            var start = view.FindControl<Button>("StartButton")!;
+            double At(Visual v) => v.PointToScreen(default) is var p && side ? p.Y : v.PointToScreen(default).X;
+            Settle.Until(() => start.Classes.Contains("floating"), "Start beside the buttons");
+            SiteShot.CaptureSettled(window).Dispose();
+
+            view.ToggleStartMenu();
+            var menu = view.GetVisualDescendants().OfType<StartMenu>().Single().MenuPopupControl;
+            Settle.Until(() => menu.IsOpen && menu.Child!.IsEffectivelyVisible && menu.Child.Bounds.Width > 0, "the Start menu");
+            SiteShot.CaptureSettled(window).Dispose();
+            double startBefore = At(start), menuBefore = At(menu.Child!);
+
+            while (model.Windows.Count > 2) model.Windows.RemoveAt(2);
+            Settle.Until(() => At(start) > startBefore + 100, "Start moving in with the remaining buttons");
+            SiteShot.CaptureSettled(window).Dispose();
+
+            Assert.True(menu.IsOpen);
+            Assert.Equal(At(start) - startBefore, At(menu.Child!) - menuBefore, 1.0);
+        }
+        finally { window?.Close(); }
+    }
 }
