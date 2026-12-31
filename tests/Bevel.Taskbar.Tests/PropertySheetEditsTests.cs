@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -109,6 +110,42 @@ public class PropertySheetEditsTests
             Assert.Equal([added, stale], bar.PinnedApps);
         }
         finally { if (win.IsVisible) win.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task Trying_the_2020_arrangement_updates_the_sheet_and_undo_restores_a_custom_caption()
+    {
+        using var root = new Scratch();
+        using var settings = new SettingsService(root.Path);
+        await settings.LoadAsync();
+        await settings.UpdateAsync(s => { s.TaskbarStartLabel = "Go"; s.TaskbarButtonSize = TaskbarButtonSize.Small; });
+        var win = new OnboardingWindow(settings) { Width = 470, Height = 500 };
+        win.Show();
+        try
+        {
+            win.GetVisualDescendants().OfType<TabControl>().First().SelectedItem =
+                win.GetLogicalDescendants().OfType<TabItem>().Single(t => Equals(t.Header, "Behavior"));
+            Dispatcher.UIThread.RunJobs();
+            T Control<T>(string name) where T : Control => win.FindControl<T>(name)!;
+            void Click(string name) => Control<Button>(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            Control<ComboBox>("ArrangementCombo").SelectedItem = "2020";
+            Click("TryArrangement");
+            Settle.Until(() => Control<Button>("UndoArrangement").IsEnabled, "arrangement applied");
+            Assert.Equal(TaskbarButtonSize.Big, settings.Current.TaskbarButtonSize);
+            Assert.Equal("", settings.Current.TaskbarStartLabel);
+            Assert.Equal((int)TaskbarButtonSize.Big, Control<ComboBox>("ButtonSizeCombo").SelectedIndex);
+            Assert.Equal("", Control<TextBox>("StartLabelBox").Text ?? "");
+
+            Click("UndoArrangement");
+            Settle.Until(() => settings.Current.TaskbarStartLabel == "Go" &&
+                Control<TextBox>("StartLabelBox").Text == "Go", "arrangement undone");
+            Dispatcher.UIThread.RunJobs();
+            Assert.Equal(TaskbarButtonSize.Small, settings.Current.TaskbarButtonSize);
+            Assert.Equal(TaskbarButtonLabels.Auto, settings.Current.TaskbarButtonLabels);
+            Assert.False(Control<Button>("UndoArrangement").IsEnabled);
+        }
+        finally { win.Close(); }
     }
 
     [AvaloniaFact]

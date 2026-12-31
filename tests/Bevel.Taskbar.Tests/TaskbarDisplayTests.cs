@@ -104,6 +104,34 @@ public sealed class TaskbarDisplayTests
     }
 
     [Fact]
+    public void The_2020_preset_uses_big_icons_and_leaving_it_restores_size_and_a_start_caption()
+    {
+        static TaskbarArrangement Preset(string name) => TaskbarArrangement.Choices.Single(p => p.Name == name).Layout;
+        var s = new BevelSettings { TaskbarStartLabel = "Go", TaskbarClockShowDate = true };
+        var before = TaskbarArrangement.Read(s);
+
+        Preset("Classic").Write(s);
+        Assert.Equal("Go", s.TaskbarStartLabel);   // the user's own caption survives a captioned preset
+
+        Preset("2020").Write(s);
+        Assert.Equal(TaskbarButtonSize.Big, s.TaskbarButtonSize);
+        Assert.Equal(TaskbarButtonLabels.IconOnly, s.TaskbarButtonLabels);
+        Assert.Equal(TaskbarGroupingMode.Always, s.TaskbarGrouping);
+        Assert.Equal(TaskbarAlignment.Center, s.TaskbarAlignment);
+        Assert.Equal("", s.TaskbarStartLabel);
+        Assert.True(s.TaskbarClockShowDate);
+
+        var written = TaskbarArrangement.Read(s);
+        before.Write(s, written);
+        Assert.Equal(before, TaskbarArrangement.Read(s));   // undo brings "Go" back
+
+        Preset("2020").Write(s);
+        Preset("Classic").Write(s);
+        Assert.Equal(TaskbarButtonSize.Normal, s.TaskbarButtonSize);
+        Assert.Equal(BevelSettings.DefaultStartLabel, s.TaskbarStartLabel);
+    }
+
+    [Fact]
     public void Explorer_keeps_its_insets_on_every_edge_and_bevel_uses_remaining_pixels()
     {
         var display = new TaskbarDisplay(new(-1000, -180, 1000, 1440), new(-942, -162, 900, 1360), 2);

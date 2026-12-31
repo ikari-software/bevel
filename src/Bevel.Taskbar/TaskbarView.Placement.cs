@@ -35,9 +35,8 @@ public partial class TaskbarView
             Grid.SetRowSpan(element, side ? 3 : 1);
         }
         StartButton.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
-        StartButton.HorizontalContentAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         StartButton.Height = side ? Math.Max(34, Metrics.ButtonHeight) : double.NaN;
-        StartLabelText.IsVisible = !side && !string.IsNullOrEmpty(StartLabelText.Text);
+        PlaceStartCaption(side);
         SyncStartDivider();
         TrayDivider.IsVisible = !side;
         TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;

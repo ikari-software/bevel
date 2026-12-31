@@ -184,6 +184,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         // making a value used to initialize the control look like a user edit.
         StartLabelBox.TextChanging += async (_, _) =>
         {
+            if (_syncingArrangement) return;
             string label = StartLabelBox.Text ?? "";
             await PersistAndApply(s => s.TaskbarStartLabel = label);
         };

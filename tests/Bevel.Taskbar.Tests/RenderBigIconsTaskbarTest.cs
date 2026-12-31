@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
@@ -5,6 +6,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
 using Bevel.Pal.Abstractions;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -154,5 +156,65 @@ public class RenderBigIconsTaskbarTest
             frame!.Save(outPath);
         }
         finally { TaskbarTheme.Configure(TaskbarButtonSize.Normal); }
+    }
+
+    /// <summary>The whole "2020" preset, as Properties applies it, in every shipped theme.</summary>
+    [AvaloniaTheory]
+    [InlineData(ThemeIds.Industrial1999)]
+    [InlineData(ThemeIds.Blue2001)]
+    [InlineData(ThemeIds.Flat)]
+    [InlineData(ThemeIds.Pastel)]
+    public void The_2020_arrangement_centers_big_unlabelled_icons(string theme)
+    {
+        string previous = Bevel.UI.ThemeService.Current;
+        TaskbarWindow? window = null;
+        try
+        {
+            Bevel.UI.ThemeService.Apply(theme);
+            (window, var view, var model) = BuildBar();
+            for (var i = 0; i < model.Windows.Count; i++)   // one app each, so grouping leaves five buttons
+                model.Windows[i].Update(new ForeignWindow(new($"w{i}"), $"Window {i + 1}", $"App {i}", false, i == 0,
+                    default, AppIcon64, BundleId: $"org.example.app{i}", Pid: i + 1));
+            var settings = TestSettings.NoStacks(new BevelSettings { TaskbarLocked = false });
+            TaskbarArrangement.Choices.Single(c => c.Name == "2020").Layout.Write(settings);
+            view.ApplyLiveSettings(settings);
+            Dispatcher.UIThread.RunJobs();
+
+            TaskButton[] Buttons() => view.GetVisualDescendants().OfType<TaskButton>().Where(b => b.IsEffectivelyVisible).ToArray();
+            var shrinking = Buttons();
+            Assert.Contains(shrinking, b => b.Width > 56);   // still animating down from the labelled width
+            Assert.Single(shrinking.Select(b => b.TranslatePoint(default, view)!.Value.Y).Distinct());
+
+            using var frame = SiteShot.CaptureSettled(window, _ => Buttons().All(b => b.Width == 56), what: "icon-sized buttons");
+            if (Environment.GetEnvironmentVariable("BEVEL_TASKBAR_SHOTS") is { } folder)
+            {
+                Directory.CreateDirectory(folder);
+                frame.Save(Path.Combine(folder, $"{theme}-2020.png"));
+            }
+
+            var buttons = Buttons();
+            Assert.Equal(5, buttons.Length);
+            Assert.All(IconSlots(view), w => Assert.Equal(32, w));
+            Assert.DoesNotContain(buttons.SelectMany(b => b.GetVisualDescendants().OfType<TextBlock>()),
+                t => t.IsEffectivelyVisible && t.Text?.StartsWith("Window") == true);
+            Assert.False(view.FindControl<TextBlock>("StartLabelText")!.IsVisible);
+            var start = view.FindControl<Button>("StartButton")!;
+            var logo = view.FindControl<ContentControl>("StartLogoHost")!;
+            // Blue's padding is 10px wider on the right, to clear its curved edge: hence 6, not 1.
+            Assert.InRange(logo.TranslatePoint(new(logo.Bounds.Width / 2, 0), start)!.Value.X - start.Bounds.Width / 2, -6, 6);
+
+            // Centered in the strip between Start and the tray: equal space on either side.
+            var strip = view.WindowButtonAreaControl.FindAncestorOfType<ScrollViewer>()!;
+            double left = buttons.Min(b => b.TranslatePoint(default, strip)!.Value.X);
+            double right = strip.Bounds.Width - buttons.Max(b => b.TranslatePoint(new(b.Bounds.Width, 0), strip)!.Value.X);
+            Assert.True(left > 40, $"left gap {left}");
+            Assert.InRange(left - right, -12, 12);
+        }
+        finally
+        {
+            window?.Close();
+            Bevel.UI.ThemeService.Apply(previous);
+            TaskbarTheme.Configure(TaskbarButtonSize.Normal);
+        }
     }
 }

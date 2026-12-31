@@ -420,11 +420,20 @@ public partial class TaskbarView : UserControl
     {
         StartButton.IsVisible = show;
         StartLabelText.Text = label;
-        StartLabelText.IsVisible = !IsVertical && !string.IsNullOrEmpty(label);
+        PlaceStartCaption(IsVertical);
         // A logo-only button still needs a spoken name, so the caption can't be the only source
         // (an empty AutomationProperties.Name reads as an unlabelled button).
         AutomationProperties.SetName(StartButton, string.IsNullOrEmpty(label) ? "Start menu" : label);
         SyncStartDivider();
+    }
+
+    /// <summary>Shows the caption where it fits. A logo on its own sits in the middle of the button.</summary>
+    private void PlaceStartCaption(bool side)
+    {
+        bool caption = !side && !string.IsNullOrEmpty(StartLabelText.Text);
+        StartLabelText.IsVisible = caption;
+        StartButton.HorizontalContentAlignment = caption
+            ? Avalonia.Layout.HorizontalAlignment.Left : Avalonia.Layout.HorizontalAlignment.Center;
     }
 
     /// <summary>
@@ -1821,7 +1830,9 @@ public partial class TaskbarView : UserControl
         double space = available - ReserveOverflow(used > available + .5);
         // Keep even a fixed-width button usable on a very narrow display.
         width = Math.Min(width, Math.Max(1, space - 1));
-        AlignStrip(Math.Max(1, Math.Min(used, space)), null);
+        // One row takes the width of its buttons, including while they animate. A fixed target width would
+        // be too narrow for buttons that are still shrinking, and wrap the last one out of sight.
+        AlignStrip(rows == 1 ? double.NaN : Math.Max(1, Math.Min(used, space)), null);
         foreach (var button in PinButtons())
             button.Present(width, showLabel);
     }
