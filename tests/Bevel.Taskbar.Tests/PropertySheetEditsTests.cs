@@ -151,6 +151,72 @@ public class PropertySheetEditsTests
     }
 
     [AvaloniaFact]
+    public async Task Undoing_presets_keeps_what_the_user_changed_between_them()
+    {
+        using var root = new Scratch();
+        using var settings = new SettingsService(root.Path);
+        await settings.LoadAsync();
+        await settings.UpdateAsync(s => { s.TaskbarStartLabel = ""; s.TaskbarButtonSize = TaskbarButtonSize.Small; });
+        var win = new OnboardingWindow(settings) { Width = 470, Height = 500 };
+        win.Show();
+        try
+        {
+            win.GetVisualDescendants().OfType<TabControl>().First().SelectedItem =
+                win.GetLogicalDescendants().OfType<TabItem>().Single(t => Equals(t.Header, "Behavior"));
+            Dispatcher.UIThread.RunJobs();
+            T Control<T>(string name) where T : Control => win.FindControl<T>(name)!;
+            void Try(string? preset)
+            {
+                if (preset != null) Control<ComboBox>("ArrangementCombo").SelectedItem = preset;
+                Control<Button>(preset != null ? "TryArrangement" : "UndoArrangement").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Settle.Until(() => Control<Button>("TryArrangement").IsEnabled &&
+                    Control<Button>("UndoArrangement").IsEnabled == (preset != null), preset ?? "undo");
+            }
+
+            Try("Classic");
+            Assert.Equal(BevelSettings.DefaultStartLabel, settings.Current.TaskbarStartLabel);
+            Try(null);
+            Assert.Equal("", settings.Current.TaskbarStartLabel);   // the logo-only Start comes back
+
+            Try("Classic");
+            Control<TextBox>("StartLabelBox").Text = "Go";
+            Control<Slider>("RowsSlider").Value = 2;
+            Settle.Until(() => settings.Current is { TaskbarStartLabel: "Go", TaskbarRows: 2 }, "edits between presets");
+            Try("Grouped");
+            Assert.Equal(1, settings.Current.TaskbarRows);
+            Try(null);
+            Assert.Equal("Go", settings.Current.TaskbarStartLabel);
+            Assert.Equal(2, settings.Current.TaskbarRows);
+            Assert.Equal(TaskbarButtonSize.Small, settings.Current.TaskbarButtonSize);
+        }
+        finally { win.Close(); }
+    }
+
+    [AvaloniaTheory]
+    [InlineData(TaskbarAlignment.Leading, false)]
+    [InlineData(TaskbarAlignment.Center, true)]
+    [InlineData(TaskbarAlignment.Trailing, true)]
+    public async Task Start_beside_the_buttons_is_offered_only_where_it_does_something(TaskbarAlignment alignment, bool offered)
+    {
+        using var root = new Scratch();
+        using var settings = new SettingsService(root.Path);
+        await settings.LoadAsync();
+        await settings.UpdateAsync(s => s.TaskbarAlignment = alignment);
+        var win = new OnboardingWindow(settings) { Width = 470, Height = 500 };
+        win.Show();
+        try
+        {
+            var check = win.FindControl<CheckBox>("StartBesideCheck")!;
+            Assert.Equal(offered, check.IsEnabled);
+            check.IsChecked = true;
+            Settle.Until(() => settings.Current.TaskbarStartBesideButtons, "saved");
+            win.FindControl<Button>("CancelBtn")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Settle.Until(() => !win.IsVisible && !settings.Current.TaskbarStartBesideButtons, "cancelled");
+        }
+        finally { if (win.IsVisible) win.Close(); }
+    }
+
+    [AvaloniaFact]
     public async Task Removing_a_stack_after_a_peer_edit_rechecks_identity_and_lock()
     {
         using var root = new Scratch();

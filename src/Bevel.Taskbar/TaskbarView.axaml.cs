@@ -448,9 +448,10 @@ public partial class TaskbarView : UserControl
     {
         if (StartDivider is null || StartButton is null) return;
 
-        // Nothing to divide when the button is hidden (the strip starts at the bar's left edge) or has
-        // moved in beside the window buttons.
-        StartDivider.IsVisible = StartButton.IsVisible && !IsVertical && !StartButton.Classes.Contains("floating");
+        // Nothing to divide when the button is hidden (the strip starts at the bar's left edge). Beside the
+        // window buttons it only fades: giving up its 2px would resize the strip that decides where Start goes.
+        StartDivider.IsVisible = StartButton.IsVisible && !IsVertical;
+        StartDivider.Opacity = StartButton.Classes.Contains("floating") ? 0 : 1;
         if (!StartButton.IsVisible) return;
 
         var margin = StartButton.Margin;
@@ -1825,7 +1826,13 @@ public partial class TaskbarView : UserControl
         int icon = Metrics.TaskIconSize;
         _vm.SetCapacity(ButtonCapacity(_widthMode, available, rows, _maxButtonWidth, _minButtonWidth, _buttonLabels, icon));
         var live = _vm.Items.Where(w => !w.IsClosing).ToList();
-        if (live.Count == 0) { ReserveOverflow(false); AlignStrip(double.NaN, null); return; }
+        if (live.Count == 0)
+        {
+            ReserveOverflow(false);
+            AlignStrip(double.NaN, null);
+            SetStripFull(false);
+            return;
+        }
         var (width, showLabel) = ComputeButtonLayout(
             _widthMode, available, live.Count, _window?.Rows ?? 1, _maxButtonWidth, _minButtonWidth, _buttonLabels,
             Metrics.TaskIconSize);
@@ -1839,6 +1846,8 @@ public partial class TaskbarView : UserControl
         // One row that fits takes the width of its buttons, including while they animate. A fixed target width
         // would be too narrow for buttons that are still shrinking, and wrap the last one out of sight.
         AlignStrip(rows == 1 && used <= space ? double.NaN : Math.Max(1, Math.Min(used, space)), null);
+        double widest = _buttonLabels == TaskbarButtonLabels.IconOnly ? IconOnlyMaxFor(icon) : _maxButtonWidth;
+        SetStripFull(used > space || width < widest);
         foreach (var button in PinButtons())
             button.Present(width, showLabel);
     }

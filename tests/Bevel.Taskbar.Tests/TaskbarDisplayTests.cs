@@ -133,6 +133,39 @@ public sealed class TaskbarDisplayTests
         Assert.False(s.TaskbarStartBesideButtons);
     }
 
+    [Theory]
+    [InlineData(TaskbarButtonSize.Small, TaskbarButtonSize.Small)]
+    [InlineData(TaskbarButtonSize.Large, TaskbarButtonSize.Large)]
+    [InlineData(TaskbarButtonSize.Big, TaskbarButtonSize.Normal)]   // the size "2020" sets goes with it
+    public void Other_presets_keep_the_chosen_button_size(TaskbarButtonSize chosen, TaskbarButtonSize kept)
+    {
+        foreach (var (name, _, layout) in TaskbarArrangement.Choices.Where(c => c.Name != "2020"))
+        {
+            var s = new BevelSettings { TaskbarButtonSize = chosen };
+            layout.Write(s);
+            Assert.True(kept == s.TaskbarButtonSize, $"{name}: {s.TaskbarButtonSize}");
+        }
+    }
+
+    [Fact]
+    public void Undoing_2020_keeps_a_later_caption_size_and_start_place()
+    {
+        var s = new BevelSettings { TaskbarStartLabel = "Go" };
+        var before = TaskbarArrangement.Read(s);
+        TaskbarArrangement.Choices.Single(c => c.Name == "2020").Layout.Write(s);
+        var written = TaskbarArrangement.Read(s);
+
+        s.TaskbarStartLabel = "Menu";
+        s.TaskbarButtonSize = TaskbarButtonSize.Large;
+        s.TaskbarStartBesideButtons = false;
+        before.Write(s, written);
+
+        Assert.Equal("Menu", s.TaskbarStartLabel);
+        Assert.Equal(TaskbarButtonSize.Large, s.TaskbarButtonSize);
+        Assert.False(s.TaskbarStartBesideButtons);
+        Assert.Equal(before.Alignment, s.TaskbarAlignment);
+    }
+
     [Fact]
     public void Explorer_keeps_its_insets_on_every_edge_and_bevel_uses_remaining_pixels()
     {

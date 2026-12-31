@@ -211,7 +211,7 @@ public class RenderBigIconsTaskbarTest
             double iconsLeft = buttons.Min(b => At(b)), iconsRight = buttons.Max(b => At(b, b.Bounds.Width));
             Assert.InRange(iconsLeft - At(start, start.Bounds.Width), 0, 8);
             Assert.InRange(At(start) - (At(tray) - iconsRight), -14, 14);
-            Assert.False(view.FindControl<Border>("StartDivider")!.IsVisible);
+            Assert.Equal(0, view.FindControl<Border>("StartDivider")!.Opacity);
 
             AssertStartTakesClicks(window, start);
             Assert.Equal("ResizeGrip", (window.InputHitTest(start.TranslatePoint(new(start.Bounds.Width / 2, 1), window)!.Value) as Control)?.Name);
@@ -231,7 +231,7 @@ public class RenderBigIconsTaskbarTest
             view.ApplyLiveSettings(settings);
             Dispatcher.UIThread.RunJobs();
             Assert.InRange(At(start), 0, 2);
-            Assert.True(view.FindControl<Border>("StartDivider")!.IsVisible);
+            Assert.True(view.FindControl<Border>("StartDivider") is { IsVisible: true, Opacity: 1 });
         }
         finally
         {
@@ -288,6 +288,52 @@ public class RenderBigIconsTaskbarTest
             settings.TaskbarAlignment = TaskbarAlignment.Leading;
             view.ApplyLiveSettings(settings);
             Settle.Until(() => Near(start) < 12, "Start in the corner");
+        }
+        finally { window?.Close(); }
+    }
+
+    /// <summary>Buttons that share the whole strip leave Start no free space, only rounding. It belongs in
+    /// the corner then, and moving it must not change the space the buttons share.</summary>
+    [AvaloniaTheory]
+    [InlineData(TaskbarAlignment.Center)]
+    [InlineData(TaskbarAlignment.Trailing)]
+    public void Start_rests_in_the_corner_while_shrunken_buttons_fill_the_bar(TaskbarAlignment alignment)
+    {
+        TaskbarWindow? window = null;
+        try
+        {
+            (window, var view, var model) = BuildBar();
+            for (var i = 5; i < 10; i++)
+                model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new($"w{i}"), $"Window {i}", "App", false, false, default), null!));
+            view.ApplyLiveSettings(TestSettings.NoStacks(new BevelSettings
+            {
+                TaskbarAlignment = alignment, TaskbarStartBesideButtons = true, TaskbarGrouping = TaskbarGroupingMode.Never,
+            }));
+            var start = view.FindControl<Button>("StartButton")!;
+            var strip = view.FindControl<Grid>("TaskStrip")!;
+            double At() => start.TranslatePoint(default, view)!.Value.X;
+            TaskButton[] Buttons() => view.GetVisualDescendants().OfType<TaskButton>().ToArray();
+
+            window.Width = 899;   // applying the settings stretched the bar across the screen
+            SiteShot.CaptureSettled(window, _ => Buttons().Length == 10 && Buttons().All(b => b.Bounds.Width is > 40 and < 120),
+                what: "ten buttons sharing the strip, short of their 160 maximum").Dispose();
+            for (int width = 900; width < 924; width++)   // every remainder the shared width can leave
+            {
+                window.Width = width;
+                int resized = 0;
+                using var watch = strip.GetObservable(Visual.BoundsProperty).Subscribe(new Avalonia.Reactive.AnonymousObserver<Rect>(_ =>
+                {
+                    if (++resized > 200) throw new InvalidOperationException($"The strip never settles at {width}px");
+                }));
+                Settle.Until(() => At() < 2, $"Start in the corner at {width}px ({At()})");
+                Assert.True(resized < 20, $"{resized} strip widths at {width}px");
+            }
+
+            // With room to spare Start moves in again, and the strip keeps its width.
+            double full = strip.Bounds.Width;
+            while (model.Windows.Count > 3) model.Windows.RemoveAt(3);
+            Settle.Until(() => At() > 60, "Start beside the buttons");
+            Assert.Equal(full, strip.Bounds.Width);
         }
         finally { window?.Close(); }
     }

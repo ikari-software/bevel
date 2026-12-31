@@ -414,6 +414,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AlignmentCombo.SelectedIndex = (int)s.TaskbarAlignment;
         DisplayCombo.SelectedIndex = (int)s.TaskbarDisplayMode;
         StartBesideCheck.IsChecked = s.TaskbarStartBesideButtons;
+        StartBesideCheck.IsEnabled = s.TaskbarAlignment != TaskbarAlignment.Leading;
         ReplaceExplorerCheck.IsChecked = s.TaskbarReplaceExplorer;
         AutoHideCheck.IsChecked = s.TaskbarAutoHide;
         FullscreenHideCheck.IsChecked = s.TaskbarHideForFullscreen;

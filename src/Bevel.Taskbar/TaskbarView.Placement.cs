@@ -86,6 +86,7 @@ public partial class TaskbarView
         double used = count * Metrics.RowHeight;
         height -= ReserveOverflow(used > height + .5);
         AlignStrip(width, used < height ? used : null);
+        SetStripFull(used >= height);
         bool label = _buttonLabels == TaskbarButtonLabels.Always ||
             (_buttonLabels != TaskbarButtonLabels.IconOnly && width >= 110);
         foreach (var button in PinButtons()) button.Present(Math.Floor(width - 1), label, immediate: true);
@@ -113,13 +114,14 @@ public partial class TaskbarView
     /// Moves Start next to centered or end-aligned window buttons. Start keeps its own space at the
     /// leading edge and is only drawn further in: giving that space to the strip would change the width
     /// the buttons are laid out against, and so move them again. The buttons start as far into the strip
-    /// as Start has to move, which also centers the two together.
+    /// as Start has to move, which also centers the two together. A full strip has no room to share, only
+    /// what rounding leaves over, so Start stays in the corner.
     /// </summary>
     private void PlaceStart()
     {
         const double gap = 4;
         double offset = 0;
-        if (_startBeside && _alignment != TaskbarAlignment.Leading && StartButton.IsVisible &&
+        if (_startBeside && !_stripFull && _alignment != TaskbarAlignment.Leading && StartButton.IsVisible &&
             WindowButtonArea.TranslatePoint(default, TaskStrip) is { } first)
             offset = Math.Max(0, Math.Floor((IsVertical ? first.Y : first.X) - gap));
         StartButton.RenderTransform = offset == 0 ? null
@@ -127,6 +129,16 @@ public partial class TaskbarView
         StartButton.ZIndex = offset > 0 ? 1 : 0;   // the strip it now overlaps would take its clicks
         StartButton.Classes.Set("floating", offset > 0);   // a theme may shape Start for the screen's corner
         SyncStartDivider();
+    }
+
+    private bool _stripFull;
+
+    /// <summary>Buttons overflow the strip, or had to shrink to share it.</summary>
+    private void SetStripFull(bool full)
+    {
+        if (_stripFull == full) return;
+        _stripFull = full;
+        PlaceStart();
     }
 
     private void WireReveal()
