@@ -692,6 +692,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
         SetOrPrune("taskbarRecentFolders", _settings.TaskbarRecentFolders, d.TaskbarRecentFolders, SettingsJsonContext.Default.Boolean);
         SetOrPrune("filerRememberHistory", _settings.FilerRememberHistory, d.FilerRememberHistory, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarEdge", _settings.TaskbarEdge.ToString(), d.TaskbarEdge.ToString(), SettingsJsonContext.Default.String);
+        SetOrPrune("taskbarStartBesideButtons", _settings.TaskbarStartBesideButtons, d.TaskbarStartBesideButtons, SettingsJsonContext.Default.Boolean);
         SetOrPrune("taskbarAlignment", _settings.TaskbarAlignment.ToString(), d.TaskbarAlignment.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarDisplayMode", _settings.TaskbarDisplayMode.ToString(), d.TaskbarDisplayMode.ToString(), SettingsJsonContext.Default.String);
         SetOrPrune("taskbarAutoHide", _settings.TaskbarAutoHide, d.TaskbarAutoHide, SettingsJsonContext.Default.Boolean);
@@ -959,6 +960,7 @@ public sealed class SettingsService : ISettingsService, IDisposable
             TaskbarAnchorPins = GetBool("taskbarAnchorPins") ?? false,
             TaskbarWheelCycle = GetBool("taskbarWheelCycle") ?? false,
             TaskbarShowOverview = GetBool("taskbarShowOverview") ?? false,
+            TaskbarStartBesideButtons = GetBool("taskbarStartBesideButtons") ?? false,
             TaskbarRecentFolders = GetBool("taskbarRecentFolders") ?? false,
             FilerRememberHistory = GetBool("filerRememberHistory") ?? true,
             TaskbarEdge = GetEnum<TaskbarEdge>("taskbarEdge") ?? TaskbarEdge.Bottom,
@@ -1312,6 +1314,8 @@ public sealed class BevelSettings
     public bool FilerRememberHistory { get; set; } = true;
     public TaskbarEdge TaskbarEdge { get; set; } = TaskbarEdge.Bottom;
     public TaskbarAlignment TaskbarAlignment { get; set; } = TaskbarAlignment.Leading;
+    /// <summary>Start moves with centered or end-aligned window buttons instead of staying in the corner.</summary>
+    public bool TaskbarStartBesideButtons { get; set; }
     public TaskbarDisplayMode TaskbarDisplayMode { get; set; } = TaskbarDisplayMode.Primary;
     public bool TaskbarAutoHide { get; set; }
     public bool TaskbarHideForFullscreen { get; set; }

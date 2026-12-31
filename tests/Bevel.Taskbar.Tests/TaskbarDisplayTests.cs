@@ -119,6 +119,7 @@ public sealed class TaskbarDisplayTests
         Assert.Equal(TaskbarGroupingMode.Always, s.TaskbarGrouping);
         Assert.Equal(TaskbarAlignment.Center, s.TaskbarAlignment);
         Assert.Equal("", s.TaskbarStartLabel);
+        Assert.True(s.TaskbarStartBesideButtons);
         Assert.True(s.TaskbarClockShowDate);
 
         var written = TaskbarArrangement.Read(s);
@@ -129,6 +130,7 @@ public sealed class TaskbarDisplayTests
         Preset("Classic").Write(s);
         Assert.Equal(TaskbarButtonSize.Normal, s.TaskbarButtonSize);
         Assert.Equal(BevelSettings.DefaultStartLabel, s.TaskbarStartLabel);
+        Assert.False(s.TaskbarStartBesideButtons);
     }
 
     [Fact]

@@ -315,6 +315,7 @@ public partial class TaskbarView : UserControl
         _trayIconSize = settings.TaskbarTrayIconSize;
         _edge = settings.TaskbarEdge;
         _alignment = settings.TaskbarAlignment;
+        _startBeside = settings.TaskbarStartBesideButtons;
         _locked = settings.TaskbarLocked;
         ApplyNavigation(settings);
         _alwaysOnTop = settings.TaskbarAlwaysOnTop;
@@ -424,7 +425,7 @@ public partial class TaskbarView : UserControl
         // A logo-only button still needs a spoken name, so the caption can't be the only source
         // (an empty AutomationProperties.Name reads as an unlabelled button).
         AutomationProperties.SetName(StartButton, string.IsNullOrEmpty(label) ? "Start menu" : label);
-        SyncStartDivider();
+        PlaceStart();
     }
 
     /// <summary>Shows the caption where it fits. A logo on its own sits in the middle of the button.</summary>
@@ -447,8 +448,9 @@ public partial class TaskbarView : UserControl
     {
         if (StartDivider is null || StartButton is null) return;
 
-        // Nothing to divide when the button is hidden: the strip starts at the bar's left edge.
-        StartDivider.IsVisible = StartButton.IsVisible && !IsVertical;
+        // Nothing to divide when the button is hidden (the strip starts at the bar's left edge) or has
+        // moved in beside the window buttons.
+        StartDivider.IsVisible = StartButton.IsVisible && !IsVertical && !StartButton.Classes.Contains("floating");
         if (!StartButton.IsVisible) return;
 
         var margin = StartButton.Margin;
@@ -681,7 +683,7 @@ public partial class TaskbarView : UserControl
 
         // Update the applied snapshot (bevel-5dn)
         if (applied == null || applied.TaskbarEdge != s.TaskbarEdge ||
-            applied.TaskbarAlignment != s.TaskbarAlignment || applied.TaskbarAutoHide != s.TaskbarAutoHide ||
+            applied.TaskbarAlignment != s.TaskbarAlignment || applied.TaskbarStartBesideButtons != s.TaskbarStartBesideButtons || applied.TaskbarAutoHide != s.TaskbarAutoHide ||
             applied.TaskbarReplaceExplorer != s.TaskbarReplaceExplorer ||
             s.TaskbarTrayOverflowCap != applied.TaskbarTrayOverflowCap || s.TaskbarTrayIconSize != applied.TaskbarTrayIconSize)
             ApplyPlacement(s);
@@ -881,6 +883,10 @@ public partial class TaskbarView : UserControl
             // Badge-size and theme changes resize the button too, and this catches those for free.
             StartButton.GetObservable(Visual.BoundsProperty).Subscribe(
                 new Avalonia.Reactive.AnonymousObserver<Rect>(_ => SyncStartDivider()));
+            // Start can sit beside the buttons, so it follows them as windows open, close and resize.
+            foreach (Visual part in new Visual[] { WindowButtonArea, WindowButtonScroller })
+                part.GetObservable(Visual.BoundsProperty).Subscribe(
+                    new Avalonia.Reactive.AnonymousObserver<Rect>(_ => PlaceStart()));
 
             StartButton.Click += OnStartButtonClick;
             AddHandler(KeyDownEvent, OnTaskbarKeyDown, RoutingStrategies.Tunnel);
@@ -1819,7 +1825,7 @@ public partial class TaskbarView : UserControl
         int icon = Metrics.TaskIconSize;
         _vm.SetCapacity(ButtonCapacity(_widthMode, available, rows, _maxButtonWidth, _minButtonWidth, _buttonLabels, icon));
         var live = _vm.Items.Where(w => !w.IsClosing).ToList();
-        if (live.Count == 0) { ReserveOverflow(false); return; }
+        if (live.Count == 0) { ReserveOverflow(false); AlignStrip(double.NaN, null); return; }
         var (width, showLabel) = ComputeButtonLayout(
             _widthMode, available, live.Count, _window?.Rows ?? 1, _maxButtonWidth, _minButtonWidth, _buttonLabels,
             Metrics.TaskIconSize);
@@ -1830,9 +1836,9 @@ public partial class TaskbarView : UserControl
         double space = available - ReserveOverflow(used > available + .5);
         // Keep even a fixed-width button usable on a very narrow display.
         width = Math.Min(width, Math.Max(1, space - 1));
-        // One row takes the width of its buttons, including while they animate. A fixed target width would
-        // be too narrow for buttons that are still shrinking, and wrap the last one out of sight.
-        AlignStrip(rows == 1 ? double.NaN : Math.Max(1, Math.Min(used, space)), null);
+        // One row that fits takes the width of its buttons, including while they animate. A fixed target width
+        // would be too narrow for buttons that are still shrinking, and wrap the last one out of sight.
+        AlignStrip(rows == 1 && used <= space ? double.NaN : Math.Max(1, Math.Min(used, space)), null);
         foreach (var button in PinButtons())
             button.Present(width, showLabel);
     }

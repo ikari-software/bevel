@@ -2,6 +2,8 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -200,15 +202,36 @@ public class RenderBigIconsTaskbarTest
             Assert.False(view.FindControl<TextBlock>("StartLabelText")!.IsVisible);
             var start = view.FindControl<Button>("StartButton")!;
             var logo = view.FindControl<ContentControl>("StartLogoHost")!;
-            // Blue's padding is 10px wider on the right, to clear its curved edge: hence 6, not 1.
-            Assert.InRange(logo.TranslatePoint(new(logo.Bounds.Width / 2, 0), start)!.Value.X - start.Bounds.Width / 2, -6, 6);
+            double middle = logo.TranslatePoint(new(logo.Bounds.Width / 2, 0), start)!.Value.X;
+            Assert.InRange(middle - start.Bounds.Width / 2, -1, 1);
 
-            // Centered in the strip between Start and the tray: equal space on either side.
-            var strip = view.WindowButtonAreaControl.FindAncestorOfType<ScrollViewer>()!;
-            double left = buttons.Min(b => b.TranslatePoint(default, strip)!.Value.X);
-            double right = strip.Bounds.Width - buttons.Max(b => b.TranslatePoint(new(b.Bounds.Width, 0), strip)!.Value.X);
-            Assert.True(left > 40, $"left gap {left}");
-            Assert.InRange(left - right, -12, 12);
+            // Start and the icons are centered together, between the corner and the tray.
+            double At(Visual v, double x = 0) => v.TranslatePoint(new(x, 0), view)!.Value.X;
+            var tray = view.FindControl<StackPanel>("TrayArea")!;
+            double iconsLeft = buttons.Min(b => At(b)), iconsRight = buttons.Max(b => At(b, b.Bounds.Width));
+            Assert.InRange(iconsLeft - At(start, start.Bounds.Width), 0, 8);
+            Assert.InRange(At(start) - (At(tray) - iconsRight), -14, 14);
+            Assert.False(view.FindControl<Border>("StartDivider")!.IsVisible);
+
+            AssertStartTakesClicks(window, start);
+            Assert.Equal("ResizeGrip", (window.InputHitTest(start.TranslatePoint(new(start.Bounds.Width / 2, 1), window)!.Value) as Control)?.Name);
+
+            // The Start menu opens from the button's new place, not from the corner.
+            start.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            var menu = view.GetLogicalDescendants().Concat(view.GetVisualDescendants().OfType<ILogical>()).OfType<StartMenu>().First().MenuPopupControl;
+            Settle.Until(() => menu.IsOpen && menu.Child!.IsEffectivelyVisible && menu.Child.Bounds.Width > 0, "Start menu");
+            Assert.InRange(menu.Child!.PointToScreen(default).X - start.PointToScreen(default).X, -200, 200);
+            menu.IsOpen = false;
+
+            // With no windows Start waits in the middle; turning the option off returns it to the corner.
+            model.Windows.Clear();
+            Dispatcher.UIThread.RunJobs();
+            Settle.Until(() => Math.Abs(At(start) - (At(tray) - At(start, start.Bounds.Width))) < 20, "Start alone in the middle");
+            settings.TaskbarStartBesideButtons = false;
+            view.ApplyLiveSettings(settings);
+            Dispatcher.UIThread.RunJobs();
+            Assert.InRange(At(start), 0, 2);
+            Assert.True(view.FindControl<Border>("StartDivider")!.IsVisible);
         }
         finally
         {
@@ -216,5 +239,56 @@ public class RenderBigIconsTaskbarTest
             Bevel.UI.ThemeService.Apply(previous);
             TaskbarTheme.Configure(TaskbarButtonSize.Normal);
         }
+    }
+
+    /// <summary>The click has to land on Start where it is drawn, not on the strip it overlaps there.</summary>
+    private static void AssertStartTakesClicks(Window window, Button start)
+    {
+        SiteShot.CaptureSettled(window).Dispose();   // hit testing reads the last rendered scene
+        var hit = window.InputHitTest(start.TranslatePoint(new(start.Bounds.Width / 2, start.Bounds.Height / 2), window)!.Value);
+        Assert.Same(start, (hit as Visual)?.FindAncestorOfType<Button>(includeSelf: true));
+    }
+
+    [AvaloniaTheory]
+    [InlineData(TaskbarEdge.Bottom, TaskbarAlignment.Trailing)]
+    [InlineData(TaskbarEdge.Top, TaskbarAlignment.Center)]
+    [InlineData(TaskbarEdge.Left, TaskbarAlignment.Center)]
+    [InlineData(TaskbarEdge.Right, TaskbarAlignment.Trailing)]
+    public void Start_sits_beside_the_buttons_on_every_edge_and_returns_to_the_corner(TaskbarEdge edge, TaskbarAlignment alignment)
+    {
+        TaskbarWindow? window = null;
+        try
+        {
+            (window, var view, var model) = BuildBar();
+            var settings = TestSettings.NoStacks(new BevelSettings
+            {
+                TaskbarEdge = edge, TaskbarAlignment = alignment, TaskbarStartBesideButtons = true,
+                TaskbarButtonLabels = TaskbarButtonLabels.IconOnly,
+            });
+            view.ApplyLiveSettings(settings);
+            var start = view.FindControl<Button>("StartButton")!;
+            bool side = TaskbarPlacement.Vertical(edge);
+            double Near(Visual v) => v.TranslatePoint(default, view) is { } p ? side ? p.Y : p.X : double.NaN;
+            double Far(Visual v) => Near(v) + (side ? v.Bounds.Height : v.Bounds.Width);
+            double FirstButton() => view.GetVisualDescendants().OfType<TaskButton>().Min(Near);
+
+            Settle.Until(() => Near(start) > 100 && Math.Abs(FirstButton() - Far(start) - 4) <= 4, $"Start beside the buttons on {edge}");
+            AssertStartTakesClicks(window, start);
+
+            // A strip full of windows has no free space, so Start goes back to the corner.
+            for (var i = 10; i < 140; i++)
+                model.Windows.Add(new TaskItemViewModel(new ForeignWindow(new($"w{i}"), $"Window {i}", "App", false, false, default), null!));
+            Settle.Until(() => Near(start) < 12, $"Start back in the corner of a full {edge} bar");
+            Assert.DoesNotContain("floating", start.Classes);
+            AssertStartTakesClicks(window, start);
+
+            // Buttons at the leading edge leave Start where it always was.
+            while (model.Windows.Count > 3) model.Windows.RemoveAt(3);
+            Settle.Until(() => Near(start) > 100, "Start beside the buttons again");
+            settings.TaskbarAlignment = TaskbarAlignment.Leading;
+            view.ApplyLiveSettings(settings);
+            Settle.Until(() => Near(start) < 12, "Start in the corner");
+        }
+        finally { window?.Close(); }
     }
 }

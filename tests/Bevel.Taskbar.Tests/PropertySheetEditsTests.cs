@@ -136,6 +136,7 @@ public class PropertySheetEditsTests
             Assert.Equal("", settings.Current.TaskbarStartLabel);
             Assert.Equal((int)TaskbarButtonSize.Big, Control<ComboBox>("ButtonSizeCombo").SelectedIndex);
             Assert.Equal("", Control<TextBox>("StartLabelBox").Text ?? "");
+            Assert.True(Control<CheckBox>("StartBesideCheck") is { IsChecked: true, IsEnabled: true });
 
             Click("UndoArrangement");
             Settle.Until(() => settings.Current.TaskbarStartLabel == "Go" &&
@@ -144,6 +145,7 @@ public class PropertySheetEditsTests
             Assert.Equal(TaskbarButtonSize.Small, settings.Current.TaskbarButtonSize);
             Assert.Equal(TaskbarButtonLabels.Auto, settings.Current.TaskbarButtonLabels);
             Assert.False(Control<Button>("UndoArrangement").IsEnabled);
+            Assert.True(Control<CheckBox>("StartBesideCheck") is { IsChecked: false, IsEnabled: false });
         }
         finally { win.Close(); }
     }

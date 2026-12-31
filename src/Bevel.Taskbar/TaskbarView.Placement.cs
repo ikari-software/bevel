@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -14,6 +15,7 @@ public partial class TaskbarView
 {
     private TaskbarEdge _edge;
     private TaskbarAlignment _alignment;
+    private bool _startBeside;
     private bool IsVertical => TaskbarPlacement.Vertical(_edge);
     private readonly DispatcherTimer _concealTimer = new() { Interval = TimeSpan.FromMilliseconds(650) };
 
@@ -21,6 +23,7 @@ public partial class TaskbarView
     {
         _edge = settings.TaskbarEdge;
         _alignment = settings.TaskbarAlignment;
+        _startBeside = settings.TaskbarStartBesideButtons;
         _window?.SetPlacement(_edge, settings.TaskbarAutoHide, settings.TaskbarReplaceExplorer);
         bool side = IsVertical;
         RootGrid.ColumnDefinitions = new ColumnDefinitions(side ? "*" : "Auto,*,Auto");
@@ -37,7 +40,7 @@ public partial class TaskbarView
         StartButton.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         StartButton.Height = side ? Math.Max(34, Metrics.ButtonHeight) : double.NaN;
         PlaceStartCaption(side);
-        SyncStartDivider();
+        PlaceStart();
         TrayDivider.IsVisible = !side;
         TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;
         TrayArea.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
@@ -104,6 +107,26 @@ public partial class TaskbarView
             _alignment == TaskbarAlignment.Center ? HorizontalAlignment.Center : HorizontalAlignment.Right;
         WindowButtonArea.VerticalAlignment = !IsVertical || !align ? VerticalAlignment.Top :
             _alignment == TaskbarAlignment.Center ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+    }
+
+    /// <summary>
+    /// Moves Start next to centered or end-aligned window buttons. Start keeps its own space at the
+    /// leading edge and is only drawn further in: giving that space to the strip would change the width
+    /// the buttons are laid out against, and so move them again. The buttons start as far into the strip
+    /// as Start has to move, which also centers the two together.
+    /// </summary>
+    private void PlaceStart()
+    {
+        const double gap = 4;
+        double offset = 0;
+        if (_startBeside && _alignment != TaskbarAlignment.Leading && StartButton.IsVisible &&
+            WindowButtonArea.TranslatePoint(default, TaskStrip) is { } first)
+            offset = Math.Max(0, Math.Floor((IsVertical ? first.Y : first.X) - gap));
+        StartButton.RenderTransform = offset == 0 ? null
+            : IsVertical ? new TranslateTransform(0, offset) : new TranslateTransform(offset, 0);
+        StartButton.ZIndex = offset > 0 ? 1 : 0;   // the strip it now overlaps would take its clicks
+        StartButton.Classes.Set("floating", offset > 0);   // a theme may shape Start for the screen's corner
+        SyncStartDivider();
     }
 
     private void WireReveal()

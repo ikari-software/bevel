@@ -243,6 +243,9 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         AlwaysOnTopCheck.IsCheckedChanged += OnBehaviorChanged;
         EdgeCombo.SelectionChanged += OnPlacementChanged;
         AlignmentCombo.SelectionChanged += OnPlacementChanged;
+        AlignmentCombo.SelectionChanged += (_, _) =>
+            StartBesideCheck.IsEnabled = AlignmentCombo.SelectedIndex != (int)TaskbarAlignment.Leading;
+        StartBesideCheck.IsCheckedChanged += OnNavigationChanged;
         DisplayCombo.SelectionChanged += OnPlacementChanged;
         ReplaceExplorerCheck.IsVisible = OperatingSystem.IsWindows();
         FullscreenHideCheck.IsVisible = !OperatingSystem.IsLinux();   // no window list there yet
@@ -410,6 +413,7 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
         EdgeCombo.SelectedIndex = (int)s.TaskbarEdge;
         AlignmentCombo.SelectedIndex = (int)s.TaskbarAlignment;
         DisplayCombo.SelectedIndex = (int)s.TaskbarDisplayMode;
+        StartBesideCheck.IsChecked = s.TaskbarStartBesideButtons;
         ReplaceExplorerCheck.IsChecked = s.TaskbarReplaceExplorer;
         AutoHideCheck.IsChecked = s.TaskbarAutoHide;
         FullscreenHideCheck.IsChecked = s.TaskbarHideForFullscreen;
@@ -1133,6 +1137,8 @@ public partial class OnboardingWindow : Bevel.UI.BevelWindow
             await PersistAndApply(s => s.TaskbarAutoHide = AutoHideCheck.IsChecked == true);
         else if (sender == FullscreenHideCheck)
             await PersistAndApply(s => s.TaskbarHideForFullscreen = FullscreenHideCheck.IsChecked == true);
+        else if (sender == StartBesideCheck)
+            await PersistAndApply(s => s.TaskbarStartBesideButtons = StartBesideCheck.IsChecked == true);
         else if (sender == AnchorPinsCheck)
             await PersistAndApply(s => s.TaskbarAnchorPins = AnchorPinsCheck.IsChecked == true);
         else if (sender == WheelCycleCheck)

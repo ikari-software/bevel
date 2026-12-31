@@ -37,7 +37,7 @@ The default is a single primary bottom bar with Start, individual window buttons
 | Classic | Individual buttons and automatic labels | Leading edge |
 | Grouped | Anchored pins, automatic labels and measured grouping when crowded | Leading edge |
 | Dock | Anchored pins, grouped icons and a running mark | Centered |
-| 2020 | Anchored pins, large grouped icons and a Start button without its caption | Centered |
+| 2020 | Anchored pins, large grouped icons and a Start button without its caption | Centered, with Start beside the icons |
 
 The presets use one visible row on the primary display. Pins, folders, clock choices, the active theme and native shell integration survive a preset change. Toolbars can be reset independently, preserving configured stacks.
 

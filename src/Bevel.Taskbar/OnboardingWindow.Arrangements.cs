@@ -8,7 +8,8 @@ namespace Bevel.Taskbar;
 /// user's own wording and restores the default only when the caption is empty.</param>
 internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping, TaskbarButtonLabels Labels,
     bool Anchored, TaskbarEdge Edge, TaskbarAlignment Alignment, TaskbarDisplayMode Displays, int Rows, bool Hide,
-    TaskbarButtonSize Size = TaskbarButtonSize.Normal, string? StartLabel = null)
+    TaskbarButtonSize Size = TaskbarButtonSize.Normal, string? StartLabel = null,
+    bool StartBeside = false)
 {
     internal static readonly (string Name, string Description, TaskbarArrangement Layout)[] Choices =
     [
@@ -21,15 +22,15 @@ internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping,
         ("Dock", "Center a single row of grouped app icons. A mark under a pinned app means it’s running.",
             new(TaskbarGroupingMode.Always, TaskbarButtonLabels.IconOnly, true, TaskbarEdge.Bottom,
                 TaskbarAlignment.Center, TaskbarDisplayMode.Primary, 1, false)),
-        ("2020", "Large app icons in the center, without labels. The Start button shows only its logo.",
+        ("2020", "Large app icons in the center, without labels, and a Start button beside them that shows only its logo.",
             new(TaskbarGroupingMode.Always, TaskbarButtonLabels.IconOnly, true, TaskbarEdge.Bottom,
-                TaskbarAlignment.Center, TaskbarDisplayMode.Primary, 1, false, TaskbarButtonSize.Big, "")),
+                TaskbarAlignment.Center, TaskbarDisplayMode.Primary, 1, false, TaskbarButtonSize.Big, "", true)),
     ];
 
     internal static TaskbarArrangement Read(BevelSettings s) =>
         new(s.TaskbarGrouping, s.TaskbarButtonLabels, s.TaskbarAnchorPins, s.TaskbarEdge,
             s.TaskbarAlignment, s.TaskbarDisplayMode, s.TaskbarRows, s.TaskbarAutoHide,
-            s.TaskbarButtonSize, s.TaskbarStartLabel);
+            s.TaskbarButtonSize, s.TaskbarStartLabel, s.TaskbarStartBesideButtons);
 
     internal void Write(BevelSettings s, TaskbarArrangement? replacing = null)
     {
@@ -44,6 +45,7 @@ internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping,
         if (s.TaskbarDisplayMode == expected.Displays) s.TaskbarDisplayMode = Displays;
         if (s.TaskbarRows == expected.Rows) s.TaskbarRows = Rows;
         if (s.TaskbarAutoHide == expected.Hide) s.TaskbarAutoHide = Hide;
+        if (s.TaskbarStartBesideButtons == expected.StartBeside) s.TaskbarStartBesideButtons = StartBeside;
         if (s.TaskbarButtonSize == expected.Size) s.TaskbarButtonSize = Size;
         if (s.TaskbarStartLabel == expected.StartLabel)
             s.TaskbarStartLabel = StartLabel ??
@@ -105,6 +107,7 @@ public partial class OnboardingWindow
             DisplayCombo.SelectedIndex = (int)current.TaskbarDisplayMode;
             RowsSlider.Value = current.TaskbarRows;
             AutoHideCheck.IsChecked = current.TaskbarAutoHide;
+            StartBesideCheck.IsChecked = current.TaskbarStartBesideButtons;
             ButtonSizeCombo.SelectedIndex = (int)current.TaskbarButtonSize;
             StartLabelBox.Text = current.TaskbarStartLabel;
             ApplyLive?.Invoke(current);
