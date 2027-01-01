@@ -30,13 +30,14 @@ The [updated audit](2026-12-20-001-taskbar-capability-audit.md) follows the same
 
 ## The default experience
 
-The default is a single primary bottom bar with Start, individual window buttons, the configured folders, notification area and clock. The same policies serve Industrial, Blue, Flat and Pastel themes. Properties contains the layout controls. Under **Behavior**, try one of three [arrangements][preset] on an unlocked bar. Each uses ordinary settings. **Undo** respects changes since the preview. [Apply and Cancel][editundo] track which fields still belong to the property sheet. Opening Appearance preserves the theme’s default font size. An edit changes only the selected value.
+The default is a single primary bottom bar with Start, individual window buttons, the configured folders, notification area and clock. The same policies serve Industrial, Blue, Flat and Pastel themes. Properties contains the layout controls. Under **Behavior**, try one of four [arrangements][preset] on an unlocked bar. Each uses ordinary settings. **Undo** respects changes since the preview. [Apply and Cancel][editundo] track which fields still belong to the property sheet. Opening Appearance preserves the theme’s default font size. An edit changes only the selected value.
 
 | Arrangement | Windows and pins | Layout |
 |---|---|---|
 | Classic | Individual buttons and automatic labels | Leading edge |
 | Grouped | Anchored pins, automatic labels and measured grouping when crowded | Leading edge |
 | Dock | Anchored pins, grouped icons and a running mark | Centered |
+| 2020 | Anchored pins, large grouped icons and a Start button without its caption | Centered, with Start beside the icons |
 
 The presets use one visible row on the primary display. Pins, folders, clock choices, the active theme and native shell integration survive a preset change. Toolbars can be reset independently, preserving configured stacks.
 

@@ -4,8 +4,13 @@ namespace Bevel.Taskbar;
 
 /// <summary>A one-shot edit of ordinary appearance and grouping settings. Pins, toolbars, history,
 /// shortcuts and native claims are never part of a preset or its undo.</summary>
+/// <param name="Size">Null keeps the user's size, except Big, which belongs to "2020" and leaves with it.</param>
+/// <param name="StartLabel">Empty shows only the Start logo. Null means "has a caption": it keeps the
+/// user's own wording and restores the default only when the caption is empty.</param>
 internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping, TaskbarButtonLabels Labels,
-    bool Anchored, TaskbarEdge Edge, TaskbarAlignment Alignment, TaskbarDisplayMode Displays, int Rows, bool Hide)
+    bool Anchored, TaskbarEdge Edge, TaskbarAlignment Alignment, TaskbarDisplayMode Displays, int Rows, bool Hide,
+    TaskbarButtonSize? Size = null, string? StartLabel = null,
+    bool StartBeside = false)
 {
     internal static readonly (string Name, string Description, TaskbarArrangement Layout)[] Choices =
     [
@@ -18,11 +23,15 @@ internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping,
         ("Dock", "Center a single row of grouped app icons. A mark under a pinned app means it’s running.",
             new(TaskbarGroupingMode.Always, TaskbarButtonLabels.IconOnly, true, TaskbarEdge.Bottom,
                 TaskbarAlignment.Center, TaskbarDisplayMode.Primary, 1, false)),
+        ("2020", "Large app icons in the center, without labels, and a Start button beside them that shows only its logo.",
+            new(TaskbarGroupingMode.Always, TaskbarButtonLabels.IconOnly, true, TaskbarEdge.Bottom,
+                TaskbarAlignment.Center, TaskbarDisplayMode.Primary, 1, false, TaskbarButtonSize.Big, "", true)),
     ];
 
     internal static TaskbarArrangement Read(BevelSettings s) =>
         new(s.TaskbarGrouping, s.TaskbarButtonLabels, s.TaskbarAnchorPins, s.TaskbarEdge,
-            s.TaskbarAlignment, s.TaskbarDisplayMode, s.TaskbarRows, s.TaskbarAutoHide);
+            s.TaskbarAlignment, s.TaskbarDisplayMode, s.TaskbarRows, s.TaskbarAutoHide,
+            s.TaskbarButtonSize, s.TaskbarStartLabel, s.TaskbarStartBesideButtons);
 
     internal void Write(BevelSettings s, TaskbarArrangement? replacing = null)
     {
@@ -37,6 +46,23 @@ internal readonly record struct TaskbarArrangement(TaskbarGroupingMode Grouping,
         if (s.TaskbarDisplayMode == expected.Displays) s.TaskbarDisplayMode = Displays;
         if (s.TaskbarRows == expected.Rows) s.TaskbarRows = Rows;
         if (s.TaskbarAutoHide == expected.Hide) s.TaskbarAutoHide = Hide;
+        if (s.TaskbarStartBesideButtons == expected.StartBeside) s.TaskbarStartBesideButtons = StartBeside;
+        if (s.TaskbarButtonSize == expected.Size)
+            s.TaskbarButtonSize = Size ??
+                (s.TaskbarButtonSize == TaskbarButtonSize.Big ? TaskbarButtonSize.Normal : s.TaskbarButtonSize);
+        if (s.TaskbarStartLabel == expected.StartLabel)
+            s.TaskbarStartLabel = StartLabel ??
+                (s.TaskbarStartLabel.Length == 0 ? BevelSettings.DefaultStartLabel : s.TaskbarStartLabel);
+    }
+
+    /// <summary>What Undo returns to when another preset follows: this arrangement, plus whatever the user
+    /// changed after <paramref name="written"/>, the last preset, was saved.</summary>
+    internal TaskbarArrangement KeepingEdits(TaskbarArrangement written, TaskbarArrangement now)
+    {
+        var s = new BevelSettings { TaskbarLocked = false };
+        now.Write(s);
+        Write(s, written);
+        return Read(s);
     }
 }
 
@@ -69,17 +95,27 @@ public partial class OnboardingWindow
     private async Task ChangeArrangement(bool undo)
     {
         if (_settings.Current.TaskbarLocked || ArrangementCombo.SelectedIndex < 0) return;
-        var before = TaskbarArrangement.Read(_settings.Current);
+        TaskbarArrangement before = default, written = default;
         var chosen = undo ? _beforePreset : TaskbarArrangement.Choices[ArrangementCombo.SelectedIndex].Layout;
         if (chosen is not { } target) return;
         var expected = undo ? _lastPreset : null;
         TryArrangement.IsEnabled = UndoArrangement.IsEnabled = false;
         try
         {
-            await EditPropertiesAsync(s => target.Write(s, expected));
+            await EditPropertiesAsync(s =>
+            {
+                before = TaskbarArrangement.Read(s);
+                target.Write(s, expected);
+                written = TaskbarArrangement.Read(s);   // Undo compares against what was really saved
+            });
             var current = _settings.Current;
             if (undo) _beforePreset = _lastPreset = null;
-            else { _beforePreset ??= before; _lastPreset = target; }
+            else
+            {
+                _beforePreset = _beforePreset is { } first && _lastPreset is { } last
+                    ? first.KeepingEdits(last, before) : before;
+                _lastPreset = written;
+            }
             _syncingArrangement = true;
             GroupingCombo.SelectedIndex = (int)current.TaskbarGrouping;
             LabelModeCombo.SelectedIndex = (int)current.TaskbarButtonLabels;
@@ -89,6 +125,9 @@ public partial class OnboardingWindow
             DisplayCombo.SelectedIndex = (int)current.TaskbarDisplayMode;
             RowsSlider.Value = current.TaskbarRows;
             AutoHideCheck.IsChecked = current.TaskbarAutoHide;
+            StartBesideCheck.IsChecked = current.TaskbarStartBesideButtons;
+            ButtonSizeCombo.SelectedIndex = (int)current.TaskbarButtonSize;
+            StartLabelBox.Text = current.TaskbarStartLabel;
             ApplyLive?.Invoke(current);
             DescribeArrangement();
         }

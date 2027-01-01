@@ -111,10 +111,13 @@ use the separate Run dialog.
 
 ### Position, displays and the clock
 
-Open **Behavior** to try **Classic**, **Grouped** or **Dock**. **Undo** restores
-the previous arrangement where you have left its settings unchanged. You can
-also choose any screen edge, align the window buttons to the start, center or
-end, and enable auto-hide. Move the pointer or a file drag to the thin reveal
+Open **Behavior** to try **Classic**, **Grouped**, **Dock** or **2020**, which
+centers large app icons with Start beside them. **Undo** restores the previous
+arrangement where you have left its settings unchanged. You can also choose any
+screen edge, align the window buttons to the start, center or end, and enable
+auto-hide. With centered or end-aligned buttons, **Keep Start beside the window
+buttons** moves Start in from the corner. It goes back when the buttons fill the
+bar. Move the pointer or a file drag to the thin reveal
 strip to show the bar. Drag the inside edge of an unlocked bar to resize it.
 
 Enable **Hide the taskbar for full-screen apps** in **Behavior** to put the bar

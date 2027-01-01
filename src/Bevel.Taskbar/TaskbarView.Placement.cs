@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Bevel.Core;
@@ -14,6 +15,7 @@ public partial class TaskbarView
 {
     private TaskbarEdge _edge;
     private TaskbarAlignment _alignment;
+    private bool _startBeside;
     private bool IsVertical => TaskbarPlacement.Vertical(_edge);
     private readonly DispatcherTimer _concealTimer = new() { Interval = TimeSpan.FromMilliseconds(650) };
 
@@ -21,6 +23,7 @@ public partial class TaskbarView
     {
         _edge = settings.TaskbarEdge;
         _alignment = settings.TaskbarAlignment;
+        _startBeside = settings.TaskbarStartBesideButtons;
         _window?.SetPlacement(_edge, settings.TaskbarAutoHide, settings.TaskbarReplaceExplorer);
         bool side = IsVertical;
         RootGrid.ColumnDefinitions = new ColumnDefinitions(side ? "*" : "Auto,*,Auto");
@@ -35,10 +38,9 @@ public partial class TaskbarView
             Grid.SetRowSpan(element, side ? 3 : 1);
         }
         StartButton.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
-        StartButton.HorizontalContentAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         StartButton.Height = side ? Math.Max(34, Metrics.ButtonHeight) : double.NaN;
-        StartLabelText.IsVisible = !side && !string.IsNullOrEmpty(StartLabelText.Text);
-        SyncStartDivider();
+        PlaceStartCaption(side);
+        PlaceStart();
         TrayDivider.IsVisible = !side;
         TrayArea.Orientation = TrayContents.Orientation = side ? Orientation.Vertical : Orientation.Horizontal;
         TrayArea.HorizontalAlignment = side ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
@@ -78,15 +80,40 @@ public partial class TaskbarView
         // Never start a side-button transition at that full display width.
         if (_window is { } bar && width > bar.ThicknessDip) return;
         var height = TaskStrip.Bounds.Height;
-        int perPage = Math.Max(1, (int)Math.Floor(height / Metrics.RowHeight));
+        double row = RowSlot;
+        int perPage = Math.Max(1, (int)Math.Floor(height / row));
         _vm.SetCapacity(perPage);
         var count = _vm.Items.Count(w => !w.IsClosing);
-        double used = count * Metrics.RowHeight;
-        height -= ReserveOverflow(used > height + .5);
+        double used = count * row;
+        height -= ReserveOverflow(used > height + FitSlack);
         AlignStrip(width, used < height ? used : null);
+        SetStripFull(used >= height);
         bool label = _buttonLabels == TaskbarButtonLabels.Always ||
             (_buttonLabels != TaskbarButtonLabels.IconOnly && width >= 110);
         foreach (var button in PinButtons()) button.Present(Math.Floor(width - 1), label, immediate: true);
+    }
+
+    /// <summary>Only floating-point noise. A real shortfall can be as small as one device pixel.</summary>
+    private const double FitSlack = .01;
+
+    /// <summary>What a window button takes up along the bar, as layout rounds it: its size up to whole
+    /// device pixels, and its margin to the nearest one. At 150% a 40px button and its 1px margin take 41.33px.</summary>
+    private double ButtonSlot(double width)
+    {
+        double scale = LayoutHelper.GetLayoutScale(this);
+        return LayoutHelper.RoundLayoutSizeUp(new Size(width, 0), scale, scale).Width +
+            LayoutHelper.RoundLayoutThickness(new Thickness(1, 0, 0, 0), scale, scale).Left;
+    }
+
+    /// <summary><see cref="ButtonSlot"/> for the height of a row, with its 2px margins.</summary>
+    private double RowSlot
+    {
+        get
+        {
+            double scale = LayoutHelper.GetLayoutScale(this);
+            var margin = LayoutHelper.RoundLayoutThickness(new Thickness(0, 2), scale, scale);
+            return LayoutHelper.RoundLayoutSizeUp(new Size(0, Metrics.ButtonHeight), scale, scale).Height + margin.Top + margin.Bottom;
+        }
     }
 
     private double ReserveOverflow(bool needed)
@@ -105,6 +132,36 @@ public partial class TaskbarView
             _alignment == TaskbarAlignment.Center ? HorizontalAlignment.Center : HorizontalAlignment.Right;
         WindowButtonArea.VerticalAlignment = !IsVertical || !align ? VerticalAlignment.Top :
             _alignment == TaskbarAlignment.Center ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+    }
+
+    /// <summary>
+    /// Moves Start next to centered or end-aligned window buttons. <see cref="StartSlot"/> keeps its
+    /// space at the leading edge and only shows Start further in: giving that space to the strip would change the width
+    /// the buttons are laid out against, and so move them again. The buttons start as far into the strip
+    /// as Start has to move, which also centers the two together. A full strip has no room to share, only
+    /// what rounding leaves over, so Start stays in the corner.
+    /// </summary>
+    private void PlaceStart()
+    {
+        const double gap = 4;
+        double offset = 0;
+        if (_startBeside && !_stripFull && _alignment != TaskbarAlignment.Leading && StartButton.IsVisible &&
+            WindowButtonArea.TranslatePoint(default, TaskStrip) is { } first)
+            offset = Math.Max(0, Math.Floor((IsVertical ? first.Y : first.X) - gap));
+        StartSlot.Shift = IsVertical ? new Vector(0, offset) : new Vector(offset, 0);
+        StartSlot.ZIndex = offset > 0 ? 1 : 0;   // the strip it now overlaps would take its clicks
+        StartButton.Classes.Set("floating", offset > 0);   // a theme may shape Start for the screen's corner
+        SyncStartDivider();
+    }
+
+    private bool _stripFull;
+
+    /// <summary>Buttons overflow the strip, or had to shrink to share it.</summary>
+    private void SetStripFull(bool full)
+    {
+        if (_stripFull == full) return;
+        _stripFull = full;
+        PlaceStart();
     }
 
     private void WireReveal()

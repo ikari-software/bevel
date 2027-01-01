@@ -315,6 +315,7 @@ public partial class TaskbarView : UserControl
         _trayIconSize = settings.TaskbarTrayIconSize;
         _edge = settings.TaskbarEdge;
         _alignment = settings.TaskbarAlignment;
+        _startBeside = settings.TaskbarStartBesideButtons;
         _locked = settings.TaskbarLocked;
         ApplyNavigation(settings);
         _alwaysOnTop = settings.TaskbarAlwaysOnTop;
@@ -420,11 +421,20 @@ public partial class TaskbarView : UserControl
     {
         StartButton.IsVisible = show;
         StartLabelText.Text = label;
-        StartLabelText.IsVisible = !IsVertical && !string.IsNullOrEmpty(label);
+        PlaceStartCaption(IsVertical);
         // A logo-only button still needs a spoken name, so the caption can't be the only source
         // (an empty AutomationProperties.Name reads as an unlabelled button).
         AutomationProperties.SetName(StartButton, string.IsNullOrEmpty(label) ? "Start menu" : label);
-        SyncStartDivider();
+        PlaceStart();
+    }
+
+    /// <summary>Shows the caption where it fits. A logo on its own sits in the middle of the button.</summary>
+    private void PlaceStartCaption(bool side)
+    {
+        bool caption = !side && !string.IsNullOrEmpty(StartLabelText.Text);
+        StartLabelText.IsVisible = caption;
+        StartButton.HorizontalContentAlignment = caption
+            ? Avalonia.Layout.HorizontalAlignment.Left : Avalonia.Layout.HorizontalAlignment.Center;
     }
 
     /// <summary>
@@ -438,8 +448,10 @@ public partial class TaskbarView : UserControl
     {
         if (StartDivider is null || StartButton is null) return;
 
-        // Nothing to divide when the button is hidden: the strip starts at the bar's left edge.
+        // Nothing to divide when the button is hidden (the strip starts at the bar's left edge). Beside the
+        // window buttons it only fades: giving up its 2px would resize the strip that decides where Start goes.
         StartDivider.IsVisible = StartButton.IsVisible && !IsVertical;
+        StartDivider.Opacity = StartButton.Classes.Contains("floating") ? 0 : 1;
         if (!StartButton.IsVisible) return;
 
         var margin = StartButton.Margin;
@@ -672,7 +684,7 @@ public partial class TaskbarView : UserControl
 
         // Update the applied snapshot (bevel-5dn)
         if (applied == null || applied.TaskbarEdge != s.TaskbarEdge ||
-            applied.TaskbarAlignment != s.TaskbarAlignment || applied.TaskbarAutoHide != s.TaskbarAutoHide ||
+            applied.TaskbarAlignment != s.TaskbarAlignment || applied.TaskbarStartBesideButtons != s.TaskbarStartBesideButtons || applied.TaskbarAutoHide != s.TaskbarAutoHide ||
             applied.TaskbarReplaceExplorer != s.TaskbarReplaceExplorer ||
             s.TaskbarTrayOverflowCap != applied.TaskbarTrayOverflowCap || s.TaskbarTrayIconSize != applied.TaskbarTrayIconSize)
             ApplyPlacement(s);
@@ -872,6 +884,10 @@ public partial class TaskbarView : UserControl
             // Badge-size and theme changes resize the button too, and this catches those for free.
             StartButton.GetObservable(Visual.BoundsProperty).Subscribe(
                 new Avalonia.Reactive.AnonymousObserver<Rect>(_ => SyncStartDivider()));
+            // Start can sit beside the buttons, so it follows them as windows open, close and resize.
+            foreach (Visual part in new Visual[] { WindowButtonArea, WindowButtonScroller })
+                part.GetObservable(Visual.BoundsProperty).Subscribe(
+                    new Avalonia.Reactive.AnonymousObserver<Rect>(_ => PlaceStart()));
 
             StartButton.Click += OnStartButtonClick;
             AddHandler(KeyDownEvent, OnTaskbarKeyDown, RoutingStrategies.Tunnel);
@@ -1810,18 +1826,28 @@ public partial class TaskbarView : UserControl
         int icon = Metrics.TaskIconSize;
         _vm.SetCapacity(ButtonCapacity(_widthMode, available, rows, _maxButtonWidth, _minButtonWidth, _buttonLabels, icon));
         var live = _vm.Items.Where(w => !w.IsClosing).ToList();
-        if (live.Count == 0) { ReserveOverflow(false); return; }
+        if (live.Count == 0)
+        {
+            ReserveOverflow(false);
+            AlignStrip(double.NaN, null);
+            SetStripFull(false);
+            return;
+        }
         var (width, showLabel) = ComputeButtonLayout(
             _widthMode, available, live.Count, _window?.Rows ?? 1, _maxButtonWidth, _minButtonWidth, _buttonLabels,
             Metrics.TaskIconSize);
 
         // A WrapPanel rounds each child's desired width individually. Rounding just the sum
         // can lose a pixel and wrap the last button onto a spurious overflow row.
-        double used = Math.Ceiling(width + 1) * (int)Math.Ceiling(live.Count / (double)rows);
-        double space = available - ReserveOverflow(used > available + .5);
+        double used = ButtonSlot(width) * (int)Math.Ceiling(live.Count / (double)rows);
+        double space = available - ReserveOverflow(used > available + FitSlack);
         // Keep even a fixed-width button usable on a very narrow display.
         width = Math.Min(width, Math.Max(1, space - 1));
-        AlignStrip(Math.Max(1, Math.Min(used, space)), null);
+        // One row that fits takes the width of its buttons, including while they animate. A fixed target width
+        // would be too narrow for buttons that are still shrinking, and wrap the last one out of sight.
+        AlignStrip(rows == 1 && used <= space ? double.NaN : Math.Max(1, Math.Min(used, space)), null);
+        double widest = _buttonLabels == TaskbarButtonLabels.IconOnly ? IconOnlyMaxFor(icon) : _maxButtonWidth;
+        SetStripFull(used > space || width < widest);
         foreach (var button in PinButtons())
             button.Present(width, showLabel);
     }
@@ -1916,7 +1942,7 @@ public partial class TaskbarView : UserControl
     {
         var sv = WindowButtonScroller;
         var maxY = Math.Max(0, sv.Extent.Height - sv.Viewport.Height);
-        var y = Math.Clamp(sv.Offset.Y + direction * Metrics.RowHeight, 0, maxY);
+        var y = Math.Clamp(sv.Offset.Y + direction * RowSlot, 0, maxY);
         sv.Offset = sv.Offset.WithY(y);   // ScrollChanged re-runs UpdateOverflowChevrons for enabled state
     }
 

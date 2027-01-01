@@ -12,9 +12,11 @@ using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
+using Bevel.Core;
 using Bevel.Core.Components;
 using Bevel.Pal.Abstractions;
 using Bevel.Taskbar.Components;
+using Bevel.TestSupport;
 using Xunit;
 
 namespace Bevel.Taskbar.Tests;
@@ -272,6 +274,65 @@ public class StackComponentTests : IDisposable
         Assert.True(painted > 8000,
             $"after the scale change the 2x surface shows only {painted} painted pixels — the "
             + "component did not repaint at the pushed scale, so every frame is being refused");
+    }
+
+    // A fully painted backing bitmap can still be cropped by the Image displaying it. At 2x
+    // only the first two previews used to fill the whole grid, but clicks still targeted eight.
+    [AvaloniaTheory]
+    [InlineData(TaskbarButtonSize.Normal, 1.0)]
+    [InlineData(TaskbarButtonSize.Normal, 2.0)]
+    [InlineData(TaskbarButtonSize.Big, 1.0)]
+    [InlineData(TaskbarButtonSize.Big, 1.5)]
+    [InlineData(TaskbarButtonSize.Big, 2.0)]
+    public async Task Downloads_shows_the_preview_at_each_click_target(TaskbarButtonSize size, double scale)
+    {
+        var files = Enumerable.Range(0, 8).Select(i => Seed($"tile-{i}.png", i)).ToArray();
+        await using var rig = new Rig(_folder, _regions, size);
+        await rig.ApplyAsync();
+        rig.Host.Scale = scale;
+        rig.Host.OnThemeChanged();
+
+        // The headless popup shares its parent's viewport. Leave room for both rows and the footer.
+        var window = new Window { Width = 600, Height = 500, Content = rig.Host.View };
+        SiteShot.SetScale(window, scale);
+        window.Show();
+        try
+        {
+            var slot = Assert.Single(rig.Host.Slots);
+            var anchor = Assert.IsType<Button>(ComposedStackRig.Strip(slot).Children[0]);
+            var image = ComposedStackRig.Surface(slot);
+            Assert.IsType<Flyout>(anchor.Flyout).ShowAt(anchor);
+            var cells = Enumerable.Range(0, files.Length).Select(i => CellCentre(i)!.Value).ToArray();
+            using var frame = SiteShot.CaptureSettled(window, _ =>
+                rig.Bitmap() is { } source && image.Bounds.Height == StackGridPainter.IntrinsicHeightFor(files.Length)
+                && cells.All(c => Pixel(source, new Point(c.X, c.Y)).A == 255), what: "all eight stack previews");
+
+            foreach (var cell in cells)
+            {
+                var center = new Point(cell.X, cell.Y);
+                var target = image.TranslatePoint(center, window)!.Value;
+                Assert.Equal(Pixel(rig.Bitmap()!, center), Pixel(frame, target));
+            }
+
+            var last = image.TranslatePoint(new Point(cells[^1].X, cells[^1].Y), window)!.Value;
+            window.MouseDown(last, Avalonia.Input.MouseButton.Left);
+            window.MouseUp(last, Avalonia.Input.MouseButton.Left);
+            Pump(() => rig.AppEnv.Launched.Count > 0);
+            Assert.Equal(files[^1], Assert.Single(rig.AppEnv.Launched));
+        }
+        finally { window.Close(); }
+
+        Avalonia.Media.Color Pixel(WriteableBitmap bitmap, Point point)
+        {
+            using var buffer = bitmap.Lock();
+            var p = PixelPoint.FromPoint(point, scale);
+            Assert.InRange(p.X, 0, buffer.Size.Width - 1);
+            Assert.InRange(p.Y, 0, buffer.Size.Height - 1);
+            var address = buffer.Address + p.Y * buffer.RowBytes + p.X * 4;
+            var rgba = buffer.Format == Avalonia.Platform.PixelFormat.Rgba8888;
+            return Avalonia.Media.Color.FromArgb(Marshal.ReadByte(address, 3), Marshal.ReadByte(address, rgba ? 0 : 2),
+                Marshal.ReadByte(address, 1), Marshal.ReadByte(address, rgba ? 2 : 0));
+        }
     }
 
     [AvaloniaFact]
@@ -1674,8 +1735,9 @@ public class StackComponentTests : IDisposable
         private readonly object _gate = new();
         private StackComponent? _component;
 
-        public Rig(string folder, string regionDirectory)
+        public Rig(string folder, string regionDirectory, TaskbarButtonSize size = TaskbarButtonSize.Normal)
         {
+            _geometry.SetContribution("tasks", BarGeometry.ButtonHeightFor(size));
             Instance = new ComponentInstance(
                 ComponentInstance.NewId(), TaskbarComponentTypes.Stack,
                 new Dictionary<string, string> { [StackComponentManifest.FolderSetting] = folder },

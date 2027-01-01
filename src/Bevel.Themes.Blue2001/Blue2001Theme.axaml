@@ -865,6 +865,11 @@
                         </Border>
                     </ControlTemplate>
                 </Setter>
+                <!-- Away from the screen edge Start is a pill, with the logo in the middle. -->
+                <Style Selector="^.floating /template/ Border#Face">
+                    <Setter Property="CornerRadius" Value="11" />
+                    <Setter Property="Padding" Value="13,0" />
+                </Style>
                 <Style Selector="^:pointerover /template/ Border#Face">
                     <Setter Property="Background" Value="{DynamicResource Blue2001.Brush.StartHover}" />
                 </Style>

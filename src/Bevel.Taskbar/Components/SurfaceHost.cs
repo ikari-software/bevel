@@ -18,7 +18,7 @@ namespace Bevel.Taskbar.Components;
 /// declared accessible name and role so it is not a hole in the UIA/AX tree; only the owning
 /// instance may write its slot; a theme or colourway change bumps a revision the component must
 /// observe, or the surface paints a stale palette forever (bevel-voqo); and the bitmap a surface
-/// paints into is built at the bar's real composite <see cref="Scale"/>, not a hardcoded 96 dpi, or
+/// paints into has device dimensions at the bar's real composite <see cref="Scale"/>, or
 /// a surface is soft on every HiDPI display while the rest of the bar stays crisp (spec §3.3 rule 3,
 /// stacks-switchover Task 4) — AND is REBUILT at the new size if the scale changes after the surface
 /// already exists (fix round 1, item 1: <see cref="PushTheme"/>'s own
@@ -143,7 +143,7 @@ public sealed class SurfaceHost
             Width = primitive.IntrinsicWidth,
             Height = primitive.IntrinsicHeight,
             VerticalAlignment = VerticalAlignment.Center,
-            Stretch = Avalonia.Media.Stretch.None,
+            Stretch = Avalonia.Media.Stretch.Fill,
             Source = bitmap,
         };
         AutomationProperties.SetName(image, primitive.AccessibleName);
@@ -349,20 +349,17 @@ public sealed class SurfaceHost
     /// default — which happens to also be Bgra8888+Premul on Skia today, but that is a fact
     /// about the current backend, not a guarantee a future one keeps.</para>
     ///
-    /// <para>The DPI vector is <c>96 * scale</c>, not a bare 96: that is what makes Bitmap.Size (the
-    /// DIP size Avalonia derives from PixelSize and this DPI) come back out to the LOGICAL intrinsic
-    /// size — PixelSize / (dpi/96) == (intrinsic*scale) / scale == intrinsic — so the Image, with
-    /// Stretch=None, paints this bitmap 1:1 in device pixels while still occupying exactly the
-    /// logical footprint the bar's layout (Width/Height, set from the same intrinsic values)
-    /// expects. Get this backwards (bare 96 with a scaled PixelSize) and the bitmap renders at
-    /// intrinsic*scale LOGICAL units — scale squared on screen — not intrinsic.</para>
+    /// <para>Avalonia Image uses Bitmap.Size for the source rectangle, which Skia reads in pixels.
+    /// Keep the bitmap at 96 dpi so that rectangle covers the entire device buffer. Stretch.Fill maps
+    /// it to the Image's explicit logical size. Tagging the buffer with the display DPI instead crops
+    /// it to the top-left quarter at 2x, while hit testing still spans the whole surface.</para>
     /// </summary>
     private static WriteableBitmap BuildBitmap(SurfacePrimitive primitive, double scale)
     {
         var (deviceWidth, deviceHeight) = DeviceSize(primitive, scale);
         return new WriteableBitmap(
             new Avalonia.PixelSize(deviceWidth, deviceHeight),
-            new Avalonia.Vector(96 * scale, 96 * scale), PixelFormat.Bgra8888, AlphaFormat.Premul);
+            new Avalonia.Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Premul);
     }
 
     /// <summary>
